@@ -1,0 +1,265 @@
+"""blocked 审批与交互选择题屏幕解析与按键应答编译（参考 Alma fq/Hei 逻辑）。"""
+from __future__ import annotations
+
+import hashlib
+import re
+from typing import Any, Literal
+
+from .codex_model import _is_idle_prompt_ready
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_WORKING_RE = re.compile(
+    r"(?:esc\s+to\s+interrupt|ctrl\+c\s+to\s+(?:interrupt|cancel)"
+    r"|(?:^|\s)[•●⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s*(?:Working|Thinking|Running|Searching|Reading|Editing|Executing|Planning)\b"
+    r"|\b(?:Working|Thinking|Running)\s*\(\s*\d+(?:m\s*\d+)?s\b)",
+    re.IGNORECASE | re.MULTILINE,
+)
+_GENERIC_IDLE_RE = re.compile(r"(?m)^\s*(?:[>❯›]\s*$|>\s*Try\s+\")")
+_OPT_RE = re.compile(r"^\s*(?:([❯›>▸])\s*)?(\d+)[.)]\s+(.+?)\s*$")
+_CURSOR_OPT_RE = re.compile(r"^(\s*)([❯›>▸])\s+(.+?)\s*$")
+_CHECK_RE = re.compile(r"^\[([ xX✓])\]\s*(.*)$")
+_BOX_ONLY_RE = re.compile(r"^[\s─━═╭╮╰╯│┃┌┐└┘├┤┬┴┼]+$")
+_HINT_RE = re.compile(r"(?:\benter\b|\besc\b|confirm|select|cancel|↑|↓|space)", re.IGNORECASE)
+_NAV_HINT_RE = re.compile(r"(?:↑\s*/\s*↓|navigate|↑.*↓|↓.*↑)", re.IGNORECASE)
+_QUESTION_CUE_RE = re.compile(r"(?:\?|？|\b(?:trust|allow|approve|confirm|review|update|permission|hooks|choose|select)\b|确认|允许|信任|选择)", re.IGNORECASE)
+_YN_RE = re.compile(r"\((?:y/n|Y/n|y/N)\)|\[(?:y/N|Y/n)\]|Approve\?|Allow\?", re.IGNORECASE)
+_DANGEROUS_CMD_RE = re.compile(
+    r"(?:\brm\s+-[a-z]*r[a-z]*f|\brm\s+-rf\b|\bgit\s+reset\s+--hard\b|\bgit\s+push\s+(?:--force|-f)\b"
+    r"|\bsudo\s+|\bdd\s+if=|\bdd\s+of=/dev/|\bmkfs\.|\bchmod\s+-R\s+777\b|>\s*/dev/sd|\bcurl\b[^|\n]*\|\s*(?:ba)?sh\b)",
+    re.IGNORECASE,
+)
+_ALWAYS_ALLOW_RE = re.compile(r"(?:\balways\b|don'?t\s+ask|for\s+this\s+session|始终允许|不再询问|永久允许)", re.IGNORECASE)
+_CUSTOM_INPUT_RE = re.compile(r"(?:type\s+something|custom|other|其他|输入自定义)", re.IGNORECASE)
+
+
+def _annotate_prompt_safety(prompt: dict[str, Any]) -> dict[str, Any]:
+    """检测高危命令并锁定“始终允许”选项，同时标注多选/自定义输入特征。"""
+    haystack = f"{prompt.get('question') or ''}\n{prompt.get('context') or ''}"
+    m = _DANGEROUS_CMD_RE.search(haystack)
+    dangerous = m is not None
+    prompt["dangerous"] = dangerous
+    prompt["danger_reason"] = f"命中高危模式 `{m.group(0).strip()}`，已禁止升级为始终允许" if m else ""
+    opts = list(prompt.get("options") or [])
+    has_checks = any(o.get("checked") is not None for o in opts)
+    prompt["multi_select"] = has_checks
+    for o in opts:
+        lbl = str(o.get("label") or "")
+        o["is_always"] = bool(_ALWAYS_ALLOW_RE.search(lbl))
+        o["blocked_by_danger"] = bool(dangerous and o["is_always"])
+        o["allows_text"] = bool(_CUSTOM_INPUT_RE.search(lbl))
+    prompt["options"] = opts
+    return prompt
+
+
+def prompt_fingerprint(question: str, options: list[dict[str, Any]]) -> str:
+    raw = question + "\n" + "\n".join(f"{o.get('number')}:{o.get('label')}" for o in options)
+    return hashlib.sha1(raw.encode("utf-8", errors="replace")).hexdigest()[:16]
+
+
+def _pick_question(before: list[str]) -> tuple[str, str]:
+    ctx_lines = [ln.strip() for ln in before[-10:] if ln.strip() and not _BOX_ONLY_RE.match(ln)]
+    if not ctx_lines:
+        return "等待确认", ""
+    q_line = next((ln for ln in reversed(ctx_lines) if "?" in ln or "？" in ln), "")
+    if q_line:
+        rest = [ln for ln in ctx_lines if ln != q_line]
+        return q_line, "\n".join(rest)
+    if len(ctx_lines) == 1:
+        return ctx_lines[0], ""
+    return ctx_lines[0], "\n".join(ctx_lines[1:])
+
+
+def strip_ansi(text: str) -> str:
+    return _ANSI_RE.sub("", text).replace("\r\n", "\n").replace("\r", "\n")
+
+
+def classify_visible_screen(visible_text: str) -> Literal["working", "idle", "unknown"]:
+    """当未解析出明确审批菜单时，识别屏幕是否实际处于运行中（Working / esc to interrupt）或空闲提示符。"""
+    clean = strip_ansi(visible_text)
+    if not clean.strip():
+        return "unknown"
+    tail = "\n".join(clean.splitlines()[-24:])
+    if _WORKING_RE.search(tail):
+        return "working"
+    if _is_idle_prompt_ready(tail) or _GENERIC_IDLE_RE.search(tail):
+        return "idle"
+    return "unknown"
+
+
+def raw_fallback_prompt(visible_text: str) -> dict[str, Any]:
+    """为确实无法归类但需要用户手动处理的未知终端阻塞屏构造带指纹的兜底确认卡。"""
+    clean_lines = [ln for ln in strip_ansi(visible_text).strip().splitlines() if ln.strip()][-12:]
+    ctx_text = "\n".join(clean_lines)
+    raw_opts = [
+        {"number": 1, "label": "确认 (Enter)", "selected": True, "checked": None},
+        {"number": 2, "label": "取消 (Esc)", "selected": False, "checked": None},
+    ]
+    return {
+        "kind": "raw",
+        "question": "远端 Agent 正在等待交互确认",
+        "context": ctx_text,
+        "options": raw_opts,
+        "hints": "",
+        "cursor": 0,
+        "fingerprint": prompt_fingerprint(ctx_text[-240:], raw_opts),
+        "dangerous": False,
+        "danger_reason": "",
+    }
+
+
+def parse_blocked_screen(visible_text: str) -> dict[str, Any] | None:
+    """从 Herdr pane.read(source='visible') 识别等待用户确认的编号选项或 Y/N 审批。"""
+    clean = strip_ansi(visible_text)
+    lines = [ln.rstrip() for ln in clean.split("\n")]
+    tail = lines[-40:]
+
+    best: dict[str, Any] | None = None
+    opts: list[dict[str, Any]] = []
+    start_idx = 0
+
+    for idx, line in enumerate(tail):
+        m = _OPT_RE.match(line)
+        if not m:
+            continue
+        cursor_mark, num_str, label = m.group(1), m.group(2), m.group(3).strip()
+        if num_str == "1":
+            opts = []
+            start_idx = idx
+        elif num_str != str(len(opts) + 1):
+            opts = []
+            continue
+        checked: bool | None = None
+        cm = _CHECK_RE.match(label)
+        if cm:
+            checked = cm.group(1) != " "
+            label = cm.group(2).strip()
+        opts.append({
+            "number": int(num_str),
+            "label": label,
+            "selected": cursor_mark is not None,
+            "checked": checked,
+        })
+        if len(opts) >= 2:
+            best = {"start": start_idx, "end": idx, "options": list(opts)}
+
+    if best:
+        before = tail[: best["start"]]
+        question, context = _pick_question(before)
+        hints = next((ln.strip() for ln in tail[best["end"] + 1 :] if _HINT_RE.search(ln)), "")
+        has_cursor = any(o["selected"] for o in best["options"])
+        # 防止把普通对话里的编号清单误判为交互审批卡：至少具备光标、按键提示或明确询问语境。
+        if has_cursor or hints or _QUESTION_CUE_RE.search(question):
+            cursor = next((i for i, o in enumerate(best["options"]) if o["selected"]), 0)
+            return _annotate_prompt_safety({
+                "kind": "choices",
+                "question": question,
+                "context": context,
+                "options": best["options"],
+                "hints": hints,
+                "cursor": cursor,
+                "fingerprint": prompt_fingerprint(question, best["options"]),
+            })
+
+    # 识别无编号的光标选择菜单（必须具备明确的 ↑/↓ 导航提示，避免误判普通对话输入框）
+    hint_idx = next((i for i in range(len(tail) - 1, -1, -1) if _NAV_HINT_RE.search(tail[i])), -1)
+    if hint_idx >= 2:
+        for idx in range(hint_idx - 1, -1, -1):
+            cm = _CURSOR_OPT_RE.match(tail[idx])
+            if not cm:
+                continue
+            indent = len(cm.group(1)) + 2
+            label_sel = cm.group(3).strip()
+            if not label_sel or len(label_sel) > 100:
+                continue
+            block: list[tuple[int, str, bool]] = [(idx, label_sel, True)]
+            up = idx - 1
+            while up >= 0 and tail[up].strip() and not _BOX_ONLY_RE.match(tail[up]):
+                lead = len(tail[up]) - len(tail[up].lstrip(" "))
+                if abs(lead - indent) <= 2 and len(tail[up].strip()) <= 80 and not tail[up].strip().endswith(("?", "？", ".")):
+                    block.insert(0, (up, tail[up].strip(), False))
+                    up -= 1
+                else:
+                    break
+            dn = idx + 1
+            while dn < hint_idx and tail[dn].strip() and not _BOX_ONLY_RE.match(tail[dn]):
+                lead = len(tail[dn]) - len(tail[dn].lstrip(" "))
+                if abs(lead - indent) <= 2 and len(tail[dn].strip()) <= 80:
+                    block.append((dn, tail[dn].strip(), False))
+                    dn += 1
+                else:
+                    break
+            if len(block) >= 2:
+                before = tail[: block[0][0]]
+                question, context = _pick_question(before)
+                parsed_opts = [
+                    {"number": i + 1, "label": lbl, "selected": sel, "checked": None}
+                    for i, (_, lbl, sel) in enumerate(block)
+                ]
+                cursor = next((i for i, o in enumerate(parsed_opts) if o["selected"]), 0)
+                return _annotate_prompt_safety({
+                    "kind": "choices",
+                    "question": question,
+                    "context": context,
+                    "options": parsed_opts,
+                    "hints": tail[hint_idx].strip(),
+                    "cursor": cursor,
+                    "fingerprint": prompt_fingerprint(question, parsed_opts),
+                })
+
+    # 回退：识别非编号的 Y/N 或命令确认
+    non_empty = [ln.strip() for ln in tail if ln.strip() and not _BOX_ONLY_RE.match(ln)]
+    if non_empty and any(_YN_RE.search(ln) for ln in non_empty[-6:]):
+        yn_opts = [
+            {"number": 1, "label": "允许 (y)", "selected": True, "checked": None},
+            {"number": 2, "label": "拒绝 (n)", "selected": False, "checked": None},
+        ]
+        return _annotate_prompt_safety({
+            "kind": "confirm",
+            "question": non_empty[-1],
+            "context": "\n".join(non_empty[-6:-1]),
+            "options": yn_opts,
+            "hints": "Enter 确认 / Esc 取消",
+            "cursor": 0,
+            "fingerprint": prompt_fingerprint(non_empty[-1], yn_opts),
+        })
+    return None
+
+
+def build_answer_steps(
+    prompt: dict[str, Any],
+    *,
+    option: int | None = None,
+    text: str | None = None,
+    cancel: bool = False,
+) -> list[dict[str, Any]]:
+    """将 GUI 的审批或选择动作编译为按序发送给 Herdr 的 keys/text 步骤。"""
+    if cancel:
+        return [{"keys": ["esc"]}]
+
+    if prompt.get("kind") == "confirm":
+        if option == 1:
+            return [{"text": "y"}, {"keys": ["enter"]}]
+        if option == 2:
+            return [{"text": "n"}, {"keys": ["enter"]}]
+        raise ValueError("确认题必须明确传入 option=1（允许）或 option=2（拒绝）")
+
+    options = list(prompt.get("options") or [])
+    if option is None or option < 1 or option > len(options):
+        raise ValueError(f"无效选项编号: {option}（可选 1..{len(options)}）")
+
+    cursor = int(prompt.get("cursor") or 0)
+    target_idx = option - 1
+    steps: list[dict[str, Any]] = []
+    delta = target_idx - cursor
+    if delta > 0:
+        steps.append({"keys": ["down"] * delta})
+    elif delta < 0:
+        steps.append({"keys": ["up"] * (-delta)})
+
+    if text is not None and text.strip():
+        steps.append({"keys": ["enter"]})
+        steps.append({"text": text.strip()})
+        steps.append({"keys": ["enter"]})
+    else:
+        steps.append({"keys": ["enter"]})
+    return steps

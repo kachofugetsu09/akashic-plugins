@@ -1,0 +1,283 @@
+"""Herdr Socket Protocol v19 常量、错误类型与多机快照标准化。"""
+from __future__ import annotations
+
+import os
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+MAX_LINE_BYTES = 32 * 1024 * 1024
+
+
+def is_valid_image_bytes(data: bytes) -> bool:
+    """校验常见图片魔数，防止带图片后缀的非图片文件被当作图片字节回显。"""
+    if len(data) < 12:
+        return False
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return True
+    if data.startswith(b"\xff\xd8\xff"):
+        return True
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return True
+    if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        return True
+    if data.startswith(b"BM"):
+        return True
+    return False
+
+EVENT_KINDS: tuple[str, ...] = (
+    "workspace.created",
+    "workspace.updated",
+    "workspace.metadata_updated",
+    "workspace.renamed",
+    "workspace.moved",
+    "workspace.reordered",
+    "workspace.closed",
+    "workspace.focused",
+    "worktree.created",
+    "worktree.opened",
+    "worktree.removed",
+    "tab.created",
+    "tab.closed",
+    "tab.focused",
+    "tab.renamed",
+    "tab.moved",
+    "pane.created",
+    "pane.closed",
+    "pane.updated",
+    "pane.focused",
+    "pane.moved",
+    "pane.exited",
+    "pane.agent_detected",
+    "layout.updated",
+)
+
+# 需按 pane_id 逐窗格订阅的事件（herdr 0.8+ 不接受无 pane_id 的全局订阅）
+PANE_EVENT_KINDS: tuple[str, ...] = ("pane.agent_status_changed",)
+
+# 窗格拓扑变化事件：触发重订阅以覆盖新建/销毁窗格的 pane_id
+PANE_TOPOLOGY_EVENTS: frozenset[str] = frozenset({
+    "pane.created",
+    "pane.closed",
+    "pane.exited",
+    "pane.agent_detected",
+    "workspace.closed",
+    "tab.closed",
+})
+
+
+def extract_snapshot_pane_ids(raw_snapshot: dict[str, Any]) -> list[str]:
+    """从 herdr snapshot 原始响应中提取全部去重有序 pane_id。"""
+    seen: set[str] = set()
+    pane_ids: list[str] = []
+
+    def _add(pid: Any) -> None:
+        if isinstance(pid, str):
+            clean = pid.strip()
+            if clean and clean not in seen:
+                seen.add(clean)
+                pane_ids.append(clean)
+
+    for ag in raw_snapshot.get("agents") or []:
+        if isinstance(ag, dict):
+            _add(ag.get("pane_id"))
+    for ws in raw_snapshot.get("workspaces") or []:
+        if not isinstance(ws, dict):
+            continue
+        for tab in ws.get("tabs") or []:
+            if not isinstance(tab, dict):
+                continue
+            for pane in tab.get("panes") or []:
+                if isinstance(pane, dict):
+                    _add(pane.get("pane_id"))
+    return pane_ids
+
+
+def build_event_subscriptions(pane_ids: list[str] | tuple[str, ...] = ()) -> list[dict[str, str]]:
+    """构造 events.subscribe 所需的全局 + 逐窗格订阅列表。"""
+    subs: list[dict[str, str]] = [{"type": kind} for kind in EVENT_KINDS]
+    for pid in pane_ids:
+        clean = pid.strip() if isinstance(pid, str) else ""
+        if not clean:
+            continue
+        for kind in PANE_EVENT_KINDS:
+            subs.append({"type": kind, "pane_id": clean})
+    return subs
+
+
+class HerdrError(Exception):
+    """Herdr 调用或桥接失败。"""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+class HerdrUnavailableError(HerdrError):
+    """目标机器的 Herdr 服务不可达或已关闭。"""
+
+    def __init__(self, message: str) -> None:
+        super().__init__("herdr_unavailable", message)
+
+
+class HerdrTimeoutError(HerdrError):
+    """Herdr 请求超时。"""
+
+    def __init__(self, message: str) -> None:
+        super().__init__("timeout", message)
+
+
+@dataclass(frozen=True)
+class MachineConfig:
+    """单台机器的连接配置；local 表示本机，ssh 表示远端主机。"""
+
+    id: str
+    label: str
+    transport: str = "local"  # "local" | "ssh"
+    ssh_target: str = ""
+    session: str = "default"
+    socket_path: str = ""
+    herdr_bin: str = ""
+
+
+def resolve_local_socket(session: str = "default", explicit: str = "") -> Path:
+    """按 Herdr 约定解析本机 Unix socket 路径。"""
+    if explicit:
+        return Path(explicit).expanduser()
+    env_sock = os.environ.get("HERDR_SOCKET_PATH", "").strip()
+    if env_sock and session == "default":
+        return Path(env_sock).expanduser()
+    cfg_root = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "herdr"
+    if not session or session == "default":
+        return cfg_root / "herdr.sock"
+    return cfg_root / "sessions" / session / "herdr.sock"
+
+
+_TERM_TITLE_SPINNER_RE = re.compile(r"^[✳⠐⠂⠈⠁⠄⠠⢀⡀⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏•·\s]+")
+_SHELL_PROMPT_TITLE_RE = re.compile(r"^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+:\s*")
+_GENERIC_TERM_TITLES = frozenset({"zsh", "bash", "fish", "sh", "tmux", "codex", "claude", "agy", "node", "python", "python3"})
+
+
+def clean_terminal_title(raw: str) -> str:
+    """从 Herdr terminal_title(_stripped) 提取可读会话名，剔除 shell 提示与尾部仓库名。"""
+    s = _TERM_TITLE_SPINNER_RE.sub("", (raw or "").strip()).strip()
+    if not s:
+        return ""
+    if _SHELL_PROMPT_TITLE_RE.match(s) or s.lower() in _GENERIC_TERM_TITLES:
+        return ""
+    # Codex TUI 标题格式为 "<thread_name> | <cwd_basename>"
+    if " | " in s:
+        left = s.split(" | ", 1)[0].strip()
+        if left:
+            s = left
+    if s.lower() in _GENERIC_TERM_TITLES or s.isdigit():
+        return ""
+    return s
+
+
+def normalize_snapshot(machine: MachineConfig, raw: dict[str, Any]) -> dict[str, Any]:
+    """将 Herdr session.snapshot 整理为前端与工具共用的稳定结构。"""
+    workspaces = list(raw.get("workspaces") or [])
+    tabs = list(raw.get("tabs") or [])
+    panes = list(raw.get("panes") or [])
+    worktrees = list(raw.get("worktrees") or [])
+    agents = list(raw.get("agents") or [])
+    agent_name_by_pane = {
+        str(a.get("pane_id") or ""): str(a.get("name") or "")
+        for a in agents
+        if isinstance(a, dict) and a.get("pane_id")
+    }
+    agent_title_by_pane = {
+        str(a.get("pane_id") or ""): str(a.get("terminal_title_stripped") or a.get("terminal_title") or "")
+        for a in agents
+        if isinstance(a, dict) and a.get("pane_id")
+    }
+
+    tabs_by_ws: dict[str, list[dict[str, Any]]] = {}
+    for tab in tabs:
+        ws_id = str(tab.get("workspace_id") or "")
+        tabs_by_ws.setdefault(ws_id, []).append(tab)
+
+    panes_by_tab: dict[str, list[dict[str, Any]]] = {}
+    for pane in panes:
+        tab_id = str(pane.get("tab_id") or "")
+        panes_by_tab.setdefault(tab_id, []).append(pane)
+
+    projects: list[dict[str, Any]] = []
+    for ws in workspaces:
+        ws_id = str(ws.get("workspace_id") or "")
+        ws_tabs = tabs_by_ws.get(ws_id, [])
+        sessions: list[dict[str, Any]] = []
+        ws_cwd = str(ws.get("cwd") or "")
+        for tab in ws_tabs:
+            tab_id = str(tab.get("tab_id") or "")
+            for pane in panes_by_tab.get(tab_id, []):
+                pane_id = str(pane.get("pane_id") or "")
+                agent = str(pane.get("agent") or pane.get("display_agent") or "")
+                agent_name = agent_name_by_pane.get(pane_id, "")
+                agent_session = pane.get("agent_session")
+                pane_cwd = str(pane.get("foreground_cwd") or pane.get("cwd") or ws_cwd or "")
+                if not ws_cwd and pane_cwd:
+                    ws_cwd = pane_cwd
+                term_title_raw = str(
+                    pane.get("terminal_title_stripped")
+                    or pane.get("terminal_title")
+                    or agent_title_by_pane.get(pane_id)
+                    or ""
+                )
+                base_title = str(tab.get("label") or tab.get("title") or pane.get("label") or pane.get("title") or agent_name or pane_id)
+                clean_tt = clean_terminal_title(term_title_raw)
+                title = clean_tt if (clean_tt and (base_title.isdigit() or base_title == pane_id)) else base_title
+                sessions.append({
+                    "id": f"{machine.id}/{pane_id}",
+                    "machine_id": machine.id,
+                    "workspace_id": ws_id,
+                    "tab_id": tab_id,
+                    "pane_id": pane_id,
+                    "title": title,
+                    "terminal_title": term_title_raw,
+                    "agent": agent,
+                    "agent_name": agent_name,
+                    "agent_status": str(pane.get("agent_status") or "unknown"),
+                    "agent_session": agent_session,
+                    "cwd": pane_cwd,
+                    "exited": bool(pane.get("exited")),
+                    "focused": bool(pane.get("focused")),
+                    "revision": int(pane.get("revision") or 0),
+                })
+        ws_wt = ws.get("worktree") if isinstance(ws.get("worktree"), dict) else None
+        ws_wts = [ws_wt] if ws_wt else [wt for wt in worktrees if str(wt.get("workspace_id") or "") == ws_id]
+        if ws_wt and ws_wt.get("path"):
+            ws_cwd = str(ws_wt["path"])
+        ws_label = str(ws.get("label") or (Path(ws_cwd).name if ws_cwd else "") or ws_id)
+        ws_branch = str(
+            (ws_wt.get("branch") if ws_wt else "")
+            or ws.get("branch")
+            or (ws_wts[0].get("branch") if ws_wts and isinstance(ws_wts[0], dict) else "")
+            or ""
+        )
+        projects.append({
+            "id": f"{machine.id}/{ws_id}",
+            "machine_id": machine.id,
+            "workspace_id": ws_id,
+            "label": ws_label,
+            "name": ws_label,
+            "cwd": ws_cwd,
+            "branch": ws_branch,
+            "active": bool(ws.get("focused")),
+            "worktrees": ws_wts,
+            "sessions": sessions,
+        })
+
+    return {
+        "id": machine.id,
+        "label": machine.label,
+        "transport": machine.transport,
+        "ssh_target": machine.ssh_target,
+        "session": machine.session,
+        "online": True,
+        "error": None,
+        "projects": projects,
+    }
