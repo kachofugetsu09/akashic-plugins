@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>设计</title>
+<style>:root[data-theme="light"]{--md-sys-color-primary:#2a393c;--md-sys-color-primary-rgb:42 57 60;--md-sys-color-on-primary:#f2f0ec;--md-sys-color-on-primary-rgb:242 240 236;--md-sys-color-primary-container:#d5d8d6;--md-sys-color-primary-container-rgb:213 216 214;--md-sys-color-on-primary-container:#132124;--md-sys-color-on-primary-container-rgb:19 33 36;--md-sys-color-secondary:#4f524e;--md-sys-color-secondary-rgb:79 82 78;--md-sys-color-on-secondary:#f7f5f0;--md-sys-color-on-secondary-rgb:247 245 240;--md-sys-color-secondary-container:#e2ded8;--md-sys-color-secondary-container-rgb:226 222 216;--md-sys-color-on-secondary-container:#232522;--md-sys-color-on-secondary-container-rgb:35 37 34;--md-sys-color-tertiary:#4a5658;--md-sys-color-tertiary-rgb:74 86 88;--md-sys-color-on-tertiary:#f7f5f0;--md-sys-color-on-tertiary-rgb:247 245 240;--md-sys-color-tertiary-container:#dfe1dd;--md-sys-color-tertiary-container-rgb:223 225 221;--md-sys-color-on-tertiary-container:#202728;--md-sys-color-on-tertiary-container-rgb:32 39 40;--md-sys-color-error:#8d4039;--md-sys-color-error-rgb:141 64 57;--md-sys-color-on-error:#ffffff;--md-sys-color-on-error-rgb:255 255 255;--md-sys-color-error-container:#e4d0c8;--md-sys-color-error-container-rgb:228 208 200;--md-sys-color-on-error-container:#4a1310;--md-sys-color-on-error-container-rgb:74 19 16;--md-sys-color-background:#ede9e3;--md-sys-color-background-rgb:237 233 227;--md-sys-color-on-background:#323430;--md-sys-color-on-background-rgb:50 52 48;--md-sys-color-surface:#ede9e3;--md-sys-color-surface-rgb:237 233 227;--md-sys-color-on-surface:#323430;--md-sys-color-on-surface-rgb:50 52 48;--md-sys-color-surface-variant:#e2ded8;--md-sys-color-surface-variant-rgb:226 222 216;--md-sys-color-on-surface-variant:#4b4d49;--md-sys-color-on-surface-variant-rgb:75 77 73;--md-sys-color-outline:#5a5c58;--md-sys-color-outline-rgb:90 92 88;--md-sys-color-outline-variant:#d4d0ca;--md-sys-color-outline-variant-rgb:212 208 202;--md-sys-color-shadow:#1a1c19;--md-sys-color-shadow-rgb:26 28 25;--md-sys-color-scrim:#1a1c19;--md-sys-color-scrim-rgb:26 28 25;--md-sys-color-inverse-surface:#263132;--md-sys-color-inverse-surface-rgb:38 49 50;--md-sys-color-inverse-on-surface:#ebe7e1;--md-sys-color-inverse-on-surface-rgb:235 231 225;--md-sys-color-inverse-primary:#a9c2c6;--md-sys-color-inverse-primary-rgb:169 194 198;--md-sys-color-surface-dim:#e2ded8;--md-sys-color-surface-dim-rgb:226 222 216;--md-sys-color-surface-bright:#f4f1ec;--md-sys-color-surface-bright-rgb:244 241 236;--md-sys-color-surface-container-lowest:#f4f1ec;--md-sys-color-surface-container-lowest-rgb:244 241 236;--md-sys-color-surface-container-low:#eae6e0;--md-sys-color-surface-container-low-rgb:234 230 224;--md-sys-color-surface-container:#e6e2dc;--md-sys-color-surface-container-rgb:230 226 220;--md-sys-color-surface-container-high:#e2ded8;--md-sys-color-surface-container-high-rgb:226 222 216;--md-sys-color-surface-container-highest:#dad6d0;--md-sys-color-surface-container-highest-rgb:218 214 208;--md-sys-color-surface-tint:#2a393c;--md-sys-color-surface-tint-rgb:42 57 60;--ak-chart-1:#4984bf;--ak-chart-2:#af7033;--ak-chart-3:#4a925c;--ak-chart-4:#9d6aa9;--ak-chart-5:#b9645e;--ak-chart-6:#009393;--ak-sys-color-success:#346841;--ak-sys-color-success-rgb:52 104 65;--ak-sys-color-on-success:#ffffff;--ak-sys-color-on-success-rgb:255 255 255;--ak-sys-color-success-container:#d0d8cb;--ak-sys-color-success-container-rgb:208 216 203;--ak-sys-color-on-success-container:#052f13;--ak-sys-color-on-success-container-rgb:5 47 19;--ak-sys-color-warning:#75541a;--ak-sys-color-warning-rgb:117 84 26;--ak-sys-color-on-warning:#ffffff;--ak-sys-color-on-warning-rgb:255 255 255;--ak-sys-color-warning-container:#ddd4c5;--ak-sys-color-warning-container-rgb:221 212 197;--ak-sys-color-on-warning-container:#352200;--ak-sys-color-on-warning-container-rgb:53 34 0;--ak-sys-color-trace:#60556e;--ak-sys-color-trace-rgb:96 85 110;--ak-sys-color-on-trace:#ffffff;--ak-sys-color-on-trace-rgb:255 255 255;--ak-sys-color-trace-container:#d7d2d2;--ak-sys-color-trace-container-rgb:215 210 210;--ak-sys-color-on-trace-container:#2e1c41;--ak-sys-color-on-trace-container-rgb:46 28 65;--ak-sys-color-info:#236185;--ak-sys-color-info-rgb:35 97 133;--ak-sys-color-on-info:#ffffff;--ak-sys-color-on-info-rgb:255 255 255;--ak-sys-color-info-container:#ced7d8;--ak-sys-color-info-container-rgb:206 215 216;--ak-sys-color-on-info-container:#002a40;--ak-sys-color-on-info-container-rgb:0 42 64;--ak-color-bg-canvas:#ede9e3;--ak-color-bg-canvas-rgb:237 233 227;--ak-color-bg-surface:#f4f1ec;--ak-color-bg-surface-rgb:244 241 236;--ak-color-bg-surface-low:#eae6e0;--ak-color-bg-surface-low-rgb:234 230 224;--ak-color-bg-surface-high:#e2ded8;--ak-color-bg-surface-high-rgb:226 222 216;--ak-color-text-primary:#323430;--ak-color-text-primary-rgb:50 52 48;--ak-color-text-secondary:#4b4d49;--ak-color-text-secondary-rgb:75 77 73;--ak-color-text-muted:#5a5c58;--ak-color-text-muted-rgb:90 92 88;--ak-color-border-default:#d4d0ca;--ak-color-border-default-rgb:212 208 202;--ak-color-border-strong:#5a5c58;--ak-color-border-strong-rgb:90 92 88;--ak-color-action-primary:#2a393c;--ak-color-action-primary-rgb:42 57 60;--ak-color-on-action-primary:#f2f0ec;--ak-color-on-action-primary-rgb:242 240 236;--ak-color-action-hover:#2a393c;--ak-color-action-hover-rgb:42 57 60;--ak-color-action-soft:#d5d8d6;--ak-color-action-soft-rgb:213 216 214;--ak-color-action-container:#d5d8d6;--ak-color-action-container-rgb:213 216 214;--ak-color-on-action-container:#132124;--ak-color-on-action-container-rgb:19 33 36;--ak-color-status-error:#8d4039;--ak-color-status-error-rgb:141 64 57;--ak-color-status-error-container:#e4d0c8;--ak-color-status-error-container-rgb:228 208 200;--ak-color-status-warning:#75541a;--ak-color-status-warning-rgb:117 84 26;--ak-color-status-success:#346841;--ak-color-status-success-rgb:52 104 65;--ak-color-status-trace:#60556e;--ak-color-status-trace-rgb:96 85 110;--ak-color-status-trace-text:#60556e;--ak-color-status-trace-text-rgb:96 85 110;--ak-color-status-trace-container:#d7d2d2;--ak-color-status-trace-container-rgb:215 210 210;--ak-color-shadow:#1a1c19;--ak-color-shadow-rgb:26 28 25;--ak-color-image-outline:#d4d0ca;--ak-color-image-outline-rgb:212 208 202;--ak-ink-image-filter:brightness(0);color-scheme:light}
+:root[data-theme="dark"]{--md-sys-color-primary:#d6d4cb;--md-sys-color-primary-rgb:214 212 203;--md-sys-color-on-primary:#1b2426;--md-sys-color-on-primary-rgb:27 36 38;--md-sys-color-primary-container:#313e40;--md-sys-color-primary-container-rgb:49 62 64;--md-sys-color-on-primary-container:#eae8e0;--md-sys-color-on-primary-container-rgb:234 232 224;--md-sys-color-secondary:#b7c1c3;--md-sys-color-secondary-rgb:183 193 195;--md-sys-color-on-secondary:#192224;--md-sys-color-on-secondary-rgb:25 34 36;--md-sys-color-secondary-container:#2b3638;--md-sys-color-secondary-container-rgb:43 54 56;--md-sys-color-on-secondary-container:#dce3e4;--md-sys-color-on-secondary-container-rgb:220 227 228;--md-sys-color-tertiary:#a8c1c5;--md-sys-color-tertiary-rgb:168 193 197;--md-sys-color-on-tertiary:#182325;--md-sys-color-on-tertiary-rgb:24 35 37;--md-sys-color-tertiary-container:#283639;--md-sys-color-tertiary-container-rgb:40 54 57;--md-sys-color-on-tertiary-container:#dce5e7;--md-sys-color-on-tertiary-container-rgb:220 229 231;--md-sys-color-error:#efa9a1;--md-sys-color-error-rgb:239 169 161;--md-sys-color-on-error:#3a1411;--md-sys-color-on-error-rgb:58 20 17;--md-sys-color-error-container:#46312e;--md-sys-color-error-container-rgb:70 49 46;--md-sys-color-on-error-container:#fedbd6;--md-sys-color-on-error-container-rgb:254 219 214;--md-sys-color-background:#1e2729;--md-sys-color-background-rgb:30 39 41;--md-sys-color-on-background:#d9e0e1;--md-sys-color-on-background-rgb:217 224 225;--md-sys-color-surface:#1e2729;--md-sys-color-surface-rgb:30 39 41;--md-sys-color-on-surface:#d9e0e1;--md-sys-color-on-surface-rgb:217 224 225;--md-sys-color-surface-variant:#2b3638;--md-sys-color-surface-variant-rgb:43 54 56;--md-sys-color-on-surface-variant:#b2bcbe;--md-sys-color-on-surface-variant-rgb:178 188 190;--md-sys-color-outline:#98a4a7;--md-sys-color-outline-rgb:152 164 167;--md-sys-color-outline-variant:#333f41;--md-sys-color-outline-variant-rgb:51 63 65;--md-sys-color-shadow:#000000;--md-sys-color-shadow-rgb:0 0 0;--md-sys-color-scrim:#000000;--md-sys-color-scrim-rgb:0 0 0;--md-sys-color-inverse-surface:#e3e1da;--md-sys-color-inverse-surface-rgb:227 225 218;--md-sys-color-inverse-on-surface:#232d2f;--md-sys-color-inverse-on-surface-rgb:35 45 47;--md-sys-color-inverse-primary:#2a393c;--md-sys-color-inverse-primary-rgb:42 57 60;--md-sys-color-surface-dim:#1e2729;--md-sys-color-surface-dim-rgb:30 39 41;--md-sys-color-surface-bright:#2e3a3c;--md-sys-color-surface-bright-rgb:46 58 60;--md-sys-color-surface-container-lowest:#171f21;--md-sys-color-surface-container-lowest-rgb:23 31 33;--md-sys-color-surface-container-low:#222c2e;--md-sys-color-surface-container-low-rgb:34 44 46;--md-sys-color-surface-container:#263132;--md-sys-color-surface-container-rgb:38 49 50;--md-sys-color-surface-container-high:#2c383a;--md-sys-color-surface-container-high-rgb:44 56 58;--md-sys-color-surface-container-highest:#344042;--md-sys-color-surface-container-highest-rgb:52 64 66;--md-sys-color-surface-tint:#d6d4cb;--md-sys-color-surface-tint-rgb:214 212 203;--ak-chart-1:#79b0e8;--ak-chart-2:#d89c67;--ak-chart-3:#7cbd89;--ak-chart-4:#c796d2;--ak-chart-5:#e3928b;--ak-chart-6:#50bfbe;--ak-sys-color-success:#9ecba6;--ak-sys-color-success-rgb:158 203 166;--ak-sys-color-on-success:#0b2612;--ak-sys-color-on-success-rgb:11 38 18;--ak-sys-color-success-container:#253932;--ak-sys-color-success-container-rgb:37 57 50;--ak-sys-color-on-success-container:#d5ecd9;--ak-sys-color-on-success-container-rgb:213 236 217;--ak-sys-color-warning:#d7b98b;--ak-sys-color-warning-rgb:215 185 139;--ak-sys-color-on-warning:#2c1c00;--ak-sys-color-on-warning-rgb:44 28 0;--ak-sys-color-warning-container:#383427;--ak-sys-color-warning-container-rgb:56 52 39;--ak-sys-color-on-warning-container:#f2e2cb;--ak-sys-color-on-warning-container-rgb:242 226 203;--ak-sys-color-trace:#c3b8d2;--ak-sys-color-trace-rgb:195 184 210;--ak-sys-color-on-trace:#251932;--ak-sys-color-on-trace-rgb:37 25 50;--ak-sys-color-trace-container:#333343;--ak-sys-color-trace-container-rgb:51 51 67;--ak-sys-color-on-trace-container:#eadff8;--ak-sys-color-on-trace-container-rgb:234 223 248;--ak-sys-color-info:#93c5e6;--ak-sys-color-info-rgb:147 197 230;--ak-sys-color-on-info:#022234;--ak-sys-color-on-info-rgb:2 34 52;--ak-sys-color-info-container:#223945;--ak-sys-color-info-container-rgb:34 57 69;--ak-sys-color-on-info-container:#d0e9fa;--ak-sys-color-on-info-container-rgb:208 233 250;--ak-color-bg-canvas:#1e2729;--ak-color-bg-canvas-rgb:30 39 41;--ak-color-bg-surface:#171f21;--ak-color-bg-surface-rgb:23 31 33;--ak-color-bg-surface-low:#222c2e;--ak-color-bg-surface-low-rgb:34 44 46;--ak-color-bg-surface-high:#2c383a;--ak-color-bg-surface-high-rgb:44 56 58;--ak-color-text-primary:#d9e0e1;--ak-color-text-primary-rgb:217 224 225;--ak-color-text-secondary:#b2bcbe;--ak-color-text-secondary-rgb:178 188 190;--ak-color-text-muted:#98a4a7;--ak-color-text-muted-rgb:152 164 167;--ak-color-border-default:#333f41;--ak-color-border-default-rgb:51 63 65;--ak-color-border-strong:#98a4a7;--ak-color-border-strong-rgb:152 164 167;--ak-color-action-primary:#d6d4cb;--ak-color-action-primary-rgb:214 212 203;--ak-color-on-action-primary:#1b2426;--ak-color-on-action-primary-rgb:27 36 38;--ak-color-action-hover:#d6d4cb;--ak-color-action-hover-rgb:214 212 203;--ak-color-action-soft:#313e40;--ak-color-action-soft-rgb:49 62 64;--ak-color-action-container:#313e40;--ak-color-action-container-rgb:49 62 64;--ak-color-on-action-container:#eae8e0;--ak-color-on-action-container-rgb:234 232 224;--ak-color-status-error:#efa9a1;--ak-color-status-error-rgb:239 169 161;--ak-color-status-error-container:#46312e;--ak-color-status-error-container-rgb:70 49 46;--ak-color-status-warning:#d7b98b;--ak-color-status-warning-rgb:215 185 139;--ak-color-status-success:#9ecba6;--ak-color-status-success-rgb:158 203 166;--ak-color-status-trace:#c3b8d2;--ak-color-status-trace-rgb:195 184 210;--ak-color-status-trace-text:#c3b8d2;--ak-color-status-trace-text-rgb:195 184 210;--ak-color-status-trace-container:#333343;--ak-color-status-trace-container-rgb:51 51 67;--ak-color-shadow:#000000;--ak-color-shadow-rgb:0 0 0;--ak-color-image-outline:#333f41;--ak-color-image-outline-rgb:51 63 65;--ak-ink-image-filter:brightness(0) invert(1);color-scheme:dark}/*
+ * Akashic paper brand contract.
+ *
+ * Components consume these semantic axes instead of naming a visual component
+ * such as a card, chip, or Material surface. The older color namespaces remain
+ * transport aliases while the theme catalog migrates; they are not the brand API.
+ */
+
+:root {
+  /* Paper: one continuous sheet, with only purposeful local planes. */
+  --ak-paper-canvas: var(--ak-color-bg-canvas);
+  --ak-paper-editing: var(--ak-color-bg-surface);
+  --ak-paper-quiet: var(--ak-color-bg-surface-low);
+  --ak-paper-sheet: var(--md-sys-color-surface-container);
+  --ak-paper-raised: var(--ak-color-bg-surface-high);
+
+  /* Ink: reading hierarchy. Ink never doubles as a surface. */
+  --ak-ink-primary: var(--ak-color-text-primary);
+  --ak-ink-secondary: var(--ak-color-text-secondary);
+  --ak-ink-muted: var(--ak-color-text-muted);
+  --ak-ink-image-filter: brightness(0);
+
+  /* Rules: structure and focus, never decorative elevation. */
+  --ak-rule-subtle: color-mix(in oklab, var(--ak-ink-primary) 10%, transparent);
+  --ak-rule-default: var(--ak-color-border-default);
+  --ak-rule-strong: var(--ak-color-border-strong);
+  --ak-rule-focus: var(--ak-color-action-primary);
+  /* 柔光环向纸面混色而不是向固定深色混色，暗色主题下不再偏黑。 */
+  --ak-rule-focus-soft: color-mix(in oklab, var(--ak-rule-focus) 55%, var(--ak-paper-canvas));
+  /* 滚动条拇指与所在纸面至少 3:1（WCAG 1.4.11）：22% 时 12 套主题只有 1.5–1.8:1；
+     按最不利的纸面（暮色亮色的 sheet/raised，55% 时只有 2.9:1）取 60%。 */
+  --ak-scrollbar-thumb: color-mix(in oklab, var(--ak-ink-primary) 60%, transparent);
+  --ak-scrollbar-thumb-hover: color-mix(in oklab, var(--ak-ink-primary) 72%, transparent);
+
+  /* Shape: five radius steps chosen by element size and role; nested shapes
+     derive from their container (inner = outer - gap), see design.md §2.1. */
+  --ak-radius-xs: 4px;
+  --ak-radius-sm: 8px;
+  --ak-radius-md: 12px;
+  --ak-radius-lg: 16px;
+  --ak-radius-full: 999px;
+
+  /* Surfaces: one scrim and three elevation steps, always from the shadow color
+     so dark themes never get a light glow. See design.md §2.2. */
+  --ak-scrim-overlay: color-mix(in srgb, var(--ak-color-shadow) 28%, transparent);
+  --ak-elevation-raised: 0 1px 2px color-mix(in oklab, var(--ak-color-shadow) 12%, transparent);
+  --ak-elevation-float: 0 8px 24px color-mix(in oklab, var(--ak-color-shadow) 12%, transparent);
+  --ak-elevation-overlay: 0 12px 32px color-mix(in oklab, var(--ak-color-shadow) 14%, transparent);
+
+  /* Typography: three roles, each owning one job.
+     - reading: 模型输出的自然语言。只有回复正文与页面标题用它。
+     - ui: 界面自己在报告状态——侧栏、工具行、状态、控件、标签。
+     - technical: 命令、路径、代码等字面量。
+     阅读字体是 opt-in：默认字体是界面字体，正文容器显式声明 reading。 */
+  --ak-type-reading: var(--md-ref-typeface-brand);
+  --ak-type-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+    "Noto Sans SC", "Microsoft YaHei", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --ak-type-technical: var(--md-ref-typeface-mono);
+}
+
+/* 深色底本身暗，同样的 28% 压不出层级；沿用聊天抽屉的取值。 */
+@supports (color: light-dark(#000, #fff)) {
+  :root {
+    --ak-scrim-overlay: light-dark(
+      color-mix(in srgb, var(--ak-color-shadow) 22%, transparent),
+      color-mix(in srgb, var(--ak-color-shadow) 45%, transparent)
+    );
+  }
+}
+
+@media (prefers-contrast: more) {
+  :root {
+    --ak-rule-subtle: var(--ak-rule-default);
+    --ak-rule-default: var(--ak-rule-strong);
+    --ak-scrollbar-thumb: color-mix(in oklab, var(--ak-ink-primary) 80%, transparent);
+    --ak-scrollbar-thumb-hover: color-mix(in oklab, var(--ak-ink-primary) 90%, transparent);
+  }
+}
+
+/* 主题切换的整页淡交：旧纸面淡出、新纸面淡入；reduced-motion 下 theme-runtime 不走 View Transitions。 */
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation-duration: var(--ak-sys-duration-medium);
+  animation-timing-function: var(--ak-sys-motion-standard);
+}
+
+/* 连续曲率圆角（超椭圆）渐进增强（Chromium 139+）：消除圆弧与直边的生硬折痕；胶囊与圆形保持正圆。
+   删除撤销条不在列：它的 SVG 倒计时环按圆弧画，外框换成超椭圆会和环错开。 */
+@supports (corner-shape: superellipse(1.25)) {
+  :where(
+    .user-bubble,
+    .shell-appearance__modes,
+    .shell-appearance__mode,
+    .shell-appearance__families,
+    .sidebar-panels:not([data-sheet]),
+    .shell-settings-dialog,
+    .shell-plugin-cards,
+    .shell-inventory-rows,
+    .chat-sidebar__search,
+    .conversation-session
+  ) {
+    corner-shape: superellipse(1.25);
+  }
+}
+</style>
+<link rel="stylesheet" href="/design/assets/editor-FWWHYRNI.css">
+<script type="module" src="/design/assets/editor-735EHPNW.js"></script>
+</head>
+<body><div id="design-root"></div></body>
+</html>
