@@ -1,0 +1,1538 @@
+{
+ "groups": {
+  "advanced": {
+   "description": "设计画布、可视化、稳定视图、多机器 Herdr 空间",
+   "members": [
+    "design",
+    "herdr",
+    "stable_view",
+    "visuals"
+   ],
+   "required": false,
+   "title": "开发者"
+  },
+  "channels": {
+   "description": "Telegram、微信（iLink）、QQ 官方机器人收发",
+   "members": [
+    "qq_channel",
+    "qq_sender",
+    "telegram_channel",
+    "telegram_sender",
+    "weixin_channel",
+    "weixin_sender"
+   ],
+   "required": false,
+   "title": "通道"
+  },
+  "chat": {
+   "description": "自动命名会话、侧栏主对话入口、项目分组、线性图标扩展、扩展配色、隐私打码、对话截图、毛坯页侧栏手感",
+   "members": [
+    "kubai_icons",
+    "main_session",
+    "privacy_mask",
+    "projects",
+    "screenshot",
+    "session_title",
+    "sidebar_ergonomics",
+    "themes"
+   ],
+   "required": false,
+   "title": "对话体验"
+  },
+  "delegate": {
+   "description": "把任务委派给子智能体、Codex 或 Claude Code",
+   "members": [
+    "subagent",
+    "subagent_claude_code",
+    "subagent_codex"
+   ],
+   "required": false,
+   "title": "子任务"
+  },
+  "feed": {
+   "description": "订阅 RSS 与网页脚本来源，定时抓取并投递事件",
+   "members": [
+    "feed"
+   ],
+   "required": false,
+   "title": "信息订阅"
+  },
+  "foundation": {
+   "description": "账本、会话、模型、工具、执行、网关和插件管理",
+   "members": [
+    "akashic_sender",
+    "assets",
+    "channels",
+    "chat_ops",
+    "codemode",
+    "commands",
+    "compaction",
+    "content",
+    "content_view",
+    "context",
+    "conversation",
+    "delivery",
+    "delivery_policy",
+    "files",
+    "gateway",
+    "host_execution",
+    "jobs",
+    "ledger",
+    "ledger_invariants",
+    "managed_processes",
+    "mcp",
+    "models",
+    "openai-compatible",
+    "operations",
+    "plugin_update",
+    "programmatic",
+    "prompt",
+    "react",
+    "reply",
+    "reply_program",
+    "runtime_diagnostics",
+    "runtime_inspection",
+    "self_cli",
+    "shell",
+    "skills",
+    "sources",
+    "tool_search",
+    "tools",
+    "turn_projection",
+    "working_directory",
+    "workloads"
+   ],
+   "required": false,
+   "title": "对话与运行基础"
+  },
+  "goal": {
+   "description": "为长任务设定目标并持续推进",
+   "members": [
+    "goal"
+   ],
+   "required": false,
+   "title": "目标"
+  },
+  "interface": {
+   "description": "工作台与聊天外壳、身份验证、引导和插件设置",
+   "members": [
+    "akashic_clients",
+    "assistant_identity",
+    "conversation-ui",
+    "onboarding",
+    "plugin_settings",
+    "shell-ui",
+    "ui",
+    "web-auth"
+   ],
+   "required": false,
+   "title": "官方界面"
+  },
+  "memory": {
+   "description": "Markdown 记忆与 Akasha 语义记忆",
+   "members": [
+    "akasha",
+    "markdown_memory"
+   ],
+   "required": false,
+   "title": "记忆"
+  },
+  "mobile": {
+   "description": "后台虚拟屏操控手机、事件订阅与看屏唤起",
+   "members": [
+    "phone-assist",
+    "phone-use"
+   ],
+   "required": false,
+   "title": "手机端侧"
+  },
+  "models": {
+   "description": "Codex、Gemini、OpenCode Go 的模型连接",
+   "members": [
+    "codex",
+    "gemini",
+    "opencode-go"
+   ],
+   "required": false,
+   "title": "更多模型来源"
+  },
+  "schedule": {
+   "description": "定时任务、提醒、主动推送",
+   "members": [
+    "message_push",
+    "scheduler",
+    "timer"
+   ],
+   "required": false,
+   "title": "定时与提醒"
+  },
+  "senses": {
+   "description": "读取图片、使用浏览器",
+   "members": [
+    "computer",
+    "vision"
+   ],
+   "required": false,
+   "title": "看图与浏览器"
+  },
+  "watch": {
+   "description": "主动关注并在需要时提醒你（默认关闭，找不到低价或免费 token 时不建议开启）",
+   "members": [
+    "userinformation",
+    "watch"
+   ],
+   "required": false,
+   "title": "值班"
+  },
+  "web": {
+   "description": "让它能搜索和读取网页",
+   "members": [
+    "standard_web",
+    "web_fetch_http",
+    "web_search_exa",
+    "web_search_searxng"
+   ],
+   "required": false,
+   "title": "联网"
+  },
+  "workbench": {
+   "description": "改动摘要、Markdown 阅读、终端",
+   "members": [
+    "file_viewer",
+    "terminal",
+    "workspace_changes"
+   ],
+   "required": false,
+   "title": "工作台"
+  }
+ },
+ "packages": {
+  "akasha": {
+   "desc": "从消息学习并提供普通 Context 材料与记忆工具",
+   "group": "memory",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "commands",
+    "content",
+    "context",
+    "ledger",
+    "models",
+    "onboarding",
+    "operations",
+    "tools",
+    "turn_projection",
+    "ui"
+   ],
+   "resources": {},
+   "size_bytes": 19805786
+  },
+  "akashic_clients": {
+   "desc": "Web Akashic client channel",
+   "group": "interface",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "channels",
+    "ledger",
+    "reply",
+    "ui"
+   ],
+   "resources": {},
+   "size_bytes": 29753858
+  },
+  "akashic_sender": {
+   "desc": "确认目标会话已保存的消息，Web 和 Android Shell 从日志订阅",
+   "group": "foundation",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "delivery",
+    "ledger"
+   ],
+   "resources": {},
+   "size_bytes": 2009
+  },
+  "assets": {
+   "desc": "保存当前组合的固定代码资产目录",
+   "group": "foundation",
+   "images": [],
+   "needs": [],
+   "requires": [],
+   "resources": {},
+   "size_bytes": 6149
+  },
+  "assistant_identity": {
+   "desc": "自定义助手显示名称与外壳身份",
+   "group": "interface",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "operations",
+    "ui"
+   ],
+   "resources": {},
+   "size_bytes": 32402
+  },
+  "channels": {
+   "desc": "连接、接纳、原 binding 发送与持久输入恢复",
+   "group": "foundation",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "ledger",
+    "onboarding"
+   ],
+   "resources": {},
+   "size_bytes": 128048
+  },
+  "chat_ops": {
+   "desc": "把 Akashic 聊天目录（会话、消息、置顶、附件）的界面入口发布为 Self-CLI 命令",
+   "group": "foundation",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "akashic_clients",
+    "host_execution",
+    "ledger",
+    "operations"
+   ],
+   "resources": {},
+   "size_bytes": 13307
+  },
+  "codemode": {
+   "desc": "在隔离 JS 沙箱中一次编写并执行组合多个已获授工具的脚本（pi Code Mode）",
+   "group": "foundation",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "ledger",
+    "tools"
+   ],
+   "resources": {},
+   "size_bytes": 19323
+  },
+  "codex": {
+   "desc": "ChatGPT login, Codex catalog, and Responses transport",
+   "group": "models",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "host_execution",
+    "models"
+   ],
+   "resources": {},
+   "size_bytes": 84113
+  },
+  "commands": {
+   "desc": "命令注册、短生命目录执行和未知效果恢复",
+   "group": "foundation",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "ledger",
+    "operations",
+    "ui"
+   ],
+   "resources": {},
+   "size_bytes": 19076
+  },
+  "compaction": {
+   "desc": "按不可变消息身份发布摘要，并为已使用的摘要保留原始读取口",
+   "group": "foundation",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "context",
+    "ledger",
+    "models",
+    "tools",
+    "turn_projection",
+    "ui"
+   ],
+   "resources": {},
+   "size_bytes": 153097
+  },
+  "computer": {
+   "desc": "The user's logged-in browser: tabs, anonymous contexts, and visual control",
+   "group": "senses",
+   "images": [
+    "ghcr.io/kachofugetsu09/akashic-computer@sha256:a4cc4edb52ee473f5662cf9c673f2bba7633f443428d9d322f4a22b74e368d20"
+   ],
+   "needs": [
+    "docker"
+   ],
+   "requires": [
+    "assets",
+    "ledger",
+    "mcp",
+    "operations",
+    "plugin_settings",
+    "tools",
+    "turn_projection",
+    "ui",
+    "workloads"
+   ],
+   "resources": {},
+   "size_bytes": 178291
+  },
+  "content": {
+   "desc": "按固定协议组装内容，各解析器只读取同一份原文",
+   "group": "foundation",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "ledger",
+    "turn_projection"
+   ],
+   "resources": {},
+   "size_bytes": 25552
+  },
+  "content_view": {
+   "desc": "按原消息位置回读工具结果全文或指定范围",
+   "group": "foundation",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "content",
+    "ledger",
+    "models",
+    "tools",
+    "ui"
+   ],
+   "resources": {},
+   "size_bytes": 9406
+  },
+  "context": {
+   "desc": "用固定日志和已取得材料组成请求，不执行检索或摘要",
+   "group": "foundation",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "ledger",
+    "models",
+    "ui"
+   ],
+   "resources": {},
+   "size_bytes": 56177
+  },
+  "conversation": {
+   "desc": "接纳和控制同一来源的消息，程序由调用者另行选择",
+   "group": "foundation",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "channels",
+    "commands",
+    "content",
+    "context",
+    "ledger",
+    "operations",
+    "sources",
+    "tools",
+    "ui"
+   ],
+   "resources": {},
+   "size_bytes": 73183
+  },
+  "conversation-ui": {
+   "desc": "",
+   "group": "interface",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "ui"
+   ],
+   "resources": {},
+   "size_bytes": 29585745
+  },
+  "delivery": {
+   "desc": "独立发送已保存消息，固定原目的地与出站绑定并恢复真实效果",
+   "group": "foundation",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "content",
+    "ledger"
+   ],
+   "resources": {},
+   "size_bytes": 64459
+  },
+  "delivery_policy": {
+   "desc": "默认只发送完整可见回复；显式通知沿来源自己的固定发送选择",
+   "group": "foundation",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "conversation",
+    "delivery",
+    "ledger",
+    "reply"
+   ],
+   "resources": {},
+   "size_bytes": 21063
+  },
+  "design": {
+   "desc": "工作台里的设计画布（open-pencil）：用户和 Agent 在同一份设计文档上编辑",
+   "group": "advanced",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "ledger",
+    "operations",
+    "tools",
+    "ui",
+    "working_directory"
+   ],
+   "resources": {
+    "cf779cd5486f3fc5a18bea4ac606026a1667ae16efaee15af51bd3ad3ae01092": 117394312
+   },
+   "size_bytes": 20823903
+  },
+  "feed": {
+   "desc": "订阅 RSS 与脚本来源，定时抓取为格式统一的事件并投递",
+   "group": "feed",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "host_execution",
+    "ledger",
+    "timer",
+    "tools",
+    "watch"
+   ],
+   "resources": {},
+   "size_bytes": 135746
+  },
+  "file_viewer": {
+   "desc": "在右侧工作台浏览与阅读 PDF、Word、Excel、PPT、Markdown、代码与图片，支持划词/框选引用及 Agent 主动打开定位",
+   "group": "workbench",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "host_execution",
+    "ledger",
+    "operations",
+    "tools",
+    "ui",
+    "working_directory"
+   ],
+   "resources": {},
+   "size_bytes": 14137186
+  },
+  "files": {
+   "desc": "读取、列出、写入和编辑文件",
+   "group": "foundation",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "host_execution",
+    "ledger",
+    "tools",
+    "working_directory"
+   ],
+   "resources": {},
+   "size_bytes": 15385
+  },
+  "gateway": {
+   "desc": "JSON-RPC 控制面与远程命令",
+   "group": "foundation",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "channels",
+    "delivery",
+    "ledger",
+    "reply",
+    "turn_projection",
+    "ui"
+   ],
+   "resources": {},
+   "size_bytes": 120521
+  },
+  "gemini": {
+   "desc": "Gemini 原生 GenerateContent 驱动",
+   "group": "models",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "models"
+   ],
+   "resources": {},
+   "size_bytes": 46349
+  },
+  "goal": {
+   "desc": "持久目标：/goal 设置后自动续跑，直到完成、阻塞或暂停",
+   "group": "goal",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "commands",
+    "content",
+    "context",
+    "ledger",
+    "models",
+    "operations",
+    "tools"
+   ],
+   "resources": {},
+   "size_bytes": 75119
+  },
+  "herdr": {
+   "desc": "多机器 Herdr 编排空间：直连本机与 SSH 远端 Herdr，将 Codex、Agy 等渲染为统一纸墨对话",
+   "group": "advanced",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "design",
+    "host_execution",
+    "operations",
+    "ui",
+    "visuals"
+   ],
+   "resources": {},
+   "size_bytes": 737299
+  },
+  "host_execution": {
+   "desc": "拥有宿主进程与容器控制，代码 owner 与 generation 授权仍属内核",
+   "group": "foundation",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "ledger",
+    "operations",
+    "ui"
+   ],
+   "resources": {},
+   "size_bytes": 446291
+  },
+  "jobs": {
+   "desc": "后台任务完成通知：忙时注入当前回合，闲时唤醒原会话",
+   "group": "foundation",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "content",
+    "context",
+    "conversation",
+    "delivery",
+    "gateway",
+    "ledger",
+    "operations",
+    "reply",
+    "sources",
+    "ui"
+   ],
+   "resources": {},
+   "size_bytes": 81036
+  },
+  "kubai_icons": {
+   "desc": "Kubai 线性动画图标库（26 个官方分类、1,285 枚线性动画图标，按需分块加载）",
+   "group": "chat",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "ui"
+   ],
+   "resources": {},
+   "size_bytes": 4407422
+  },
+  "ledger": {
+   "desc": "消息、同库事务、附件与入站交接的持久 owner",
+   "group": "foundation",
+   "images": [],
+   "needs": [],
+   "requires": [],
+   "resources": {},
+   "size_bytes": 394192
+  },
+  "ledger_invariants": {
+   "desc": "Ledger 追加顺序与 Turn 关闭前缀检查",
+   "group": "foundation",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "ledger"
+   ],
+   "resources": {},
+   "size_bytes": 1431
+  },
+  "main_session": {
+   "desc": "把一段对话固定在侧栏顶部，名字是 Akashic",
+   "group": "chat",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "ledger",
+    "operations",
+    "ui"
+   ],
+   "resources": {},
+   "size_bytes": 19987
+  },
+  "managed_processes": {
+   "desc": "取得并持有 Context 所属的进程",
+   "group": "foundation",
+   "images": [],
+   "needs": [],
+   "requires": [],
+   "resources": {},
+   "size_bytes": 57834
+  },
+  "markdown_memory": {
+   "desc": "把已使用摘要的确切原文提炼进 SELF.md、MEMORY.md 与 topics/ 主题",
+   "group": "memory",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "compaction",
+    "content",
+    "context",
+    "ledger",
+    "models",
+    "runtime_inspection",
+    "turn_projection",
+    "ui"
+   ],
+   "resources": {},
+   "size_bytes": 150898
+  },
+  "mcp": {
+   "desc": "按调用取得 MCP 会话并持有关闭责任",
+   "group": "foundation",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "managed_processes",
+    "workloads"
+   ],
+   "resources": {},
+   "size_bytes": 92503
+  },
+  "message_push": {
+   "desc": "推送消息，并在 supervisor runtime 提供安全重启",
+   "group": "schedule",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "content",
+    "delivery",
+    "gateway",
+    "host_execution",
+    "ledger",
+    "tools",
+    "turn_projection",
+    "working_directory"
+   ],
+   "resources": {},
+   "size_bytes": 29008
+  },
+  "models": {
+   "desc": "Provider-neutral model connections, selection, and execution",
+   "group": "foundation",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "channels",
+    "ledger",
+    "onboarding",
+    "operations",
+    "turn_projection",
+    "ui"
+   ],
+   "resources": {},
+   "size_bytes": 801141
+  },
+  "onboarding": {
+   "desc": "按依赖顺序配置已安装的功能",
+   "group": "interface",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "operations",
+    "ui"
+   ],
+   "resources": {},
+   "size_bytes": 55910
+  },
+  "openai-compatible": {
+   "desc": "OpenAI-compatible Chat Completions and embeddings",
+   "group": "foundation",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "models"
+   ],
+   "resources": {},
+   "size_bytes": 98987
+  },
+  "opencode-go": {
+   "desc": "OpenCode Go Chat Completions models and local login import",
+   "group": "models",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "models"
+   ],
+   "resources": {},
+   "size_bytes": 48847
+  },
+  "operations": {
+   "desc": "Self-CLI Operation Bus 与正交扩展注册中心",
+   "group": "foundation",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "ledger"
+   ],
+   "resources": {},
+   "size_bytes": 31678
+  },
+  "phone-assist": {
+   "desc": "手机端看屏唤起与半屏浮层对话：按住横条或默认助理唤起，自动折叠进「手机」项目",
+   "group": "mobile",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "channels",
+    "ledger",
+    "operations",
+    "reply",
+    "ui"
+   ],
+   "resources": {},
+   "size_bytes": 67297
+  },
+  "phone-use": {
+   "desc": "连接并操控在线的 Android 手机端侧设备（支持后台虚拟屏与亮屏前台主屏双模、多适配器低功耗事件订阅与查询）",
+   "group": "mobile",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "assets",
+    "ledger",
+    "operations",
+    "tools",
+    "turn_projection",
+    "userinformation",
+    "watch"
+   ],
+   "resources": {},
+   "size_bytes": 558957
+  },
+  "plugin_settings": {
+   "desc": "声明式插件设置表单：插件声明字段，宿主统一渲染与保存",
+   "group": "interface",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "models",
+    "onboarding",
+    "operations",
+    "ui"
+   ],
+   "resources": {},
+   "size_bytes": 52911
+  },
+  "plugin_update": {
+   "desc": "安装插件并在 selection accepted 或 active/failed 后用原渠道报告结果",
+   "group": "foundation",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "assets",
+    "content",
+    "delivery",
+    "delivery_policy",
+    "ledger",
+    "tools"
+   ],
+   "resources": {},
+   "size_bytes": 26199
+  },
+  "privacy_mask": {
+   "desc": "截屏隐私打码：一键将侧栏会话标题化为骨架条、对话内容高斯模糊",
+   "group": "chat",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "ui"
+   ],
+   "resources": {},
+   "size_bytes": 21109
+  },
+  "programmatic": {
+   "desc": "程序调用的输入、停止、恢复与结果；默认保存原文但排除学习",
+   "group": "foundation",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "content",
+    "conversation",
+    "delivery",
+    "gateway",
+    "ledger",
+    "models",
+    "sources",
+    "turn_projection"
+   ],
+   "resources": {},
+   "size_bytes": 27363
+  },
+  "projects": {
+   "desc": "按项目组织对话，并为 Session 宽键提供 project 维度",
+   "group": "chat",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "ledger",
+    "operations",
+    "ui",
+    "working_directory"
+   ],
+   "resources": {},
+   "size_bytes": 46615
+  },
+  "prompt": {
+   "desc": "每次请求读取人格与行为规则，附带已接纳输入的时间和渠道事实",
+   "group": "foundation",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "assistant_identity",
+    "context",
+    "ledger",
+    "runtime_inspection"
+   ],
+   "resources": {},
+   "size_bytes": 27715
+  },
+  "qq_channel": {
+   "desc": "QQ 官方机器人（开放平台 WebSocket / OpenAPI）收发渠道适配器",
+   "group": "channels",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "channels",
+    "ledger",
+    "onboarding",
+    "sources",
+    "ui"
+   ],
+   "resources": {},
+   "size_bytes": 83256
+  },
+  "qq_sender": {
+   "desc": "用 QQ 官方机器人凭据发送正文和附件",
+   "group": "channels",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "channels",
+    "delivery",
+    "ledger",
+    "onboarding",
+    "ui"
+   ],
+   "resources": {},
+   "size_bytes": 56827
+  },
+  "react": {
+   "desc": "组合上下文、模型、内容与工具，不拥有会话或外部效果状态",
+   "group": "foundation",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "content",
+    "context",
+    "ledger",
+    "models",
+    "tools"
+   ],
+   "resources": {},
+   "size_bytes": 51121
+  },
+  "reply": {
+   "desc": "跟随日志并组合默认回复；接纳、材料、模型与工具各有独立 owner",
+   "group": "foundation",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "conversation",
+    "ledger",
+    "models",
+    "reply_program",
+    "sources",
+    "tools",
+    "ui"
+   ],
+   "resources": {},
+   "size_bytes": 75459
+  },
+  "reply_program": {
+   "desc": "一次回复的资源与执行组合；不拥有来源策略或后台监听",
+   "group": "foundation",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "content",
+    "context",
+    "ledger",
+    "models",
+    "react",
+    "sources",
+    "tools",
+    "turn_projection"
+   ],
+   "resources": {},
+   "size_bytes": 26361
+  },
+  "runtime_diagnostics": {
+   "desc": "运行指标、事件循环停顿现场、插件操作与限时内存剖析，供运维读取",
+   "group": "foundation",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "ui"
+   ],
+   "resources": {},
+   "size_bytes": 54367
+  },
+  "runtime_inspection": {
+   "desc": "汇总 owner 文档与可选任务、技能的只读运行时检查投影",
+   "group": "foundation",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "commands",
+    "gateway",
+    "operations",
+    "plugin_settings",
+    "skills",
+    "tools",
+    "ui"
+   ],
+   "resources": {},
+   "size_bytes": 18396
+  },
+  "scheduler": {
+   "desc": "持久调度：到点在创建任务的会话里执行，最终回复按原触发投递",
+   "group": "schedule",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "content",
+    "conversation",
+    "delivery",
+    "delivery_policy",
+    "ledger",
+    "reply_program",
+    "runtime_inspection",
+    "sources",
+    "timer",
+    "tools",
+    "ui"
+   ],
+   "resources": {},
+   "size_bytes": 88645
+  },
+  "screenshot": {
+   "desc": "对话截图：把一段对话截成长图，可遮敏感信息或全部模糊，再分享、保存或复制",
+   "group": "chat",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "ui"
+   ],
+   "resources": {},
+   "size_bytes": 46759
+  },
+  "self_cli": {
+   "desc": "Self-CLI 模型工具 self：通过统一内省式 CLI 调用 Akashic 自身能力",
+   "group": "foundation",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "ledger",
+    "operations",
+    "tools",
+    "ui"
+   ],
+   "resources": {},
+   "size_bytes": 7406
+  },
+  "session_title": {
+   "desc": "首条用户消息自动生成短标题，保留用户改名",
+   "group": "chat",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "ledger",
+    "models",
+    "sources",
+    "ui"
+   ],
+   "resources": {},
+   "size_bytes": 30127
+  },
+  "shell": {
+   "desc": "执行命令并管理其进程",
+   "group": "foundation",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "context",
+    "host_execution",
+    "jobs",
+    "ledger",
+    "tools",
+    "ui",
+    "working_directory"
+   ],
+   "resources": {},
+   "size_bytes": 60075
+  },
+  "shell-ui": {
+   "desc": "应用外框、设置工作区与插件列表",
+   "group": "interface",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "host_execution",
+    "operations",
+    "ui"
+   ],
+   "resources": {},
+   "size_bytes": 137476
+  },
+  "sidebar_ergonomics": {
+   "desc": "侧栏人体工学：顶部减密、放大镜搜索会话（⌘K）、磁吸拖拽收起",
+   "group": "chat",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "ui"
+   ],
+   "resources": {},
+   "size_bytes": 5804
+  },
+  "skills": {
+   "desc": "提供技能目录与技能读取工具",
+   "group": "foundation",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "assets",
+    "context",
+    "host_execution",
+    "ledger",
+    "operations",
+    "tools",
+    "ui"
+   ],
+   "resources": {},
+   "size_bytes": 107110
+  },
+  "sources": {
+   "desc": "按来源注册接纳与控制，供渠道和默认回复组合使用",
+   "group": "foundation",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "channels",
+    "ledger"
+   ],
+   "resources": {},
+   "size_bytes": 42958
+  },
+  "stable_view": {
+   "desc": "命令行查看当前 stable 插件组合树",
+   "group": "advanced",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "commands",
+    "mcp",
+    "operations"
+   ],
+   "resources": {},
+   "size_bytes": 6642
+  },
+  "standard_web": {
+   "desc": "提供 Web 搜索与读取工具；端点由各提供方插件负责",
+   "group": "web",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "ledger",
+    "tools",
+    "ui"
+   ],
+   "resources": {},
+   "size_bytes": 36224
+  },
+  "subagent": {
+   "desc": "独立内部消息任务，固定工具权限并向父会话回传",
+   "group": "delegate",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "content",
+    "context",
+    "conversation",
+    "delivery",
+    "host_execution",
+    "jobs",
+    "ledger",
+    "models",
+    "operations",
+    "reply",
+    "reply_program",
+    "sources",
+    "tools",
+    "ui",
+    "working_directory"
+   ],
+   "resources": {},
+   "size_bytes": 319194
+  },
+  "subagent_claude_code": {
+   "desc": "委托 Claude Code；只开放工作目录内的 Read、Glob、Grep，不开放 shell、写入或 MCP 工具",
+   "group": "delegate",
+   "images": [],
+   "needs": [
+    "command:claude"
+   ],
+   "requires": [
+    "host_execution",
+    "jobs",
+    "subagent",
+    "tools"
+   ],
+   "resources": {},
+   "size_bytes": 6283
+  },
+  "subagent_codex": {
+   "desc": "委托原生 Codex；一次性只读任务，公开过程独立展示",
+   "group": "delegate",
+   "images": [],
+   "needs": [
+    "command:codex"
+   ],
+   "requires": [
+    "host_execution",
+    "jobs",
+    "subagent",
+    "tools"
+   ],
+   "resources": {},
+   "size_bytes": 10881
+  },
+  "telegram_channel": {
+   "desc": "Telegram inbound, streaming preview and outbound v3 channel adapter",
+   "group": "channels",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "channels",
+    "commands",
+    "ledger",
+    "onboarding",
+    "reply",
+    "sources",
+    "ui"
+   ],
+   "resources": {},
+   "size_bytes": 150793
+  },
+  "telegram_sender": {
+   "desc": "用固定凭据发送 Telegram 正文和附件",
+   "group": "channels",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "channels",
+    "delivery",
+    "ledger",
+    "onboarding",
+    "ui"
+   ],
+   "resources": {},
+   "size_bytes": 54824
+  },
+  "terminal": {
+   "desc": "工作台里用户自己敲命令的终端；PTY 归执行主机，本插件只按会话命名",
+   "group": "workbench",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "host_execution",
+    "operations",
+    "ui",
+    "working_directory"
+   ],
+   "resources": {},
+   "size_bytes": 598292
+  },
+  "themes": {
+   "desc": "官方扩展配色：暖纸·经典、赭墨、苔绿、石灰、雾蓝·铜与暮色·低对比",
+   "group": "chat",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "ui"
+   ],
+   "resources": {},
+   "size_bytes": 20092
+  },
+  "timer": {
+   "desc": "单次截止时间等待，不拥有调度或来源语义",
+   "group": "schedule",
+   "images": [],
+   "needs": [],
+   "requires": [],
+   "resources": {},
+   "size_bytes": 4780
+  },
+  "tool_search": {
+   "desc": "按插件 ID 展示获授工具的完整 schema，并解码间接调用",
+   "group": "foundation",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "ledger",
+    "models",
+    "tools"
+   ],
+   "resources": {},
+   "size_bytes": 9465
+  },
+  "tools": {
+   "desc": "声明工具并固定实际实现；一次调用的回执独立于会话",
+   "group": "foundation",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "content",
+    "ledger",
+    "models",
+    "turn_projection"
+   ],
+   "resources": {},
+   "size_bytes": 146701
+  },
+  "turn_projection": {
+   "desc": "从消息读取逻辑 Turn，不保存内容或消费进度",
+   "group": "foundation",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "ledger"
+   ],
+   "resources": {},
+   "size_bytes": 8551
+  },
+  "ui": {
+   "desc": "注册并封存插件的 Web 与 Dashboard UI",
+   "group": "interface",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "ledger"
+   ],
+   "resources": {},
+   "size_bytes": 15051593
+  },
+  "userinformation": {
+   "desc": "统一用户信息入口：发现来源及查询 schema，读取睡眠、游戏、位置等证据；不自动注入状态",
+   "group": "watch",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "ledger",
+    "tools",
+    "ui"
+   ],
+   "resources": {},
+   "size_bytes": 8809
+  },
+  "vision": {
+   "desc": "通过能看图的模型查看图片",
+   "group": "senses",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "host_execution",
+    "ledger",
+    "models",
+    "tools",
+    "ui",
+    "working_directory"
+   ],
+   "resources": {},
+   "size_bytes": 29741
+  },
+  "visuals": {
+   "desc": "生成可交互的图表、解释和模拟，作为 HTML 消息附件保存",
+   "group": "advanced",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "assets",
+    "ledger",
+    "tools",
+    "ui"
+   ],
+   "resources": {
+    "cf779cd5486f3fc5a18bea4ac606026a1667ae16efaee15af51bd3ad3ae01092": 117394312
+   },
+   "size_bytes": 176350
+  },
+  "watch": {
+   "desc": "值班（默认关闭）：便宜的模型看着事件流，只在该叫的时候叫醒主 Agent；找不到低价或免费 token 时不建议开启",
+   "group": "watch",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "assets",
+    "context",
+    "host_execution",
+    "ledger",
+    "main_session",
+    "models",
+    "onboarding",
+    "plugin_settings",
+    "programmatic",
+    "tools",
+    "ui",
+    "userinformation"
+   ],
+   "resources": {},
+   "size_bytes": 261191
+  },
+  "web-auth": {
+   "desc": "Web 入口门禁：主人账号密码、记住设备与本机一次性登录",
+   "group": "interface",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "assistant_identity"
+   ],
+   "resources": {},
+   "size_bytes": 33572
+  },
+  "web_fetch_http": {
+   "desc": "直接通过 HTTP(S) 读取网页正文；可配置大小上限、请求头与代理",
+   "group": "web",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "standard_web",
+    "ui"
+   ],
+   "resources": {},
+   "size_bytes": 31939
+  },
+  "web_search_exa": {
+   "desc": "经 Exa 搜索互联网；可配置自建或代理端点与 API key",
+   "group": "web",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "standard_web",
+    "ui"
+   ],
+   "resources": {},
+   "size_bytes": 33380
+  },
+  "web_search_searxng": {
+   "desc": "通过自建 SearXNG 搜索互联网；可配置服务地址",
+   "group": "web",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "standard_web",
+    "ui"
+   ],
+   "resources": {},
+   "size_bytes": 27753
+  },
+  "weixin_channel": {
+   "desc": "微信个人号（iLink ClawBot）收发渠道适配器",
+   "group": "channels",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "channels",
+    "ledger",
+    "onboarding",
+    "sources",
+    "ui"
+   ],
+   "resources": {},
+   "size_bytes": 129496
+  },
+  "weixin_sender": {
+   "desc": "用固定凭据向微信个人号（iLink）发送正文和附件",
+   "group": "channels",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "channels",
+    "delivery",
+    "ledger",
+    "onboarding",
+    "ui"
+   ],
+   "resources": {},
+   "size_bytes": 79974
+  },
+  "working_directory": {
+   "desc": "管理会话工作目录",
+   "group": "foundation",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "context",
+    "host_execution",
+    "ledger",
+    "operations",
+    "tools",
+    "ui"
+   ],
+   "resources": {},
+   "size_bytes": 24938
+  },
+  "workloads": {
+   "desc": "取得并持有 Context 所属的 Workload",
+   "group": "foundation",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "host_execution",
+    "ledger"
+   ],
+   "resources": {},
+   "size_bytes": 38912
+  },
+  "workspace_changes": {
+   "desc": "查看会话工作目录（git 仓库）的改动，回复下方给出每轮的摘要",
+   "group": "workbench",
+   "images": [],
+   "needs": [],
+   "requires": [
+    "host_execution",
+    "jobs",
+    "ledger",
+    "operations",
+    "sources",
+    "turn_projection",
+    "ui",
+    "working_directory"
+   ],
+   "resources": {},
+   "size_bytes": 135713
+  }
+ },
+ "schema_version": 1
+}
