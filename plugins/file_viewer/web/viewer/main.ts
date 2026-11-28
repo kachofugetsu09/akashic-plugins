@@ -145,6 +145,8 @@ class DocumentReaderApp {
     closeBtn.addEventListener("click", () => this.closeSearch());
 
     this.searchInput.addEventListener("keydown", (e) => {
+      // 输入法选词的回车不触发搜索，免得搜半截词。
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === "Enter") {
         e.preventDefault();
         if (e.shiftKey) void this.stepSearch(-1);

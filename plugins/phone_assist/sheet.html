@@ -19,7 +19,11 @@
   --ok: #346841;
   --err: #8d4039;
   --ui: system-ui, -apple-system, "PingFang SC", "Noto Sans CJK SC", Roboto, sans-serif;
+  /* 原生控件与滚动条跟随明暗：未指定主题时随系统，指定了就按主题自己的明暗。 */
+  color-scheme: light dark;
 }
+:root[data-theme] { color-scheme: light; }
+:root[data-theme="dark"], :root[data-theme$="-dark"] { color-scheme: dark; }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme]) {
     --bg-canvas: #181714;
@@ -628,7 +632,8 @@ html, body {
 
   el.sendBtn.addEventListener("click", () => sendText());
   el.input.addEventListener("keydown", (ev) => {
-    if (ev.key === "Enter" && !ev.shiftKey) {
+    // 输入法选词的回车不是发送（keyCode 229 兜住 Safari 已复位 isComposing 的那一下）。
+    if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing && ev.keyCode !== 229) {
       ev.preventDefault();
       sendText();
     }

@@ -417,7 +417,7 @@ class ChangesTab {
       status.textContent = result === "stale" ? "会话已经切换，没有放进去。" : "没能放进输入框（内容过长或对话不可用）。";
     };
     field.addEventListener("keydown", (event) => {
-      if (event.key === "Enter" && !event.shiftKey && !event.isComposing) { event.preventDefault(); submit(); }
+      if (event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229) { event.preventDefault(); submit(); }
       else if (event.key === "Escape") { event.preventDefault(); box.remove(); node.focus(); }
     });
     const actions = element("div", "changes-comment-actions");

@@ -642,7 +642,7 @@ export function SubagentWorkbench({ ctx, view }: { ctx: WebHostContextV1; view: 
   };
 
   const handleComposerKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+    if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) {
       event.preventDefault();
       void submitDraft();
     }
@@ -709,7 +709,6 @@ export function SubagentWorkbench({ ctx, view }: { ctx: WebHostContextV1; view: 
             type="button"
             className="subagent-wb__switcher"
             aria-expanded={totalTasks > 1 ? switcherOpen : undefined}
-            aria-haspopup={totalTasks > 1 ? "listbox" : undefined}
             disabled={totalTasks === 0}
             onClick={() => totalTasks > 1 && setSwitcherOpen((prev) => !prev)}
           >
@@ -724,7 +723,8 @@ export function SubagentWorkbench({ ctx, view }: { ctx: WebHostContextV1; view: 
           </button>
 
           {switcherOpen && totalTasks > 1 ? (
-            <div className="subagent-wb__popover" role="tablist" aria-label="子任务列表">
+            <div className="subagent-wb__popover" role="group" aria-label="子任务列表">
+              {/* 弹出的是一组切换按钮，不是带方向键与面板的标签页：当前项用 aria-current 标明。 */}
               {subagents.map((item) => {
                 const activeTab = selected?.kind === "subagent" && selected.id === item.job_id;
                 const tone = statusTone(item.status, item.active);
@@ -732,8 +732,7 @@ export function SubagentWorkbench({ ctx, view }: { ctx: WebHostContextV1; view: 
                   <button
                     key={`sub:${item.job_id}`}
                     type="button"
-                    role="tab"
-                    aria-selected={activeTab}
+                    aria-current={activeTab ? "true" : undefined}
                     className={`subagent-wb__pill${activeTab ? " is-selected" : ""}`}
                     onClick={() => selectChild({ kind: "subagent", id: item.job_id })}
                   >
@@ -755,8 +754,7 @@ export function SubagentWorkbench({ ctx, view }: { ctx: WebHostContextV1; view: 
                   <button
                     key={`ext:${run.id}`}
                     type="button"
-                    role="tab"
-                    aria-selected={activeTab}
+                    aria-current={activeTab ? "true" : undefined}
                     className={`subagent-wb__pill${activeTab ? " is-selected" : ""}`}
                     onClick={() => selectChild({ kind: "external", id: run.id })}
                   >
