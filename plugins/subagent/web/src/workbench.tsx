@@ -709,7 +709,6 @@ export function SubagentWorkbench({ ctx, view }: { ctx: WebHostContextV1; view: 
             type="button"
             className="subagent-wb__switcher"
             aria-expanded={totalTasks > 1 ? switcherOpen : undefined}
-            aria-haspopup={totalTasks > 1 ? "listbox" : undefined}
             disabled={totalTasks === 0}
             onClick={() => totalTasks > 1 && setSwitcherOpen((prev) => !prev)}
           >
