@@ -169,7 +169,7 @@ function DirectoryBrowser({ query, busy, onPage, children }: {
     <label className="projects-ui-open">
       <span>执行主机路径</span>
       <span><input value={path} disabled={busy} onChange={(event) => { request.current += 1; setPath(event.target.value); setPage(null); onPage(null); setLoading(false); }}
-        onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); if (path.trim() && !loading) void browse(path); } }} />
+        onKeyDown={(event) => { if (event.key === "Enter" && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) { event.preventDefault(); if (path.trim() && !loading) void browse(path); } }} />
       <button type="button" disabled={!path.trim() || loading || busy} onClick={() => void browse(path)}>打开</button></span>
     </label>
     <p className="projects-ui-path" aria-live="polite">{page?.path ?? "尚未选择目录"}</p>

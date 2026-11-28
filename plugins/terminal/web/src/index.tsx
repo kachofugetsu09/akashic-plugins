@@ -347,6 +347,8 @@ class TerminalInstance implements PaneHost {
   }
 
   private searchKey(event: KeyboardEvent): void {
+    // 输入法选词的回车不触发查找。
+    if (event.isComposing || event.keyCode === 229) return;
     if (event.key === "Escape") {
       event.preventDefault();
       this.closeSearch();

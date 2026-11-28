@@ -22,7 +22,8 @@ function layerName(renaming: Ref<string | null>, slot: LayerSlot): VNode {
   return h("input", { class: "design-rename", value: node.name, "aria-label": "图层名称",
     onVnodeMounted: (vnode: VNode) => { const input = vnode.el as HTMLInputElement | null; input?.focus(); input?.select(); },
     onKeydown: (event: KeyboardEvent) => {
-      if (event.key === "Enter") (event.target as HTMLInputElement).blur();
+      // 输入法选词的回车不提交名称。
+      if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229) (event.target as HTMLInputElement).blur();
       if (event.key === "Escape") renaming.value = null;
     },
     onBlur: (event: FocusEvent) => {
