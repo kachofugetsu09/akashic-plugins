@@ -15,13 +15,14 @@ from pathlib import Path
 
 DEFAULT_IMPORT_BUDGET_MS = 1500.0
 DEFAULT_IMPORT_TIMEOUT_S = 15.0
-DEFAULT_WEB_GZIP_BUDGET_KIB = 600.0
+DEFAULT_WEB_GZIP_BUDGET_KIB = 100.0
 ENTRY_ASSETS = ("web_module.js", "plugin_ui.js", "runner_ui.js", "message_ui.js")
-# 含大型前端运行时（画布/PDF/终端）的插件单独设定总 gzip 预算上限。
+# 基于当前实测总 gzip 体积 +15% 设定预算上限（含入口与 static 资源）。
 WEB_GZIP_BUDGET_OVERRIDES_KIB: dict[str, float] = {
-    "design": 6000.0,
-    "file_viewer": 2500.0,
-    "terminal": 1200.0,
+    "design": 7000.0,
+    "file_viewer": 4800.0,
+    "kubai_icons": 660.0,
+    "terminal": 180.0,
 }
 
 
