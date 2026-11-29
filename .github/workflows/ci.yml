@@ -22,8 +22,58 @@ env:
   REMOTE_URL: ${{ github.server_url }}/${{ github.repository }}.git
 
 jobs:
+  # PR 变更路由：按 diff 裁剪无关 job；push main / workflow_dispatch / 改基础设施文件时强制全量。
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      python: ${{ steps.detect.outputs.python }}
+      web: ${{ steps.detect.outputs.web }}
+    steps:
+      - name: Check out extra
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          filter: blob:none
+
+      - name: Detect affected areas
+        id: detect
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "python=true" >> "$GITHUB_OUTPUT"
+            echo "web=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          changed="$(git diff --name-only "$BASE_SHA" "$HEAD_SHA")"
+          py=false
+          web=false
+          while IFS= read -r file; do
+            [ -z "$file" ] && continue
+            case "$file" in
+              .github/workflows/ci.yml|CORE_REF|scripts/*|*.toml|wheels.lock.json|interaction_parity.extra.json)
+                py=true; web=true; break ;;
+              plugins/*/web/*|plugins/*/web_module.*|plugins/*/plugin_ui.*|frontend/*|*.ts|*.tsx|*.css|*.js|*.mjs)
+                web=true ;;
+              plugins/*|tests/*|*.py)
+                py=true ;;
+            esac
+          done <<< "$changed"
+
+          echo "Changed areas: python=$py web=$web"
+          echo "python=$py" >> "$GITHUB_OUTPUT"
+          echo "web=$web" >> "$GITHUB_OUTPUT"
+
   # 零第三方依赖：迁移追加检查 + 边界门禁 + bundled wheel 重建校验。
   python-static:
+    needs: changes
+    if: needs.changes.outputs.python == 'true' || needs.changes.outputs.web == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -70,8 +120,10 @@ jobs:
           BUNDLED_WHEELS_CACHE_DIR: ${{ runner.temp }}/bundled-wheels-cache
         run: python extra/scripts/extra_ci.py verify --scope static --core "$CORE_DIR" --synth "$SYNTH_DIR"
 
-  # 独享 runner：ruff + pyright --threads + 进程内依赖声明检查（直接复用缓存的 .venv）。
+  # 独享 runner：ruff + pyright --threads + 进程内依赖声明检查。
   python-lint:
+    needs: changes
+    if: needs.changes.outputs.python == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -124,8 +176,10 @@ jobs:
           export PATH="$SYNTH_DIR/.venv/bin:$PATH"
           "$SYNTH_DIR/.venv/bin/python" ../extra/scripts/extra_ci.py verify --scope lint --core "$CORE_DIR" --synth "$SYNTH_DIR"
 
-  # 独享 runner：pytest -n 2。
+  # 独享 runner：pytest -n 2 + 插件冷导入性能门禁。
   python-test:
+    needs: changes
+    if: needs.changes.outputs.python == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -157,7 +211,7 @@ jobs:
         with:
           enable-cache: false
 
-      - name: Install Python deps and run plugin tests
+      - name: Install Python deps, run plugin tests and cold-import perf check
         working-directory: synth
         run: |
           uv venv .venv --python 3.12
@@ -175,9 +229,12 @@ jobs:
           fi
           export PATH="$SYNTH_DIR/.venv/bin:$PATH"
           "$SYNTH_DIR/.venv/bin/python" ../extra/scripts/extra_ci.py verify --scope test --core "$CORE_DIR" --synth "$SYNTH_DIR"
+          "$SYNTH_DIR/.venv/bin/python" ../extra/scripts/check_plugin_perf.py --mode python --synth "$SYNTH_DIR" --extra "$GITHUB_WORKSPACE/extra"
 
-  # 零 Python 第三方依赖：tsgo + 样式/动效合同 + 构建 release 分支（单次缓存恢复 node_modules + tsgo）。
+  # 零 Python 第三方依赖：tsgo + 样式/动效合同 + 构建 release 分支 + 插件 web 产物体积门禁。
   build:
+    needs: changes
+    if: needs.changes.outputs.web == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -232,28 +289,38 @@ jobs:
           wait "$npm_pid"
           wait "$tsgo_pid"
 
-      - name: Cache npm download store for plugin-local web packages
+      - name: Cache plugin-local web node_modules
+        id: plugin-web-cache
         uses: actions/cache@v4
         with:
-          path: ~/.npm
-          key: plugin-web-npm-${{ runner.os }}-node22-${{ hashFiles('extra/plugins/*/web/package-lock.json') }}
-          restore-keys: |
-            plugin-web-npm-${{ runner.os }}-node22-
+          path: synth/plugins/*/web/node_modules
+          key: plugin-web-node-modules-${{ runner.os }}-node22-${{ hashFiles('extra/plugins/*/web/package-lock.json') }}
 
-      - name: Install plugin-local web dependencies from lockfiles
+      - name: Install plugin-local web dependencies in parallel (on cache miss)
+        if: steps.plugin-web-cache.outputs.cache-hit != 'true'
+        shell: bash
         run: |
+          set -uo pipefail
+          pids=()
           for lock in synth/plugins/*/web/package-lock.json; do
             [ -f "$lock" ] || continue
             dir="$(dirname "$lock")"
             echo "Installing plugin web deps in $dir"
-            npm ci --prefix "$dir" --ignore-scripts --omit=peer --prefer-offline --no-audit --no-fund
+            npm ci --prefix "$dir" --ignore-scripts --omit=peer --prefer-offline --no-audit --no-fund &
+            pids+=($!)
           done
+          rc=0
+          for pid in "${pids[@]}"; do
+            wait "$pid" || rc=1
+          done
+          exit "$rc"
 
-      - name: Verify frontend and build release branches
+      - name: Verify frontend, build release branches and check web bundle budgets
         run: |
           export PATH="$RUNNER_TEMP/tsgo/node_modules/.bin:$PATH"
           python extra/scripts/extra_ci.py verify --scope web --core "$CORE_DIR" --synth "$SYNTH_DIR" \
             --bare "$RUNNER_TEMP/release.git" --plan "$RUNNER_TEMP/plan.json" --remote "$REMOTE_URL"
+          python extra/scripts/check_plugin_perf.py --mode web --synth "$SYNTH_DIR" --extra "$GITHUB_WORKSPACE/extra"
 
       - name: Upload build result
         if: github.event_name != 'pull_request'
