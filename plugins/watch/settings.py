@@ -91,7 +91,7 @@ FORM = SettingsForm(
         SettingsField("model", "叫醒后由谁处理", kind="model", use=WAKE_MODEL),
         SettingsField("target", "有事发到", hint="主 Agent 想说话时发到的会话。留空时跟随侧栏顶部的 Akashic 对话；也可以写成 akashic:1234abcd 或 telegram:123。"),
         SettingsField("interval_minutes", "值班间隔（分钟）", kind="number", hint="每隔这么久把新事件攒成一批看一次。", advanced=True),
-        SettingsField("daily_wakes", "每天最多叫醒几次", kind="number", hint="超出的不丢，放进待看列表；标成紧急的不受此限。", advanced=True),
+        SettingsField("daily_wakes", "每天最多叫醒几次", kind="number", hint="只算值班员因外部事件叫醒的次数；超出的不丢，放进待看列表。标成紧急的、主 Agent 自己约的到点查看、待看过目都不受此限。", advanced=True),
         SettingsField("digest_hours", "待看列表多久看一次（小时）", kind="number",
                       hint="待看列表有新条目、主 Agent 又这么久没醒过时叫它过一眼；0 表示只在被叫醒和复盘时看。", advanced=True),
         SettingsField("review_at", "每日复盘时间", hint="HH:MM；写 off 表示不复盘。", advanced=True),

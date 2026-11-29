@@ -63,7 +63,6 @@ class Runtime:
         self.state.next_id = max(self.state.next_id, self.log.last_number() + 1)
         self._keys: dict[tuple[str, str], str] = {}
         self._sync_keys(self.log.keys(), self.log.live_ids())
-        self._skip_noted = ""
         self._nightly: asyncio.Task[None] | None = None
         self._manual: asyncio.Task[None] | None = None
 
@@ -342,23 +341,25 @@ class Runtime:
                           count_items(self.root / "inbox.md"), count_notes(self.root / "notes.md"), channel, chat_id,
                           str(self.root.parent), await run_file_io(lambda: trail.render(self.root)))
 
+    # 额度管的是值班员替外部事件做的叫醒。主 Agent 自己约的到点查看、标了紧急的事不受限，前者也不占额度。
     async def _wake(self, now: datetime, verdicts: list[Verdict]) -> None:
         recent_wakes = [stamp for stamp in self.state.wakes if datetime.fromisoformat(stamp) > now - timedelta(hours=24)]
-        urgent = [verdict for verdict in verdicts if verdict.urgent]
-        if len(recent_wakes) >= self.config.daily_wakes and urgent:
-            # 额度用完也要叫：标了紧急的事不能排到明天；同批其余的照旧放进待看
-            await run_file_io(lambda: _inbox(self.root, now, [verdict for verdict in verdicts if not verdict.urgent], "今日叫醒额度已用完；值班员认为该叫醒"))
-            verdicts = urgent
-        elif len(recent_wakes) >= self.config.daily_wakes:
-            # 今日额度用完：不丢，放进待看列表
-            logger.warning("[fallback] 今日叫醒额度已用完，叫醒改写进待看列表：额度=%s 事件=%s 条", self.config.daily_wakes, len(verdicts))
-            await run_file_io(lambda: _inbox(self.root, now, verdicts, "今日叫醒额度已用完；值班员认为该叫醒"))
-            return
+        if len(recent_wakes) >= self.config.daily_wakes:
+            held = [verdict for verdict in verdicts if not (verdict.urgent or _timed(verdict))]
+            verdicts = [verdict for verdict in verdicts if verdict not in held]
+            if held:
+                # 额度用完：不丢，放进待看列表，并在值班记录里留一行，复盘时看得到
+                logger.warning("[fallback] 今日叫醒额度已用完，叫醒改写进待看列表：额度=%s 事件=%s 条", self.config.daily_wakes, len(held))
+                await run_file_io(lambda: (_inbox(self.root, now, held, "今日叫醒额度已用完；值班员认为该叫醒"), _note(
+                    self.root, now, "没有叫醒：今日叫醒额度已用完，" + "、".join("#" + verdict.event.id for verdict in held) + " 改放进待看")))
+            if not verdicts:
+                return
         shown, rest = verdicts[:WAKE_EVENTS], verdicts[WAKE_EVENTS:]
         # 叫醒的事件也记进待看：主 Agent 处理完自己删掉；它这一轮没跑成或中途断了，事情还留在待看里
         await run_file_io(lambda: (_inbox(self.root, now, shown, "已为这件事叫醒你，处理完请删掉这一行"), _inbox(self.root, now, rest, "同批叫醒")))
         prompt = wake.event_prompt(await self._scene(now), [(verdict.event, verdict.why) for verdict in shown], len(rest), await self._owed(now))
-        self.state.wakes = [*recent_wakes, now.isoformat()]
+        if any(not _timed(verdict) for verdict in verdicts):
+            self.state.wakes = [*recent_wakes, now.isoformat()]
         await self._save()
         _ = await self._run_agent(now, "wake", prompt, "叫醒主 Agent（" + "、".join("#" + verdict.event.id for verdict in shown) + "）")
 
@@ -369,26 +370,14 @@ class Runtime:
         return bool(said) and (last is None or said[-1] > last) and now - said[-1] >= timedelta(minutes=30)
 
     # 待看列表和没收尾的对话都不能只等复盘：攒了新条目或他说过话，主 Agent 又很久没醒，就叫它过一眼。
-    # 只因为额度用完而没跑待看过目：一天内同一原因只记一次。
-    def _note_digest_skipped(self, now: datetime, fresh: int) -> None:
-        reason = "待看有新条目" if fresh else "对话没收尾"
-        stamp = f"{now:%Y-%m-%d}:{reason}"
-        if self._skip_noted != stamp:
-            self._skip_noted = stamp
-            logger.info("[skipped] 待看过目没有执行：今日叫醒额度已用完（%s，额度=%s）", reason, self.config.daily_wakes)
-
     async def _digest(self, now: datetime) -> None:
         last = datetime.fromisoformat(self.state.last_agent) if self.state.last_agent else None
         if not self.config.digest_hours or (last is not None and now - last < timedelta(hours=self.config.digest_hours)):
             return
         fresh = await run_file_io(lambda: _fresh(self.root / "inbox.md", last))
-        recent_wakes = [stamp for stamp in self.state.wakes if datetime.fromisoformat(stamp) > now - timedelta(hours=24)]
-        owed = bool(fresh) or await self._owed(now)
-        if len(recent_wakes) >= self.config.daily_wakes or not owed:
-            if owed:
-                self._note_digest_skipped(now, fresh)
+        # 过目和收尾是主 Agent 的例行功课，间隔已经由 digest_hours 管住，不占叫醒额度
+        if not fresh and not await self._owed(now):
             return
-        self.state.wakes = [*recent_wakes, now.isoformat()]
         _ = await self._run_agent(now, "inbox", wake.digest_prompt(await self._scene(now), fresh), "待看列表过一眼" if fresh else "对话收尾")
 
     def _busy(self) -> bool:
@@ -515,6 +504,17 @@ def _format_usage(stat: ModelStats) -> str:
 def _changed(before: str, after: str) -> list[tuple[str, str]]:
     old, new = [line.strip() for line in before.splitlines() if line.strip()], [line.strip() for line in after.splitlines() if line.strip()]
     return [("+", line) for line in new if line not in old][:20] + [("-", line) for line in old if line not in new][:20]
+
+
+# 到点查看是主 Agent 自己约的，编号以 t 开头；外部事件以 e 开头。
+def _timed(verdict: Verdict) -> bool:
+    return verdict.event.id[0] == "t"
+
+
+def _note(root: Path, now: datetime, text: str) -> None:
+    (root / "log").mkdir(parents=True, exist_ok=True)
+    with (root / "log" / f"{now:%Y-%m-%d}.md").open("a", encoding="utf-8") as file:
+        file.write(f"- {now:%H:%M} {text}\n")
 
 
 def _inbox(root: Path, now: datetime, verdicts: Sequence[Verdict], note: str = "") -> None:

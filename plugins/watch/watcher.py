@@ -64,6 +64,9 @@ TOOLS: tuple[Mapping[str, object], ...] = (
         "urgent": {"type": "boolean", "description": "晚了会造成补不回来的损害、非他本人知道不可时填 true；其余不填"},
     }, "required": ["id", "to"]}}}, ("items",)),
 )
+DECIDE_ONLY = TOOLS[-1:]
+LAST_STEP = ("不能再查了，现在就调用 decide，给本批每一条一个去向。还没查清的不要猜成没事：需要去核对、去算、去别处看才知道的，"
+             "交给主 Agent 自己查，看它等不等得起选 wake 或 inbox，理由里写明还差什么没核对。")
 
 
 @dataclass(frozen=True, slots=True)
@@ -229,8 +232,12 @@ async def judge(complete: Complete, chain: Sequence[str | None], standing: str, 
         messages: list[Mapping[str, object]] = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": standing},
                                                  {"role": "user", "content": user}]
         try:
-            for _ in range(max_steps):
-                reply = await complete(model_id, messages, TOOLS)
+            for step in range(max_steps):
+                last = step == max_steps - 1
+                if last:
+                    # 查到最后一步还没判：不再给查的工具，只能交判定，免得整批留到下一轮重来
+                    messages.append({"role": "user", "content": LAST_STEP})
+                reply = await complete(model_id, messages, DECIDE_ONLY if last else TOOLS)
                 used = reply.model or model_id or "default"
                 outcome.calls += 1
                 stat = outcome.usage.get(used)
