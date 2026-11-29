@@ -246,9 +246,10 @@ class GoalRuntime:
 
     async def advance(self, session_id: str) -> None:
         for _attempt in range(_MAX_RETRIES):
-            goal = await self._store.get(session_id)
-            if goal is None:
+            loaded = await self._store.get_with_version(session_id)
+            if loaded is None:
                 return
+            goal, version = loaded
             reader = self._catalog.reader(session_id)
             with reader.read_snapshot():
                 head = reader.head(source="conversation")
@@ -284,7 +285,7 @@ class GoalRuntime:
                     _ = await self._store.start(
                         session_id,
                         expected_goal_id=goal.goal_id,
-                        expected_version=await self._version(session_id),
+                        expected_version=version,
                         expected_head=head,
                         message_id=message_id,
                         text=text,
@@ -359,7 +360,7 @@ class GoalRuntime:
                 updated = await self._store.settle(
                     session_id,
                     expected_goal_id=goal.goal_id,
-                    expected_version=await self._version(session_id),
+                    expected_version=version,
                     expected_head=head,
                     settlement=settlement,
                     next_message_id=next_id,
@@ -408,6 +409,3 @@ class GoalRuntime:
             after_seq=cursor - 1, through_seq=head, source="conversation", limit=1,
         )
         return messages[0] if messages else None
-
-    async def _version(self, session_id: str) -> int:
-        return await self._store.version(session_id)

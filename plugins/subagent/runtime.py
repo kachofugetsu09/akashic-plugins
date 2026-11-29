@@ -733,49 +733,51 @@ class Subagents:
                     raise SubagentBusy(f"subagent capacity reached for session tree: max={limit}; current spawn rejected")
             _ = await ctx.require(SESSION_ADMISSION).ensure_async(ctx, request.session_id,
                 SessionAttributes(visibility="internal", learning="excluded"))
-            created_wt = await self._ensure_worktree(request)
-            if request.cwd is not None:
-                # 2. 子会话的工作目录决定相对路径落在哪：父会话没设目录时 cwd 是还没建的任务目录，先建出来再写。
-                task_dir = ctx.workspace_root("subagent-runs") / request.job_id
-                if request.cwd == str(task_dir.expanduser().resolve()):
-                    await run_file_io(lambda: task_dir.mkdir(parents=True, exist_ok=True))
-                with ctx.borrow(WORKING_DIRECTORY) as directories:
-                    if directories is not None and directories.snapshot(request.session_id).path != request.cwd:
-                        try:
-                            prepared_switch = await directories.prepare_switch(request.session_id, request.cwd)
-                            _ = await directories.switch("subagent-init:" + request.job_id, prepared_switch)
-                        except Exception:
-                            logger.warning("子任务初始工作目录写入失败 job=%s cwd=%s", request.job_id, request.cwd, exc_info=True)
-            if request.fork:
-                await self._seed_fork_prefix(request)
-            writer = ctx.require(MESSAGE_WRITERS).bind(ctx, author="subagent", source="subagent",
-                body_types=(Input,), content={"text": ctx.require(CONTENT).check_text,
-                    "model.selection": ctx.require(MODEL_SELECTION).check,
-                    "subagent.request": partial(check_request, check_origin=ctx.require(CHECK_ORIGIN))})(request.session_id)
-            # 子回合按原输入里的 model.selection 冻结模型，与会话里手选模型走同一条路径。
-            selection = () if request.model_id is None else (ContentPart("model.selection", {
-                "model_id": request.model_id, "reasoning_effort": request.reasoning_effort}),)
-            directive = text
-            if request.fork and request.cwd is not None:
-                directive = f"{text}\n\n[工作目录：{request.cwd}]"
-            body = Input((ContentPart("text", directive), *selection, ContentPart("subagent.request", request.model_dump())))
             created = False
-
-            def committed(value: bool) -> None:
-                nonlocal created
-                created = value
-
-            def commit(tx: OwnerTransaction) -> bool:
-                previous = tx.read(key)
-                if previous is None:
-                    _ = tx.save(key, {"session_id": request.session_id, "input_id": request.input_id,
-                                      "settled": False}, expected_version=None)
-                elif _pointer(previous)[:2] != (request.session_id, request.input_id):
-                    raise ValueError("同一子任务效果 key 已用于另一请求")
-                _ = tx.append_prepared(prepared)
-                return previous is None
-
+            created_wt = False
+            writer = None
             try:
+                created_wt = await self._ensure_worktree(request)
+                if request.cwd is not None:
+                    # 2. 子会话的工作目录决定相对路径落在哪：父会话没设目录时 cwd 是还没建的任务目录，先建出来再写。
+                    task_dir = ctx.workspace_root("subagent-runs") / request.job_id
+                    if request.cwd == str(task_dir.expanduser().resolve()):
+                        await run_file_io(lambda: task_dir.mkdir(parents=True, exist_ok=True))
+                    with ctx.borrow(WORKING_DIRECTORY) as directories:
+                        if directories is not None and directories.snapshot(request.session_id).path != request.cwd:
+                            try:
+                                prepared_switch = await directories.prepare_switch(request.session_id, request.cwd)
+                                _ = await directories.switch("subagent-init:" + request.job_id, prepared_switch)
+                            except Exception:
+                                logger.warning("子任务初始工作目录写入失败 job=%s cwd=%s", request.job_id, request.cwd, exc_info=True)
+                if request.fork:
+                    await self._seed_fork_prefix(request)
+                writer = ctx.require(MESSAGE_WRITERS).bind(ctx, author="subagent", source="subagent",
+                    body_types=(Input,), content={"text": ctx.require(CONTENT).check_text,
+                        "model.selection": ctx.require(MODEL_SELECTION).check,
+                        "subagent.request": partial(check_request, check_origin=ctx.require(CHECK_ORIGIN))})(request.session_id)
+                # 子回合按原输入里的 model.selection 冻结模型，与会话里手选模型走同一条路径。
+                selection = () if request.model_id is None else (ContentPart("model.selection", {
+                    "model_id": request.model_id, "reasoning_effort": request.reasoning_effort}),)
+                directive = text
+                if request.fork and request.cwd is not None:
+                    directive = f"{text}\n\n[工作目录：{request.cwd}]"
+                body = Input((ContentPart("text", directive), *selection, ContentPart("subagent.request", request.model_dump())))
+
+                def committed(value: bool) -> None:
+                    nonlocal created
+                    created = value
+
+                def commit(tx: OwnerTransaction) -> bool:
+                    previous = tx.read(key)
+                    if previous is None:
+                        _ = tx.save(key, {"session_id": request.session_id, "input_id": request.input_id,
+                                          "settled": False}, expected_version=None)
+                    elif _pointer(previous)[:2] != (request.session_id, request.input_id):
+                        raise ValueError("同一子任务效果 key 已用于另一请求")
+                    _ = tx.append_prepared(prepared)
+                    return previous is None
+
                 # 2. 内容检查保留原 Context，Input 与恢复指针仍在同一 SQL 事务。
                 prepared = await writer.prepare_async(request.input_id, body)
                 await state.transact_async(commit, on_commit=committed)
@@ -788,7 +790,8 @@ class Subagents:
                     if request.background:
                         self._watch_background(key, request)
             finally:
-                writer.expire()
+                if writer is not None:
+                    writer.expire()
                 if not created and created_wt:
                     await self._cleanup_request_worktree(request)
                 if created:
