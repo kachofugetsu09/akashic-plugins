@@ -181,9 +181,10 @@ class Runtime:
         # 复盘和整理记忆各要十几分钟：放到旁边跑，这段时间照常判事件、照常叫醒，只是不再另起待看过目
         if not self._busy():
             await self._digest(now)
-            self._nightly = await self.ctx.spawn(self._night(now, orders), name="watch-nightly") if self._night_due(now) else None
-        log_keys, live_ids = await run_file_io(lambda: self._clean(now))
+            if not self._busy() and self._night_due(now):
+                self._nightly = await self.ctx.spawn(self._night(now, orders), name="watch-nightly")
         async with self._lock:
+            log_keys, live_ids = await run_file_io(lambda: self._clean(now))
             self._sync_keys(log_keys, live_ids)
         await self._save()
 
