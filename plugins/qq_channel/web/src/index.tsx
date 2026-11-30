@@ -43,14 +43,6 @@ export function activate(ctx: WebHostContextV1) {
           fallback={true}
           hint="收到私聊消息后自动发送 input_notify 输入状态提示"
         />
-        <Check
-          label="私聊流式打字机输出（需同时开启 Markdown）"
-          name="enable_streaming"
-          value={values.enable_streaming}
-          change={change}
-          fallback={false}
-          hint="通过 QQ stream_messages 接口逐步输出回复，分片异常时自动回退普通消息"
-        />
         <details>
           <summary>高级网络与权限设置</summary>
           <Field

@@ -40,7 +40,6 @@ class QQChannelConfig(BaseModel):
     token_url: str = DEFAULT_TOKEN_URL
     markdown_support: bool = False
     enable_input_hint: bool = True
-    enable_streaming: bool = False
     allow_from: tuple[str, ...] = ()
     timeout_seconds: float = Field(default=30.0, gt=0, allow_inf_nan=False)
 

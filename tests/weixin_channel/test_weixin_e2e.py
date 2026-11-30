@@ -30,8 +30,13 @@ from plugins.channels.contract import (
 )
 from plugins.ledger.contract import ContentPart, Input, Message
 from plugins.weixin_channel.channel import WeixinChannelAdapter
-from plugins.weixin_channel.client import ILinkClient, ILinkConfig
-from plugins.weixin_channel.context_cache import ContextTokenCache
+from plugins.weixin_channel.client import (
+    ILinkClient,
+    ILinkConfig,
+    is_ilink_host,
+    is_trusted_ilink_base_url,
+)
+from plugins.weixin_channel.context_cache import ContextTokenCache, bot_scope_for_token
 from plugins.weixin_channel.crypto import (
     decrypt_aes_ecb,
     encode_aes_key_for_send,
@@ -39,7 +44,7 @@ from plugins.weixin_channel.crypto import (
     parse_aes_key,
 )
 from plugins.weixin_channel.markdown_filter import StreamingMarkdownFilter, filter_markdown, split_text
-from plugins.weixin_channel.qr_svg import render_qr_svg_data_url
+from plugins.weixin_channel.qr_svg import encode_qr_matrix, render_qr_svg_data_url
 from plugins.weixin_sender.sender import WeixinSender
 
 
@@ -96,11 +101,41 @@ def test_markdown_filter_matches_memoh_rules() -> None:
     assert len(split_text("a\n\n" + "b" * 4500, limit=4000)) == 2
 
 
-def test_qr_svg_data_url() -> None:
+def test_qr_svg_data_url_and_v7_alignment() -> None:
     url = render_qr_svg_data_url("https://liteapp.weixin.qq.com/q/test-qr-token")
     assert url.startswith("data:image/svg+xml;base64,")
     svg = base64.b64decode(url.split(",", 1)[1]).decode("utf-8")
     assert "<svg" in svg and "<rect" in svg
+
+    # Version 7 (120 bytes -> 45x45): alignment centers at (6, 22) and (22, 6) must be placed
+    m7 = encode_qr_matrix("https://liteapp.weixin.qq.com/q/" + "A" * 88)
+    assert len(m7) == 45
+    for ar, ac in ((6, 22), (22, 6), (22, 22), (38, 38)):
+        assert m7[ar][ac] is True
+        assert m7[ar - 1][ac] is False
+        assert m7[ar - 2][ac] is True
+
+    # Host / URL trust boundaries
+    assert is_ilink_host("sz.ilinkai.weixin.qq.com") is True
+    assert is_ilink_host("evil.example.com") is False
+    assert is_ilink_host("127.0.0.1:8080", allow_localhost=True) is True
+    assert is_ilink_host("127.0.0.1:8080", allow_localhost=False) is False
+    assert is_trusted_ilink_base_url("https://ilinkai.weixin.qq.com") is True
+    assert is_trusted_ilink_base_url("https://evil.example.com") is False
+    assert is_trusted_ilink_base_url("http://127.0.0.1:9999", allow_localhost=True) is True
+
+
+def test_context_cache_bot_isolation_and_readonly(tmp_path: Path) -> None:
+    store = tmp_path / "context_tokens.json"
+    c1 = ContextTokenCache(store_path=store, bot_scope=bot_scope_for_token("tok-bot-1"))
+    c1.put("u1@im.wechat", "ctx-1")
+    reader_same = ContextTokenCache(store_path=store, bot_scope=bot_scope_for_token("tok-bot-1"), read_only=True)
+    reader_other = ContextTokenCache(store_path=store, bot_scope=bot_scope_for_token("tok-bot-2"), read_only=True)
+    assert reader_same.get("u1@im.wechat") == "ctx-1"
+    assert reader_other.get("u1@im.wechat") is None
+    # Writer updates token; read_only reader reloads fresh value
+    c1.put("u1@im.wechat", "ctx-2")
+    assert reader_same.get("u1@im.wechat") == "ctx-2"
 
 
 # ---- 2. 本地模拟 iLink + CDN 服务端与 Akashic 桩 ----
@@ -462,7 +497,11 @@ async def test_weixin_simulated_e2e_full_lifecycle(tmp_path: Path) -> None:
         assert decrypted == out_img
 
         # 6. 验证独立 WeixinSender 复用持久化 context_tokens.json 主动发送
-        cache = ContextTokenCache(store_path=tmp_path / "context_tokens.json")
+        cache = ContextTokenCache(
+            store_path=tmp_path / "context_tokens.json",
+            bot_scope=bot_scope_for_token("ilink-token-xyz"),
+            read_only=True,
+        )
         assert cache.get("owner@im.wechat") == "ctx-tok-002"
 
         class _FakeReader:

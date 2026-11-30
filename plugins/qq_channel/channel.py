@@ -1,8 +1,8 @@
 """QQ 官方机器人 Akashic Channel v3 适配器。
 
-1:1 转译自 Memoh qq/receive.go + qq/send.go + qq/stream.go，
-支持 WebSocket 网关重连/心跳/Intent 降级、C2C/群聊/频道收发、表情标签解码、
-输入中提示（input_notify）与基于 Akashic TurnStream 的 C2C 流式打字机输出。
+1:1 转译自 Memoh qq/receive.go + qq/send.go，
+支持 WebSocket 网关重连/心跳监督/Intent 降级、C2C/群聊/频道收发、
+表情标签解码、输入中提示（input_notify）、附件受限下载与安全停机排空。
 """
 
 from __future__ import annotations
@@ -15,8 +15,8 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import logging
-import time
 from typing import Any
+from urllib.parse import urlsplit
 
 import aiohttp
 import websockets
@@ -36,17 +36,10 @@ from plugins.channels.contract import (
     ControlResponseBodies,
     DeliveryStatus,
     InboundIdentity,
-    PresentationReceipt,
     ProviderDeliveryReceipt,
     ProviderDeliveryRequest,
     RawInbound,
     StopReceipt,
-    StreamDeltaPresentation,
-    StreamSubscription,
-    TurnOutputCompletedPresentation,
-    TurnStartedPresentation,
-    TurnStreamEvent,
-    TurnStreamEventKind,
 )
 
 from .client import (
@@ -54,8 +47,6 @@ from .client import (
     QQ_MEDIA_IMAGE,
     QQ_MEDIA_VIDEO,
     QQ_MEDIA_VOICE,
-    QQ_STREAM_DONE,
-    QQ_STREAM_GENERATING,
     QQAPIStatusError,
     QQBotClient,
     QQTarget,
@@ -71,8 +62,8 @@ _CHANNEL = "qq"
 _SEEN_LIMIT = 500
 _MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024
 _MAX_ATTACHMENT_COUNT = 16
+_MAX_CONCURRENT_INBOUND = 16
 _TEXT_CHUNK_LIMIT = 2000
-_STREAM_SHARD_INTERVAL_S = 1.0
 
 _INTENT_GUILD_MEMBERS = 1 << 1
 _INTENT_PUBLIC_GUILD_MESSAGES = 1 << 30
@@ -108,19 +99,6 @@ class _GatewaySession:
     intent_level: int = 0
 
 
-@dataclass
-class _C2CStreamState:
-    open_id: str
-    reply_to: str
-    stream_msg_id: str = ""
-    index: int = 0
-    buffer: str = ""
-    last_shard_at: float = 0.0
-    last_shard_content: str = ""
-    broken: bool = False
-    done: bool = False
-
-
 def build_qq_channel(
     context: ChannelFactoryContext,
     *,
@@ -138,11 +116,33 @@ def build_qq_channel(
     return QQChannelAdapter(context, create_client=create_client)
 
 
-def _normalize_qq_url(raw: str) -> str:
-    value = raw.strip()
-    if value.startswith("//"):
-        return "https:" + value
-    return value
+def _is_localhost(host: str) -> bool:
+    return host.lower().strip() in {"localhost", "127.0.0.1", "::1"}
+
+
+def _validate_gateway_url(raw_url: str, *, allow_localhost: bool) -> str:
+    parsed = urlsplit(raw_url.strip())
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme == "wss" and host.endswith(".qq.com") and not parsed.username:
+        return raw_url.strip()
+    if allow_localhost and parsed.scheme in {"ws", "wss"} and _is_localhost(host) and not parsed.username:
+        return raw_url.strip()
+    raise ValueError("QQ 网关返回了不受信任的 WebSocket 地址")
+
+
+def _validate_media_url(raw_url: str, *, allow_localhost: bool) -> str | None:
+    cleaned = raw_url.strip()
+    if cleaned.startswith("//"):
+        cleaned = "https:" + cleaned
+    parsed = urlsplit(cleaned)
+    host = (parsed.hostname or "").lower()
+    if not host or parsed.username or parsed.password:
+        return None
+    if parsed.scheme == "https" and (host.endswith(".qq.com") or host.endswith(".qpic.cn") or host.endswith(".myqcloud.com")):
+        return cleaned
+    if allow_localhost and parsed.scheme in {"http", "https"} and _is_localhost(host):
+        return cleaned
+    return None
 
 
 def _parse_iso_timestamp(raw: str) -> datetime:
@@ -163,8 +163,17 @@ def _sanitize_inbound_text(text: str) -> str:
     )
 
 
+async def _read_bounded(resp: aiohttp.ClientResponse, max_bytes: int) -> bytes:
+    buf = bytearray()
+    async for chunk in resp.content.iter_chunked(65536):
+        buf.extend(chunk)
+        if len(buf) > max_bytes:
+            raise ValueError(f"QQ 附件超过大小上限 ({max_bytes} 字节)")
+    return bytes(buf)
+
+
 class QQChannelAdapter:
-    """QQ 开放平台 WebSocket 收件、OpenAPI 出站与 C2C 流式输出适配器。"""
+    """QQ 开放平台 WebSocket 收件与 OpenAPI 出站适配器。"""
 
     name = _CHANNEL
     v3_inbound_identity = InboundIdentity.PROVIDER_MESSAGE_ID
@@ -184,6 +193,7 @@ class QQChannelAdapter:
         self._create_client = create_client
         self._config = QQChannelConfig.model_validate(context.config)
         self._allow_from = frozenset(item.strip() for item in self._config.allow_from if item.strip())
+        self._allow_local_urls = _is_localhost(urlsplit(self._config.api_base).hostname or "")
 
         self._runtime: ChannelRuntimePorts | None = None
         self._presentation: ChannelPresentationPorts | None = None
@@ -191,17 +201,11 @@ class QQChannelAdapter:
         self._http: aiohttp.ClientSession | None = None
         self._client: QQBotClient | None = None
         self._ws_task: asyncio.Task[None] | None = None
-        self._stream_sub: StreamSubscription | None = None
+        self._inbound_tasks: set[asyncio.Task[None]] = set()
+        self._inbound_sem = asyncio.Semaphore(_MAX_CONCURRENT_INBOUND)
         self._gateway_session = _GatewaySession()
         self._deduper = _MessageDeduper(_SEEN_LIMIT)
-        # 记录每个目标最近一次入站 msg_id（用于被动回复与 C2C 流式锚点）
         self._last_reply_msg: dict[str, str] = {}
-        # turn_id -> C2C 流式状态（由 TurnStreamEvent 驱动）
-        self._turn_streams: dict[str, _C2CStreamState] = {}
-        # client_message_id -> (recipient, msg_id)
-        self._inbound_anchors: dict[str, tuple[str, str]] = {}
-        # 已经通过 C2C 流式完成正文发送的 delivery reply_to / open_id 标记
-        self._streamed_replies: set[str] = set()
 
         self._admission_open = False
         self._started = False
@@ -250,13 +254,6 @@ class QQChannelAdapter:
                 api_base=self._config.api_base,
                 token_url=self._config.token_url,
             )
-            if (
-                self._presentation is not None
-                and self._presentation.turn_stream is not None
-                and self._config.enable_streaming
-                and self._config.markdown_support
-            ):
-                self._stream_sub = self._presentation.turn_stream.subscribe(self._on_turn_stream_event)
             if self._context.spawn_owned is not None:
                 self._ws_task = await self._context.spawn_owned(
                     self._receiver_loop(),
@@ -275,81 +272,6 @@ class QQChannelAdapter:
             if not receipt.resources_closed:
                 logger.error("QQ 启动后清理未完成: %s", receipt.failures)
             raise
-
-    async def _on_turn_stream_event(self, event: TurnStreamEvent) -> PresentationReceipt:
-        """将 Akashic TurnStreamEvent 映射为 QQ C2C 流式消息分片（replace 模式）。"""
-        if self._client is None or not self._config.enable_streaming or not self._config.markdown_support:
-            return PresentationReceipt(event.presentation_id, DeliveryStatus.DELIVERED)
-
-        if event.kind is TurnStreamEventKind.TURN_STARTED:
-            payload = event.payload
-            assert isinstance(payload, TurnStartedPresentation)
-            anchor = self._inbound_anchors.pop(payload.client_message_id, None)
-            if anchor is not None:
-                recipient, reply_msg_id = anchor
-                try:
-                    target = parse_target(recipient)
-                except ValueError:
-                    target = None
-                if target is not None and target.kind == "c2c" and reply_msg_id:
-                    self._turn_streams[payload.turn_id] = _C2CStreamState(
-                        open_id=target.target_id,
-                        reply_to=reply_msg_id,
-                    )
-            return PresentationReceipt(event.presentation_id, DeliveryStatus.DELIVERED)
-
-        if event.kind is TurnStreamEventKind.STREAM_DELTA:
-            payload = event.payload
-            assert isinstance(payload, StreamDeltaPresentation)
-            st = self._turn_streams.get(payload.turn_id)
-            if st is None or st.broken or st.done or not payload.text_delta:
-                return PresentationReceipt(event.presentation_id, DeliveryStatus.DELIVERED)
-            st.buffer += payload.text_delta
-            now = time.monotonic()
-            if now - st.last_shard_at >= _STREAM_SHARD_INTERVAL_S and st.buffer.strip():
-                await self._push_stream_shard(st, QQ_STREAM_GENERATING, st.buffer.strip())
-            return PresentationReceipt(event.presentation_id, DeliveryStatus.DELIVERED)
-
-        if event.kind is TurnStreamEventKind.TURN_OUTPUT_COMPLETED:
-            payload = event.payload
-            assert isinstance(payload, TurnOutputCompletedPresentation)
-            st = self._turn_streams.pop(payload.turn_id, None)
-            if st is not None and not st.done and st.buffer.strip():
-                ok = await self._push_stream_shard(st, QQ_STREAM_DONE, st.buffer.strip())
-                if ok:
-                    self._streamed_replies.add(st.reply_to)
-                elif st.index > 0 and st.last_shard_content:
-                    # 终态分片失败时，用最后一次被 QQ 接受的内容收尾，避免客户端永久显示“生成中”
-                    await self._push_stream_shard(st, QQ_STREAM_DONE, st.last_shard_content)
-            return PresentationReceipt(event.presentation_id, DeliveryStatus.DELIVERED)
-
-        return PresentationReceipt(event.presentation_id, DeliveryStatus.DELIVERED)
-
-    async def _push_stream_shard(self, st: _C2CStreamState, state: int, content: str) -> bool:
-        assert self._client is not None
-        try:
-            resp = await self._client.send_stream_shard(
-                open_id=st.open_id,
-                reply_to=st.reply_to,
-                stream_msg_id=st.stream_msg_id,
-                index=st.index,
-                input_state=state,
-                content_raw=content,
-            )
-            returned_id = str(resp.get("id", "") or "").strip()
-            if returned_id:
-                st.stream_msg_id = returned_id
-            st.index += 1
-            st.last_shard_at = time.monotonic()
-            st.last_shard_content = content
-            st.broken = False
-            if state == QQ_STREAM_DONE:
-                st.done = True
-            return True
-        except BaseException as error:
-            st.broken = True
-            logger.warning("QQ C2C 流式分片发送失败，将回退普通消息: %s", error)
-            return False
 
     async def deliver(self, request: ProviderDeliveryRequest) -> ProviderDeliveryReceipt:
         if request.binding_token != self._binding_token:
@@ -376,13 +298,8 @@ class QQChannelAdapter:
         reply_to = (request.reply_to or "").strip() or self._last_reply_msg.get(target.canonical, "")
         provider_ids: list[str] = []
 
-        # 若正文已由 C2C 流式完成发送，跳过重复文本，仅补发附件
-        skip_text = bool(reply_to and reply_to in self._streamed_replies)
-        if skip_text:
-            self._streamed_replies.discard(reply_to)
-
         try:
-            if request.body.strip() and not skip_text:
+            if request.body.strip():
                 use_markdown = self._config.markdown_support and target.kind != "channel"
                 text = request.body if use_markdown else strip_inline_markup(request.body)
                 for chunk in split_text(text, _TEXT_CHUNK_LIMIT):
@@ -456,14 +373,6 @@ class QQChannelAdapter:
         self._admission_open = False
         failures: list[ChannelCleanupFailure] = []
 
-        if self._stream_sub is not None:
-            try:
-                await self._stream_sub.close()
-            except BaseException as error:
-                failures.append(self._cleanup_failure("turn_stream", error))
-            finally:
-                self._stream_sub = None
-
         task = self._ws_task
         if task is not None:
             task.cancel()
@@ -474,6 +383,17 @@ class QQChannelAdapter:
             except BaseException as error:
                 failures.append(self._cleanup_failure("gateway_task", error))
             self._ws_task = None
+
+        # 取消并等待所有在途入站派发任务结束，再释放 HTTP 与凭据
+        in_flight = list(self._inbound_tasks)
+        for t in in_flight:
+            t.cancel()
+        if in_flight:
+            results = await asyncio.gather(*in_flight, return_exceptions=True)
+            for res in results:
+                if isinstance(res, BaseException) and not isinstance(res, asyncio.CancelledError):
+                    failures.append(self._cleanup_failure("inbound_task", res))
+            self._inbound_tasks.clear()
 
         http = self._http
         if http is not None:
@@ -521,7 +441,7 @@ class QQChannelAdapter:
             except asyncio.CancelledError:
                 raise
             except BaseException as error:
-                logger.warning("QQ WebSocket 网关断开，准备重连: %s", error)
+                logger.warning("QQ WebSocket 网关断开，准备重连: %s", type(error).__name__)
             if self._stopping:
                 return
             if healthy:
@@ -532,7 +452,8 @@ class QQChannelAdapter:
 
     async def _serve_connection(self) -> bool:
         assert self._client is not None
-        gateway_url = await self._client.get_gateway_url()
+        raw_gateway_url = await self._client.get_gateway_url()
+        gateway_url = _validate_gateway_url(raw_gateway_url, allow_localhost=self._allow_local_urls)
         healthy = False
         heartbeat_task: asyncio.Task[None] | None = None
         try:
@@ -575,10 +496,7 @@ class QQChannelAdapter:
                                 "GROUP_AT_MESSAGE_CREATE",
                                 "AT_MESSAGE_CREATE",
                             } and isinstance(data, dict):
-                                asyncio.create_task(
-                                    self._handle_dispatch_event(event_type, data),
-                                    name=f"qq-inbound-{event_type.lower()}",
-                                )
+                                self._spawn_inbound(event_type, data)
                         elif op == 7:
                             logger.info("QQ 网关要求重连 (op=7)")
                             return healthy
@@ -608,9 +526,32 @@ class QQChannelAdapter:
                 self._gateway_session.last_seq = 0
                 if self._gateway_session.intent_level < len(_INTENT_LEVELS) - 1:
                     self._gateway_session.intent_level += 1
-                    logger.warning("QQ Intent 被拒 (code=%d)，自动降级到 intent_level=%d", code, self._gateway_session.intent_level)
-            raise
+                    logger.warning(
+                        "QQ Intent 被拒 (code=%d)，自动降级到 intent_level=%d",
+                        code,
+                        self._gateway_session.intent_level,
+                    )
+            return healthy
         return healthy
+
+    def _spawn_inbound(self, event_type: str, data: dict[str, Any]) -> None:
+        if self._stopping:
+            return
+        task = asyncio.create_task(
+            self._handle_dispatch_guarded(event_type, data),
+            name=f"qq-inbound-{event_type.lower()}",
+        )
+        self._inbound_tasks.add(task)
+        task.add_done_callback(self._inbound_tasks.discard)
+
+    async def _handle_dispatch_guarded(self, event_type: str, data: dict[str, Any]) -> None:
+        async with self._inbound_sem:
+            try:
+                await self._handle_dispatch_event(event_type, data)
+            except asyncio.CancelledError:
+                raise
+            except BaseException as error:
+                logger.exception("QQ 入站事件处理失败 (%s): %s", event_type, error)
 
     async def _send_identify_or_resume(self, ws: Any) -> None:
         assert self._client is not None
@@ -645,9 +586,18 @@ class QQChannelAdapter:
         )
 
     async def _heartbeat_loop(self, ws: Any, interval_s: float) -> None:
-        while not self._stopping:
-            await asyncio.sleep(interval_s)
-            await ws.send(json.dumps({"op": 1, "d": self._gateway_session.last_seq or None}))
+        try:
+            while not self._stopping:
+                await asyncio.sleep(interval_s)
+                await ws.send(json.dumps({"op": 1, "d": self._gateway_session.last_seq or None}))
+        except asyncio.CancelledError:
+            raise
+        except BaseException:
+            # 心跳发送失败时主动关闭 WS，驱动外层重连
+            try:
+                await ws.close()
+            except BaseException:
+                pass
 
     async def _handle_dispatch_event(self, event_type: str, data: dict[str, Any]) -> None:
         msg_id = str(data.get("id", "") or "").strip()
@@ -729,6 +679,8 @@ class QQChannelAdapter:
             metadata["reply_to_message_id"] = str(ref_obj["message_id"]).strip()
 
         attachments = await self._import_attachments(data.get("attachments"))
+        if not self._admission_open or self._stopping:
+            return
         if not content and attachments:
             first = attachments[0]
             content = "[图片]" if first.kind is AttachmentKind.IMAGE else f"[文件: {first.filename or 'attachment'}]"
@@ -765,12 +717,6 @@ class QQChannelAdapter:
             )
             return
 
-        # 记录入站锚点，供 TurnStream 绑定 C2C 流式消息
-        self._inbound_anchors[msg_id] = (recipient, msg_id)
-        if len(self._inbound_anchors) > 256:
-            for old_key in list(self._inbound_anchors.keys())[:128]:
-                self._inbound_anchors.pop(old_key, None)
-
         if event_type == "C2C_MESSAGE_CREATE" and self._config.enable_input_hint and self._client is not None:
             try:
                 await self._client.send_input_hint(sender_id, msg_id)
@@ -786,26 +732,23 @@ class QQChannelAdapter:
         if not isinstance(raw_items, list) or self._http is None or self._attachment_import is None:
             return []
         imported: list[AttachmentRef] = []
-        for item in raw_items:
+        for item in raw_items[:_MAX_ATTACHMENT_COUNT]:
             if not isinstance(item, dict):
                 continue
             ct = str(item.get("content_type", "") or "").strip().lower()
             filename = str(item.get("filename", "") or "").strip()
-            voice_wav = _normalize_qq_url(str(item.get("voice_wav_url", "") or ""))
-            url = _normalize_qq_url(str(item.get("url", "") or ""))
-            if (ct.startswith("audio/") or voice_wav) and voice_wav:
-                url = voice_wav
+            voice_wav = str(item.get("voice_wav_url", "") or "").strip()
+            raw_url = voice_wav if ((ct.startswith("audio/") or voice_wav) and voice_wav) else str(item.get("url", "") or "")
+            url = _validate_media_url(raw_url, allow_localhost=self._allow_local_urls)
             if not url:
                 continue
             kind = AttachmentKind.IMAGE if ct.startswith("image/") else AttachmentKind.FILE
             media_type = ct or ("image/jpeg" if kind is AttachmentKind.IMAGE else "application/octet-stream")
             try:
-                async with self._http.get(url) as resp:
+                async with self._http.get(url, allow_redirects=False) as resp:
                     if resp.status != 200:
                         continue
-                    data = await resp.read()
-                if len(data) > _MAX_ATTACHMENT_BYTES:
-                    continue
+                    data = await _read_bounded(resp, _MAX_ATTACHMENT_BYTES)
                 ref = await self._attachment_import.import_bytes(
                     data,
                     kind=kind,
@@ -814,7 +757,7 @@ class QQChannelAdapter:
                 )
                 imported.append(ref)
             except BaseException as error:
-                logger.warning("QQ 附件下载失败 (%s): %s", url, error)
+                logger.warning("QQ 附件下载失败: %s", type(error).__name__)
         return imported
 
     async def _read_attachments(

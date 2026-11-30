@@ -53,7 +53,7 @@ from .client import (
     UPLOAD_MEDIA_VIDEO,
 )
 from .config import WeixinChannelConfig
-from .context_cache import ContextTokenCache
+from .context_cache import ContextTokenCache, bot_scope_for_token
 from .crypto import download_cdn_bytes
 from .markdown_filter import filter_markdown, split_text
 
@@ -167,8 +167,8 @@ class WeixinChannelAdapter:
         self._create_client = create_client
         self._config = WeixinChannelConfig.model_validate(context.config)
         self._allow_from = frozenset(item.strip() for item in self._config.allow_from if item.strip())
-        store_path = (context.data_root / "context_tokens.json") if context.data_root is not None else None
-        self._context_cache = ContextTokenCache(store_path=store_path)
+        self._store_path = (context.data_root / "context_tokens.json") if context.data_root is not None else None
+        self._context_cache = ContextTokenCache(store_path=self._store_path)
 
         self._runtime: ChannelRuntimePorts | None = None
         self._presentation: ChannelPresentationPorts | None = None
@@ -215,6 +215,10 @@ class WeixinChannelAdapter:
         try:
             self._provider_client = await self._create_client({"token": token_ref})
             token = self._provider_client.credential(token_ref)
+            self._context_cache = ContextTokenCache(
+                store_path=self._store_path,
+                bot_scope=bot_scope_for_token(token),
+            )
             self._ilink_cfg = ILinkConfig(
                 token=token,
                 base_url=self._config.base_url.rstrip("/"),
@@ -464,8 +468,14 @@ class WeixinChannelAdapter:
             msgs = resp.get("msgs")
             if isinstance(msgs, list):
                 for raw_msg in msgs:
-                    if isinstance(raw_msg, dict):
+                    if not isinstance(raw_msg, dict):
+                        continue
+                    try:
                         await self._handle_message(raw_msg)
+                    except asyncio.CancelledError:
+                        raise
+                    except BaseException as error:
+                        logger.exception("微信单条入站消息处理失败（继续处理后续消息）: %s", error)
 
     async def _handle_message(self, msg: dict[str, Any]) -> None:
         from_user_id = str(msg.get("from_user_id", "") or "").strip()
@@ -572,10 +582,12 @@ class WeixinChannelAdapter:
             return
 
         create_ms = msg.get("create_time_ms")
+        timestamp = datetime.now(timezone.utc)
         if isinstance(create_ms, (int, float)) and create_ms > 0:
-            timestamp = datetime.fromtimestamp(float(create_ms) / 1000.0, tz=timezone.utc)
-        else:
-            timestamp = datetime.now(timezone.utc)
+            try:
+                timestamp = datetime.fromtimestamp(float(create_ms) / 1000.0, tz=timezone.utc)
+            except (OverflowError, OSError, ValueError):
+                timestamp = datetime.now(timezone.utc)
 
         metadata: dict[str, Any] = {
             "session_id": str(msg.get("session_id", "") or "").strip(),

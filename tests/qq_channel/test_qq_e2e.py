@@ -28,16 +28,10 @@ from plugins.channels.contract import (
     DeliveryStatus,
     ProviderDeliveryRequest,
     RawInbound,
-    StreamDeltaPresentation,
-    TurnOutputCompletedPresentation,
-    TurnStartedPresentation,
-    TurnStreamCallback,
-    TurnStreamEvent,
-    TurnStreamEventKind,
 )
 from plugins.ledger.contract import ContentPart, Input, Message
-from plugins.qq_channel.channel import QQChannelAdapter
-from plugins.qq_channel.client import QQBotClient, parse_target
+from plugins.qq_channel.channel import QQChannelAdapter, _validate_gateway_url, _validate_media_url
+from plugins.qq_channel.client import QQ_STREAM_DONE, QQBotClient, parse_target
 from plugins.qq_channel.face_tags import parse_face_tags, split_text, strip_inline_markup
 from plugins.qq_sender.sender import QQSender
 
@@ -58,6 +52,12 @@ def test_qq_face_tags_and_targets() -> None:
     assert parse_target("channel:CH_789").canonical == "channel:CH_789"
     with pytest.raises(ValueError, match="user_openid"):
         parse_target("c2c:12345678-1234-1234-1234-1234567890ab")
+
+    assert _validate_gateway_url("wss://api.sgroup.qq.com/websocket", allow_localhost=False).startswith("wss://")
+    with pytest.raises(ValueError):
+        _validate_gateway_url("wss://evil.example.com/ws", allow_localhost=False)
+    assert _validate_media_url("https://multimedia.nt.qq.com/a.png", allow_localhost=False) is not None
+    assert _validate_media_url("https://evil.example.com/a.png", allow_localhost=False) is None
 
 
 # ---- 2. 本地模拟 QQ 开放平台 HTTP + WebSocket 网关 ----
@@ -284,7 +284,6 @@ async def test_qq_official_bot_simulated_e2e_full_lifecycle() -> None:
         ingress = _FakeIngress()
         identity = _FakeIdentity()
         control = _FakeControl()
-        turn_stream = _FakeTurnStreamPort()
         store = _FakeAttachmentStore()
         fake_provider = _FakeProviderClient("secret-abc")
         secret_ref = CredentialRef(path=("qq-secret.bin",))
@@ -302,7 +301,6 @@ async def test_qq_official_bot_simulated_e2e_full_lifecycle() -> None:
                 "token_url": f"{api_base}/app/getAppAccessToken",
                 "markdown_support": True,
                 "enable_input_hint": True,
-                "enable_streaming": True,
                 "timeout_seconds": 10.0,
             },
             ingress=ingress,
@@ -310,7 +308,6 @@ async def test_qq_official_bot_simulated_e2e_full_lifecycle() -> None:
             attachment_import=store,
             attachment_read=store,
             control=control,
-            turn_stream=turn_stream,
         )
 
         async def _create_client(_refs: Any) -> Any:
@@ -327,7 +324,7 @@ async def test_qq_official_bot_simulated_e2e_full_lifecycle() -> None:
                 attachment_import=store,
             )
         )
-        adapter.attach_presentation(ChannelPresentationPorts(control=control, turn_stream=turn_stream))
+        adapter.attach_presentation(ChannelPresentationPorts(control=control, turn_stream=None))
 
         ready = await adapter.start()
         assert ready.binding_token == "bind-qq-1"
@@ -366,34 +363,7 @@ async def test_qq_official_bot_simulated_e2e_full_lifecycle() -> None:
         # 验证发送了 C2C input_notify（msg_type=6）
         assert any(body.get("msg_type") == 6 for _, body in state["c2c_messages"])
 
-        # 2. 模拟 TurnStream 驱动 QQ C2C 流式打字机（stream_messages）
-        assert turn_stream.callback is not None
-        await turn_stream.callback(
-            TurnStreamEvent(
-                presentation_id="p-1",
-                kind=TurnStreamEventKind.TURN_STARTED,
-                payload=TurnStartedPresentation(turn_id="turn-1", client_message_id="qq-in-1"),
-            )
-        )
-        await turn_stream.callback(
-            TurnStreamEvent(
-                presentation_id="p-2",
-                kind=TurnStreamEventKind.STREAM_DELTA,
-                payload=StreamDeltaPresentation(turn_id="turn-1", sequence=1, text_delta="正在整理", reasoning_delta=""),
-            )
-        )
-        await turn_stream.callback(
-            TurnStreamEvent(
-                presentation_id="p-3",
-                kind=TurnStreamEventKind.TURN_OUTPUT_COMPLETED,
-                payload=TurnOutputCompletedPresentation(turn_id="turn-1", sequence=2),
-            )
-        )
-        assert len(state["stream_shards"]) >= 1
-        assert state["stream_shards"][-1][1]["input_state"] == 10
-        assert state["stream_shards"][-1][1]["content_raw"] == "正在整理"
-
-        # 3. 随后的 deliver 应跳过已流式发完的正文，仅发送附件
+        # 2. 测试 C2C deliver 发送 Markdown 正文 + 媒体上传发送
         out_img = b"\xff\xd8\xff\xe0QQ-OUT"
         out_ref = await store.import_bytes(out_img, kind=AttachmentKind.IMAGE, filename="out.jpg", media_type="image/jpeg")
         before_c2c = len(state["c2c_messages"])
@@ -402,15 +372,15 @@ async def test_qq_official_bot_simulated_e2e_full_lifecycle() -> None:
                 binding_token="bind-qq-1",
                 delivery_id="deliv-qq-1",
                 recipient="c2c:USER_OPENID_01",
-                body="正在整理",
+                body="**收到**，正在处理",
                 attachments=(out_ref,),
             )
         )
         assert receipt.status is DeliveryStatus.DELIVERED
-        # 只增加了 1 条媒体消息（msg_type=7），没有重复发文本
         new_c2c = state["c2c_messages"][before_c2c:]
-        assert len(new_c2c) == 1
-        assert new_c2c[0][1]["msg_type"] == 7
+        assert len(new_c2c) == 2
+        assert new_c2c[0][1]["msg_type"] == 2
+        assert new_c2c[1][1]["msg_type"] == 7
         assert len(state["uploads"]) == 1
 
         # 4. 测试群 @ 与 /stop 控制指令
@@ -472,8 +442,19 @@ async def test_qq_official_bot_simulated_e2e_full_lifecycle() -> None:
             assert res_ch.status == "delivered"
             assert state["channel_messages"][-1][0] == "CH_555"
 
+            # 客户端层流式分片接口直测（待 Core publish_turn_event 接入生产回复路径后启用）
+            shard_resp = await qq_client.send_stream_shard(
+                open_id="USER_OPENID_01",
+                reply_to="qq-in-1",
+                stream_msg_id="",
+                index=0,
+                input_state=QQ_STREAM_DONE,
+                content_raw="测试流式分片",
+            )
+            assert shard_resp["id"] == "stream-id-001"
+            assert state["stream_shards"][-1][1]["input_state"] == QQ_STREAM_DONE
+
         # 6. 验证干净停机
         stop_receipt = await adapter.stop()
         assert stop_receipt.resources_closed is True
-        assert turn_stream.sub.closed is True
         assert fake_provider.closed is True

@@ -155,7 +155,7 @@ class QQBotClient:
                 if not 200 <= resp.status < 300:
                     raise QQAPIStatusError(
                         resp.status,
-                        f"QQ 获取 access_token 失败: status={resp.status} body={raw.decode('utf-8', errors='replace').strip()}",
+                        f"QQ 获取 access_token 失败: status={resp.status}",
                     )
             data = json.loads(raw.decode("utf-8"))
             if not isinstance(data, dict):
@@ -200,7 +200,7 @@ class QQBotClient:
                     if not 200 <= resp.status < 300:
                         err = QQAPIStatusError(
                             resp.status,
-                            f"QQ API 请求失败: {method} {path} status={resp.status} body={raw.decode('utf-8', errors='replace').strip()}",
+                            f"QQ API 请求失败: {method} {path} status={resp.status}",
                         )
                         if resp.status == 401 and attempt == 0:
                             self.clear_token()

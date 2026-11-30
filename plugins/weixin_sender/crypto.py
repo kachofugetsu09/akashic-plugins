@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 from urllib.parse import quote, urlsplit
 
@@ -218,6 +219,16 @@ def build_cdn_upload_url(cdn_base_url: str, upload_param: str, filekey: str) -> 
     )
 
 
+async def _read_bounded(resp: aiohttp.ClientResponse, max_bytes: int) -> bytes:
+    """按块读取响应并实时执行大小上限，避免超大响应耗尽内存。"""
+    buf = bytearray()
+    async for chunk in resp.content.iter_chunked(65536):
+        buf.extend(chunk)
+        if len(buf) > max_bytes:
+            raise ValueError(f"微信附件超过大小上限 ({max_bytes} 字节)")
+    return bytes(buf)
+
+
 async def download_cdn_bytes(
     session: aiohttp.ClientSession,
     *,
@@ -234,14 +245,13 @@ async def download_cdn_bytes(
         build_cdn_download_url(encrypted_query_param, cdn_base_url),
         allow_localhost_http=allow_local,
     )
-    async with session.get(target_url) as resp:
+    async with session.get(target_url, allow_redirects=False) as resp:
         if resp.status != 200:
             raise RuntimeError(f"微信 CDN 下载失败: HTTP {resp.status}")
-        raw = await resp.read()
-    if len(raw) > max_bytes:
-        raise ValueError(f"微信附件超过大小上限 ({len(raw)} > {max_bytes})")
+        raw = await _read_bounded(resp, max_bytes)
     if aes_key_b64.strip():
-        return decrypt_aes_ecb(raw, parse_aes_key(aes_key_b64))
+        key = parse_aes_key(aes_key_b64)
+        return await asyncio.to_thread(decrypt_aes_ecb, raw, key)
     return raw
 
 
@@ -256,7 +266,7 @@ async def upload_cdn_bytes(
     aes_key: bytes,
 ) -> str:
     """AES-128-ECB 加密并上传到微信 CDN，返回响应头中的 x-encrypted-param。"""
-    ciphertext = encrypt_aes_ecb(plaintext, aes_key)
+    ciphertext = await asyncio.to_thread(encrypt_aes_ecb, plaintext, aes_key)
     allow_local = urlsplit(cdn_base_url).scheme == "http" and _is_localhost(urlsplit(cdn_base_url).hostname or "")
     target_url = resolve_cdn_url(
         upload_full_url,
@@ -267,6 +277,7 @@ async def upload_cdn_bytes(
         target_url,
         data=ciphertext,
         headers={"Content-Type": "application/octet-stream"},
+        allow_redirects=False,
     ) as resp:
         if resp.status != 200:
             raise RuntimeError(f"微信 CDN 上传失败: HTTP {resp.status}")

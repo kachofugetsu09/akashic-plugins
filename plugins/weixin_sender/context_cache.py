@@ -1,27 +1,51 @@
-"""微信 iLink context_token 持久化缓存（24 小时 TTL）。
+"""微信 iLink context_token 持久化缓存（24 小时 TTL，按 Bot 身份 + user_id 隔离）。
 
 iLink 每条出站回复都需要携带对应用户最近一次入站消息下发的 context_token。
-这里在内存缓存之外落盘到插件 data_root，重启或独立 sender 推送时均可复用。
+- 写者（weixin_channel）按 bot_scope:user_id 落盘到 data_root/context_tokens.json；
+- 读者（weixin_sender）以 read_only=True 每次从磁盘读取最新值，永不回写覆盖。
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 import time
 
 
-class ContextTokenCache:
-    """按 target user_id 缓存最新的 iLink context_token。"""
+def bot_scope_for_token(token: str) -> str:
+    """根据 Bot Token 生成不可逆短指纹，防止换绑后串用旧 Bot 的 context_token。"""
+    return hashlib.sha256(token.strip().encode("utf-8")).hexdigest()[:16]
 
-    def __init__(self, *, ttl_seconds: float = 24 * 3600, store_path: Path | None = None) -> None:
+
+class ContextTokenCache:
+    """按 (bot_scope, user_id) 缓存最新的 iLink context_token。"""
+
+    def __init__(
+        self,
+        *,
+        ttl_seconds: float = 24 * 3600,
+        store_path: Path | None = None,
+        bot_scope: str = "",
+        read_only: bool = False,
+    ) -> None:
         self._ttl = max(60.0, float(ttl_seconds))
         self._store_path = store_path
+        self._bot_scope = bot_scope.strip()
+        self._read_only = read_only
         self._items: dict[str, tuple[str, float]] = {}
         self._load()
 
+    def _make_key(self, user_id: str) -> str:
+        uid = user_id.strip()
+        if not uid:
+            return ""
+        return f"{self._bot_scope}:{uid}" if self._bot_scope else uid
+
     def put(self, user_id: str, token: str) -> None:
-        key = user_id.strip()
+        if self._read_only:
+            return
+        key = self._make_key(user_id)
         val = token.strip()
         if not key or not val:
             return
@@ -30,12 +54,14 @@ class ContextTokenCache:
         self._save()
 
     def get(self, user_id: str) -> str | None:
-        key = user_id.strip()
+        key = self._make_key(user_id)
         if not key:
             return None
+        if self._read_only:
+            self._items.clear()
+            self._load()
         entry = self._items.get(key)
         if entry is None:
-            # 若磁盘有更新（如 channel 写入、sender 读取），尝试重新加载一次
             self._load()
             entry = self._items.get(key)
         if entry is None:
@@ -43,7 +69,8 @@ class ContextTokenCache:
         token, created_at = entry
         if time.time() - created_at > self._ttl:
             self._items.pop(key, None)
-            self._save()
+            if not self._read_only:
+                self._save()
             return None
         return token
 
@@ -74,7 +101,7 @@ class ContextTokenCache:
                 self._items[k] = (token, float(ts))
 
     def _save(self) -> None:
-        if self._store_path is None:
+        if self._read_only or self._store_path is None:
             return
         try:
             self._store_path.parent.mkdir(parents=True, exist_ok=True)

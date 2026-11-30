@@ -179,22 +179,26 @@ def encode_qr_matrix(text: str) -> list[list[bool]]:
                     in_inner = 2 <= dr <= 4 and 2 <= dc <= 4
                     set_func(r, c, in_outer and (on_border or in_inner))
 
-    # Timing patterns
-    for i in range(8, size - 8):
-        val = (i % 2) == 0
-        set_func(6, i, val)
-        set_func(i, 6, val)
-
-    # Alignment patterns
+    # Alignment patterns (must be placed before timing patterns so centers on
+    # row/col 6 are not skipped; only skip centers overlapping the 3 finders)
     centers = _ALIGN_POS[version]
+    finder_corners = {(6, 6), (6, size - 7), (size - 7, 6)}
     for ar in centers:
         for ac in centers:
-            if reserved[ar][ac]:
+            if (ar, ac) in finder_corners:
                 continue
             for dr in range(-2, 3):
                 for dc in range(-2, 3):
                     val = max(abs(dr), abs(dc)) != 1
                     set_func(ar + dr, ac + dc, val)
+
+    # Timing patterns (only fill cells not already claimed by alignment patterns)
+    for i in range(8, size - 8):
+        val = (i % 2) == 0
+        if not reserved[6][i]:
+            set_func(6, i, val)
+        if not reserved[i][6]:
+            set_func(i, 6, val)
 
     # Reserve format info & dark module
     for i in range(9):
@@ -263,7 +267,7 @@ def encode_qr_matrix(text: str) -> list[list[bool]]:
     return [[bool(cell) for cell in row] for row in grid]
 
 
-def render_qr_svg_data_url(text: str, *, quiet_zone: int = 2) -> str:
+def render_qr_svg_data_url(text: str, *, quiet_zone: int = 4) -> str:
     """将二维码编码为可直接放入 <img src> 的 SVG data URL。"""
     matrix = encode_qr_matrix(text)
     size = len(matrix)

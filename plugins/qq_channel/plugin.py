@@ -49,19 +49,13 @@ async def run(ctx: Context) -> None:
         reader = ctx.require(MESSAGE_CATALOG).reader(session_id)
         return await ctx.require(SOURCE_INTERRUPT)(reader, raw.message_id, raw.message.channel)
 
-    capabilities = {
-        ChannelCapability.INBOUND,
-        ChannelCapability.OUTBOUND,
-        ChannelCapability.CONTROL,
-    }
-    if config.enable_streaming and config.markdown_support:
-        capabilities.add(ChannelCapability.TURN_STREAM)
-
     await ctx.require(CHANNELS).register(
         ctx,
         ChannelDefinition(
             name="qq",
-            capabilities=frozenset(capabilities),
+            capabilities=frozenset(
+                {ChannelCapability.INBOUND, ChannelCapability.OUTBOUND, ChannelCapability.CONTROL}
+            ),
             factory=partial(build_qq_channel, create_client=partial(ctx.require(CREDENTIALS).create, ctx)),
             config=ctx.config,
             interrupt=interrupt,

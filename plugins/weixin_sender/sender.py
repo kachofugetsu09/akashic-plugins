@@ -20,7 +20,7 @@ from .client import (
     UPLOAD_MEDIA_IMAGE,
     UPLOAD_MEDIA_VIDEO,
 )
-from .context_cache import ContextTokenCache
+from .context_cache import ContextTokenCache, bot_scope_for_token
 from .markdown_filter import filter_markdown, split_text
 
 Status = Literal["delivered", "rejected", "failed"]
@@ -98,7 +98,11 @@ class WeixinSender:
         self._cfg = ilink_cfg
         self._catalog = catalog
         self._artifacts = artifacts
-        self._cache = ContextTokenCache(store_path=context_token_store)
+        self._cache = ContextTokenCache(
+            store_path=context_token_store,
+            bot_scope=bot_scope_for_token(ilink_cfg.token),
+            read_only=True,
+        )
 
     async def query(self, key: str, address: str) -> SendResult | None:
         return None
@@ -179,20 +183,5 @@ class WeixinSender:
         return SendResult(status="delivered", provider_ids=tuple(provider_ids))
 
     def _resolve_context_token(self, target: str, message: Message) -> str:
-        # 1. 优先从会话最近的入站消息 metadata 中查找 context_token
-        reader = self._catalog.reader(message.session_id)
-        try:
-            page = reader.page(limit=30)
-            for item in reversed(page.messages):
-                body = item.body
-                if isinstance(body, Control):
-                    continue
-                for p in body.parts:
-                    if isinstance(p, ContentPart) and p.kind == "channel.origin" and isinstance(p.value, dict):
-                        tok = p.value.get("context_token")
-                        if isinstance(tok, str) and tok.strip():
-                            return tok.strip()
-        except Exception:
-            pass
-        # 2. 回退到持久化的 context_token 缓存
+        # 从 weixin_channel 落盘且按 Bot 指纹隔离的只读缓存获取最新 context_token
         return self._cache.get(target) or ""

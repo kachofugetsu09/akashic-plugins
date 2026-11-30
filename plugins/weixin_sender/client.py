@@ -74,15 +74,29 @@ def generate_client_id() -> str:
 
 
 def is_ilink_host(host: str, *, allow_localhost: bool = False) -> bool:
-    """校验 iLink 重定向域名：默认仅放行 *.qq.com；本地模拟测试时允许 localhost。"""
+    """校验 iLink 重定向域名：默认仅放行 *.qq.com；本地模拟测试时允许 localhost[:port]。"""
     cleaned = host.strip().lower()
-    if not cleaned or any(ch in cleaned for ch in "/:@?#[] "):
+    if not cleaned or any(ch in cleaned for ch in "/@?#[] "):
         return False
-    if cleaned.endswith(".qq.com"):
-        return True
     if allow_localhost:
-        bare = cleaned.split(":", 1)[0]
-        return bare in {"localhost", "127.0.0.1"}
+        parsed = urlsplit(f"http://{cleaned}")
+        if parsed.hostname in {"localhost", "127.0.0.1"} and not parsed.path and not parsed.username:
+            return True
+    if ":" in cleaned:
+        return False
+    return cleaned.endswith(".qq.com")
+
+
+def is_trusted_ilink_base_url(url: str, *, allow_localhost: bool = False) -> bool:
+    """校验服务端返回的 baseurl 是否属于受信任的 iLink 域名。"""
+    parsed = urlsplit(url.strip())
+    if not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
+        return False
+    host_lower = parsed.hostname.lower()
+    if parsed.scheme == "https" and host_lower.endswith(".qq.com"):
+        return True
+    if allow_localhost and parsed.scheme in {"http", "https"} and host_lower in {"localhost", "127.0.0.1"}:
+        return True
     return False
 
 
@@ -173,8 +187,7 @@ class ILinkClient:
         )
         ret = data.get("ret", 0)
         if ret not in (0, None):
-            errmsg = str(data.get("errmsg", "") or "")
-            raise RuntimeError(f"微信 sendmessage 失败: ret={ret} {errmsg}".strip())
+            raise RuntimeError(f"微信 sendmessage 失败: ret={ret}")
         msg_id = data.get("message_id")
         return str(msg_id) if msg_id is not None else str(msg.get("client_id", ""))
 

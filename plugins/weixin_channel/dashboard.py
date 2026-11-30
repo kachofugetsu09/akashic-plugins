@@ -13,17 +13,10 @@ from .settings import QR_LOGIN, SETTINGS
 inject = (UI, SETTINGS, QR_LOGIN)
 
 
-class QrStartBody(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    base_url: str = ""
-
-
 class QrPollBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    qr_code: str
-    poll_host: str = ""
+    session_id: str
     verify_code: str = ""
-    base_url: str = ""
 
 
 def register(app: FastAPI, context: DashboardContext) -> None:
@@ -35,10 +28,9 @@ def register(app: FastAPI, context: DashboardContext) -> None:
     )
 
     @app.post("/api/dashboard/weixin_channel/qr/start")
-    async def qr_start(body: QrStartBody | None = None) -> dict[str, object]:
-        payload = body or QrStartBody()
+    async def qr_start() -> dict[str, object]:
         try:
-            return await context.require(QR_LOGIN).start(base_url=payload.base_url)
+            return await context.require(QR_LOGIN).start()
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from None
         except RuntimeError as error:
@@ -48,10 +40,8 @@ def register(app: FastAPI, context: DashboardContext) -> None:
     async def qr_poll(body: QrPollBody) -> dict[str, object]:
         try:
             return await context.require(QR_LOGIN).poll(
-                qr_code=body.qr_code,
-                poll_host=body.poll_host,
+                session_id=body.session_id,
                 verify_code=body.verify_code,
-                base_url=body.base_url,
             )
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from None

@@ -3,8 +3,7 @@ import type { WebHostContextV1 } from "@akashic/web-ui-v1";
 import { Check, Field, registerForm, request } from "@akashic/plugin-kit/configuration";
 
 interface QrStartResponse {
-  qr_code: string;
-  qr_code_url: string;
+  session_id: string;
   qr_svg_data_url: string;
   message: string;
 }
@@ -12,107 +11,166 @@ interface QrStartResponse {
 interface QrPollResponse {
   status: string;
   message: string;
-  poll_host?: string;
+  request_id?: string;
   saved?: boolean;
+}
+
+interface ConfigReceipt {
+  state: string;
+  error?: string;
 }
 
 function WeixinQrLoginBox({
   ctx,
-  baseUrl,
   hasToken,
 }: {
   ctx: WebHostContextV1;
-  baseUrl: string;
   hasToken: boolean;
 }) {
   const [qrSvg, setQrSvg] = useState("");
-  const [qrCode, setQrCode] = useState("");
-  const [pollHost, setPollHost] = useState("");
+  const [sessionId, setSessionId] = useState("");
   const [status, setStatus] = useState("");
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const [verifyCode, setVerifyCode] = useState("");
   const [loading, setLoading] = useState(false);
-  const abortedRef = useRef(false);
+
+  const genRef = useRef(0);
   const verifyCodeRef = useRef("");
   const timerRef = useRef<number | null>(null);
+  const controllerRef = useRef<AbortController | null>(null);
 
-  const stopPolling = () => {
-    abortedRef.current = true;
+  const stopActive = () => {
+    genRef.current += 1;
     if (timerRef.current !== null) {
       window.clearTimeout(timerRef.current);
       timerRef.current = null;
+    }
+    if (controllerRef.current !== null) {
+      controllerRef.current.abort();
+      controllerRef.current = null;
     }
   };
 
   useEffect(() => {
     return () => {
-      stopPolling();
+      stopActive();
     };
   }, []);
 
-  const pollOnce = async (code: string, host: string) => {
-    if (abortedRef.current || !code) return;
+  const waitReceipt = async (requestId: string, gen: number) => {
+    const deadline = Date.now() + 20_000;
+    while (genRef.current === gen && Date.now() < deadline) {
+      const controller = new AbortController();
+      controllerRef.current = controller;
+      try {
+        const receipt = await request<ConfigReceipt>(
+          ctx,
+          `/api/dashboard/weixin_channel/config/receipts/${encodeURIComponent(requestId)}`,
+          { signal: controller.signal }
+        );
+        if (genRef.current !== gen) return;
+        if (receipt.state === "active" || receipt.state === "superseded") {
+          setMessage("微信扫码绑定已生效，正在刷新页面状态…");
+          window.location.reload();
+          return;
+        }
+        if (receipt.state === "failed") {
+          setError(`配置应用失败：${receipt.error || "请检查设置后重试"}`);
+          return;
+        }
+      } catch (err) {
+        if (genRef.current !== gen) return;
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        setError(err instanceof Error ? err.message : "查询配置生效状态失败");
+        return;
+      }
+      await new Promise<void>((resolve) => {
+        timerRef.current = window.setTimeout(resolve, 600);
+      });
+    }
+    if (genRef.current === gen) {
+      setMessage("凭据已提交，若页面状态尚未更新请手动刷新。");
+    }
+  };
+
+  const pollOnce = async (sid: string, gen: number) => {
+    if (genRef.current !== gen || !sid) return;
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    if (controllerRef.current !== null) {
+      controllerRef.current.abort();
+    }
+    const controller = new AbortController();
+    controllerRef.current = controller;
     try {
       const resp = await request<QrPollResponse>(ctx, "/api/dashboard/weixin_channel/qr/poll", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          qr_code: code,
-          poll_host: host,
+          session_id: sid,
           verify_code: verifyCodeRef.current,
-          base_url: baseUrl,
         }),
+        signal: controller.signal,
       });
-      if (abortedRef.current) return;
+      if (genRef.current !== gen) return;
       setStatus(resp.status);
       setMessage(resp.message);
-      const nextHost = resp.poll_host ?? host;
-      setPollHost(nextHost);
 
       if (resp.status === "confirmed" || resp.status === "already_bound") {
-        stopPolling();
         setQrSvg("");
+        if (resp.saved && resp.request_id) {
+          await waitReceipt(resp.request_id, gen);
+        } else if (resp.saved) {
+          setMessage("微信机器人已绑定并处于启用状态。");
+          window.location.reload();
+        }
         return;
       }
-      if (resp.status === "expired" || resp.status === "verify_code_blocked") {
-        stopPolling();
+      if (resp.status === "expired" || resp.status === "verify_code_blocked" || resp.status === "error") {
+        setQrSvg("");
+        if (resp.status === "error") {
+          setError(resp.message);
+        }
         return;
       }
       timerRef.current = window.setTimeout(() => {
-        void pollOnce(code, nextHost);
+        void pollOnce(sid, gen);
       }, resp.status === "need_verify_code" ? 2000 : 800);
     } catch (err) {
-      if (abortedRef.current) return;
+      if (genRef.current !== gen) return;
+      if (err instanceof DOMException && err.name === "AbortError") return;
       setError(err instanceof Error ? err.message : "轮询扫码状态失败");
-      stopPolling();
     }
   };
 
   const startQr = async () => {
-    stopPolling();
-    abortedRef.current = false;
+    stopActive();
+    const gen = genRef.current;
     verifyCodeRef.current = "";
     setVerifyCode("");
     setError("");
+    setMessage("");
     setLoading(true);
     try {
       const resp = await request<QrStartResponse>(ctx, "/api/dashboard/weixin_channel/qr/start", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ base_url: baseUrl }),
       });
-      if (abortedRef.current) return;
+      if (genRef.current !== gen) return;
       setQrSvg(resp.qr_svg_data_url);
-      setQrCode(resp.qr_code);
-      setPollHost("");
+      setSessionId(resp.session_id);
       setStatus("wait");
       setMessage(resp.message);
-      void pollOnce(resp.qr_code, "");
+      void pollOnce(resp.session_id, gen);
     } catch (err) {
+      if (genRef.current !== gen) return;
       setError(err instanceof Error ? err.message : "获取微信二维码失败");
     } finally {
-      setLoading(false);
+      if (genRef.current === gen) {
+        setLoading(false);
+      }
     }
   };
 
@@ -137,8 +195,9 @@ function WeixinQrLoginBox({
           <button
             type="button"
             onClick={() => {
-              stopPolling();
+              stopActive();
               setQrSvg("");
+              setSessionId("");
               setStatus("");
               setMessage("");
             }}
@@ -178,7 +237,9 @@ function WeixinQrLoginBox({
           <button
             type="button"
             onClick={() => {
-              if (qrCode) void pollOnce(qrCode, pollHost);
+              if (sessionId) {
+                void pollOnce(sessionId, genRef.current);
+              }
             }}
           >
             提交验证码
@@ -208,11 +269,7 @@ export function activate(ctx: WebHostContextV1) {
     familyLabel: "微信",
     fields: ({ values, change, status }) => (
       <>
-        <WeixinQrLoginBox
-          ctx={ctx}
-          baseUrl={typeof values.base_url === "string" ? values.base_url : ""}
-          hasToken={Boolean(status.has_token)}
-        />
+        <WeixinQrLoginBox ctx={ctx} hasToken={Boolean(status.has_token)} />
         <Field
           label="iLink Token（手动填写或扫码自动保存）"
           name="token"

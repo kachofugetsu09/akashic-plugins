@@ -26,7 +26,6 @@ FIELDS = (
     "token_url",
     "markdown_support",
     "enable_input_hint",
-    "enable_streaming",
     "allow_from",
     "timeout_seconds",
 )
