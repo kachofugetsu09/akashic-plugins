@@ -24,7 +24,7 @@ import uuid
 import xml.etree.ElementTree as ET
 import os
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -1279,7 +1279,6 @@ def feed_query(
     cfg = load_config(data_root)
     conn = _connect(cfg)
     try:
-        trace_id = _trace_id_short()
         # 1. 只读缓存查询：不主动拉取（拉取由插件 Timer 统一触发）。
         enabled_rows = conn.execute(
             "SELECT * FROM sources WHERE enabled = 1 ORDER BY added_at DESC"
