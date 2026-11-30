@@ -40,6 +40,11 @@ title = "值班"
 description = "主动关注并在需要时提醒你（默认关闭，找不到低价或免费 token 时不建议开启）"
 members = ["watch", "userinformation"]
 
+[groups.feed]
+title = "信息订阅"
+description = "订阅 RSS 与网页脚本来源，定时抓取并投递事件"
+members = ["feed"]
+
 [groups.memory]
 title = "记忆"
 description = "Markdown 记忆与 Akasha 语义记忆"
