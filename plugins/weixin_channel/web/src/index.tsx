@@ -33,10 +33,12 @@ function WeixinQrLoginBox({
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const [verifyCode, setVerifyCode] = useState("");
+  const [verifyRejected, setVerifyRejected] = useState(false);
   const [loading, setLoading] = useState(false);
 
   const genRef = useRef(0);
   const verifyCodeRef = useRef("");
+  const submittedCodeRef = useRef(false);
   const timerRef = useRef<number | null>(null);
   const controllerRef = useRef<AbortController | null>(null);
 
@@ -71,7 +73,7 @@ function WeixinQrLoginBox({
         );
         if (genRef.current !== gen) return;
         if (receipt.state === "active" || receipt.state === "superseded") {
-          setMessage("微信扫码绑定已生效，正在刷新页面状态…");
+          setMessage("微信扫码绑定已生效，正在刷新状态…");
           window.location.reload();
           return;
         }
@@ -116,11 +118,15 @@ function WeixinQrLoginBox({
         signal: controller.signal,
       });
       if (genRef.current !== gen) return;
+      if (resp.status === "need_verify_code" && submittedCodeRef.current) {
+        setVerifyRejected(true);
+      } else if (resp.status !== "need_verify_code") {
+        setVerifyRejected(false);
+      }
       setStatus(resp.status);
       setMessage(resp.message);
 
       if (resp.status === "confirmed" || resp.status === "already_bound") {
-        setQrSvg("");
         if (resp.saved && resp.request_id) {
           await waitReceipt(resp.request_id, gen);
         } else if (resp.saved) {
@@ -129,11 +135,11 @@ function WeixinQrLoginBox({
         }
         return;
       }
-      if (resp.status === "expired" || resp.status === "verify_code_blocked" || resp.status === "error") {
-        setQrSvg("");
-        if (resp.status === "error") {
-          setError(resp.message);
-        }
+      if (resp.status === "expired" || resp.status === "verify_code_blocked") {
+        return;
+      }
+      if (resp.status === "error") {
+        setError(resp.message);
         return;
       }
       timerRef.current = window.setTimeout(() => {
@@ -150,7 +156,9 @@ function WeixinQrLoginBox({
     stopActive();
     const gen = genRef.current;
     verifyCodeRef.current = "";
+    submittedCodeRef.current = false;
     setVerifyCode("");
+    setVerifyRejected(false);
     setError("");
     setMessage("");
     setLoading(true);
@@ -174,13 +182,24 @@ function WeixinQrLoginBox({
     }
   };
 
+  const submitVerify = () => {
+    if (!sessionId || !verifyCodeRef.current) return;
+    submittedCodeRef.current = true;
+    setVerifyRejected(false);
+    void pollOnce(sessionId, genRef.current);
+  };
+
+  const showScannedOverlay = status === "scanned" || status === "need_verify_code";
+  const showExpiredOverlay = status === "expired" || status === "verify_code_blocked";
+  const showDoneOverlay = status === "confirmed" || status === "already_bound";
+
   return (
     <div className="config-field" data-testid="weixin-qr-box">
-      <span>微信扫码一键绑定（推荐）</span>
+      <span>微信扫码一键绑定</span>
       <small>
         {hasToken
-          ? "当前已保存微信凭据；如需换绑或会话过期，可重新扫码获取。"
-          : "点击下方按钮生成二维码，用手机微信扫码确认后会自动保存 Token 并启用。"}
+          ? "当前已保存微信凭据；如需换绑或会话过期，可重新扫码。"
+          : "点击生成二维码，用手机微信扫码确认后会自动保存凭据并启用。"}
       </small>
       <div style={{ display: "flex", gap: "0.5rem", alignItems: "center", marginTop: "0.5rem" }}>
         <button
@@ -191,7 +210,7 @@ function WeixinQrLoginBox({
         >
           {loading ? "正在获取二维码…" : qrSvg ? "刷新二维码" : hasToken ? "重新扫码绑定" : "生成微信二维码"}
         </button>
-        {qrSvg && (
+        {qrSvg && !showDoneOverlay && (
           <button
             type="button"
             onClick={() => {
@@ -200,32 +219,75 @@ function WeixinQrLoginBox({
               setSessionId("");
               setStatus("");
               setMessage("");
+              setVerifyRejected(false);
             }}
           >
-            取消扫码
+            取消
           </button>
         )}
       </div>
       {qrSvg && (
-        <div style={{ marginTop: "0.75rem" }}>
+        <div
+          style={{
+            position: "relative",
+            width: "200px",
+            height: "200px",
+            marginTop: "0.75rem",
+            padding: "10px",
+            boxSizing: "border-box",
+            borderRadius: "10px",
+            border: "1px solid var(--border-subtle, #e2e8f0)",
+            background: "#fff",
+          }}
+        >
           <img
             src={qrSvg}
             alt="微信 iLink 扫码登录二维码"
             width={180}
             height={180}
-            style={{
-              display: "block",
-              borderRadius: "8px",
-              border: "1px solid var(--border-subtle, #e2e8f0)",
-              background: "#fff",
-            }}
+            style={{ display: "block", width: "100%", height: "100%" }}
           />
+          {(showScannedOverlay || showExpiredOverlay || showDoneOverlay) && (
+            <div
+              style={{
+                position: "absolute",
+                inset: 0,
+                display: "flex",
+                flexDirection: "column",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: "0.5rem",
+                padding: "0.75rem",
+                borderRadius: "10px",
+                background: "rgba(255, 255, 255, 0.9)",
+                color: "#111827",
+                textAlign: "center",
+                fontSize: "0.8125rem",
+                fontWeight: 500,
+              }}
+            >
+              {showDoneOverlay && <span>绑定成功，正在生效…</span>}
+              {showScannedOverlay && (
+                <span>{status === "need_verify_code" ? "已扫码，请输入验证码" : "已扫码，请在手机确认"}</span>
+              )}
+              {showExpiredOverlay && (
+                <>
+                  <span>{status === "expired" ? "二维码已过期" : "验证码校验失败"}</span>
+                  <button type="button" className="config-primary" onClick={() => void startQr()}>
+                    重新获取
+                  </button>
+                </>
+              )}
+            </div>
+          )}
         </div>
       )}
       {status === "need_verify_code" && (
-        <div style={{ display: "flex", gap: "0.5rem", marginTop: "0.5rem", alignItems: "center" }}>
+        <div style={{ display: "flex", gap: "0.5rem", marginTop: "0.5rem", alignItems: "center", maxWidth: "20rem" }}>
           <input
             type="text"
+            inputMode="numeric"
+            autoComplete="one-time-code"
             placeholder="输入手机微信显示的验证码"
             value={verifyCode}
             onChange={(event) => {
@@ -233,22 +295,28 @@ function WeixinQrLoginBox({
               setVerifyCode(next);
               verifyCodeRef.current = next;
             }}
-          />
-          <button
-            type="button"
-            onClick={() => {
-              if (sessionId) {
-                void pollOnce(sessionId, genRef.current);
+            onKeyDown={(event) => {
+              if (event.key === "Enter") {
+                event.preventDefault();
+                submitVerify();
               }
             }}
-          >
-            提交验证码
+          />
+          <button type="button" className="config-primary" disabled={!verifyCode} onClick={submitVerify}>
+            提交
           </button>
         </div>
       )}
       {message && (
-        <small role="status" style={{ display: "block", marginTop: "0.5rem" }}>
-          {message}
+        <small
+          role="status"
+          style={{
+            display: "block",
+            marginTop: "0.5rem",
+            color: verifyRejected ? "var(--status-error, #dc2626)" : undefined,
+          }}
+        >
+          {verifyRejected ? "验证码有误，请核对手机微信上的数字后重试" : message}
         </small>
       )}
       {error && (
@@ -270,15 +338,6 @@ export function activate(ctx: WebHostContextV1) {
     fields: ({ values, change, status }) => (
       <>
         <WeixinQrLoginBox ctx={ctx} hasToken={Boolean(status.has_token)} />
-        <Field
-          label="iLink Token（手动填写或扫码自动保存）"
-          name="token"
-          type="password"
-          value={values.token}
-          change={change}
-          required={!status.has_token}
-          hint={status.has_token ? "已保存凭据；留空保持不变" : "可直接扫码绑定，或粘贴已有 iLink Bot Token"}
-        />
         <Check
           label="显示「对方正在输入…」状态"
           name="enable_typing"
@@ -288,7 +347,16 @@ export function activate(ctx: WebHostContextV1) {
           hint="收到消息后通知微信展示输入中提示，回复送达后自动取消"
         />
         <details>
-          <summary>高级网络与权限设置</summary>
+          <summary>手动 Token 与高级设置</summary>
+          <Field
+            label="iLink Token（手动填写或扫码自动保存）"
+            name="token"
+            type="password"
+            value={values.token}
+            change={change}
+            required={!status.has_token}
+            hint={status.has_token ? "已保存凭据；留空保持不变" : "可直接扫码绑定，或粘贴已有 iLink Bot Token"}
+          />
           <Field
             label="允许的用户 ID（可选）"
             name="allow_from"
