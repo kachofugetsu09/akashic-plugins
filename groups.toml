@@ -62,8 +62,8 @@ members = ["codex", "gemini", "opencode-go"]
 
 [groups.channels]
 title = "通道"
-description = "Telegram 收发"
-members = ["telegram_sender", "telegram_channel"]
+description = "Telegram、微信（iLink）、QQ 官方机器人收发"
+members = ["telegram_sender", "telegram_channel", "weixin_sender", "weixin_channel", "qq_sender", "qq_channel"]
 
 [groups.mobile]
 title = "手机端侧"
