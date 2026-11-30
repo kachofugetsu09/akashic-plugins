@@ -267,7 +267,7 @@ def _body(request: ModelRequest, model: BoundModelDescriptor) -> dict[str, Any]:
             original = [p['functionCall'] for p in content['parts'] if 'functionCall' in p]
             if len(original) != len(wire_calls):
                 raise InvalidRequestError("Gemini 原生历史与工具调用数量不匹配").exception()
-            for call, native in zip(wire_calls, original):
+            for call, native in zip(wire_calls, original, strict=False):
                 calls[call['id']] = (native['name'], native.get('id'))
         else:
             parts = _parts(row.get('content'))

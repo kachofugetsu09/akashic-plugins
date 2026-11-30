@@ -228,7 +228,7 @@ class Runtime:
         text, wake_orders = watch_orders.render(orders)
         standing, live = await self._context(now, text)
         checks = [Event(f"t{index}", "到点查看", now.isoformat(timespec="seconds"), order.text, "", "") for index, order in enumerate(timed, 1)]
-        by_check = {event.id: order for event, order in zip(checks, timed)}
+        by_check = {event.id: order for event, order in zip(checks, timed, strict=False)}
         batch = checks + pending
         chain: tuple[str | None, ...] = self.config.watch_models or (None,)
         fired: set[str] = set()

@@ -219,7 +219,7 @@ def input_features(
     """完整输入文本按顺序连接，多条输入的固定向量取均值后归一化。"""
     values = tuple(text(message) for message in inputs)
     vectors = [fixed_vector(message, embeddings, embedding_model, dimension)
-               for message, value in zip(inputs, values) if value.strip()]
+               for message, value in zip(inputs, values, strict=False) if value.strip()]
     dense = None if not vectors else vectors[0]
     if len(inputs) > 1 and vectors:
         mean = np.mean(np.stack(vectors), axis=0)

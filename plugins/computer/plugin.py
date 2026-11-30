@@ -170,7 +170,7 @@ workspace_files = ()
 # 静态声明供安装侧不执行插件就能预拉镜像；运行时注册的镜像必须与它一致。
 images = (
     "ghcr.io/kachofugetsu09/akashic-computer@"
-    "sha256:dd107c74c91d5778ebdc130f1c26828638f8c53e142c69771f4feb858b67f054",
+    "sha256:a4cc4edb52ee473f5662cf9c673f2bba7633f443428d9d322f4a22b74e368d20",
 )
 _IMAGE = images[0]
 
@@ -193,7 +193,7 @@ class _ComputerTool:
         if source is None:
             raise ValueError("Computer 工具只能由已提交 Message 调用")
         target = _call_message(source)
-        turns = self._projection.project(source.messages, target.source)
+        turns = self._projection.project(source.messages, target.source, after_seq=source.after_seq)
         matched = [
             turn for turn in turns if turn.status == "open" and target.message_id in turn.message_ids
         ]
@@ -489,8 +489,15 @@ async def _try_end(
         ctx.report_incident("computer-end-turn", f"{key}: Computer owner record 字段无效")
         return True
     reader = catalog.reader(cast(str, value["session_id"]))
+    turn_input = await run_file_io(lambda: reader.get(cast(str, value["turn_input_id"])))
+    if turn_input is None:
+        return False
+    # 只投影源 Input 之后的尾部：之前的 abandon 不影响它所在 Turn 是否闭合，
+    # 长会话也不必在每次 head 前进时整段解码历史。
+    start = turn_input.seq - 1
     turns = await run_file_io(lambda: projection.project(
-        tuple(reader.committed_snapshot(through_seq=through_seq)), cast(str, value["source"])))
+        tuple(reader.committed_snapshot(through_seq=through_seq, after_seq=start)),
+        cast(str, value["source"]), after_seq=start))
     if not any(
         turn.status in {"complete", "quiet", "abandoned"}
         and cast(str, value["turn_input_id"]) in turn.message_ids

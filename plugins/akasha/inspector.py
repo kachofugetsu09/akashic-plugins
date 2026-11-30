@@ -195,17 +195,17 @@ class RecallInspector:
                         if part.kind == "akasha.recall":
                             marker = RecallReference.model_validate_json(json.dumps(json_value(part.value)))
                             markers.add(marker.retrieval_ref)
-            for identity in {identity} | markers:
-                recall = self._read(identity)
+            for recall_id in {identity} | markers:
+                recall = self._read(recall_id)
                 if recall is None:
-                    if identity in markers:
-                        raise ValueError(f"召回记录缺失: {identity}")
+                    if recall_id in markers:
+                        raise ValueError(f"召回记录缺失: {recall_id}")
                     continue
                 origin = recall.source
                 if (not isinstance(origin, ToolSource) or origin.session_id != session_id
                     or origin.call_ref != ref):
                     raise ValueError("召回记录不属于实际工具调用")
-                records[identity] = recall
+                records[recall_id] = recall
 
         ordered = sorted(records.items(), key=lambda item: (item[1].timestamp, item[0]))
         items: list[dict[str, object]] = []

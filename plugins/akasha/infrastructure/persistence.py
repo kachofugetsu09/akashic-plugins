@@ -529,7 +529,7 @@ def _write_events(
                 item.inhibited_mass,
                 canonical_json(item.integrated),
             )
-            for event_id, (item, seed) in enumerate(zip(events, evidence), start=start)
+            for event_id, (item, seed) in enumerate(zip(events, evidence, strict=False), start=start)
         ],
     )
     rows: list[tuple[int, int, float, str]] = []

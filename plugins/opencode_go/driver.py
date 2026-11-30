@@ -591,7 +591,7 @@ def _check_model_config(config: Mapping[str, Any]) -> None:
         or legacy_max_tools <= 0
     ):
         raise ValueError("legacy max_tool_schemas must be a positive integer or null")
-    if config.get("use_responses_lite", False) not in {False, 0}:
+    if config.get("use_responses_lite", False) not in {False}:
         raise ValueError("use_responses_lite belongs to a different driver")
     if config.get("reasoning_summary", "none") not in {"", "none"}:
         raise ValueError("reasoning_summary belongs to a different driver")

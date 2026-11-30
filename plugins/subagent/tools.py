@@ -16,7 +16,7 @@ from plugins.ledger.contract import BINDINGS
 from plugins.working_directory.contract import WORKING_DIRECTORY
 from plugins.tools.contract import current_nested_tool_scope
 from .inputs import ALL_TOOLS, CallSource, Result, TOOL_BIND_SAVED, TOOLS
-from plugins.ledger.contract import ContentPart, Input, Message
+from plugins.ledger.contract import ContentPart, Input
 from plugins.ledger.contract import json_value
 from plugins.models.contract import ChatModelSelection, ModelCatalogSnapshot
 
@@ -215,7 +215,7 @@ class Spawn:
     idempotent = True
 
     def __init__(self, ctx: Context, targets: Mapping[str, str], senders: Mapping[str, str], jobs: Subagents,
-                 *, model: Callable[[tuple[Message, ...], SpawnInput], Awaitable[ChatModelSelection | str]]):
+                 *, model: Callable[[CallSource, SpawnInput], Awaitable[ChatModelSelection | str]]):
         self.ctx = ctx
         self.targets = targets
         self.senders = senders
@@ -303,7 +303,7 @@ class Spawn:
         if not fixed:
             return '当前子任务没有可用的已安装工具'
         # 3. 模型在父调用里解析并随请求固定：调用方显式指定 model/connection 优先，否则按设置（如跟随父对话）解析；恢复时不重选。
-        model = await self.model(source.messages, args)
+        model = await self.model(source, args)
         if isinstance(model, str):
             return model
         compat_profile: Literal["research", "scripting", "general"] = "research" if read_only else (args.profile or "general")

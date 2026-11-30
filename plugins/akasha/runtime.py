@@ -204,7 +204,7 @@ async def query_inputs(
         if len(values) != len(missing) or any(len(value) != rule.dimension for value in values):
             raise ValueError("召回 embedding 数量或维度不匹配")
         def save_vectors() -> None:
-            for message, value in zip(missing, values):
+            for message, value in zip(missing, values, strict=False):
                 vectors.save(message, model=rule.embedding_model, embedding=value)
         await run_memory_job(save_vectors)
     text, dense = await run_memory_job(lambda: input_features(

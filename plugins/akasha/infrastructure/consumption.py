@@ -32,7 +32,7 @@ class Applied(BaseModel):
         """在持久化边界拒绝重复、乱序或越过结束点的出处。"""
         all_refs = self.members + self.observations
         for refs in (self.members, self.observations):
-            if any(left[0] >= right[0] for left, right in zip(refs, refs[1:])):
+            if any(left[0] >= right[0] for left, right in zip(refs, refs[1:], strict=False)):
                 raise ValueError("消费出处必须按 seq 严格递增")
         if len({ref[0] for ref in all_refs}) != len(all_refs) or len({ref[1] for ref in all_refs}) != len(all_refs):
             raise ValueError("消费出处不能重复")
@@ -186,7 +186,7 @@ class Consumption(BaseModel):
         for node_id, turn in enumerate(turns):
             if turn.node_id != node_id:
                 raise ValueError("学习节点必须连续且有序")
-        for entry, turn in zip(self.applied, turns):
+        for entry, turn in zip(self.applied, turns, strict=False):
             if (turn.session_key != entry.session_id
                 or turn.assistant_message_id != entry.ending[1]
                 or (turn.user_seq, turn.user_message_id) not in entry.members):
