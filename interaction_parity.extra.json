@@ -37,6 +37,8 @@
     "tool:computer/computer": {"reason": "模型逐步操作浏览器的执行器，按调用上下文绑定会话的浏览器租约；打开、导航、显示等界面动作由 computer.* operation 镜像"},
     "tool:design/design_show_html": {"reason": "把模型生成的 HTML 导入为设计文档，依赖调用所在会话的工作目录；设计文档的增改读由 design.* operation 镜像"},
     "tool:design/f'design_{spec.name}'": {"reason": "模型编辑画布的细粒度工具组，依赖调用上下文定位文档与修订；设计文档的增改读由 design.* operation 镜像"},
+    "tool:feed/feed_script": {"reason": "模型试跑、保存和回滚网页抓取脚本，并在宿主安全执行验证后纳入定时轮询；界面上没有对应动作"},
+    "tool:feed/name": {"reason": "模型管理 RSS/脚本订阅与查询缓存事件进上下文；界面上没有对应动作"},
     "tool:file_viewer/open_document": {"reason": "与 file_viewer.open 共用 Navigator；工具形式带出调用所在轮次，工作台按轮次决定是否自动展开"},
     "tool:goal/CREATE_GOAL_TOOL": {"reason": "模型按用户要求为当前会话建目标，依赖调用所在会话；用户侧由 goal.set 镜像"},
     "tool:goal/GET_GOAL_TOOL": {"reason": "模型读当前会话目标，依赖调用所在会话；用户侧由 goal.show 镜像"},
