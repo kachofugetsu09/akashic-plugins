@@ -50,7 +50,7 @@ async def request(name: str, payload: Mapping[str, object]) -> dict[str, object]
             if receipt.get("error") or receipt.get("released") is not True:
                 raise RuntimeError(
                     f"Computer cancellation release was not confirmed: {receipt}"
-                )
+                ) from None
             raise
         if not raw:
             raise RuntimeError("Computer control connection closed before settlement")

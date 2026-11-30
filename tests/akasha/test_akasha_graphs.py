@@ -16,9 +16,24 @@ from plugins.akasha.infrastructure.persistence import load_consumption
 from plugins.akasha.scopes import ScopePolicies, graph_key, graph_path
 from plugins.content.plugin import check_text
 from plugins.ledger.log import SessionAttributes
-from plugins.ledger.contract import CallRef, ContentPart, Input, Output, ToolCall
+from plugins.ledger.contract import CallRef, ContentPart, Input, Message, Output, ToolCall
 from plugins.tools.plugin import open_tool
 from tests.test_default_reply import application
+
+# 测试用调用历史：只在给定消息里查，与真实实现同样不越过调用消息。
+class _History:
+    def __init__(self, messages: tuple[Message, ...]) -> None:
+        self._messages = messages
+
+    async def get(self, message_id: str) -> Message | None:
+        return next((message for message in self._messages if message.message_id == message_id), None)
+
+    async def inputs(self) -> tuple[Message, ...]:
+        return tuple(message for message in self._messages if isinstance(message.body, Input))
+
+    async def latest_control(self, source: str, action: str) -> Message | None:
+        return None
+
 
 
 def add_memory(sources: Path) -> None:
@@ -207,5 +222,5 @@ async def test_unavailable_graph_does_not_stop_other_graphs(tmp_path: Path, brok
         for index, identity in enumerate(tool_ids):
             async with root.context.open_service(TOOLS), open_tool(bindings, identity) as tool:
                 with pytest.raises(RuntimeError, match=re.escape(broken_key) + ".*重建"):
-                    await tool.prepare(arguments, CallSource(CallRef("feedback", index),
-                                                            log.reader("broken").snapshot()))
+                    messages = tuple(log.reader("broken").snapshot())
+                    await tool.prepare(arguments, CallSource(CallRef("feedback", index), messages, _History(messages)))

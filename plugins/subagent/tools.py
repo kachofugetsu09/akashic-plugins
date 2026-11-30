@@ -16,7 +16,7 @@ from plugins.ledger.contract import BINDINGS
 from plugins.working_directory.contract import WORKING_DIRECTORY
 from plugins.tools.contract import current_nested_tool_scope
 from .inputs import ALL_TOOLS, CallSource, Result, TOOL_BIND_SAVED, TOOLS
-from plugins.ledger.contract import ContentPart, Input, Message
+from plugins.ledger.contract import ContentPart, Input
 from plugins.ledger.contract import json_value
 from plugins.models.contract import ChatModelSelection, ModelCatalogSnapshot
 

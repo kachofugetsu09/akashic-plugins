@@ -104,7 +104,7 @@ class Config(BaseModel):
     model_config = ConfigDict(extra="forbid")
     sources: tuple[str, ...] = Field(default=DIALOGUE_SOURCES, min_length=1)
     memory_budget: int = Field(default=3000, ge=1)
-    self_budgets: dict[str, int] = Field(default_factory=lambda: dict(zip(SELF_HEADINGS[1:], (800, 600, 300))))
+    self_budgets: dict[str, int] = Field(default_factory=lambda: dict(zip(SELF_HEADINGS[1:], (800, 600, 300), strict=False)))
     surface_limit: int = Field(default=3, ge=0)
     surface_min_score: float = Field(default=2.0, ge=0)
     surface_chars: int = Field(default=4000, ge=1)
@@ -805,7 +805,7 @@ async def _unapplied_groups(
               if index > covered[0]),
             covered[-1] + 1,
         )
-        groups = tuple(snapshot[left:right] for left, right in zip(cuts, cuts[1:]))
+        groups = tuple(snapshot[left:right] for left, right in zip(cuts, cuts[1:], strict=False))
         selected = tuple(tuple(message for message in group
                                if message.source in sources and message.message_id in selected_ids
                                and message.message_id not in excluded)

@@ -25,6 +25,7 @@ from plugins.ledger.contract import (
     ContentPart,
     ContentReferences,
     Input,
+    Message,
     Output,
 )
 from plugins.ledger.log import MessageLog
@@ -38,6 +39,21 @@ from plugins.subagent.runners import Delegate, Runners
 from plugins.subagent.runtime import DEFAULT_MAX_ACTIVE, DEFAULT_MAX_DEPTH, Subagents
 from plugins.subagent.tools import Spawn
 from plugins.tools.contract import CallRef, CallSource, Result
+
+# 测试用调用历史：只在给定消息里查，与真实实现同样不越过调用消息。
+class _History:
+    def __init__(self, messages: tuple[Message, ...]) -> None:
+        self._messages = messages
+
+    async def get(self, message_id: str) -> Message | None:
+        return next((message for message in self._messages if message.message_id == message_id), None)
+
+    async def inputs(self) -> tuple[Message, ...]:
+        return tuple(message for message in self._messages if isinstance(message.body, Input))
+
+    async def latest_control(self, source: str, action: str) -> Message | None:
+        return None
+
 
 
 def _dummy_binding_id(name: str) -> str:
@@ -202,7 +218,7 @@ def _parent_source(log: MessageLog, session_id: str, msg_id: str = "parent-in") 
         content={"text": lambda _: ContentReferences(), "channel.origin": lambda _: ContentReferences()},
     )
     msg = w.append(msg_id, Input((ContentPart("text", "go"),)))
-    return CallSource(messages=(msg,), call_ref=CallRef(msg_id + "-out", 0))
+    return CallSource(messages=(msg,), call_ref=CallRef(msg_id + "-out", 0), history=_History((msg,)))
 
 
 @pytest.mark.asyncio

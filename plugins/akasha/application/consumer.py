@@ -345,7 +345,7 @@ class MessageConsumer:
                     if len(vectors) != len(missing) or any(len(vector) != rule.dimension for vector in vectors):
                         raise ValueError("embedding 返回数量或维度不匹配固定学习空间")
                     def save_vectors() -> None:
-                        for message, vector in zip(missing, vectors):
+                        for message, vector in zip(missing, vectors, strict=False):
                             records.save(message, model=rule.embedding_model, embedding=vector)
                     await run_memory_job(save_vectors)
 
