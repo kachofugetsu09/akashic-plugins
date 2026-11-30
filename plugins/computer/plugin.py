@@ -193,7 +193,7 @@ class _ComputerTool:
         if source is None:
             raise ValueError("Computer 工具只能由已提交 Message 调用")
         target = _call_message(source)
-        turns = self._projection.project(source.messages, target.source)
+        turns = self._projection.project(source.messages, target.source, after_seq=source.after_seq)
         matched = [
             turn for turn in turns if turn.status == "open" and target.message_id in turn.message_ids
         ]

@@ -37,7 +37,7 @@ from plugins.models.contract import (
 )
 from plugins.ui.contract import UI, ModelSettings
 
-from plugins.tools.contract import TOOL_LOADING_PRESENTATION, ToolPresentation, ToolView
+from plugins.tools.contract import TOOL_LOADING_PRESENTATION, CallSource, ToolPresentation, ToolView
 from .inputs import (
     ALL_TOOLS,
     CHECK_ORIGIN,
@@ -164,7 +164,7 @@ async def apply(ctx: Context) -> None:
     _ = await catalog.declare_group(ctx, description=desc, icon="git-fork")
 
     # 子任务模型：调用参数显式指定 model/connection 时直接核对目录并固定；否则按设置（跟随对话取父调用选择）解析。
-    async def child_model(messages: tuple[Message, ...], args: SpawnInput) -> ChatModelSelection | str:
+    async def child_model(source: CallSource, args: SpawnInput) -> ChatModelSelection | str:
         if any(value is not None and value.strip() != "" for value in (args.model, args.connection, args.reasoning_effort)):
             snapshot = ctx.require(MODEL_CATALOG).snapshot()
             return select_model(
@@ -174,9 +174,12 @@ async def apply(ctx: Context) -> None:
                 reasoning_effort=args.reasoning_effort,
             )
         selection = ctx.require(MODEL_SELECTION)
-        session = selection.read(messages)
+        # 调用尾部只含当前 Turn；更早的显式选择按调用上界回读 Input，不能落到调用之后才改的会话设置。
+        session = selection.read(source.messages)
         if session is None:
-            metadata = ctx.require(MESSAGE_CATALOG).reader(messages[-1].session_id).metadata()
+            session = selection.read(await source.history.inputs())
+        if session is None:
+            metadata = ctx.require(MESSAGE_CATALOG).reader(source.messages[-1].session_id).metadata()
             session = selection.read_saved(metadata if metadata is not None else {})
         return await ctx.require(CHAT_MODELS).resolve(SUBAGENT_MODEL, config.model, session)
 
