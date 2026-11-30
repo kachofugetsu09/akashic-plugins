@@ -339,7 +339,8 @@ class Runtime:
         channel, _, chat_id = self.config.target.partition(":")
         return wake.Scene(now, await self._user_state(now), recent.render(turns, now, 4000), recent.stats(turns, now),
                           count_items(self.root / "inbox.md"), count_notes(self.root / "notes.md"), channel, chat_id,
-                          str(self.root.parent), await run_file_io(lambda: trail.render(self.root)))
+                          str(self.root.parent), await run_file_io(lambda: trail.render(self.root)),
+                          count_items(self.root / "questions.md"))
 
     # 额度管的是值班员替外部事件做的叫醒。主 Agent 自己约的到点查看、标了紧急的事不受限，前者也不占额度。
     async def _wake(self, now: datetime, verdicts: list[Verdict]) -> None:
