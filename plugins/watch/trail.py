@@ -74,7 +74,9 @@ def record(root: Path, now: datetime, label: str, status: str, went: list[str], 
         parts.append("改了：" + "、".join(files[:8]))
     root.mkdir(parents=True, exist_ok=True)
     with (root / "trail.md").open("a", encoding="utf-8") as file:
-        file.write("｜".join(parts) + (_NOTE + clip(note.replace("｜", "|"), NOTE_CHARS) if note else "") + "\n")
+        # 没做完的回合留下的是它中途说到的最后一句，标明白，免得下一轮当成交接
+        mark = "" if status == "complete" else "（这一轮没做完，这是中途说到的最后一句）"
+        file.write("｜".join(parts) + (_NOTE + mark + clip(note.replace("｜", "|"), NOTE_CHARS) if note else "") + "\n")
 
 
 # 给下一轮看的那一段：最近几轮各做了什么，加上这段时间各处去过几轮、最近是哪天。
@@ -91,8 +93,11 @@ def render(root: Path) -> str:
                     seen[place] = (seen.get(place, (0, ""))[0] + 1, match.group(1))
     ranked = sorted(seen.items(), key=lambda item: -item[1][0])
     been = "、".join(f"{place}（{count} 轮，最近 {day}）" for place, (count, day) in ranked[:40]) or "哪里都没去过"
-    shown = [line if index >= len(lines) - NOTED else line.split(_NOTE, 1)[0] for index, line in enumerate(lines)][-SHOWN:]
-    return ("你前几轮在后台做过的事（去过哪、说了什么、改了什么是系统按实际发生的调用记的；「留话」是那一轮的你收尾时写给现在的你的。"
+    shown = [line if len(lines) - NOTED <= index < len(lines) - 1 else line.split(_NOTE, 1)[0] for index, line in enumerate(lines)][-SHOWN:]
+    # 最近一轮的留话单独放在最前面：这一轮从它接着往下做
+    head, _, last = lines[-1].partition(_NOTE)
+    handed = f"上一轮（{head[2:].split('｜', 1)[0]}）结束时，你留给现在的你的话：\n{last}\n\n" if last else ""
+    return (handed + "你前几轮在后台做过的事（去过哪、说了什么、改了什么是系统按实际发生的调用记的；「留话」是那一轮的你收尾时写给现在的你的。"
             "从旧到新；每一轮都是新的会话，这是你唯一记得的部分）：\n"
             + "\n".join(shown)
             + f"\n这 {KEPT_DAYS} 天里你去过的地方：{been}。没列在这里的，这段时间你一次都没去过。")
