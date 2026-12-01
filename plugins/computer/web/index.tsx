@@ -81,7 +81,7 @@ function renderComputer(ctx: WebHostContextV1, host: HTMLElement, rawView: unkno
     if (disposed) return;
     const current = facts();
     surface.render(present(current));
-    const next = canInputDirectly(current);
+    const next = active && canInputDirectly(current);
     // 输入权限收回前先松开按住的键，避免远端留下按下状态。
     if (inputOn && !next) releaseKeys();
     inputOn = next;
@@ -353,12 +353,48 @@ function renderComputer(ctx: WebHostContextV1, host: HTMLElement, rawView: unkno
     else if (runtime === "sleeping" && !runtimeError && !wakeError && !wakeRequested) void perform("wake");
   }
 
+  const HIDDEN_RELEASE_DELAY_MS = 30_000;
+  let hideTimer = 0;
+
+  function cancelHideRelease() {
+    if (hideTimer) {
+      window.clearTimeout(hideTimer);
+      hideTimer = 0;
+    }
+  }
+
+  function scheduleHideRelease() {
+    cancelHideRelease();
+    hideTimer = window.setTimeout(() => {
+      hideTimer = 0;
+      if (active || disposed) return;
+      disconnect();
+      link = SETTLED_LINKS.includes(link) ? link : "idle";
+      update();
+    }, HIDDEN_RELEASE_DELAY_MS);
+  }
+
   let registered = false;
   const stopActive = view.onActiveChange(value => {
     const opened = registered && value && !active;
     active = value;
-    if (!active) { disconnect(); link = SETTLED_LINKS.includes(link) ? link : "idle"; wakeOnState = false; }
-    else connect();
+    if (!active) {
+      wakeOnState = false;
+      releaseKeys();
+      inputOn = false;
+      display?.setInput(false);
+      // 仅对已连上的画面保留 30s 宽限期；尚未就绪的 connecting 连接立即取消，避免后台完成握手顶掉其他前台窗口。
+      if (display && link === "connected") scheduleHideRelease();
+      else {
+        cancelHideRelease();
+        disconnect();
+        link = SETTLED_LINKS.includes(link) ? link : "idle";
+      }
+    } else {
+      cancelHideRelease();
+      if (!display) connect();
+      else followAgent();
+    }
     update();
     if (opened) wakeIfSleeping();
   });
@@ -366,6 +402,7 @@ function renderComputer(ctx: WebHostContextV1, host: HTMLElement, rawView: unkno
   update();
   return () => {
     disposed = true;
+    cancelHideRelease();
     events.close();
     window.clearTimeout(retry);
     stopActive();

@@ -88,6 +88,8 @@ type OutlineItem = {
 const API = "/api/dashboard/file_viewer";
 const PINS_KEY = "akashic.files.pins.v1";
 const VIEW_MODE_KEY = "akashic.files.viewMode.v1";
+const SESSION_STATE_KEY = "akashic.files.sessions.v1";
+const MAX_SESSION_SNAPSHOTS = 32;
 const WIDE_BREAKPOINT_PX = 720;
 const NARROW_BREAKPOINT_PX = 460;
 const MAX_PINS = 8;
@@ -208,6 +210,103 @@ function readViewMode(): "list" | "grid" {
   } catch {
     return "list";
   }
+}
+
+interface FileSessionSnapshot {
+  mode: "browse" | "read";
+  directory: string;
+  path: string;
+  source: boolean;
+  anchor: DocumentAnchor | null;
+  scrollTop: number;
+  at: number;
+}
+
+let sessionSnapshotsCache: Record<string, FileSessionSnapshot> | null = null;
+
+function loadSessionSnapshots(): Record<string, FileSessionSnapshot> {
+  if (sessionSnapshotsCache) return sessionSnapshotsCache;
+  let raw: string | null = null;
+  try {
+    raw = window.sessionStorage.getItem(SESSION_STATE_KEY);
+    if (raw === null) {
+      const seed = window.localStorage.getItem(SESSION_STATE_KEY);
+      if (seed !== null) {
+        raw = seed;
+        try { window.sessionStorage.setItem(SESSION_STATE_KEY, seed); } catch { /* ignore */ }
+      }
+    }
+  } catch {
+    // 隐私模式仅用内存缓存
+  }
+  const map: Record<string, FileSessionSnapshot> = {};
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        for (const [sid, item] of Object.entries(parsed as Record<string, unknown>)) {
+          if (!item || typeof item !== "object") continue;
+          const rec = item as Partial<FileSessionSnapshot>;
+          const mode = rec.mode === "read" ? "read" : "browse";
+          const directory = typeof rec.directory === "string" ? rec.directory : "";
+          const filePath = typeof rec.path === "string" ? rec.path : "";
+          const anchor = rec.anchor && typeof rec.anchor === "object" ? rec.anchor : null;
+          map[sid] = {
+            mode,
+            directory,
+            path: filePath,
+            source: rec.source === true,
+            anchor,
+            scrollTop: typeof rec.scrollTop === "number" && Number.isFinite(rec.scrollTop) ? rec.scrollTop : 0,
+            at: typeof rec.at === "number" && Number.isFinite(rec.at) ? rec.at : 0,
+          };
+        }
+      }
+    } catch {
+      // 忽略损坏数据
+    }
+  }
+  sessionSnapshotsCache = map;
+  return map;
+}
+
+function readSessionSnapshot(sessionId: string | null): FileSessionSnapshot | null {
+  if (!sessionId) return null;
+  const store = loadSessionSnapshots();
+  const snap = store[sessionId];
+  if (!snap) return null;
+  snap.at = Date.now();
+  return snap;
+}
+
+function saveSessionSnapshot(sessionId: string | null, snap: Omit<FileSessionSnapshot, "at">): void {
+  if (!sessionId) return;
+  if (snap.mode === "browse" && !snap.directory) return;
+  const store = loadSessionSnapshots();
+  const prev = store[sessionId];
+  if (
+    prev &&
+    prev.mode === snap.mode &&
+    prev.directory === snap.directory &&
+    prev.path === snap.path &&
+    prev.source === snap.source &&
+    prev.scrollTop === snap.scrollTop &&
+    JSON.stringify(prev.anchor) === JSON.stringify(snap.anchor)
+  ) {
+    prev.at = Date.now();
+    return;
+  }
+  store[sessionId] = { ...snap, at: Date.now() };
+  const keys = Object.keys(store);
+  if (keys.length > MAX_SESSION_SNAPSHOTS) {
+    keys
+      .sort((a, b) => store[a].at - store[b].at)
+      .slice(0, keys.length - MAX_SESSION_SNAPSHOTS)
+      .forEach((k) => { delete store[k]; });
+  }
+  const serialized = JSON.stringify(store);
+  try { window.sessionStorage.setItem(SESSION_STATE_KEY, serialized); } catch { /* ignore */ }
+  try { window.localStorage.setItem(SESSION_STATE_KEY, serialized); } catch { /* ignore */ }
 }
 
 async function copyString(value: string): Promise<boolean> {
@@ -434,6 +533,8 @@ function FileManagerApp({
   const [richAnchor, setRichAnchor] = useState<DocumentAnchor | null>(null);
   const [richAnchorNonce, setRichAnchorNonce] = useState(0);
   const [richStatusText, setRichStatusText] = useState("");
+  const richPositionRef = useRef<DocumentAnchor | null>(null);
+  const committedSessionRef = useRef<string | null>(view.session);
   const liveLinkRef = useRef<ReaderLiveLink | null>(null);
 
   const syntaxRef = useRef<FileSyntax | null>(null);
@@ -647,6 +748,7 @@ function FileManagerApp({
 
         const resolvedDir = result.path || targetPath;
         const dirChanged = resolvedDir !== stateRef.current.directory;
+        committedSessionRef.current = stateRef.current.session;
         setDirectory(resolvedDir);
         setParentDir(result.parent ?? (resolvedDir !== "/" ? dirnameOf(resolvedDir) : null));
         setAfterCursor(result.after ?? null);
@@ -738,6 +840,7 @@ function FileManagerApp({
 
         const resolvedPath = result.path || targetPath;
         const fileChanged = resolvedPath !== stateRef.current.path;
+        committedSessionRef.current = stateRef.current.session;
         pendingLineRef.current = options.line ?? null;
         pendingFragmentRef.current = options.fragment ?? "";
 
@@ -748,9 +851,11 @@ function FileManagerApp({
         setSelectedLines(null);
         setRichStatusText("");
         if (options.anchor) {
+          richPositionRef.current = options.anchor;
           setRichAnchor(options.anchor);
           setRichAnchorNonce((n) => n + 1);
         } else if (fileChanged) {
+          richPositionRef.current = null;
           setRichAnchor(null);
         }
         if (fileChanged) {
@@ -801,17 +906,25 @@ function FileManagerApp({
   };
 
   const refreshSessionRoots = useCallback(async () => {
+    const reqSession = stateRef.current.session;
+    const reqNav = navigationRef.current;
     try {
       const result = await requestJson("files", {
         path: stateRef.current.directory,
         ...(stateRef.current.showHidden ? { hidden: "1" } : {}),
       });
-      if (disposedRef.current) return;
+      if (disposedRef.current || reqSession !== stateRef.current.session || reqNav !== navigationRef.current) return;
       const nextWorkdir = result.root ?? null;
       const prevWorkdir = stateRef.current.workdir;
       setWorkdir(nextWorkdir);
       setRoots(normalizeRoots(result));
-      if (nextWorkdir && nextWorkdir !== prevWorkdir && nextWorkdir !== stateRef.current.directory) {
+      // 仅在浏览态且工作目录变化时切目录；阅读态绝不强行打断当前打开的文档。
+      if (
+        stateRef.current.mode === "browse" &&
+        nextWorkdir &&
+        nextWorkdir !== prevWorkdir &&
+        nextWorkdir !== stateRef.current.directory
+      ) {
         void loadFiles(nextWorkdir);
       }
     } catch {
@@ -916,33 +1029,128 @@ function FileManagerApp({
     liveLinkRef.current = live;
     live.connectSession(stateRef.current.session);
 
+    const persistCurrentSession = () => {
+      const cur = stateRef.current;
+      if (!cur.session || committedSessionRef.current !== cur.session) return;
+      saveSessionSnapshot(cur.session, {
+        mode: cur.mode,
+        directory: cur.directory,
+        path: cur.path,
+        source: cur.source,
+        anchor: cur.mode === "read" ? richPositionRef.current : null,
+        scrollTop: articleRef.current?.scrollTop ?? 0,
+      });
+    };
+
+    const restoreForSession = (targetSession: string | null) => {
+      if (!targetSession) {
+        committedSessionRef.current = null;
+        richPositionRef.current = null;
+        setMode("browse");
+        setDirectory("");
+        setItems([]);
+        setParentDir(null);
+        setAfterCursor(null);
+        setPath("");
+        setDocResult(null);
+        setRichAnchor(null);
+        setRichStatusText("");
+        return;
+      }
+      const snap = readSessionSnapshot(targetSession);
+      if (snap?.mode === "read" && snap.path) {
+        if (stateRef.current.mode === "read" && stateRef.current.path === snap.path) {
+          committedSessionRef.current = targetSession;
+          setSource(snap.source);
+          if (snap.anchor && JSON.stringify(snap.anchor) !== JSON.stringify(richPositionRef.current)) {
+            richPositionRef.current = snap.anchor;
+            setRichAnchor(snap.anchor);
+            setRichAnchorNonce((n) => n + 1);
+          }
+          if (snap.scrollTop > 0 && articleRef.current) {
+            requestAnimationFrame(() => {
+              if (!disposedRef.current && committedSessionRef.current === targetSession && articleRef.current) {
+                articleRef.current.scrollTop = snap.scrollTop;
+              }
+            });
+          }
+          void refreshSessionRoots();
+          return;
+        }
+        const restoreGen = generationRef.current;
+        void openFileRef.current(snap.path, { anchor: snap.anchor, dir: 1 }).then((status) => {
+          if (status !== "opened" || disposedRef.current || stateRef.current.session !== targetSession) return;
+          if (generationRef.current !== restoreGen + 1) return;
+          if (snap.source) setSource(true);
+          if (snap.scrollTop > 0 && articleRef.current) {
+            requestAnimationFrame(() => {
+              if (!disposedRef.current && committedSessionRef.current === targetSession && articleRef.current) {
+                articleRef.current.scrollTop = snap.scrollTop;
+              }
+            });
+          }
+        });
+        return;
+      }
+      if (snap?.directory) {
+        if (stateRef.current.mode === "browse" && stateRef.current.directory === snap.directory) {
+          committedSessionRef.current = targetSession;
+          void refreshSessionRoots();
+          return;
+        }
+        setMode("browse");
+        void filesRef.current(snap.directory);
+        return;
+      }
+      // 新会话无快照：回到浏览态并加载新会话默认工作目录
+      richPositionRef.current = null;
+      setMode("browse");
+      setPath("");
+      setDocResult(null);
+      setRichAnchor(null);
+      setRichStatusText("");
+      void filesRef.current("");
+    };
+
     const stops: WebUiDisposer[] = [
       view.onSessionChange((nextSession) => {
         live.connectSession(nextSession);
-        if (nextSession === stateRef.current.session && stateRef.current.directory) return;
-        // 切换会话时取消旧会话在途文档请求，防止旧会话 live 事件或异步返回越界写入新会话
+        if (nextSession === stateRef.current.session && (stateRef.current.directory || stateRef.current.mode === "read")) return;
+        // 切换会话前先保存已提交的旧会话状态，再同时中止旧会话在途目录与文档请求
+        persistCurrentSession();
+        navigationRef.current += 1;
+        filesAbortRef.current?.abort();
         generationRef.current += 1;
         docAbortRef.current?.abort();
-        setRichAnchor(null);
-        setRichStatusText("");
         setSession(nextSession);
         stateRef.current.session = nextSession;
         setWorkdir(undefined);
-        if (!stateRef.current.directory) void filesRef.current("");
-        else void refreshSessionRoots();
+        restoreForSession(nextSession);
       }),
       view.onIntent(async (intent) => handleIntent(intent)),
       view.onActiveChange((active) => {
-        if (active && !subscribing && !stateRef.current.directory && !filesAbortRef.current) {
+        if (!active) {
+          persistCurrentSession();
+          return;
+        }
+        if (!subscribing && !stateRef.current.directory && stateRef.current.mode === "browse" && !filesAbortRef.current) {
           void filesRef.current("");
         }
       }),
     ];
     subscribing = false;
-    if (!stateRef.current.directory && !filesAbortRef.current) {
-      void loadFiles("");
+    if (!stateRef.current.directory && stateRef.current.mode === "browse" && !filesAbortRef.current) {
+      const initialSnap = readSessionSnapshot(stateRef.current.session);
+      if (initialSnap?.mode === "read" && initialSnap.path) {
+        restoreForSession(stateRef.current.session);
+      } else if (initialSnap?.directory) {
+        void loadFiles(initialSnap.directory);
+      } else {
+        void loadFiles("");
+      }
     }
     return () => {
+      persistCurrentSession();
       disposedRef.current = true;
       live.close();
       liveLinkRef.current = null;
@@ -958,6 +1166,20 @@ function FileManagerApp({
       stops.forEach((stop) => stop());
     };
   }, [clearBlobs, ctx, handleIntent, loadFiles, refreshSessionRoots, view]);
+
+  // 阅读/浏览位置变更时同步写入当前会话轻量快照（仅当已提交到当前会话时写入，防过渡态串写）
+  useEffect(() => {
+    if (!session || committedSessionRef.current !== session) return;
+    if (mode === "browse" && !directory) return;
+    saveSessionSnapshot(session, {
+      mode,
+      directory,
+      path,
+      source,
+      anchor: mode === "read" ? richPositionRef.current : null,
+      scrollTop: articleRef.current?.scrollTop ?? 0,
+    });
+  }, [session, mode, directory, path, source]);
 
   // 监测面板容器宽度以切换停靠模式 / 宽屏模式
   useEffect(() => {
@@ -2209,6 +2431,19 @@ function FileManagerApp({
                               }
                             }}
                             onStateChange={setRichStatusText}
+                            onPositionChange={(pos) => {
+                              const cur = stateRef.current;
+                              if (!cur.session || committedSessionRef.current !== cur.session || cur.mode !== "read") return;
+                              richPositionRef.current = pos;
+                              saveSessionSnapshot(cur.session, {
+                                mode: cur.mode,
+                                directory: cur.directory,
+                                path: cur.path,
+                                source: cur.source,
+                                anchor: pos,
+                                scrollTop: articleRef.current?.scrollTop ?? 0,
+                              });
+                            }}
                           />
                         )}
 
