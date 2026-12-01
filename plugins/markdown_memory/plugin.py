@@ -48,7 +48,7 @@ from plugins.ledger.contract import ContentPart, Control, Input, Message, Output
 from plugins.ledger.contract import DIALOGUE_SOURCES, is_user_input
 from plugins.compaction.contract import (
     COMPACTION_READER, COMPACTION_SUMMARIES, CompactionReader,
-    PartitionedSummary, StoredSummary, SummaryLookup,
+    StoredSummary, SummaryLookup,
 )
 from plugins.content.contract import CONTENT, Content
 from plugins.context.contract import CONTEXT, MATERIALS_V4, ContextBuilder
@@ -718,7 +718,6 @@ async def _unapplied_groups(
     store: MarkdownProfileStore, sources: tuple[str, ...], projection: TurnProjection,
     *, compaction: CompactionReader,
     post_commit_effect: Callable[[Message], str | None],
-    summary_indexes: Callable[[tuple[Message, ...], tuple[str, ...]], tuple[int, ...]],
 ) -> tuple[tuple[Message, ...], ...] | None:
     """只取未应用 generation 真正送入摘要模型的完整组原文。"""
     applied_reference: str | None = None
@@ -738,7 +737,7 @@ async def _unapplied_groups(
             return None
         applied_reference = latest_ref
 
-    # 新记录显式区分模型输入与退出 Prompt 的旧缺口；旧记录沿原累计差值兼容。
+    # 每代记录区分本代真正送入模型的消息与放不下而省略的旧缺口。
     batches: list[tuple[str, ...]] = []
     current = record
     while current.reference != applied_reference:
@@ -746,11 +745,7 @@ async def _unapplied_groups(
             {"record_ref": current.parent, "session_id": record.session_id},
             session_id=reader.session_id,
         )
-        if current.version in (2, 3):
-            batches.append(cast(PartitionedSummary, current).summary_message_ids)
-        else:
-            parent_size = 0 if parent is None else len(parent.source_message_ids)
-            batches.append(current.source_message_ids[parent_size:])
+        batches.append(current.summary_message_ids)
         if parent is None:
             if applied_reference is not None:
                 raise ValueError("Markdown 当前档案与摘要不属于同一父链")
@@ -760,11 +755,16 @@ async def _unapplied_groups(
 
     # 归档 lookup 依赖当前 task 的 lease，留在事件循环；全史解码、覆盖定位与 Turn 投影
     # 只用独立 reader 和纯函数，整段放进 worker，长会话不占事件循环。
-    applied_ids = set() if applied_reference is None else set(current.source_message_ids)
+    applied_coverage = None if applied_reference is None else current.coverage
 
     def classify() -> tuple[tuple[Message, ...], tuple[int, ...], set[str], set[str]]:
         snapshot = reader.snapshot()
-        covered = summary_indexes(snapshot, record.source_message_ids)
+        coverage = record.coverage
+        covered = tuple(index for index, message in enumerate(snapshot) if coverage.covers(message))
+        if len(covered) != coverage.count or snapshot[covered[-1]].message_id != coverage.anchor:
+            raise ValueError("摘要来源缺少实际消息")
+        applied_ids = set() if applied_coverage is None else {
+            message.message_id for message in snapshot if applied_coverage.covers(message)}
         # 历史 suppress 是整个工作单元的资格，不能只删用户行后继续学习其回答。
         by_id = {snapshot[index].message_id: snapshot[index] for index in covered}
         excluded: set[str] = set()
@@ -791,8 +791,7 @@ async def _unapplied_groups(
         parent = None if current.parent is None else lookup.resolve(
             {"record_ref": current.parent, "session_id": record.session_id}, session_id=reader.session_id,
         )
-        older = (cast(PartitionedSummary, current).summary_message_ids if current.version in (2, 3) else
-                 current.source_message_ids[0 if parent is None else len(parent.source_message_ids):])
+        older = current.summary_message_ids
         selected_ids.update(deferred.intersection(older))
         deferred.difference_update(older)
         if parent is None:
@@ -862,7 +861,7 @@ async def project(
     async with profile_lock(lock_path.with_name(_UPDATE_LOCK_NAME)):
         async with profile_lock(lock_path):
             workspace = await run_file_io(lambda: _recover_profile(store, scope))
-        # 3. 当前 compaction 读取该记录及其 v0/v1/v2 父链；锁内重查 receipt，并发叠加只做一次。
+        # 3. 当前 compaction 读取该记录及其父链；锁内重查 receipt，并发叠加只做一次。
         record = summaries.resolve(metadata, session_id=message.session_id)
         applied, draft = await run_file_io(lambda: (
             store.is_applied(record.reference), store.read_draft(record.reference),
@@ -872,7 +871,6 @@ async def project(
         groups = await _unapplied_groups(
             record, summaries, reader, store, sources, projection,
             compaction=compaction, post_commit_effect=post_commit_effect,
-            summary_indexes=context.summary_indexes,
         )
         if not groups:
             return
@@ -941,10 +939,9 @@ async def apply(ctx: Context) -> None:
             while len(frozen) > 64:
                 del frozen[next(iter(frozen))]
         # 3. 相关主题随当前用户 Input 浮现为可回放 reminder，不改变 system 前缀。
-        covered: frozenset[str] = (
-            frozenset(cast(tuple[str, ...], record.source_message_ids))
-            if record is not None else frozenset()
-        )
+        coverage = None if record is None else record.coverage
+        covered: frozenset[str] = frozenset(
+            () if coverage is None else (message.message_id for message in snapshot if coverage.covers(message)))
         reminders = await surface(snapshot, source, covered, scope, current)
         return {**material, "reminders": reminders} if reminders else material
 
