@@ -1079,6 +1079,8 @@ async def apply(ctx: Context) -> None:
 
     async def stop(_event: object) -> None:
         await stop_spawned(watcher)
+        if store is not None:
+            await run_file_io(store.close)
 
     _ = await ctx.require(MATERIALS_V4).register(ctx, kind="profile", name="markdown_memory", prepare=prepare, prompt=True, priority=200)
     _ = await ctx.on(RUNTIME_STARTED, start)
