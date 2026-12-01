@@ -19,7 +19,7 @@ from plugins.delivery.contract import (
 
 api_version = 3
 name = "telegram_sender"
-version = "1.0.0"
+version = "1.1.0"
 desc = "用固定凭据发送 Telegram 正文和附件"
 
 
