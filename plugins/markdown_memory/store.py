@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import sqlite3
+import threading
 import time
 from collections.abc import Mapping
 from contextlib import closing
@@ -47,6 +48,9 @@ class MarkdownProfileStore:
     def __init__(self, root: Path, receipts_path: Path) -> None:
         self.root = root
         self.receipts_path = receipts_path
+        # 游标每轮都写：常驻一条 WAL 连接，不再每次建连接、按回滚日志多次落盘。
+        self._cursor_conn: sqlite3.Connection | None = None
+        self._cursor_lock = threading.Lock()
         (root / TOPICS).mkdir(parents=True, exist_ok=True)
         # 缺失或只有空白的画像写入合法标题结构；有内容的手写文件保持原样。
         if not (root / MEMORY).exists() or not (root / MEMORY).read_text(encoding="utf-8").strip():
@@ -307,6 +311,8 @@ class MarkdownProfileStore:
     def _init_schema(self) -> None:
         self.receipts_path.parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(str(self.receipts_path))) as conn:
+            # WAL 是库的持久属性；旧版本照常打开。
+            _ = conn.execute("PRAGMA journal_mode=WAL")
             _ = conn.execute("""CREATE TABLE IF NOT EXISTS consolidation_writes (
                     source_ref TEXT NOT NULL,
                     kind TEXT NOT NULL,
@@ -516,15 +522,27 @@ class MarkdownProfileStore:
             ).fetchall()
         return {str(session_key): int(seq) for session_key, seq in rows}
 
+    # 检查点落后只会重放，receipt 保证幂等；所以掉电丢最后几次游标可接受，WAL 下只在 checkpoint 时 fsync。
     def save_cursors(self, fingerprint: str, cursors: Mapping[str, int]) -> None:
         if not cursors:
             return
-        with closing(sqlite3.connect(str(self.receipts_path), timeout=30.0)) as conn, conn:
-            _ = conn.executemany(
-                "INSERT INTO follow_cursors (session_key, seq, fingerprint) VALUES (?, ?, ?) "
-                "ON CONFLICT(session_key) DO UPDATE SET seq=excluded.seq, fingerprint=excluded.fingerprint",
-                [(session_key, seq, fingerprint) for session_key, seq in cursors.items()],
-            )
+        with self._cursor_lock:
+            if self._cursor_conn is None:
+                self._cursor_conn = sqlite3.connect(str(self.receipts_path), timeout=30.0, check_same_thread=False)
+                _ = self._cursor_conn.execute("PRAGMA synchronous=NORMAL")
+            conn = self._cursor_conn
+            with conn:
+                _ = conn.executemany(
+                    "INSERT INTO follow_cursors (session_key, seq, fingerprint) VALUES (?, ?, ?) "
+                    "ON CONFLICT(session_key) DO UPDATE SET seq=excluded.seq, fingerprint=excluded.fingerprint",
+                    [(session_key, seq, fingerprint) for session_key, seq in cursors.items()],
+                )
+
+    def close(self) -> None:
+        with self._cursor_lock:
+            if self._cursor_conn is not None:
+                self._cursor_conn.close()
+                self._cursor_conn = None
 
     def _read_receipt(self, source_ref: str, kind: str) -> dict[str, object] | None:
         with closing(sqlite3.connect(str(self.receipts_path), timeout=30.0)) as conn:
