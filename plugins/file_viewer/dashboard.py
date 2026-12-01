@@ -102,6 +102,7 @@ def register(app: FastAPI, context: DashboardContext) -> None:
 
     @app.get("/api/dashboard/file_viewer/raw")
     async def raw(
+        request: Request,
         session: str = Query(default="", max_length=512),
         path: str = Query(min_length=1, max_length=4096),
         download: bool = Query(default=False),
@@ -119,13 +120,18 @@ def register(app: FastAPI, context: DashboardContext) -> None:
             image_mime = None if download else _detect_image_mime(first.data)
             media_type = image_mime or "application/octet-stream"
             mode = "inline" if image_mime else "attachment"
+            etag = f'"{first.version}"' if first.version else None
             headers = {
                 "Content-Disposition": f"{mode}; filename*=UTF-8''{quote(first.filename)}",
                 "Content-Length": str(first.size),
                 "X-Content-Type-Options": "nosniff",
                 "Content-Security-Policy": "default-src 'none'",
-                "Cache-Control": "private, no-store",
+                "Cache-Control": "private, no-cache",
             }
+            if etag:
+                headers["ETag"] = etag
+                if request.headers.get("if-none-match") == etag:
+                    return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "private, no-cache"})
             if len(first.data) >= first.size:
                 return Response(content=first.data, media_type=media_type, headers=headers)
 

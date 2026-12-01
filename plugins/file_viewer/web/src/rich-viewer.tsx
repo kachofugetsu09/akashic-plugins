@@ -15,15 +15,16 @@ const RETRY_MS = 3000;
 const RAW_CACHE_MAX_ENTRIES = 4;
 const RAW_CACHE_MAX_BYTES = 32 * 1024 * 1024;
 
-// 轻量富文档字节 LRU：切会话来回看不同 PDF/Office 时免重复下载；postMessage 转移所有权前 slice 拷贝一份。
-const rawDocCache = new Map<string, ArrayBuffer>();
+// 轻量富文档字节 LRU：切会话来回看不同 PDF/Office 时配合 ETag/304 免重复下载；postMessage 转移所有权前 slice 拷贝一份。
+type RawCacheEntry = { data: ArrayBuffer; etag: string | null };
+const rawDocCache = new Map<string, RawCacheEntry>();
 let rawDocCacheBytes = 0;
 
 function rawCacheKey(session: string, path: string, format: DocumentFormat): string {
   return path.startsWith("/") ? `${path}\0${format}` : `${session}\0${path}\0${format}`;
 }
 
-function readRawCache(key: string): ArrayBuffer | null {
+function readRawCache(key: string): RawCacheEntry | null {
   const hit = rawDocCache.get(key);
   if (!hit) return null;
   rawDocCache.delete(key);
@@ -31,11 +32,11 @@ function readRawCache(key: string): ArrayBuffer | null {
   return hit;
 }
 
-function writeRawCache(key: string, data: ArrayBuffer): void {
+function writeRawCache(key: string, data: ArrayBuffer, etag: string | null): void {
   if (data.byteLength > RAW_CACHE_MAX_BYTES) return;
   const prev = rawDocCache.get(key);
   if (prev) {
-    rawDocCacheBytes -= prev.byteLength;
+    rawDocCacheBytes -= prev.data.byteLength;
     rawDocCache.delete(key);
   }
   while (rawDocCache.size >= RAW_CACHE_MAX_ENTRIES || rawDocCacheBytes + data.byteLength > RAW_CACHE_MAX_BYTES) {
@@ -43,9 +44,9 @@ function writeRawCache(key: string, data: ArrayBuffer): void {
     if (oldestKey === undefined) break;
     const oldest = rawDocCache.get(oldestKey);
     rawDocCache.delete(oldestKey);
-    if (oldest) rawDocCacheBytes -= oldest.byteLength;
+    if (oldest) rawDocCacheBytes -= oldest.data.byteLength;
   }
-  rawDocCache.set(key, data);
+  rawDocCache.set(key, { data, etag });
   rawDocCacheBytes += data.byteLength;
 }
 
@@ -291,33 +292,36 @@ export function RichDocumentFrame({
     setError("");
     pendingOpenRef.current = null;
     const cached = readRawCache(cacheKey);
-    if (cached) {
-      deliver(cached);
-      return () => { cancelled = true; abort.abort(); };
+    if (!cached) {
+      setLoading(true);
+      loadedKeyRef.current = "";
+      loadedCacheKeyRef.current = "";
     }
-
-    setLoading(true);
-    loadedKeyRef.current = "";
-    loadedCacheKeyRef.current = "";
 
     const url = `/api/dashboard/file_viewer/raw?${new URLSearchParams({
       session,
       path,
       download: "false",
     })}`;
+    const headers: Record<string, string> = {};
+    if (cached?.etag) headers["If-None-Match"] = cached.etag;
 
     void ctx.http
-      .request(url, { method: "GET", signal: abort.signal })
+      .request(url, { method: "GET", headers, signal: abort.signal })
       .then(async (response) => {
+        if (response.status === 304 && cached) {
+          return { buffer: cached.data, etag: cached.etag };
+        }
         if (!response.ok) {
           const text = await response.text().catch(() => "");
           throw new Error(text || `读取失败 (${response.status})`);
         }
-        return response.arrayBuffer();
+        const etag = response.headers.get("etag");
+        return { buffer: await response.arrayBuffer(), etag };
       })
-      .then((buffer) => {
+      .then(({ buffer, etag }) => {
         if (cancelled) return;
-        writeRawCache(cacheKey, buffer);
+        writeRawCache(cacheKey, buffer, etag);
         deliver(buffer);
       })
       .catch((err) => {

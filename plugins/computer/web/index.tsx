@@ -383,9 +383,13 @@ function renderComputer(ctx: WebHostContextV1, host: HTMLElement, rawView: unkno
       releaseKeys();
       inputOn = false;
       display?.setInput(false);
-      // 切会话或临时切标签时不立刻断流：30s 内切回直接复用现有画面，超时再断开释放资源。
-      if (display) scheduleHideRelease();
-      else link = SETTLED_LINKS.includes(link) ? link : "idle";
+      // 仅对已连上的画面保留 30s 宽限期；尚未就绪的 connecting 连接立即取消，避免后台完成握手顶掉其他前台窗口。
+      if (display && link === "connected") scheduleHideRelease();
+      else {
+        cancelHideRelease();
+        disconnect();
+        link = SETTLED_LINKS.includes(link) ? link : "idle";
+      }
     } else {
       cancelHideRelease();
       if (!display) connect();

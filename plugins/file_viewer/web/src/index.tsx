@@ -534,6 +534,7 @@ function FileManagerApp({
   const [richAnchorNonce, setRichAnchorNonce] = useState(0);
   const [richStatusText, setRichStatusText] = useState("");
   const richPositionRef = useRef<DocumentAnchor | null>(null);
+  const committedSessionRef = useRef<string | null>(view.session);
   const liveLinkRef = useRef<ReaderLiveLink | null>(null);
 
   const syntaxRef = useRef<FileSyntax | null>(null);
@@ -747,6 +748,7 @@ function FileManagerApp({
 
         const resolvedDir = result.path || targetPath;
         const dirChanged = resolvedDir !== stateRef.current.directory;
+        committedSessionRef.current = stateRef.current.session;
         setDirectory(resolvedDir);
         setParentDir(result.parent ?? (resolvedDir !== "/" ? dirnameOf(resolvedDir) : null));
         setAfterCursor(result.after ?? null);
@@ -838,6 +840,7 @@ function FileManagerApp({
 
         const resolvedPath = result.path || targetPath;
         const fileChanged = resolvedPath !== stateRef.current.path;
+        committedSessionRef.current = stateRef.current.session;
         pendingLineRef.current = options.line ?? null;
         pendingFragmentRef.current = options.fragment ?? "";
 
@@ -848,9 +851,11 @@ function FileManagerApp({
         setSelectedLines(null);
         setRichStatusText("");
         if (options.anchor) {
+          richPositionRef.current = options.anchor;
           setRichAnchor(options.anchor);
           setRichAnchorNonce((n) => n + 1);
         } else if (fileChanged) {
+          richPositionRef.current = null;
           setRichAnchor(null);
         }
         if (fileChanged) {
@@ -901,12 +906,14 @@ function FileManagerApp({
   };
 
   const refreshSessionRoots = useCallback(async () => {
+    const reqSession = stateRef.current.session;
+    const reqNav = navigationRef.current;
     try {
       const result = await requestJson("files", {
         path: stateRef.current.directory,
         ...(stateRef.current.showHidden ? { hidden: "1" } : {}),
       });
-      if (disposedRef.current) return;
+      if (disposedRef.current || reqSession !== stateRef.current.session || reqNav !== navigationRef.current) return;
       const nextWorkdir = result.root ?? null;
       const prevWorkdir = stateRef.current.workdir;
       setWorkdir(nextWorkdir);
@@ -1024,29 +1031,62 @@ function FileManagerApp({
 
     const persistCurrentSession = () => {
       const cur = stateRef.current;
+      if (!cur.session || committedSessionRef.current !== cur.session) return;
       saveSessionSnapshot(cur.session, {
         mode: cur.mode,
         directory: cur.directory,
         path: cur.path,
         source: cur.source,
-        anchor: richPositionRef.current,
+        anchor: cur.mode === "read" ? richPositionRef.current : null,
         scrollTop: articleRef.current?.scrollTop ?? 0,
       });
     };
 
     const restoreForSession = (targetSession: string | null) => {
+      if (!targetSession) {
+        committedSessionRef.current = null;
+        richPositionRef.current = null;
+        setMode("browse");
+        setDirectory("");
+        setItems([]);
+        setParentDir(null);
+        setAfterCursor(null);
+        setPath("");
+        setDocResult(null);
+        setRichAnchor(null);
+        setRichStatusText("");
+        return;
+      }
       const snap = readSessionSnapshot(targetSession);
       if (snap?.mode === "read" && snap.path) {
         if (stateRef.current.mode === "read" && stateRef.current.path === snap.path) {
+          committedSessionRef.current = targetSession;
+          setSource(snap.source);
+          if (snap.anchor && JSON.stringify(snap.anchor) !== JSON.stringify(richPositionRef.current)) {
+            richPositionRef.current = snap.anchor;
+            setRichAnchor(snap.anchor);
+            setRichAnchorNonce((n) => n + 1);
+          }
+          if (snap.scrollTop > 0 && articleRef.current) {
+            requestAnimationFrame(() => {
+              if (!disposedRef.current && committedSessionRef.current === targetSession && articleRef.current) {
+                articleRef.current.scrollTop = snap.scrollTop;
+              }
+            });
+          }
           void refreshSessionRoots();
           return;
         }
-        richPositionRef.current = snap.anchor;
-        setSource(snap.source);
-        void openFileRef.current(snap.path, { anchor: snap.anchor, dir: 1 }).then(() => {
-          if (!disposedRef.current && snap.scrollTop > 0 && articleRef.current) {
+        const restoreGen = generationRef.current;
+        void openFileRef.current(snap.path, { anchor: snap.anchor, dir: 1 }).then((status) => {
+          if (status !== "opened" || disposedRef.current || stateRef.current.session !== targetSession) return;
+          if (generationRef.current !== restoreGen + 1) return;
+          if (snap.source) setSource(true);
+          if (snap.scrollTop > 0 && articleRef.current) {
             requestAnimationFrame(() => {
-              if (articleRef.current) articleRef.current.scrollTop = snap.scrollTop;
+              if (!disposedRef.current && committedSessionRef.current === targetSession && articleRef.current) {
+                articleRef.current.scrollTop = snap.scrollTop;
+              }
             });
           }
         });
@@ -1054,6 +1094,7 @@ function FileManagerApp({
       }
       if (snap?.directory) {
         if (stateRef.current.mode === "browse" && stateRef.current.directory === snap.directory) {
+          committedSessionRef.current = targetSession;
           void refreshSessionRoots();
           return;
         }
@@ -1075,8 +1116,10 @@ function FileManagerApp({
       view.onSessionChange((nextSession) => {
         live.connectSession(nextSession);
         if (nextSession === stateRef.current.session && (stateRef.current.directory || stateRef.current.mode === "read")) return;
-        // 切换会话前先保存旧会话阅读/浏览状态，再取消在途请求
+        // 切换会话前先保存已提交的旧会话状态，再同时中止旧会话在途目录与文档请求
         persistCurrentSession();
+        navigationRef.current += 1;
+        filesAbortRef.current?.abort();
         generationRef.current += 1;
         docAbortRef.current?.abort();
         setSession(nextSession);
@@ -1124,9 +1167,9 @@ function FileManagerApp({
     };
   }, [clearBlobs, ctx, handleIntent, loadFiles, refreshSessionRoots, view]);
 
-  // 阅读/浏览位置变更时同步写入当前会话轻量快照，刷新页面后可直接恢复
+  // 阅读/浏览位置变更时同步写入当前会话轻量快照（仅当已提交到当前会话时写入，防过渡态串写）
   useEffect(() => {
-    if (!session) return;
+    if (!session || committedSessionRef.current !== session) return;
     if (mode === "browse" && !directory) return;
     saveSessionSnapshot(session, {
       mode,
@@ -2389,8 +2432,9 @@ function FileManagerApp({
                             }}
                             onStateChange={setRichStatusText}
                             onPositionChange={(pos) => {
-                              richPositionRef.current = pos;
                               const cur = stateRef.current;
+                              if (!cur.session || committedSessionRef.current !== cur.session || cur.mode !== "read") return;
+                              richPositionRef.current = pos;
                               saveSessionSnapshot(cur.session, {
                                 mode: cur.mode,
                                 directory: cur.directory,
