@@ -52,7 +52,13 @@ class Settings:
             token = values.get("token")
             if token is not None and not isinstance(token, str):
                 raise ValueError("token 必须是字符串")
-            config.update({key: value for key, value in values.items() if key != "token"})
+            for key, value in values.items():
+                if key == "token":
+                    continue
+                if value is None or (isinstance(value, str) and key == "api_base" and not value.strip()):
+                    config.pop(key, None)
+                else:
+                    config[key] = value
             self.model.model_validate({**config, "enabled": False})
             if values["enabled"]:
                 from contextlib import AsyncExitStack
