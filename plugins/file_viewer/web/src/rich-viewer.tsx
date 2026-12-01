@@ -12,6 +12,42 @@ import {
 
 const FRAME_URL = "/file_viewer/assets/viewer.html";
 const RETRY_MS = 3000;
+const RAW_CACHE_MAX_ENTRIES = 4;
+const RAW_CACHE_MAX_BYTES = 32 * 1024 * 1024;
+
+// 轻量富文档字节 LRU：切会话来回看不同 PDF/Office 时免重复下载；postMessage 转移所有权前 slice 拷贝一份。
+const rawDocCache = new Map<string, ArrayBuffer>();
+let rawDocCacheBytes = 0;
+
+function rawCacheKey(session: string, path: string, format: DocumentFormat): string {
+  return path.startsWith("/") ? `${path}\0${format}` : `${session}\0${path}\0${format}`;
+}
+
+function readRawCache(key: string): ArrayBuffer | null {
+  const hit = rawDocCache.get(key);
+  if (!hit) return null;
+  rawDocCache.delete(key);
+  rawDocCache.set(key, hit);
+  return hit;
+}
+
+function writeRawCache(key: string, data: ArrayBuffer): void {
+  if (data.byteLength > RAW_CACHE_MAX_BYTES) return;
+  const prev = rawDocCache.get(key);
+  if (prev) {
+    rawDocCacheBytes -= prev.byteLength;
+    rawDocCache.delete(key);
+  }
+  while (rawDocCache.size >= RAW_CACHE_MAX_ENTRIES || rawDocCacheBytes + data.byteLength > RAW_CACHE_MAX_BYTES) {
+    const oldestKey = rawDocCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldest = rawDocCache.get(oldestKey);
+    rawDocCache.delete(oldestKey);
+    if (oldest) rawDocCacheBytes -= oldest.byteLength;
+  }
+  rawDocCache.set(key, data);
+  rawDocCacheBytes += data.byteLength;
+}
 
 export type LiveOpenEvent = {
   type: "open";
@@ -113,6 +149,7 @@ type RichDocumentFrameProps = {
   anchorNonce: number;
   onQuote: (source: string, text: string, extra?: { image?: QuoteImagePayload; anchor?: QuoteAnchorPayload }) => void;
   onStateChange: (statusText: string) => void;
+  onPositionChange?: (position: DocumentAnchor) => void;
 };
 
 function resolveTheme(): "light" | "dark" {
@@ -128,10 +165,12 @@ export function RichDocumentFrame({
   anchorNonce,
   onQuote,
   onStateChange,
+  onPositionChange,
 }: RichDocumentFrameProps) {
   const frameRef = useRef<HTMLIFrameElement | null>(null);
   const readyRef = useRef(false);
   const loadedKeyRef = useRef("");
+  const loadedCacheKeyRef = useRef("");
   const latestAnchorRef = useRef<DocumentAnchor | null>(anchor);
   latestAnchorRef.current = anchor;
   const activeSessionRef = useRef(session);
@@ -144,6 +183,8 @@ export function RichDocumentFrame({
   onQuoteRef.current = onQuote;
   const onStateRef = useRef(onStateChange);
   onStateRef.current = onStateChange;
+  const onPositionRef = useRef(onPositionChange);
+  onPositionRef.current = onPositionChange;
 
   const postToFrame = (message: ReaderToFrame, transfer?: Transferable[]) => {
     const win = frameRef.current?.contentWindow;
@@ -187,8 +228,10 @@ export function RichDocumentFrame({
       } else if (msg.type === "state") {
         if (msg.sheet) {
           onStateRef.current(`工作表 · ${msg.sheet}`);
+          onPositionRef.current?.({ sheet: msg.sheet });
         } else if (msg.page && msg.totalPages) {
           onStateRef.current(`第 ${msg.page} / ${msg.totalPages} 页`);
+          onPositionRef.current?.({ page: msg.page });
         }
       } else if (msg.type === "error") {
         if (typeof msg.message === "string") setError(msg.message);
@@ -206,15 +249,56 @@ export function RichDocumentFrame({
     };
   }, []);
 
-  // 拉取二进制文档并零拷贝传给同源 iframe
+  // 拉取二进制文档并传给同源 iframe；同一文件跨会话复用当前 iframe，不同文件优先命中轻量 ArrayBuffer LRU。
   useEffect(() => {
     let cancelled = false;
     const abort = new AbortController();
-    setLoading(true);
-    setError("");
     const docKey = `${session}\0${path}`;
-    loadedKeyRef.current = "";
+    const cacheKey = rawCacheKey(session, path, format);
+
+    if (loadedCacheKeyRef.current === cacheKey && readyRef.current) {
+      loadedKeyRef.current = docKey;
+      setLoading(false);
+      setError("");
+      return () => { cancelled = true; abort.abort(); };
+    }
+
+    const deliver = (buffer: ArrayBuffer) => {
+      if (cancelled) return;
+      loadedKeyRef.current = docKey;
+      loadedCacheKeyRef.current = cacheKey;
+      setLoading(false);
+      const copy = buffer.slice(0);
+      const payload = { path, format, data: copy };
+      if (readyRef.current) {
+        postToFrame(
+          {
+            channel: READER_CHANNEL,
+            type: "open",
+            path: payload.path,
+            format: payload.format,
+            data: payload.data,
+            theme: resolveTheme(),
+            anchor: latestAnchorRef.current ?? undefined,
+          },
+          [payload.data]
+        );
+      } else {
+        pendingOpenRef.current = payload;
+      }
+    };
+
+    setError("");
     pendingOpenRef.current = null;
+    const cached = readRawCache(cacheKey);
+    if (cached) {
+      deliver(cached);
+      return () => { cancelled = true; abort.abort(); };
+    }
+
+    setLoading(true);
+    loadedKeyRef.current = "";
+    loadedCacheKeyRef.current = "";
 
     const url = `/api/dashboard/file_viewer/raw?${new URLSearchParams({
       session,
@@ -233,29 +317,8 @@ export function RichDocumentFrame({
       })
       .then((buffer) => {
         if (cancelled) return;
-        loadedKeyRef.current = docKey;
-        setLoading(false);
-        const payload = {
-          path,
-          format,
-          data: buffer,
-        };
-        if (readyRef.current) {
-          postToFrame(
-            {
-              channel: READER_CHANNEL,
-              type: "open",
-              path: payload.path,
-              format: payload.format,
-              data: payload.data,
-              theme: resolveTheme(),
-              anchor: latestAnchorRef.current ?? undefined,
-            },
-            [payload.data]
-          );
-        } else {
-          pendingOpenRef.current = payload;
-        }
+        writeRawCache(cacheKey, buffer);
+        deliver(buffer);
       })
       .catch((err) => {
         if (cancelled || abort.signal.aborted) return;
