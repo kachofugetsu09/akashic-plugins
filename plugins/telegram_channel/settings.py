@@ -13,7 +13,7 @@ from plugins.ui.contract import Configuration
 from plugins.onboarding.contract import ONBOARDING, Step
 
 SETTINGS = ServiceKey[Configuration]("telegram_channel.settings.v1")
-FIELDS = ('allow_from', 'timeout_seconds')
+FIELDS = ("allow_from", "api_base", "timeout_seconds", "stream_enabled", "show_tool_calls", "group_require_mention", "media_group_window_ms")
 
 
 class Settings:
@@ -65,13 +65,13 @@ class Settings:
                         probe_token = credentials.credential(ref)
                     if not probe_token:
                         raise ValueError("请填写 Bot token")
-                    # A token can contain ':' and URL-safe characters; path/query injection is not a token.
                     import re
                     if re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", probe_token) is None:
                         raise ValueError("Bot token 格式无效")
+                    api_base = str(config.get("api_base", "https://api.telegram.org")).rstrip("/")
                     try:
                         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8), trust_env=True) as client:
-                            async with client.get(f"{config.get('api_base', 'https://api.telegram.org')}/bot{probe_token}/getMe") as response:
+                            async with client.get(f"{api_base}/bot{probe_token}/getMe") as response:
                                 result = await response.json()
                                 status = response.status
                     except (aiohttp.ClientError, TimeoutError, ValueError):
