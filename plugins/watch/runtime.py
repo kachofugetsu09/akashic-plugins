@@ -485,7 +485,7 @@ class Runtime:
         try:
             reader = self.ctx.require(MESSAGE_CATALOG).reader(session_id)
             messages = await run_file_io(lambda: panel.read_tail_messages(reader))
-            await run_file_io(lambda: trail.record(self.root, now, label, status, trail.places(messages), panel.read_left(messages)))
+            await run_file_io(lambda: trail.record(self.root, now, label, status, trail.places(messages), panel.read_left(messages), trail.closing(messages)))
         except Exception as error:
             logger.warning("[skipped] 这一轮的足迹没有记下，下一轮看不到它：%s", type(error).__name__)
 

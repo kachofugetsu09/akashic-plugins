@@ -1,4 +1,4 @@
-"""后台回合的足迹：每轮结束按实际发生的调用记一行，下一轮醒来时带上。每轮都是新会话，这是它记得自己做过什么的地方。"""
+"""后台回合的足迹：每轮结束按实际发生的调用记一行，连同它收尾时留给下一轮的话，下一轮醒来时带上。每轮都是新会话，这是它接着上一轮往下做的地方。"""
 from __future__ import annotations
 
 import json
@@ -7,7 +7,7 @@ from collections.abc import Iterable, Mapping
 from datetime import datetime
 from pathlib import Path
 
-from plugins.ledger.contract import Message, Output, ToolCall
+from plugins.ledger.contract import ContentPart, Message, Output, ToolCall
 
 from .events import clip
 
@@ -19,6 +19,9 @@ _LINE = re.compile(r"^- \[\d{4}-(\d\d-\d\d) \d\d:\d\d\] .*?｜去过：([^｜]*)
 _COMMAND = re.compile(r"(?:^|&&|\|\||[;|])\s*([a-z][\w-]*) ([a-z][\w-]*)")
 _PLAIN = frozenset("for do if then while function cat ls echo grep find mv cp rm head tail sed awk cd mkdir touch wc sort test ip ps which sleep date".split())
 SHOWN, KEPT_DAYS = 12, 30
+# 留话只带最近几轮的：再早的那几轮，它交代的事后面的回合已经接过了
+NOTED, NOTE_CHARS = 5, 500
+_NOTE = "｜留话："
 
 
 # 一个回合去过哪些地方：调用参数里出现的站点、应用和命令行里用到的程序，按第一次出现的顺序。不认具体是哪个工具。
@@ -50,8 +53,18 @@ def _strings(value: object) -> Iterable[str]:
             yield from _strings(item)
 
 
-# 回合结束时追加一行。left 是面板同一份"留下了什么"：对用户说的话和改过的文件。
-def record(root: Path, now: datetime, label: str, status: str, went: list[str], left: list[dict[str, str]]) -> None:
+# 一个回合收尾时它自己说的话：最后一条带文字的输出。这段话用户看不到，是它留给下一轮的自己的。
+def closing(messages: Iterable[Message]) -> str:
+    for message in reversed(list(messages)):
+        if isinstance(message.body, Output):
+            text = " ".join(str(part.value) for part in message.body.parts if isinstance(part, ContentPart) and part.kind == "text")
+            if text.strip():
+                return " ".join(text.split())
+    return ""
+
+
+# 回合结束时追加一行。left 是面板同一份"留下了什么"：对用户说的话和改过的文件；note 是它收尾时说的话。
+def record(root: Path, now: datetime, label: str, status: str, went: list[str], left: list[dict[str, str]], note: str = "") -> None:
     said = [clip(" ".join(item["text"].split()), 80) for item in left if item["kind"] == "said"]
     files = list(dict.fromkeys(item["path"] for item in left if item["kind"] != "said"))
     parts = [f"- [{now:%Y-%m-%d %H:%M}] {label}" + ("" if status == "complete" else f"（{status}，没做完）"),
@@ -61,7 +74,7 @@ def record(root: Path, now: datetime, label: str, status: str, went: list[str], 
         parts.append("改了：" + "、".join(files[:8]))
     root.mkdir(parents=True, exist_ok=True)
     with (root / "trail.md").open("a", encoding="utf-8") as file:
-        file.write("｜".join(parts) + "\n")
+        file.write("｜".join(parts) + (_NOTE + clip(note.replace("｜", "|"), NOTE_CHARS) if note else "") + "\n")
 
 
 # 给下一轮看的那一段：最近几轮各做了什么，加上这段时间各处去过几轮、最近是哪天。
@@ -78,6 +91,8 @@ def render(root: Path) -> str:
                     seen[place] = (seen.get(place, (0, ""))[0] + 1, match.group(1))
     ranked = sorted(seen.items(), key=lambda item: -item[1][0])
     been = "、".join(f"{place}（{count} 轮，最近 {day}）" for place, (count, day) in ranked[:40]) or "哪里都没去过"
-    return ("你前几轮在后台做过的事（系统按实际发生的调用记的，从旧到新；每一轮都是新的会话，这是你唯一记得的部分）：\n"
-            + "\n".join(lines[-SHOWN:])
+    shown = [line if index >= len(lines) - NOTED else line.split(_NOTE, 1)[0] for index, line in enumerate(lines)][-SHOWN:]
+    return ("你前几轮在后台做过的事（去过哪、说了什么、改了什么是系统按实际发生的调用记的；「留话」是那一轮的你收尾时写给现在的你的。"
+            "从旧到新；每一轮都是新的会话，这是你唯一记得的部分）：\n"
+            + "\n".join(shown)
             + f"\n这 {KEPT_DAYS} 天里你去过的地方：{been}。没列在这里的，这段时间你一次都没去过。")
