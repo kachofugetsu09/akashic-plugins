@@ -1,1 +1,1 @@
-extra = ["feed", "kubai_icons", "phone_assist", "phone_use", "qq_channel", "qq_sender", "screenshot", "weixin_channel", "weixin_sender"]
+extra = ["feed", "kubai_icons", "phone_assist", "phone_use", "qq_channel", "qq_sender", "screenshot", "sidebar_ergonomics", "weixin_channel", "weixin_sender"]
