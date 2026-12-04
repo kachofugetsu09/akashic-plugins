@@ -3,9 +3,13 @@
 // 触发钮不在可见侧栏里（侧栏收起、窄屏抽屉）时撤掉标记，回到宿主默认定位。
 const MARK = "vpRail";
 
-function measure() {
+const shown = (el) => el.getBoundingClientRect().width > 0;
+
+// 窄屏时桌面侧栏里还藏着一个触发钮：优先取这次操作落在的那个，否则取第一个可见的。
+function measure(event) {
   const root = document.documentElement;
-  const trigger = document.querySelector(".chat-sidebar__panels");
+  const hit = event?.target instanceof Element ? event.target.closest(".chat-sidebar__panels") : null;
+  const trigger = hit ?? [...document.querySelectorAll(".chat-sidebar__panels")].find(shown);
   const rail = trigger?.closest(".chat-sidebar");
   const box = rail?.getBoundingClientRect();
   const at = trigger?.getBoundingClientRect();
