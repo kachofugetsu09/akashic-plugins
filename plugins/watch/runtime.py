@@ -17,7 +17,7 @@ from plugins.models.contract import CHAT_MODELS, MODEL_CATALOG, ModelError, Mode
 from plugins.programmatic.contract import PROGRAMMATIC
 
 from . import orders as watch_orders
-from . import panel, recent, scripts, timeline, trail, wake
+from . import panel, questions, recent, scripts, timeline, trail, wake
 from .events import Event, EventLog, clip, load_places, name_places, normalize, parse_line, read_day, read_sources
 from .settings import WAKE_MODEL, Config
 from .watcher import Call, Files, ModelFailure, ModelStats, Outcome, Reply, Verdict, judge
@@ -43,6 +43,8 @@ class State:
     last_agent: str | None = None
     review_tries: int = 0
     dream_day: str | None = None
+    # 上一次专门回看问题是什么时候
+    question_at: str | None = None
     # 时间线记到哪了：他说的话按时间、状态事件按编号
     said_until: str | None = None
     timeline_event: int = 0
@@ -65,6 +67,8 @@ class Runtime:
         self._sync_keys(self.log.keys(), self.log.live_ids())
         self._nightly: asyncio.Task[None] | None = None
         self._manual: asyncio.Task[None] | None = None
+        # 接下来这一轮是不是该改开口规矩的回合（对数、验改动）
+        self.free_rules = False
 
     def _sync_keys(self, log_keys: dict[tuple[str, str], str], live_ids: set[str]) -> None:
         cleaned_aliases: dict[str, dict[str, str]] = {}
@@ -180,6 +184,7 @@ class Runtime:
         # 复盘和整理记忆各要十几分钟：放到旁边跑，这段时间照常判事件、照常叫醒，只是不再另起待看过目
         if not self._busy():
             await self._digest(now)
+            await self._question(now)
             if not self._busy() and self._night_due(now):
                 self._nightly = await self.ctx.spawn(self._night(now, orders), name="watch-nightly")
         async with self._lock:
@@ -216,7 +221,10 @@ class Runtime:
 
     async def _ingest(self, now: datetime) -> None:
         offsets = dict(self.state.offsets)
-        rows = [(source, raw, False) for source, raw in await run_file_io(lambda: read_sources(self.root, offsets))]
+        read = await run_file_io(lambda: read_sources(self.root, offsets))
+        seen = [raw for _, raw in read if isinstance(raw, Mapping) and "observed" in raw]
+        rows = [(source, raw, False) for source, raw in read if not (isinstance(raw, Mapping) and "observed" in raw)]
+        _ = await run_file_io(lambda: questions.observe(self.root, seen, now.date()))
         for path in await run_file_io(lambda: scripts.find(self.root)):
             lines, failure = await scripts.run(self.ctx, path)
             # 脚本坏了也是一条事件，同一天只记一次，写它的主 Agent 会在待看里看到
@@ -337,9 +345,11 @@ class Runtime:
     async def _scene(self, now: datetime) -> wake.Scene:
         turns = await self._turns(now)
         channel, _, chat_id = self.config.target.partition(":")
-        return wake.Scene(now, await self._user_state(now), recent.render(turns, now, 4000), recent.stats(turns, now),
+        landed, settled = await run_file_io(lambda: (questions.stats(self.root), questions.marks(self.root)))
+        return wake.Scene(now, await self._user_state(now), recent.render(turns, now, 4000), "\n".join(filter(None, (recent.stats(turns, now), landed))),
                           count_items(self.root / "inbox.md"), count_notes(self.root / "notes.md"), channel, chat_id,
-                          str(self.root.parent), await run_file_io(lambda: trail.render(self.root)))
+                          str(self.root.parent), "\n".join(filter(None, (await run_file_io(lambda: trail.render(self.root)), settled))),
+                          count_items(self.root / "questions.md"))
 
     # 额度管的是值班员替外部事件做的叫醒。主 Agent 自己约的到点查看、标了紧急的事不受限，前者也不占额度。
     async def _wake(self, now: datetime, verdicts: list[Verdict]) -> None:
@@ -380,6 +390,32 @@ class Runtime:
             return
         _ = await self._run_agent(now, "inbox", wake.digest_prompt(await self._scene(now), fresh), "待看列表过一眼" if fresh else "对话收尾")
 
+    # 没想明白的事到了回来看的日子：单独起一轮，只办最该看的那一个；这一次轻唤醒已经叫醒过主 Agent 就等下一次。
+    async def _question(self, now: datetime) -> None:
+        last = datetime.fromisoformat(self.state.question_at) if self.state.question_at else None
+        if not self.config.question_hours or self.state.last_agent == now.isoformat() \
+                or (last is not None and now - last < timedelta(hours=self.config.question_hours)):
+            return
+        if await self._look(now, ""):
+            self.state.question_at = now.isoformat()
+
+    # 办账本里到期的一行：only 给了就只办那一种（并排回看接在每日复盘后面，不和别的行抢）。
+    async def _look(self, now: datetime, only: str) -> bool:
+        today = now.date()
+        _ = await run_file_io(lambda: questions.seed(self.root, trail.visits(self.root), today))
+        asked, known = await run_file_io(lambda: questions.due(self.root, today, only))
+        if asked is None:
+            return False
+        clues, landed, kept = await run_file_io(lambda: (questions.evidence(self.root, today), questions.stats(self.root), questions.snapshot(self.root)))
+        material = await run_file_io(lambda: questions.side(self.root, today) if asked.kind == questions.JOIN else questions.sent(self.root, today) if asked.kind == questions.TRY else "")
+        prompt = wake.question_prompt(await self._scene(now), asked.raw, asked.looks, clues, asked.kind, landed, kept, material)
+        self.free_rules = asked.kind in (questions.SAID, questions.CHANGE)
+        status = await self._run_agent(now, "question", prompt, "回看一行")
+        if status == "complete":
+            result = await run_file_io(lambda: questions.settle(self.root, asked, today, known))
+            await run_file_io(lambda: _note(self.root, now, f"回看的一行：{result}｜{clip(asked.text, 80)}"))
+        return True
+
     def _busy(self) -> bool:
         return any(task is not None and not task.done() for task in (self._nightly, self._manual))
 
@@ -417,7 +453,10 @@ class Runtime:
 
     async def _night(self, now: datetime, orders: list[watch_orders.Order]) -> None:
         try:
+            fresh = self.state.review_day != f"{now:%Y-%m-%d}"
             await self._review(now, orders)
+            if fresh and self.state.review_day == f"{now:%Y-%m-%d}":
+                _ = await self._look(datetime.now(self.zone), questions.JOIN)
             await self._dream(datetime.now(self.zone))
             await self._save()
         except Exception as error:
@@ -450,9 +489,11 @@ class Runtime:
     async def _run_agent(self, now: datetime, kind: str, prompt: str, label: str) -> str:
         selection = await self.ctx.require(CHAT_MODELS).resolve(WAKE_MODEL, self.config.model)
         session_id = f"programmatic:watch-{datetime.now(self.zone):%Y%m%d-%H%M%S}-{kind}"
+        previous = datetime.fromisoformat(self.state.last_agent) if self.state.last_agent else None
+        free, self.free_rules = self.free_rules or any(turn.kind == "user" and (previous is None or turn.at > previous) for turn in await self._turns(now)), False
         self.state.last_agent = now.isoformat()
         await self._save()
-        memory_before = self.files.text(self.config.memory_file) or ""
+        memory_before, orders_before, rows_before, inbox_before = (self.files.text(name) or "" for name in (self.config.memory_file, "watch/WATCH.md", "watch/questions.md", "watch/inbox.md"))
 
         # 开始时先记一行：面板上立刻看得到这一轮在跑，点开能看它走到哪一步；结束时同一个会话再记一行最终状态
         def begin() -> None:
@@ -477,17 +518,26 @@ class Runtime:
                 for mark, line in _changed(memory_before, self.files.text(self.config.memory_file) or ""):
                     file.write(f"- {now:%H:%M} 记忆改动：{mark} {clip(line, 300)}\n")
         await run_file_io(write)
-        await self._leave_trail(now, label, status, session_id)
+        looked = await self._leave_trail(now, label, status, session_id)
+        # 开口的规矩改了要挂验证的那一行，而且得是该改它的回合；只有占位的事件没看到画面就划掉的放回去
+        for outcome in await run_file_io(lambda: (questions.contract(self.root, orders_before, rows_before, now.date(), free),
+                                                  questions.shelve(self.root, inbox_before, looked, now.date()))):
+            if outcome:
+                await run_file_io(lambda: _note(self.root, now, outcome))
         return status
 
     # 这一轮实际去了哪、留下了什么，记一行给下一轮：它是全新的会话，不记得这一轮。
-    async def _leave_trail(self, now: datetime, label: str, status: str, session_id: str) -> None:
+    async def _leave_trail(self, now: datetime, label: str, status: str, session_id: str) -> bool:
         try:
             reader = self.ctx.require(MESSAGE_CATALOG).reader(session_id)
             messages = await run_file_io(lambda: panel.read_tail_messages(reader))
-            await run_file_io(lambda: trail.record(self.root, now, label, status, trail.places(messages), panel.read_left(messages)))
+            left = await run_file_io(lambda: panel.read_left(messages))
+            await run_file_io(lambda: (trail.record(self.root, now, label, status, trail.places(messages), left),
+                                       questions.said(self.root, now, label, [item["text"] for item in left if item["kind"] == "said"])))
+            return trail.pictured(messages)
         except Exception as error:
             logger.warning("[skipped] 这一轮的足迹没有记下，下一轮看不到它：%s", type(error).__name__)
+            return True
 
 
 def _format_usage(stat: ModelStats) -> str:
@@ -530,6 +580,7 @@ def _inbox(root: Path, now: datetime, verdicts: Sequence[Verdict], note: str = "
             f"- [{now:%Y-%m-%d %H:%M}] #{event.id} [{event.source}] {clip(event.title or event.text, 120)}"
             + (f" {event.url}" if event.url else "")
             + (f"｜{reason}" if reason else "")
+            + (f"｜{questions.OPAQUE}" if not event.url and questions.opaque(event.text or event.title) else "")
         )
         marker = f"] #{event.id} "
         replaced = False

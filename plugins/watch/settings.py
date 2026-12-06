@@ -40,6 +40,8 @@ class Config(BaseModel):
     daily_wakes: int = Field(default=8, ge=0, le=100)
     # 待看列表有新条目、而主 Agent 已经这么久没醒过时，叫它过一眼；0 表示不这样做。
     digest_hours: int = Field(default=4, ge=0, le=72)
+    # 没想明白的事到了回来看的日子，单独叫主 Agent 办一个；两次之间至少隔这么久，0 表示不这样做。
+    question_hours: int = Field(default=6, ge=0, le=72)
     review_at: str = "05:00"
     timezone: str = "Asia/Shanghai"
     memory_file: str = "memory/MEMORY.md"
@@ -94,6 +96,8 @@ FORM = SettingsForm(
         SettingsField("daily_wakes", "每天最多叫醒几次", kind="number", hint="只算值班员因外部事件叫醒的次数；超出的不丢，放进待看列表。标成紧急的、主 Agent 自己约的到点查看、待看过目都不受此限。", advanced=True),
         SettingsField("digest_hours", "待看列表多久看一次（小时）", kind="number",
                       hint="待看列表有新条目、主 Agent 又这么久没醒过时叫它过一眼；0 表示只在被叫醒和复盘时看。", advanced=True),
+        SettingsField("question_hours", "回看问题的间隔（小时）", kind="number",
+                      hint="主 Agent 对你还没想明白的事到了它自己定的日子，单独醒来办一个；两次之间至少隔这么久，0 表示不这样做。", advanced=True),
         SettingsField("review_at", "每日复盘时间", hint="HH:MM；写 off 表示不复盘。", advanced=True),
         SettingsField("timezone", "时区", advanced=True),
     ),
