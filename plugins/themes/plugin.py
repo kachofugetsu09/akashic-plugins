@@ -1,4 +1,4 @@
-"""官方扩展配色包：承接从 Core 迁出的五套经典配色，并新增石板·纸墨（Paper & Ink）配色。"""
+"""官方扩展配色包：承接从 Core 迁出的五套配色与经典暖纸感配色。"""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from plugins.ui.contract import UI
 api_version = 3
 name = "themes"
 version = "1.0.0"
-desc = "官方扩展配色：赭墨、苔绿、石灰、雾蓝·铜、暮色·低对比与石板·纸墨"
+desc = "官方扩展配色：暖纸·经典、赭墨、苔绿、石灰、雾蓝·铜与暮色·低对比"
 author = "Akashic Core"
 inject = (UI,)
 
