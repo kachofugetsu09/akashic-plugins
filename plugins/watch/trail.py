@@ -7,14 +7,14 @@ from collections.abc import Iterable, Mapping
 from datetime import datetime
 from pathlib import Path
 
-from plugins.ledger.contract import Message, Output, ToolCall
+from plugins.ledger.contract import Message, Output, ToolCall, ToolResult
 
 from .events import clip
 
 _HOST = re.compile(r"https?://(?:www\.)?([\w-]+(?:\.[\w-]+)*\.[a-z]{2,})", re.I)
 # 反向域名写法的应用标识，整个参数值就是它才算
 _APP = re.compile(r"[a-z][a-z0-9_]*(?:\.[a-z0-9_]+){2,}")
-_LINE = re.compile(r"^- \[\d{4}-(\d\d-\d\d) \d\d:\d\d\] .*?｜去过：([^｜]*)")
+_LINE = re.compile(r"^- \[(?:\d{4}-)(\d\d-\d\d) \d\d:\d\d\] .*?｜去过：([^｜]*)")
 # 命令行里每一段开头的"程序 子命令"，只看第一行；shell 自己的关键字和翻文件用的基础命令不算去处
 _COMMAND = re.compile(r"(?:^|&&|\|\||[;|])\s*([a-z][\w-]*) ([a-z][\w-]*)")
 _PLAIN = frozenset("for do if then while function cat ls echo grep find mv cp rm head tail sed awk cd mkdir touch wc sort test ip ps which sleep date".split())
@@ -81,3 +81,21 @@ def render(root: Path) -> str:
     return ("你前几轮在后台做过的事（系统按实际发生的调用记的，从旧到新；每一轮都是新的会话，这是你唯一记得的部分）：\n"
             + "\n".join(lines[-SHOWN:])
             + f"\n这 {KEPT_DAYS} 天里你去过的地方：{been}。没列在这里的，这段时间你一次都没去过。")
+
+
+# 足迹里各处去过几轮、头一回和最近一回是哪天。只数，不判多少算多。
+def visits(root: Path) -> dict[str, tuple[int, str, str]]:
+    path = root / "trail.md"
+    seen: dict[str, tuple[int, str, str]] = {}
+    for line in path.read_text(encoding="utf-8").splitlines() if path.exists() else ():
+        if match := _LINE.match(line):
+            for place in dict.fromkeys(match.group(2).split("、")):
+                if place and place != "没有出门":
+                    count, first, _ = seen.get(place, (0, match.group(1), ""))
+                    seen[place] = (count + 1, first, match.group(1))
+    return seen
+
+
+# 这一轮有没有哪一步的结果里带着画面（截图、图片）：只看到文字的不算看过一张图。
+def pictured(messages: Iterable[Message]) -> bool:
+    return any(part.kind != "text" for message in messages if isinstance(message.body, ToolResult) for part in message.body.parts)
