@@ -12,7 +12,7 @@ from plugins.ledger.contract import ContentPart, Message, MessageReader, Output,
 from plugins.models.contract import ModelCallStats
 from plugins.ui.contract import PluginUiRpcInvalidRequest
 
-from . import recent
+from . import questions, recent
 from .events import Event, clip, read_day
 from .watcher import ModelStats
 
@@ -20,9 +20,19 @@ _VERDICT = re.compile(r"^- (\d\d:\d\d) #(\S+) \[(.+?)\] (.*?) → (wake|inbox|lo
 _ROUND = re.compile(r"^- (\d\d:\d\d) (.+?)：(.+?)（会话 (\S+)）$")
 _FAILURE = re.compile(r"^- (\d\d:\d\d) 模型失败：(.*)$")
 _MEMORY = re.compile(r"^- (\d\d:\d\d) 记忆改动：([+-]) (.*)$")
+_NOTE = re.compile(r"^- (\d\d:\d\d) (.*)$")
 _WATCHER_USAGE = re.compile(
     r"^- (\d\d:\d\d) 值班模型：(.+?)｜(\d+) 次｜(?:(用量未知)|输入 (\d+)(?:（命中 (\d+)(?:/(\d+))?）)?｜输出 (\d+))$"
 )
+_METRICS_SNAP = re.compile(r"^- `?(\d{4}-\d{2}-\d{2})`?[：:]\s*(.+)$")
+_DONE_LEDGER = re.compile(r"^- (\d{4}-\d{2}-\d{2}) \[(.)\] (.*) → (\S+)$")
+_SAID_ENTRY = re.compile(r"^(\S+) (\d\d-\d\d) (\d\d):\d\d「(.*)」$")
+_UNSEEN_ENTRY = re.compile(r"^- (\d{4}-\d{2}-\d{2}) (?:\[(\d{4}-\d\d-\d\d \d\d:\d\d)\] )?#(\S+) \[([^\]]+)\] (.*)$")
+_CHANGE_HEAD = re.compile(r"^## (\d{4}-\d{2}-\d{2})\b")
+_TRY_FIELD = re.compile(r"(?:^|[｜；;\n])\s*(我在试|预期验证|截止前检查|退出条件|已递)[：:]\s*")
+_CHECK_VISITS = re.compile(r"去了 (\d+) 轮")
+_LEDGER_TAG_DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
+_LEDGER_KINDS = frozenset((questions.GUESS, questions.CHECK, questions.SAID, questions.CHANGE, questions.TRY, questions.JOIN))
 
 
 # 一天的值班记录按轮次归拢：同一分钟写下的判断、值班用量、模型失败和主 Agent 的回合是同一轮。
@@ -49,7 +59,7 @@ def read_ticks(root: Path, day: date) -> list[dict[str, object]]:
             at, row, item = match.group(1), "failures", dict[str, object](text=match.group(2))
         elif match := _WATCHER_USAGE.match(text):
             at = match.group(1)
-            ticks.setdefault(at, {"verdicts": [], "rounds": [], "failures": [], "memory": []})
+            ticks.setdefault(at, {"verdicts": [], "rounds": [], "failures": [], "memory": [], "notes": []})
             stat = _parse_watcher_usage(match)
             bucket = watcher.setdefault(at, {})
             if stat.model in bucket:
@@ -57,9 +67,18 @@ def read_ticks(root: Path, day: date) -> list[dict[str, object]]:
             else:
                 bucket[stat.model] = stat
             continue
+        elif match := _NOTE.match(text):
+            at, note_text = match.groups()
+            if note_text.startswith("回看的一行："):
+                existing_rounds = ticks.get(at, {}).get("rounds", [])
+                target = next((r for r in reversed(existing_rounds) if str(r.get("label", "")).startswith("回看一行")), None)
+                if target is not None:
+                    target["question_note"] = note_text.removeprefix("回看的一行：")
+                    continue
+            row, item = "notes", dict[str, object](text=note_text)
         else:
             continue
-        ticks.setdefault(at, {"verdicts": [], "rounds": [], "failures": [], "memory": []})[row].append(item)
+        ticks.setdefault(at, {"verdicts": [], "rounds": [], "failures": [], "memory": [], "notes": []})[row].append(item)
     return [
         {"at": at, **rows, "watcher": [item.to_dict() for item in watcher.get(at, {}).values()]}
         for at, rows in sorted(ticks.items())
@@ -441,3 +460,289 @@ def parse_int_arg(
     if value < minimum or (maximum is not None and value > maximum):
         raise PluginUiRpcInvalidRequest(f"{key} 超出允许范围")
     return value
+
+
+def _read_text(path: Path) -> str:
+    return path.read_text(encoding="utf-8") if path.is_file() else ""
+
+
+def _split_top_level(text: str, sep: str = "；") -> list[str]:
+    parts: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    for ch in text:
+        if ch in "（(":
+            depth += 1
+        elif ch in "）)" and depth > 0:
+            depth -= 1
+        if ch == sep and depth == 0:
+            item = "".join(buf).strip().rstrip("。")
+            if item:
+                parts.append(item)
+            buf.clear()
+            continue
+        buf.append(ch)
+    tail = "".join(buf).strip().rstrip("。")
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _split_clause(clause: str) -> dict[str, str]:
+    if clause.endswith("）") and "（" in clause:
+        depth = 0
+        split_at = -1
+        for idx in range(len(clause) - 1, -1, -1):
+            ch = clause[idx]
+            if ch == "）":
+                depth += 1
+            elif ch == "（":
+                depth -= 1
+                if depth == 0:
+                    split_at = idx
+                    break
+        if split_at > 0:
+            return {"head": clause[:split_at].strip(), "detail": clause[split_at + 1 : -1].strip()}
+    return {"head": clause, "detail": ""}
+
+
+def _parse_metrics(lines: Iterable[str]) -> dict[str, object]:
+    defs: list[dict[str, str]] = []
+    snapshots: list[dict[str, object]] = []
+    for raw in lines:
+        line = raw.strip()
+        if not line.startswith("- "):
+            continue
+        if snap := _METRICS_SNAP.match(line):
+            clauses = [_split_clause(c) for c in _split_top_level(snap.group(2))]
+            snapshots.append({"date": snap.group(1), "text": snap.group(2), "clauses": clauses})
+            continue
+        body = line[2:].strip()
+        left, _, guard = body.partition("→ 看住那一头的数：")
+        name_match = re.match(r"^\*\*(.+?)\*\*[：:]?\s*(.*)$", left.strip())
+        name = name_match.group(1) if name_match else left.split("（", 1)[0].split("｜", 1)[0].strip()
+        rest = name_match.group(2).strip() if name_match else left.strip()
+        defs.append({"name": name, "detail": rest, "guard": guard.strip().rstrip("。"), "raw": body})
+    snapshots.reverse()
+    return {"defs": defs, "snapshots": snapshots[:5]}
+
+
+def _is_ledger_row(line: str) -> bool:
+    stripped = line.lstrip()
+    if not stripped.startswith("- ["):
+        return False
+    return bool(_LEDGER_TAG_DAY.search(stripped)) or any(f"[{kind}]" in stripped for kind in _LEDGER_KINDS)
+
+
+def _split_try_parts(text: str) -> list[dict[str, str]]:
+    matches = list(_TRY_FIELD.finditer(text))
+    if not matches:
+        return []
+    parts: list[dict[str, str]] = []
+    lead = text[: matches[0].start()].strip("｜；; ")
+    if lead:
+        parts.append({"label": "主题", "value": lead})
+    for idx, match in enumerate(matches):
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
+        value = text[match.end() : end].strip("｜；; ")
+        if value:
+            parts.append({"label": match.group(1), "value": value})
+    return parts
+
+
+def _parse_changes(content: str) -> list[dict[str, object]]:
+    blocks: list[dict[str, object]] = []
+    current: dict[str, object] | None = None
+    section = ""
+    for raw in content.splitlines():
+        line = raw.strip()
+        if head := _CHANGE_HEAD.match(line):
+            current = {"date": head.group(1), "before": [], "after": []}
+            blocks.append(current)
+            section = ""
+        elif current is None:
+            continue
+        elif line.startswith("改之前"):
+            section = "before"
+        elif line.startswith("改之后"):
+            section = "after"
+        elif line and section in ("before", "after"):
+            bucket = cast(list[str], current[section])
+            bucket.append(line)
+    blocks.reverse()
+    return blocks[:10]
+
+
+def _parse_unseen(content: str) -> list[dict[str, object]]:
+    items: list[dict[str, object]] = []
+    for raw in content.splitlines():
+        line = raw.strip()
+        if not line.startswith("- "):
+            continue
+        if match := _UNSEEN_ENTRY.match(line):
+            items.append({
+                "date": match.group(1),
+                "at": match.group(2) or "",
+                "id": match.group(3),
+                "source": match.group(4),
+                "text": match.group(5).strip(),
+            })
+        else:
+            items.append({"date": "", "at": "", "id": "", "source": "", "text": line[2:].strip()})
+    items.reverse()
+    return items
+
+
+def _parse_archive_ledger(content: str) -> dict[str, object]:
+    items: list[dict[str, str]] = []
+    by_result: dict[str, int] = {}
+    for raw in content.splitlines():
+        if match := _DONE_LEDGER.match(raw.strip()):
+            result = match.group(4)
+            by_result[result] = by_result.get(result, 0) + 1
+            items.append({"date": match.group(1), "kind": match.group(2), "text": match.group(3).strip(), "result": result})
+    items.reverse()
+    return {"total": len(items), "by_result": by_result, "items": items[:30]}
+
+
+def read_ledger(root: Path, today: date) -> dict[str, object]:
+    q_text = _read_text(root / "questions.md")
+    own_lines: list[str] = []
+    ledger_lines: list[str] = []
+    in_own = False
+    for line in q_text.splitlines():
+        if line.startswith("#"):
+            in_own = "我在数的" in line
+            continue
+        if in_own and not _is_ledger_row(line):
+            own_lines.append(line)
+        else:
+            ledger_lines.append(line)
+
+    parsed_rows = questions.parse("\n".join(ledger_lines))
+    deduped: dict[tuple[str, str, str], dict[str, object]] = {}
+    for row in parsed_rows:
+        due = row.day.isoformat() if row.day else ""
+        key = (row.kind, due, row.text)
+        if key in deduped:
+            existing = deduped[key]
+            existing["count"] = _as_int(existing["count"]) + 1
+            existing["looks"] = max(_as_int(existing["looks"]), row.looks)
+            continue
+        entry: dict[str, object] = {
+            "kind": row.kind,
+            "due": due,
+            "days_left": (row.day - today).days if row.day else None,
+            "looks": row.looks,
+            "count": 1,
+            "text": row.text,
+            "verdict": row.verdict,
+        }
+        if row.kind == questions.CHECK:
+            if m_visits := _CHECK_VISITS.search(row.text):
+                entry["visits"] = int(m_visits.group(1))
+        elif row.kind == questions.TRY:
+            if parts := _split_try_parts(row.text):
+                entry["parts"] = parts
+        deduped[key] = entry
+    active = list(deduped.values())
+
+    waiting_rows = questions.parse(_read_text(root / questions.WAITING))
+    waiting: list[dict[str, object]] = []
+    for row in waiting_rows:
+        item: dict[str, object] = {
+            "kind": row.kind,
+            "due": row.day.isoformat() if row.day else "",
+            "days_left": (row.day - today).days if row.day else None,
+            "text": row.text,
+        }
+        if match := _SAID_ENTRY.match(row.text):
+            item["who"] = match.group(1)
+            item["at"] = f"{match.group(2)} {match.group(3)}"
+            item["head"] = match.group(4)
+        waiting.append(item)
+
+    unseen = _parse_unseen(_read_text(root / "unseen.md"))
+    changes = _parse_changes(_read_text(root / questions.CHANGES))
+    archive = _parse_archive_ledger(_read_text(root / "archive.md"))
+    counts = {
+        "guess": sum(1 for row in active if row["kind"] == questions.GUESS),
+        "try": sum(1 for row in active if row["kind"] == questions.TRY),
+        "check": sum(1 for row in active if row["kind"] == questions.CHECK),
+        "say": sum(1 for row in active if row["kind"] == questions.SAID),
+        "change": sum(1 for row in active if row["kind"] == questions.CHANGE),
+        "join": sum(1 for row in active if row["kind"] == questions.JOIN),
+        "waiting": len(waiting),
+        "unseen": len(unseen),
+        "total_active": len(active),
+        "settled": _as_int(archive["total"]),
+    }
+    return {
+        "metrics": _parse_metrics(own_lines),
+        "active": active,
+        "waiting": waiting,
+        "unseen": unseen,
+        "changes": changes,
+        "archive": archive,
+        "counts": counts,
+    }
+
+
+def _match_said_outcome(text: str, candidates: list[tuple[str, str]]) -> str:
+    norm = " ".join(text.split()).replace("」", "")
+    if not norm:
+        return ""
+    best_len = 0
+    best_outcome = ""
+    for head, outcome in candidates:
+        if not head:
+            continue
+        if norm.startswith(head[:20]) or head.startswith(norm[:20]):
+            overlap = 0
+            for a, b in zip(norm, head, strict=False):
+                if a != b:
+                    break
+                overlap += 1
+            if overlap > best_len:
+                best_len = overlap
+                best_outcome = outcome
+    return best_outcome
+
+
+def annotate_said_outcomes(
+    root: Path,
+    day: date,
+    talk: list[dict[str, str]],
+    ticks: Iterable[Mapping[str, object]],
+) -> None:
+    mm_dd = f"{day:%m-%d}"
+    candidates: list[tuple[str, str]] = []
+    for raw in _read_text(root / "archive.md").splitlines():
+        if (m_done := _DONE_LEDGER.match(raw.strip())) and m_done.group(2) == questions.SAID:
+            if m_said := _SAID_ENTRY.match(m_done.group(3).strip()):
+                if m_said.group(2) == mm_dd:
+                    candidates.append((m_said.group(4), m_done.group(4)))
+    for row in questions.parse(_read_text(root / questions.WAITING)):
+        if row.kind == questions.SAID and (m_said := _SAID_ENTRY.match(row.text)):
+            if m_said.group(2) == mm_dd:
+                candidates.append((m_said.group(4), "等回音"))
+    if not candidates:
+        return
+    for row in talk:
+        if row.get("kind") == "push":
+            if outcome := _match_said_outcome(str(row.get("text") or ""), candidates):
+                row["outcome"] = outcome
+    for tick in ticks:
+        raw_rounds = tick.get("rounds")
+        if not isinstance(raw_rounds, list):
+            continue
+        for round_item in raw_rounds:
+            if not isinstance(round_item, Mapping):
+                continue
+            left = round_item.get("left")
+            if not isinstance(left, list):
+                continue
+            for entry in left:
+                if isinstance(entry, dict) and entry.get("kind") == "said":
+                    if outcome := _match_said_outcome(str(entry.get("text") or ""), candidates):
+                        entry["outcome"] = outcome

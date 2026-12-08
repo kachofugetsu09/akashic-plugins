@@ -435,6 +435,9 @@ class Runtime:
                 _ = await self._run_agent(now, "review", wake.review_prompt(await self._scene(now), soon, self.config.profile_file), "每日复盘（手动）")
             elif kind == "dream":
                 _ = await self._run_agent(now, "dream", wake.dream_prompt(await self._scene(now), self.config.profile_file), "整理记忆（手动）")
+            elif kind == "question":
+                if not await self._look(now, ""):
+                    await run_file_io(lambda: _note(self.root, now, "回看一行：眼下没有到期的账本行"))
             else:
                 fresh = await run_file_io(lambda: _fresh(self.root / "inbox.md", None))
                 _ = await self._run_agent(now, "inbox", wake.digest_prompt(await self._scene(now), fresh), "待看列表过一眼（手动）")

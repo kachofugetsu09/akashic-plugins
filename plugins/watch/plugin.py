@@ -40,7 +40,7 @@ POINTER = (
 
 api_version = 3
 name = "watch"
-version = "1.17.0"
+version = "1.18.0"
 desc = "值班（默认关闭）：便宜的模型看着事件流，只在该叫的时候叫醒主 Agent；找不到低价或免费 token 时不建议开启"
 inject = (PLUGIN_CONFIG, CHAT_MODELS, MODEL_CATALOG, MESSAGE_CATALOG, PROGRAMMATIC, PROCESSES)
 workspace_roots = ("watch",)
@@ -135,19 +135,21 @@ async def apply(ctx: Context) -> None:
                 )
             if method == "run":
                 kind = str(payload.get("kind") or "")
-                if kind not in ("review", "dream", "inbox") or not config.target:
-                    raise PluginUiRpcInvalidRequest("kind 只能是 review、dream、inbox，并且要先配置主对话")
+                if kind not in ("review", "dream", "inbox", "question") or not config.target:
+                    raise PluginUiRpcInvalidRequest("kind 只能是 review、dream、inbox、question，并且要先配置主对话")
                 return {"status": await runtime.kick(kind)}
             if method != "day":
                 raise PluginUiRpcInvalidRequest(f"不支持的查询：{method}")
             day = panel.parse_day(payload, now.date())
             talk = await run_file_io(lambda: panel.read_talk(catalog.reader(config.target), day, now)) if config.target else []
             ticks, usage = await run_file_io(lambda: panel.read_day_usage(runtime.root, day, catalog.reader, call_stats))
+            await run_file_io(lambda: panel.annotate_said_outcomes(runtime.root, day, talk, ticks))
             ticks = panel.compact_ticks_for_day(ticks)
             lanes = await run_file_io(lambda: panel.read_lanes(runtime.root, day))
-            files = {name: runtime.files.text(f"watch/{name}") or "" for name in ("WATCH.md", "notes.md", "inbox.md")}
+            ledger = await run_file_io(lambda: panel.read_ledger(runtime.root, now.date()))
+            files = {name: runtime.files.text(f"watch/{name}") or "" for name in ("WATCH.md", "notes.md", "inbox.md", "questions.md")}
             return {"date": day.isoformat(), "today": now.date().isoformat(), "now": f"{now:%H:%M}", "interval": config.interval_minutes,
-                    "ticks": ticks, "lanes": lanes, "talk": talk, "files": files, "usage": usage}
+                    "ticks": ticks, "lanes": lanes, "talk": talk, "files": files, "usage": usage, "ledger": ledger}
 
         return await child.require(UI_SLOTS).register_plugin_ui(
             child, PluginUiDefinition(module="plugin_ui.js", stylesheet="plugin_ui.css", slots=("sidebar.panels",)), query=query)

@@ -4,7 +4,9 @@ import "./plugin-ui.css";
 const ICON = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="8" cy="8" r="5.5"/><path d="M8 5v3l2 1.5"/></svg>';
 const STATUS = { "进行中": "进行中…", complete: "做完了", timeout: "超时", failed: "失败", error: "出错", cancelled: "被取消" };
 const status = (round) => STATUS[round.status] ?? round.status;
-const FILES = [["WATCH.md", "嘱托"], ["notes.md", "便签"], ["inbox.md", "待看"]];
+const TABS = [["today", "这一天"], ["ledger", "账本"], ["WATCH.md", "嘱托"], ["notes.md", "便签"], ["inbox.md", "待看"]];
+const OPAQUE_MARK = "正文只有占位，实际内容在别处";
+const RETURNED_MARK = "〔上一轮没看到内容就划掉了，已放回〕";
 
 function h(tag, className, text, children) {
   const node = document.createElement(tag);
@@ -59,8 +61,23 @@ function section(title, hint, children) {
   return h("section", "watch-sec", null, [h("h3", null, title, [hint ? h("small", null, hint) : null]), ...children]);
 }
 
+function ledgerPulse(data) {
+  const c = data.ledger?.counts ?? {};
+  const inboxLen = parseInbox(data.files?.["inbox.md"]).length;
+  const parts = [
+    c.guess ? `在猜 ${c.guess}` : "",
+    c.try ? `在试 ${c.try}` : "",
+    c.check ? `在查 ${c.check}` : "",
+    c.change ? `待验 ${c.change}` : "",
+    c.waiting ? `等回音 ${c.waiting}` : "",
+    c.unseen ? `未看清 ${c.unseen}` : "",
+    inboxLen ? `待看 ${inboxLen}` : "",
+  ].filter(Boolean);
+  return parts.length ? h("p", `watch-sub${c.unseen ? " watch-soon" : ""}`, `账本：${parts.join(" · ")}`) : null;
+}
+
 function compactView(data, panel) {
-  const rounds = allRounds(data).map((round) => ({ at: round.at, text: `${round.label}：${round.said || status(round)}` }));
+  const rounds = allRounds(data).map((round) => ({ at: round.at, text: `${round.label}：${round.question_note || round.said || status(round)}` }));
   const said = data.talk.filter((row) => row.kind === "push").map((row) => ({ at: row.at, text: `说了一句：${row.text}` }));
   const recent = [...rounds, ...said].sort((a, b) => b.at.localeCompare(a.at)).slice(0, 4);
   const hasUsage = data.usage?.watcher?.total?.calls || data.usage?.agent?.total?.calls;
@@ -68,6 +85,7 @@ function compactView(data, panel) {
     h("p", "watch-line", `今天${summary(data)}`),
     h("p", "watch-sub", `每 ${data.interval} 分钟看一次 · 上次 ${data.ticks.at(-1)?.at ?? "还没有"}`),
     hasUsage ? h("p", "watch-sub watch-stat", `${briefUsage("值班", data.usage.watcher.total)} · ${briefUsage("唤醒", data.usage.agent.total)}`) : null,
+    ledgerPulse(data),
     recent.length ? h("ul", "watch-mini", null, recent.map((row) => h("li", null, null, [h("time", null, row.at), h("span", null, row.text)]))) : null,
     button("watch-more", "看全部", () => panel.setSize("expanded")),
   ]);
@@ -105,14 +123,29 @@ function rich(text) {
 const LEFT = { rule: "改了嘱托", note: "记了便签", memory: "改了记忆", file: "改了文件" };
 
 // 一个后台回合一行：它对你说的话直接摆出来，改过的东西逐条列出；点开是当时的状态和每一步。
+function questionVerdictClass(verdict) {
+  if (verdict === "押中" || verdict === "接成来源" || verdict === "留下") return "said";
+  if (verdict === "押错" || verdict === "改回") return "wake";
+  return "did";
+}
+
 function roundRow(data, round, query) {
   const said = round.left.filter((item) => item.kind === "said");
   const did = round.left.filter((item) => item.kind !== "said");
-  const to = said.length ? ["对你说", "said"] : did.length ? ["悄悄做了", "did"] : ["没留下什么", ""];
+  const qNote = round.question_note || "";
+  const [qOutcome, qTarget] = qNote.split("｜");
+  let to = said.length ? ["对你说", "said"] : did.length ? ["悄悄做了", "did"]
+    : qNote ? [qOutcome, questionVerdictClass(qOutcome)] : ["没留下什么", ""];
+  if (said.length === 1 && said[0].outcome) to = [`对你说 · ${said[0].outcome}`, said[0].outcome === "划走" || said[0].outcome === "没动静" ? "did" : "said"];
   const meta = [round.steps ? `${round.steps} 步` : "", round.status === "complete" ? "" : status(round)].filter(Boolean).join(" · ");
+  const fallbackText = qNote ? (qTarget || qOutcome) : (round.said || status(round)).split("\n")[0];
   const row = h("details", "watch-r", null, [h("summary", null, null, [h("time", null, round.at), h("div", null, null, [
-    ...said.map((item) => h("p", "watch-push", null, rich(item.text))),
-    h("p", null, null, [h("span", "watch-who", round.label), document.createTextNode(did.length || said.length ? "" : (round.said || status(round)).split("\n")[0])]),
+    ...said.flatMap((item) => [
+      h("p", "watch-push", null, rich(item.text)),
+      said.length > 1 && item.outcome ? h("p", "watch-sub", `去向：${item.outcome}`) : null,
+    ]),
+    h("p", null, null, [h("span", "watch-who", round.label), document.createTextNode(did.length || said.length ? "" : fallbackText)]),
+    qNote && (did.length || said.length) ? h("p", "watch-sub", `回看结果：${qNote}`) : null,
     did.length ? h("ul", "watch-left", null, did.map((item) => h("li", null, null, [h("span", null, LEFT[item.kind]),
       h("span", null, null, item.text ? rich(item.text) : [document.createTextNode(item.path)])]))) : null,
     meta ? h("p", "watch-sub", meta) : null,
@@ -178,13 +211,26 @@ function ledgerView(data, query) {
   for (const round of allRounds(data)) rows.push({ at: round.at, rank: 2, node: roundRow(data, round, query) });
   for (const row of data.talk) {
     if (row.kind === "push" && pushed.some((text) => row.text.startsWith(text))) continue;
+    const outLabel = row.outcome ? `对你说 · ${row.outcome}` : "对你说";
+    const outClass = row.outcome === "划走" || row.outcome === "没动静" ? "watch-to" : "watch-to watch-to--said";
     rows.push({ at: row.at, rank: 3, node: h("div", "watch-r", null, [h("time", null, row.at),
       row.kind === "push" ? h("p", "watch-push", null, rich(row.text)) : h("p", "watch-you", null, [h("span", "watch-who", "你"), document.createTextNode(row.text)]),
-      row.kind === "push" ? h("span", "watch-to watch-to--said", "对你说") : null]) });
+      row.kind === "push" ? h("span", outClass, outLabel) : null]) });
   }
   for (const lane of data.lanes) for (const segment of lane.segments) {
     if (segment.at !== "00:00") rows.push({ at: segment.at, rank: 0, node: h("div", "watch-mark", null, [h("time", null, segment.at),
       h("span", null, segment.text, [h("small", null, lane.source)])]) });
+  }
+  for (const tick of data.ticks) {
+    for (const note of tick.notes ?? []) {
+      const warn = /退回|没看清|没有叫醒|异常/.test(note.text);
+      rows.push({ at: tick.at, rank: 0.5, node: h("div", "watch-mark", null, [h("time", null, tick.at),
+        h("span", warn ? "watch-soon" : null, null, [...rich(note.text), h("small", null, "系统记事")])]) });
+    }
+    for (const fail of tick.failures ?? []) {
+      rows.push({ at: tick.at, rank: 1.5, node: h("div", "watch-r", null, [h("time", null, tick.at),
+        h("p", "watch-soon", `模型失败：${fail.text}`), h("span", "watch-to watch-to--wake", "异常")]) });
+    }
   }
   const makeQuiet = () => ({ total: 0, counts: new Map(), fromSeq: null, toSeq: null, items: [], lastAt: null });
   let quiet = makeQuiet();
@@ -285,6 +331,217 @@ function notesView(text) {
   return out.length ? out : [h("p", "watch-why", "便签是空的")];
 }
 
+function parseInbox(text) {
+  const items = [];
+  for (const rawLine of String(text ?? "").split("\n")) {
+    const line = rawLine.trim();
+    if (!line.startsWith("- ")) continue;
+    let body = line.slice(2);
+    const returned = body.includes(RETURNED_MARK);
+    if (returned) body = body.replace(RETURNED_MARK, "").trim();
+    const match = body.match(/^\[(\d{4}-\d\d-\d\d \d\d:\d\d)\]\s+#(\S+)\s+\[([^\]]+)\]\s*(.*)$/);
+    if (!match) {
+      items.push({ at: "", id: "", source: "", title: body, url: "", reason: "", opaque: body.includes(OPAQUE_MARK), returned, raw: line });
+      continue;
+    }
+    const [, at, id, source, tail] = match;
+    const segs = tail.split("｜");
+    const opaque = segs.some((seg) => seg.trim() === OPAQUE_MARK);
+    const reasons = segs.slice(1).filter((seg) => seg.trim() && seg.trim() !== OPAQUE_MARK).map((seg) => seg.trim());
+    let title = segs[0].trim();
+    let url = "";
+    const urlMatch = title.match(/\s+(https?:\/\/\S+)$/);
+    if (urlMatch) {
+      url = urlMatch[1];
+      title = title.slice(0, urlMatch.index).trim();
+    }
+    items.push({ at, id, source, title, url, reason: reasons.join("；"), opaque, returned, raw: line });
+  }
+  return items;
+}
+
+function inboxTabView(text, state) {
+  const items = parseInbox(text);
+  const raw = button("watch-more", state.inboxRaw ? "收起原文" : "查看原文", () => { state.inboxRaw = !state.inboxRaw; state.redraw(); });
+  raw.setAttribute("aria-expanded", String(Boolean(state.inboxRaw)));
+  if (!items.length) {
+    return [h("p", "watch-why", "待看列表是空的"), raw, state.inboxRaw ? h("pre", "watch-file", text || "（空）") : null];
+  }
+  const rows = items.map((item) => {
+    const flag = item.returned ? ["已放回", "wake"] : item.opaque ? ["只有占位", "inbox"] : [item.id ? `#${item.id}` : "", ""];
+    const subParts = [
+      item.returned ? "上一轮没看到内容就划掉了，已放回" : "",
+      item.opaque && !item.returned ? OPAQUE_MARK : "",
+      item.reason || "",
+    ].filter(Boolean);
+    const details = [];
+    if (item.url) {
+      const link = h("a", "watch-more", item.url);
+      link.href = item.url;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      details.push(h("p", "watch-sub", null, [link]));
+    }
+    if (item.reason) details.push(h("p", "watch-why", item.reason));
+    if (item.raw) details.push(h("p", "watch-sub watch-stat", item.raw));
+    const head = h("div", null, null, [
+      h("p", null, null, [item.source ? h("span", "watch-who", item.source) : null, ...rich(item.title)]),
+      subParts.length ? h("p", `watch-sub${item.returned || item.opaque ? " watch-soon" : ""}`, subParts.join(" · ")) : null,
+    ]);
+    const right = h("span", `watch-to${flag[1] ? ` watch-to--${flag[1]}` : ""}`, flag[0]);
+    if (!details.length) return h("div", "watch-r", null, [h("time", null, item.at ? item.at.slice(5) : ""), head, right]);
+    return h("details", "watch-r", null, [h("summary", null, null, [h("time", null, item.at ? item.at.slice(5) : ""), head, right]),
+      h("div", "watch-round-body", null, details)]);
+  });
+  return [section("待看列表", `${items.length} 条`, [h("div", "watch-ledger watch-agenda", null, rows)]),
+    raw, state.inboxRaw ? h("pre", "watch-file", text || "（空）") : null];
+}
+
+function kindTagClass(kind) {
+  if (kind === "试" || kind === "改") return "watch-tag watch-tag--focus";
+  if (kind === "查") return "watch-tag watch-tag--warn";
+  return "watch-tag";
+}
+
+function dueText(due, daysLeft) {
+  if (!due) return ["待定", false];
+  const mmdd = due.slice(5, 10);
+  if (daysLeft != null && daysLeft < 0) return [`${mmdd} 已过期`, true];
+  if (daysLeft === 0) return ["今天到期", true];
+  if (daysLeft === 1) return ["明天到期", false];
+  return [`${mmdd} 到期`, false];
+}
+
+function changeDiffNode(block) {
+  const before = (block.before ?? []).join("；") || "（没有）";
+  const after = (block.after ?? []).join("；") || "（没有）";
+  return h("div", "watch-diff", null, [
+    h("span", null, `${block.date} 前`), h("span", null, null, rich(before)),
+    h("span", null, `${block.date} 后`), h("span", null, null, rich(after)),
+  ]);
+}
+
+function ledgerTabView(data, state) {
+  const ledger = data.ledger ?? {};
+  const metrics = ledger.metrics ?? { defs: [], snapshots: [] };
+  const active = ledger.active ?? [];
+  const waiting = ledger.waiting ?? [];
+  const unseen = ledger.unseen ?? [];
+  const changes = ledger.changes ?? [];
+  const archive = ledger.archive ?? { total: 0, by_result: {}, items: [] };
+  const out = [];
+
+  if (metrics.snapshots?.length || metrics.defs?.length) {
+    const latest = metrics.snapshots?.[0];
+    const cards = latest?.clauses?.length
+      ? latest.clauses.map((c) => h("div", "watch-usage-card", null, [
+          h("p", "watch-metric-head", null, rich(c.head)),
+          c.detail ? h("p", "watch-metric-detail", null, rich(c.detail)) : null,
+        ]))
+      : (metrics.defs ?? []).map((d) => h("div", "watch-usage-card", null, [
+          h("p", "watch-metric-head", d.name),
+          d.detail ? h("p", "watch-metric-detail", null, rich(d.detail)) : null,
+        ]));
+    const foldItems = [
+      ...(metrics.defs ?? []).map((d) => h("li", null, null, [
+        h("span", "watch-key", d.name),
+        h("span", null, null, [...rich(d.detail), d.guard ? h("small", "watch-why", ` → 看住那一头：${d.guard}`) : null]),
+      ])),
+      ...(metrics.snapshots ?? []).slice(1).map((snap) => h("li", null, null, [
+        h("span", "watch-key", snap.date),
+        h("span", null, null, rich(snap.text)),
+      ])),
+    ];
+    out.push(section("我在数的", latest ? latest.date : `${metrics.defs.length} 项`, [
+      h("div", "watch-usage-bar watch-metrics", null, cards),
+      foldItems.length ? h("details", "watch-fold", null, [h("summary", null, "指标口径与历史快照"), h("ul", "watch-env", null, foldItems)]) : null,
+    ]));
+  }
+
+  const c = ledger.counts ?? {};
+  const kindSummary = [[c.guess, "猜"], [c.try, "试"], [c.change, "改"], [c.say, "说"], [c.check, "查"], [c.join, "拼"]]
+    .filter(([n]) => n > 0).map(([n, k]) => `${n} ${k}`).join(" · ");
+  const activeRows = active.map((item) => {
+    const [when, soon] = dueText(item.due, item.days_left);
+    const title = item.kind === "查" ? item.text.split(/[：:]/, 1)[0]
+      : item.kind === "试" && item.parts?.[0]?.label === "主题" ? item.parts[0].value
+      : item.text;
+    const right = item.visits != null ? `${item.visits} 轮` : item.looks ? `回看 ${item.looks} 回` : "展开";
+    const meta = [
+      item.due ? `到期 ${item.due}` : "",
+      item.looks ? `已回看 ${item.looks} 回` : "尚未回看",
+      item.count > 1 ? `文件中出现 ${item.count} 次` : "",
+      item.verdict ? `待归档结论：${item.verdict}` : "",
+    ].filter(Boolean).join(" · ");
+    const bodyNodes = [
+      item.parts?.length
+        ? h("ul", "watch-left", null, item.parts.filter((p) => p.label !== "主题").map((p) =>
+            h("li", null, null, [h("span", null, p.label), h("span", null, null, rich(p.value))])))
+        : h("p", "watch-said", null, rich(item.text)),
+      item.kind === "改" && changes[0] ? changeDiffNode(changes[0]) : null,
+      h("p", "watch-sub", meta),
+    ];
+    return h("details", "watch-r", null, [
+      h("summary", null, null, [
+        h("time", soon ? "watch-soon" : null, when),
+        h("p", null, null, [
+          h("span", kindTagClass(item.kind), item.kind),
+          ...rich(title),
+          item.count > 1 ? h("span", "watch-stat", ` ×${item.count}`) : null,
+        ]),
+        h("span", `watch-to${soon ? " watch-soon" : ""}`, right),
+      ]),
+      h("div", "watch-round-body", null, bodyNodes),
+    ]);
+  });
+  out.push(section("正在看的", kindSummary || `${active.length} 条`, [
+    activeRows.length ? h("div", "watch-ledger watch-agenda", null, activeRows) : h("p", "watch-why", "眼下没有未结账条目"),
+  ]));
+
+  if (waiting.length || unseen.length) {
+    const queueRows = [
+      ...waiting.map((w) => h("div", "watch-r", null, [
+        h("time", null, "等回音"),
+        h("p", null, null, [h("span", "watch-tag", w.kind), ...rich(w.text)]),
+        h("span", "watch-to", w.days_left != null ? (w.days_left <= 0 ? "待对账" : `剩 ${w.days_left} 天`) : w.due),
+      ])),
+      ...unseen.map((u) => h("div", "watch-r", null, [
+        h("time", "watch-soon", "未看清"),
+        h("p", null, null, [h("span", "watch-tag watch-tag--warn", u.source || "占位"), ...rich(u.text)]),
+        h("span", "watch-to watch-soon", u.at ? u.at.slice(5) : u.date),
+      ])),
+    ];
+    out.push(section("等回音与未看清", `${waiting.length + unseen.length} 条`, [h("div", "watch-ledger watch-agenda", null, queueRows)]));
+  }
+
+  if (changes.length) {
+    out.push(h("details", "watch-fold", null, [
+      h("summary", null, `开口规矩改动记录（${changes.length} 次）`),
+      h("div", null, null, changes.map(changeDiffNode)),
+    ]));
+  }
+
+  const statSummary = Object.entries(archive.by_result ?? {}).map(([k, v]) => `${k} ${v}`).join(" · ");
+  out.push(h("details", "watch-box", null, [
+    h("summary", null, null, [
+      h("span", null, "已结账 / 沉淀"),
+      h("span", "watch-stat", archive.total ? `共 ${archive.total} 条${statSummary ? ` · ${statSummary}` : ""}` : "暂无记录"),
+    ]),
+    archive.items?.length
+      ? h("div", "watch-ledger watch-agenda", null, archive.items.map((row) => h("div", "watch-r", null, [
+          h("time", null, row.date.slice(5)),
+          h("p", null, null, [h("span", kindTagClass(row.kind), row.kind), ...rich(row.text)]),
+          h("span", `watch-to${row.result === "押中" || row.result === "接成来源" || row.result === "留下" || row.result === "点开" || row.result === "看了" ? " watch-to--said" : row.result === "押错" || row.result === "改回" ? " watch-to--wake" : ""}`, row.result),
+        ])))
+      : h("p", "watch-why", "还没有已结账条目", null),
+  ]));
+
+  const raw = button("watch-more", state.ledgerRaw ? "收起原文" : "查看原文", () => { state.ledgerRaw = !state.ledgerRaw; state.redraw(); });
+  raw.setAttribute("aria-expanded", String(Boolean(state.ledgerRaw)));
+  out.push(raw, state.ledgerRaw ? h("pre", "watch-file", data.files?.["questions.md"] || "（空）") : null);
+  return out;
+}
+
 function usageView(data) {
   const card = (label, group, empty) => h("div", "watch-usage-card", null, [h("b", null, label),
     group?.total?.calls ? usageList(group.models) : h("p", "watch-why", empty)]);
@@ -292,7 +549,7 @@ function usageView(data) {
 }
 
 function mount(host, context) {
-  const state = { data: null, tab: "today", raw: false, redraw: () => {}, error: "", note: "", kicking: false, timer: 0 };
+  const state = { data: null, tab: "today", raw: false, ledgerRaw: false, inboxRaw: false, redraw: () => {}, error: "", note: "", kicking: false, timer: 0 };
   const shift = (days) => { const day = new Date(`${state.data.date}T00:00:00Z`); day.setUTCDate(day.getUTCDate() + days); load(day.toISOString().slice(0, 10)); };
   function draw() {
     if (state.error) return host.replaceChildren(h("p", "watch-why", state.error));
@@ -301,21 +558,28 @@ function mount(host, context) {
     if (context.panel.size() === "compact") return host.replaceChildren(compactView(data, context.panel));
     const next = button("watch-nav", "›", () => shift(1), "后一天");
     next.disabled = data.date >= data.today;
-    const tabs = [["today", "这一天"], ...FILES].map(([key, label]) => {
+    const lc = data.ledger?.counts ?? {};
+    const ledgerBadge = (lc.total_active ?? 0) + (lc.waiting ?? 0) + (lc.unseen ?? 0);
+    const inboxBadge = parseInbox(data.files?.["inbox.md"]).length;
+    const tabCounts = { ledger: ledgerBadge, "inbox.md": inboxBadge };
+    const tabs = TABS.map(([key, label]) => {
       const node = button("watch-tab", label, () => { state.tab = key; draw(); });
+      if (tabCounts[key]) node.append(h("small", null, String(tabCounts[key])));
       node.setAttribute("aria-selected", String(state.tab === key));
       return node;
     });
     state.redraw = draw;
     const running = allRounds(data).some((round) => round.status === "进行中");
-    const runs = data.date === data.today ? h("div", "watch-runs", null, [["review", "现在复盘"], ["dream", "整理记忆"], ["inbox", "过一眼待看"]].map(([kind, label]) => {
+    const runs = data.date === data.today ? h("div", "watch-runs", null, [["review", "现在复盘"], ["dream", "整理记忆"], ["inbox", "过一眼待看"], ["question", "回看一行"]].map(([kind, label]) => {
       const node = button("watch-run", label, () => kick(kind));
       node.disabled = running || state.kicking;
       return node;
     }).concat(state.note ? [h("span", "watch-why", state.note)] : [])) : null;
     const body = state.tab === "today" ? [h("p", "watch-lede", lede(data)), runs, ledgerView(data, context.query), section("用量", "", [usageView(data)])]
+      : state.tab === "ledger" ? ledgerTabView(data, state)
       : state.tab === "WATCH.md" ? ordersView(data, state)
       : state.tab === "notes.md" ? notesView(data.files["notes.md"])
+      : state.tab === "inbox.md" ? inboxTabView(data.files["inbox.md"], state)
       : [h("pre", "watch-file", data.files[state.tab] || "（空）")];
     host.replaceChildren(h("div", "watch-page", null, [
       h("header", "watch-head", null, [button("watch-nav", "‹", () => shift(-1), "前一天"), h("b", null, data.date), next]),

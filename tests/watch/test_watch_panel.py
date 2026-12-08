@@ -150,3 +150,134 @@ def test_parse_int_arg_validation() -> None:
     for bad in ({"offset": "0"}, {"offset": True}, {"offset": -1}, {"limit": 201}):
         with pytest.raises(PluginUiRpcInvalidRequest):
             panel.parse_int_arg(bad, next(iter(bad)), minimum=0 if "offset" in bad else 1, maximum=200)
+
+
+def test_read_ticks_attaches_question_note_and_keeps_system_notes(tmp_path: Path) -> None:
+    log_dir = tmp_path / "log"
+    log_dir.mkdir()
+    day = date(2026, 12, 8)
+    (log_dir / "2026-12-08.md").write_text(
+        "\n".join([
+            "- 02:04 回看一行：进行中（会话 programmatic:watch-20261208-020424-question）",
+            "- 02:04 回看一行：complete（会话 programmatic:watch-20261208-020424-question）",
+            "- 02:04 回看的一行：接成来源｜docker ps：足迹里你去了 63 轮，从 11-18 到 12-06。",
+            "- 05:09 改了开口的规矩，已存下改动前后的样子",
+            "- 05:09 回看的一行：押中｜未匹配回合的孤立记录",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+
+    ticks = panel.read_ticks(tmp_path, day)
+    assert len(ticks) == 2
+    t0 = ticks[0]
+    assert t0["at"] == "02:04"
+    rounds0 = t0["rounds"]
+    assert isinstance(rounds0, list)
+    assert len(rounds0) == 1
+    assert rounds0[0]["status"] == "complete"
+    assert rounds0[0]["question_note"] == "接成来源｜docker ps：足迹里你去了 63 轮，从 11-18 到 12-06。"
+    assert t0["notes"] == []
+
+    t1 = ticks[1]
+    assert t1["notes"] == [
+        {"text": "改了开口的规矩，已存下改动前后的样子"},
+        {"text": "回看的一行：押中｜未匹配回合的孤立记录"},
+    ]
+
+
+def test_read_ledger_parses_metrics_dedupes_active_and_reads_queues(tmp_path: Path) -> None:
+    (tmp_path / "questions.md").write_text(
+        "\n".join([
+            "# 没想明白的事",
+            "",
+            "## 我在数的",
+            "- **主动消息 3 日被接话率**（近 3 天主动 / 2h 内被接话）｜只追它会把你带歪 → 看住那一头的数：**近 7 天漏报件数**。",
+            "- `2026-12-08`：主动 3 日 13 条 / 接话 5 条；近 7 天漏报 2 件（12-07 停号、12-08 丢件）；`inbox` 超 24h 积压 0 条。",
+            "",
+            "- [2026-12-06][拼] 把这几天各处的行并排看一遍",
+            "- [2026-12-08][查] gh pr：足迹里你去了 59 轮，从 11-18 到 12-08。",
+            "- [2026-12-08][查] gh pr：足迹里你去了 59 轮，从 11-18 到 12-08。",
+            "- [2026-12-10][试] 深夜轻提醒｜我在试：23:30 改轻提醒｜预期验证：不跳过｜截止前检查：12-10 对照｜退出条件：连续 2 晚无回应",
+            "- [2026-12-14][说] 对一次开口的去向 〔回看 1 回〕",
+            "- [2026-12-14][猜] 褪黑素软糖是否把入睡往前拉",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "waiting.md").write_text(
+        "- [2026-12-09][说] 叫醒主Agent 12-08 10:31「顺丰单号已经发出，预计明天到达」\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "unseen.md").write_text(
+        "- 2026-12-08 [2026-12-08 09:20] #e9 [phone.noti] 微信 [图片]\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "changes.md").write_text(
+        "## 2026-12-08\n改之前：\n- 开口时机：旧规则\n改之后：\n- 开口时机：新规则\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "archive.md").write_text(
+        "\n".join([
+            "- 2026-12-06 已触发：[长期] 旧嘱托一条",
+            "- 2026-12-07 [说] 叫醒主Agent 12-07 22:45「花月哥哥，这个签字表做好了」 → 没动静",
+            "- 2026-12-08 [查] docker ps：足迹里你去了 63 轮，从 11-18 到 12-06。 → 接成来源",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+
+    ledger = panel.read_ledger(tmp_path, date(2026, 12, 8))
+    metrics = ledger["metrics"]
+    assert isinstance(metrics, dict)
+    assert len(metrics["defs"]) == 1
+    assert metrics["defs"][0]["name"] == "主动消息 3 日被接话率"
+    assert metrics["defs"][0]["guard"] == "**近 7 天漏报件数**"
+    assert len(metrics["snapshots"]) == 1
+    assert [c["head"] for c in metrics["snapshots"][0]["clauses"]] == [
+        "主动 3 日 13 条 / 接话 5 条",
+        "近 7 天漏报 2 件",
+        "`inbox` 超 24h 积压 0 条",
+    ]
+    assert metrics["snapshots"][0]["clauses"][1]["detail"] == "12-07 停号、12-08 丢件"
+
+    active = ledger["active"]
+    assert isinstance(active, list)
+    assert len(active) == 5
+    gh_item = next(row for row in active if row["kind"] == "查")
+    assert gh_item["count"] == 2
+    assert gh_item["visits"] == 59
+    try_item = next(row for row in active if row["kind"] == "试")
+    assert [p["label"] for p in try_item["parts"]] == ["主题", "我在试", "预期验证", "截止前检查", "退出条件"]
+
+    assert len(ledger["waiting"]) == 1
+    assert len(ledger["unseen"]) == 1
+    assert ledger["unseen"][0]["source"] == "phone.noti"
+    assert ledger["changes"] == [{"date": "2026-12-08", "before": ["- 开口时机：旧规则"], "after": ["- 开口时机：新规则"]}]
+    archive = ledger["archive"]
+    assert isinstance(archive, dict)
+    assert archive["total"] == 2
+    assert archive["by_result"] == {"没动静": 1, "接成来源": 1}
+    assert ledger["counts"]["check"] == 1
+    assert ledger["counts"]["total_active"] == 5
+
+
+def test_annotate_said_outcomes_matches_waiting_and_archive(tmp_path: Path) -> None:
+    (tmp_path / "waiting.md").write_text(
+        "- [2026-12-09][说] 叫醒主Agent 12-08 10:31「花月哥哥，三方协议顺丰快递已发出，单号是 SF12345」\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "archive.md").write_text(
+        "- 2026-12-08 [说] 叫醒主Agent 12-08 08:15「花月哥哥，昨夜睡眠呼吸指标一切正常，放心」 → 看了\n",
+        encoding="utf-8",
+    )
+    talk = [
+        {"at": "08:15", "kind": "push", "text": "花月哥哥，昨夜睡眠呼吸指标一切正常，放心休息。"},
+        {"at": "10:30", "kind": "push", "text": "花月哥哥，三方协议顺丰快递已发出，单号是 SF12345，明天送达"},
+        {"at": "11:00", "kind": "user", "text": "好"},
+    ]
+    ticks: list[dict[str, object]] = [
+        {"at": "10:30", "rounds": [{"left": [{"kind": "said", "text": "花月哥哥，三方协议顺丰快递已发出，单号是 SF12345，明天送达"}]}]},
+    ]
+    panel.annotate_said_outcomes(tmp_path, date(2026, 12, 8), talk, ticks)
+    assert talk[0]["outcome"] == "看了"
+    assert talk[1]["outcome"] == "等回音"
+    assert "outcome" not in talk[2]
+    assert ticks[0]["rounds"][0]["left"][0]["outcome"] == "等回音"  # type: ignore[index]
