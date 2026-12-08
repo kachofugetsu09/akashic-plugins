@@ -1,0 +1,52 @@
+"""Herdr 多机器 Agent 编排空间插件：聚合本机与 SSH 远端 Herdr，将多 Harness 渲染为统一纸墨界面。"""
+from __future__ import annotations
+
+from pydantic import BaseModel, Field
+
+from agent.plugin_composition import RUNTIME_STARTED, RUNTIME_STOPPING, Context
+from plugins.host_execution.contract import PROCESS_STREAMS
+from plugins.operations.contract import OPERATIONS_V1
+from plugins.ui.contract import UI
+
+from . import dashboard
+from .contract import HERDR_SERVICE
+from .operations import register_operations
+from .service import HerdrService
+
+
+class HerdrConfig(BaseModel):
+    local_session: str = Field(default="default", description="本机 Herdr 会话名")
+    local_socket: str = Field(default="", description="自定义本机 Herdr socket 路径（留空则按会话名解析）")
+
+
+api_version = 3
+name = "herdr"
+version = "1.0.0"
+desc = "多机器 Herdr 编排空间：直连本机与 SSH 远端 Herdr，将 Codex、Agy 等渲染为统一纸墨对话"
+inject = ()
+skill_roots = ("skills",)
+
+
+async def apply(ctx: Context) -> None:
+    cfg = HerdrConfig.model_validate(ctx.config)
+    service = HerdrService(ctx.data_root, local_session=cfg.local_session, local_socket=cfg.local_socket)
+    _ = await ctx.provide(HERDR_SERVICE, service)
+    _ = await ctx.effect(lambda: service.close, label="herdr-service")
+    _ = await ctx.on(RUNTIME_STARTED, lambda _: service.start())
+    _ = await ctx.on(RUNTIME_STOPPING, lambda _: service.close())
+
+    async def register_ui(child: Context) -> None:
+        _ = await child.require(UI).register(
+            child,
+            web="web_module.js",
+            dashboard=lambda: dashboard,
+            requires=("shell.pages.v1",),
+        )
+
+    async def attach_streams(child: Context) -> None:
+        service.attach_process_streams(child, child.require(PROCESS_STREAMS))
+        _ = await child.effect(lambda: service.detach_process_streams, label="herdr-host-streams-cleanup")
+
+    _ = await ctx.inject((PROCESS_STREAMS,), attach_streams, name="herdr-host-streams")
+    _ = await ctx.inject((UI, HERDR_SERVICE), register_ui, name="herdr-ui")
+    _ = await ctx.inject((OPERATIONS_V1, HERDR_SERVICE), lambda child: register_operations(child, service), name="herdr-operations")
