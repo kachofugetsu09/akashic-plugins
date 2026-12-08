@@ -699,7 +699,7 @@ def _match_said_outcome(text: str, candidates: list[tuple[str, str]]) -> str:
             continue
         if norm.startswith(head[:20]) or head.startswith(norm[:20]):
             overlap = 0
-            for a, b in zip(norm, head):
+            for a, b in zip(norm, head, strict=False):
                 if a != b:
                     break
                 overlap += 1
