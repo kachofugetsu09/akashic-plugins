@@ -1022,7 +1022,6 @@ function HerdrSpaceApp({
           busy: isRunning,
           stopping,
           canSend:
-            !isRunning &&
             !switchingModel &&
             (active ? Boolean(machine?.online) && paneStatus !== "blocked" && readState !== "unavailable" : canStart),
           send: handleSend,
@@ -1052,13 +1051,19 @@ function HerdrSpaceApp({
                 : "正在等待结构化消息…"
             : undefined,
           emptyState: emptyHero,
-          sendProblem: !active
-            ? machine && !machine.online
+          sendProblem: switchingModel
+            ? "正在切换模型，请稍候…"
+            : machine && !machine.online
               ? "机器未连接"
-              : catalog && catalog.state !== "ready" && catalog.state !== "unsupported"
-                ? catalogProblem(catalog)
-                : undefined
-            : undefined,
+              : active
+                ? paneStatus === "blocked"
+                  ? "当前正在等待审批，请先处理上方审批卡片。"
+                  : readState === "unavailable"
+                    ? "暂无法读取该会话，请刷新或查看终端。"
+                    : undefined
+                : catalog && catalog.state !== "ready" && catalog.state !== "unsupported"
+                  ? catalogProblem(catalog)
+                  : undefined,
           error: actionErr || undefined,
           attachmentAccept: "image/*",
           renderAttachment: ({ artifact_id }) =>

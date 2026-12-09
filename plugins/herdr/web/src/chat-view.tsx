@@ -201,26 +201,36 @@ export function PendingModelBanner({ pending }: { pending: PendingModelSwitch })
   );
 }
 
-/** 折叠式「改动文件」底部细条：点击展开按文件查看行级 +/- Diff。 */
+/** 对齐 Akashic workspace_changes 的克制尾注：默认仅一行 12px 轻下划线文字（无卡片无描边），点击就地展开文件与 Diff。 */
 export function ChangedFilesBar({ summary }: { summary: ChangedFilesSummary }) {
   const [open, setOpen] = useState(false);
   const [expandedFile, setExpandedFile] = useState<string>("");
   if (!summary.files.length) return null;
 
+  const statsPart = [
+    summary.totalAdded > 0 ? `+${summary.totalAdded}` : "",
+    summary.totalRemoved > 0 ? `−${summary.totalRemoved}` : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+  const triggerText = `改动了 ${summary.files.length} 个文件${statsPart ? ` ${statsPart}` : ""}`;
+
   return (
     <section className="herdr-changed-files" aria-label="本会话改动文件汇总">
       <button
         type="button"
-        className="herdr-changed-files__head"
+        className="herdr-changed-files__link"
         aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
+        title={open ? "收起改动明细" : "查看改动明细"}
+        onClick={() => {
+          const next = !open;
+          setOpen(next);
+          if (next && summary.files.length === 1 && !expandedFile) {
+            setExpandedFile(summary.files[0].path);
+          }
+        }}
       >
-        <span className="herdr-changed-files__title">已改动 {summary.files.length} 个文件</span>
-        <span className="herdr-changed-files__stats">
-          {summary.totalAdded > 0 ? <em className="is-add">+{summary.totalAdded}</em> : null}
-          {summary.totalRemoved > 0 ? <em className="is-del">-{summary.totalRemoved}</em> : null}
-        </span>
-        <span className="herdr-changed-files__chev" aria-hidden="true">{open ? "收起" : "展开"}</span>
+        {triggerText}
       </button>
       {open ? (
         <ul className="herdr-changed-files__list">
@@ -237,7 +247,7 @@ export function ChangedFilesBar({ summary }: { summary: ChangedFilesSummary }) {
                   <code className="herdr-changed-files__path">{f.path}</code>
                   <span className="herdr-changed-files__stats">
                     {f.added > 0 ? <em className="is-add">+{f.added}</em> : null}
-                    {f.removed > 0 ? <em className="is-del">-{f.removed}</em> : null}
+                    {f.removed > 0 ? <em className="is-del">−{f.removed}</em> : null}
                   </span>
                 </button>
                 {isExpanded && f.diff ? (

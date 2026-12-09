@@ -1445,69 +1445,86 @@
   text-decoration: none;
 }
 
-/* 底部折叠式「改动文件」聚合条 */
+/* 改动摘要尾注：对齐 Akashic workspace_changes 的 12px 轻下划线文字，无外框无卡片底色；展开仅用发丝线托住。 */
 .herdr-changed-files {
-  margin-top: 8px;
-  border: 1px solid var(--ak-rule-subtle);
-  border-radius: var(--ak-radius-md);
-  background: var(--ak-paper-quiet);
-  overflow: hidden;
+  margin-top: -8px;
 }
-.herdr-changed-files__head {
-  display: flex;
-  width: 100%;
+.herdr-changed-files__link {
+  display: inline-flex;
   align-items: center;
-  gap: 8px;
-  padding: 7px 12px;
+  padding: 0;
   border: 0;
-  background: transparent;
+  background: none;
   color: var(--ak-ink-secondary);
   font: inherit;
-  font-size: 0.78rem;
+  font-size: 0.75rem;
+  line-height: 18px;
+  font-variant-numeric: tabular-nums;
+  text-decoration: underline;
+  text-decoration-color: var(--ak-rule-default);
+  text-underline-offset: 3px;
   cursor: pointer;
 }
-.herdr-changed-files__title { font-weight: 500; color: var(--ak-ink-primary); }
-.herdr-changed-files__stats { display: inline-flex; gap: 6px; font-family: var(--ak-type-technical); font-size: 0.75rem; }
+@media (hover: hover) {
+  .herdr-changed-files__link:hover {
+    color: var(--ak-ink-primary);
+    text-decoration-color: currentColor;
+  }
+}
+.herdr-changed-files__link:focus-visible {
+  outline: 2px solid var(--ak-rule-focus);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+.herdr-changed-files__stats {
+  display: inline-flex;
+  gap: 6px;
+  font-family: var(--ak-type-technical);
+  font-size: 0.72rem;
+  font-variant-numeric: tabular-nums;
+}
 .herdr-changed-files__stats em { font-style: normal; }
-.herdr-changed-files__stats .is-add { color: var(--ak-color-status-success, var(--ak-ink-primary)); }
+.herdr-changed-files__stats .is-add { color: var(--ak-color-status-success, var(--ak-ink-secondary)); }
 .herdr-changed-files__stats .is-del { color: var(--ak-color-status-error); }
-.herdr-changed-files__chev { margin-inline-start: auto; font-size: 0.72rem; color: var(--ak-ink-muted); }
 .herdr-changed-files__list {
   list-style: none;
-  margin: 0;
-  padding: 0;
+  margin: 8px 0 0;
+  padding: 6px 0 0;
   border-top: 1px solid var(--ak-rule-subtle);
 }
-.herdr-changed-files__item + .herdr-changed-files__item { border-top: 1px solid var(--ak-rule-subtle); }
+.herdr-changed-files__item + .herdr-changed-files__item { margin-top: 2px; }
 .herdr-changed-files__row {
   display: flex;
   width: 100%;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 6px 12px;
+  padding: 4px 0;
   border: 0;
   background: transparent;
-  color: var(--ak-ink-primary);
+  color: var(--ak-ink-secondary);
   font: inherit;
-  font-size: 0.78rem;
+  font-size: 0.75rem;
   cursor: pointer;
+}
+@media (hover: hover) {
+  .herdr-changed-files__row:hover { color: var(--ak-ink-primary); }
 }
 .herdr-changed-files__path { font-family: var(--ak-type-technical); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .herdr-changed-files__diff {
-  margin: 0;
-  padding: 8px 12px;
+  margin: 4px 0 8px;
+  padding: 6px 0 6px 10px;
   max-height: 240px;
   overflow: auto;
-  border-top: 1px solid var(--ak-rule-subtle);
-  background: var(--ak-paper-canvas);
+  border-inline-start: 1px solid var(--ak-rule-default);
+  background: transparent;
   font-family: var(--ak-type-technical);
   font-size: 0.74rem;
   line-height: 1.45;
 }
 .herdr-diff-line { display: block; white-space: pre; }
-.herdr-diff-line.is-add { color: var(--ak-color-status-success, var(--ak-ink-primary)); background: color-mix(in oklab, var(--ak-color-status-success, var(--ak-ink-primary)) 9%, transparent); }
-.herdr-diff-line.is-del { color: var(--ak-color-status-error); background: color-mix(in oklab, var(--ak-color-status-error) 9%, transparent); }
+.herdr-diff-line.is-add { color: var(--ak-color-status-success, var(--ak-ink-primary)); background: color-mix(in oklab, var(--ak-color-status-success, var(--ak-ink-primary)) 7%, transparent); }
+.herdr-diff-line.is-del { color: var(--ak-color-status-error); background: color-mix(in oklab, var(--ak-color-status-error) 7%, transparent); }
 .herdr-diff-line.is-hunk { color: var(--ak-ink-muted); }
 
 /* 交互式目录与 Git Worktree 浏览器 */
