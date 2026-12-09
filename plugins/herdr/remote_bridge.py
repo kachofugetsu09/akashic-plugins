@@ -333,8 +333,16 @@ def handle(req):
         r = Path(p.get("path") or "~").expanduser().resolve()
         if not r.is_dir():
             raise RuntimeError(f"not_found:{r}")
-        entries = [{"name": c.name, "path": str(c)} for c in sorted(r.iterdir(), key=lambda x: x.name.lower()) if not c.name.startswith(".") and c.is_dir()]
-        return {"path": str(r), "home": str(Path.home()), "entries": entries[:200]}
+        entries = []
+        for c in sorted(r.iterdir(), key=lambda x: x.name.lower()):
+            if c.name.startswith("."):
+                continue
+            try:
+                if c.is_dir():
+                    entries.append({"name": c.name, "path": str(c)})
+            except OSError:
+                continue
+        return {"path": str(r), "home": str(Path.home()), "entries": entries}
     if op == "mkdir":
         raw_name = str(p.get("name") or "").strip()
         name = Path(raw_name).name
