@@ -220,6 +220,9 @@ class HerdrService:
             "working_count": working_count,
         }
 
+    async def model_catalog(self, machine_id: str, kind: str) -> dict[str, object]:
+        return await self._client_for(machine_id).model_catalog(kind)
+
     async def upsert_machine(self, row: dict[str, Any]) -> dict[str, Any]:
         cfg = self.registry.upsert(row)
         await self._stop_watcher(cfg.id)
@@ -464,7 +467,6 @@ class HerdrService:
         items: list[dict[str, Any]] = []
         next_offset = from_offset
         file_size = 0
-        fallback_text = ""
         reset_stream = False
 
         if transcript_path:
@@ -486,12 +488,6 @@ class HerdrService:
             if data:
                 local_path_obj = None if isinstance(client, RemoteHerdrClient) else Path(transcript_path)
                 items = parse_transcript_chunk(agent, data, pending, local_path_obj)
-        else:
-            try:
-                rd = await client.call("pane.read", {"pane_id": pane_id, "source": "recent_unwrapped", "lines": 80, "format": "text"}, timeout=4.0)
-                fallback_text = str((rd.get("read") or {}).get("text") or "")
-            except HerdrError:
-                fallback_text = ""
 
         approval: dict[str, Any] | None = None
         if status == "blocked" or (not transcript_path and status != "working"):
@@ -524,7 +520,6 @@ class HerdrService:
             "reset": reset_stream,
             "items": items,
             "approval": approval,
-            "fallback_text": fallback_text if not transcript_path else "",
         }
 
     async def answer_blocked(

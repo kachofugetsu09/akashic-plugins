@@ -6,10 +6,12 @@ import json
 import os
 import secrets
 import shutil
+import sys
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
+from .model_catalog import PROBE_SOURCE, read_probe_output
 from .protocol import (
     EVENT_KINDS,
     HerdrError,
@@ -76,6 +78,19 @@ class LocalHerdrClient:
             err = msg["error"]
             raise HerdrError(str(err.get("code") or "error"), str(err.get("message") or "herdr error"))
         return dict(msg.get("result") or {})
+
+    async def model_catalog(self, kind: str) -> dict[str, object]:
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", PROBE_SOURCE + "\nimport sys; print(json.dumps(probe_catalog(sys.argv[1])))", kind,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            raw, _ = await asyncio.wait_for(proc.communicate(), timeout=12)
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+        return read_probe_output(raw)
 
     async def snapshot(self) -> dict[str, Any]:
         res = await self.call("session.snapshot", {}, timeout=6.0)

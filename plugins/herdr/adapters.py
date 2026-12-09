@@ -27,11 +27,7 @@ HARNESS_CATALOG: tuple[dict[str, Any], ...] = (
         "short": "OpenAI CLI",
         "supports_worktree": True,
         "efforts": ["low", "medium", "high"],
-        "models": [
-            {"id": "gpt-6-luna", "label": "gpt-6-luna", "note": "轻量敏捷"},
-            {"id": "gpt-6.2-sol", "label": "gpt-6.2-sol", "note": "主力编码"},
-            {"id": "gpt-6.2-astra", "label": "gpt-6.2-astra", "note": "深度评审"},
-        ],
+        "models": [],
     },
     {
         "id": "agy",
@@ -39,11 +35,7 @@ HARNESS_CATALOG: tuple[dict[str, Any], ...] = (
         "short": "Google agy CLI",
         "supports_worktree": True,
         "efforts": [],
-        "models": [
-            {"id": "gemini-4-hydrogen-medium", "label": "gemini-4-hydrogen-medium", "note": "Hydrogen · 中"},
-            {"id": "gemini-4-hydrogen-high", "label": "gemini-4-hydrogen-high", "note": "Hydrogen · 高"},
-            {"id": "gemini-4-neon-high", "label": "gemini-4-neon-high", "note": "Neon · 高"},
-        ],
+        "models": [],
     },
     {
         "id": "claude",
@@ -51,10 +43,7 @@ HARNESS_CATALOG: tuple[dict[str, Any], ...] = (
         "short": "Anthropic CLI",
         "supports_worktree": True,
         "efforts": [],
-        "models": [
-            {"id": "sonnet", "label": "sonnet", "note": "日常均衡"},
-            {"id": "opus", "label": "opus", "note": "复杂重构"},
-        ],
+        "models": [],
     },
     {
         "id": "opencode",
@@ -62,7 +51,7 @@ HARNESS_CATALOG: tuple[dict[str, Any], ...] = (
         "short": "Multi-provider CLI",
         "supports_worktree": True,
         "efforts": [],
-        "models": [{"id": "", "label": "默认模型", "note": "跟随配置"}],
+        "models": [],
     },
 )
 
@@ -337,7 +326,10 @@ def parse_codex_chunk(raw: bytes, pending_tools: dict[str, dict[str, Any]]) -> l
             if not tool_item:
                 continue
             out = payload.get("output")
-            text = out if isinstance(out, str) else json.dumps(out, ensure_ascii=False)
+            if isinstance(out, list) and all(isinstance(part, dict) and part.get("type") in {"input_text", "output_text", "text"} and isinstance(part.get("text"), str) for part in out):
+                text = "\n".join(str(part["text"]).rstrip("\n") for part in out)
+            else:
+                text = out if isinstance(out, str) else json.dumps(out, ensure_ascii=False)
             text = _ANSI_RE.sub("", text)
             tool_item["tool"]["result"] = clip_text(text, 6000) if text.strip() else None
             tool_item["tool"]["is_error"] = bool(payload.get("is_error"))

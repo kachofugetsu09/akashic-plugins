@@ -51,6 +51,13 @@ def register(app: FastAPI, context: DashboardContext) -> None:
         except Exception as exc:
             raise _http_error(exc) from exc
 
+    @app.get("/api/dashboard/herdr/models")
+    async def get_models(machine_id: str = Query(min_length=1, max_length=64), kind: str = Query(min_length=1, max_length=24)) -> dict[str, object]:
+        try:
+            return await svc().model_catalog(machine_id, kind)
+        except Exception as exc:
+            raise _http_error(exc) from exc
+
     @app.post("/api/dashboard/herdr/machines")
     async def upsert_machine(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
         try:
