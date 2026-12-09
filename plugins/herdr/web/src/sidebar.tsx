@@ -1,12 +1,15 @@
-/** Herdr 侧栏：像素级对齐 Akashic DesktopSidebar 的拓扑、手感、轴线与交互合同。 */
+/** Herdr 侧栏：像素级对齐 Akashic DesktopSidebar 的拓扑、手感、轴线，内置待确认置顶、双视角、全文搜索、PR 徽标、行内重命名与归档抽屉。 */
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import type {
+  ArchivedSessionItem,
   FleetSnapshot,
   HerdrMachineMeta,
   HerdrProjectMeta,
   HerdrSessionMeta,
+  PrInfo,
   RailActionLike,
+  SearchHit,
   SpaceRect,
   SpacesControl,
   SpacesSnapshot,
@@ -20,6 +23,7 @@ export const HERDR_ICON_SVG =
 
 const EMPTY_SPACES: SpacesSnapshot = { activeId: "", items: [] };
 const RAIL_WIDTH_KEY = "akashic.chat.rail-width";
+const VIEW_MODE_KEY = "akashic.herdr.sidebar-view";
 const RAIL_MIN_REM = 15;
 const RAIL_MAX_REM = 26;
 
@@ -27,6 +31,14 @@ function toRect(el: HTMLElement | null): SpaceRect | undefined {
   if (!el) return undefined;
   const r = el.getBoundingClientRect();
   return r.width > 0 && r.height > 0 ? { left: r.left, top: r.top, width: r.width, height: r.height } : undefined;
+}
+
+function readViewMode(): "tree" | "recent" {
+  try {
+    return localStorage.getItem(VIEW_MODE_KEY) === "recent" ? "recent" : "tree";
+  } catch {
+    return "tree";
+  }
 }
 
 /** Solar pen-new-square-linear — 与 Akashic 侧栏新会话完全一致的图标。 */
@@ -101,6 +113,26 @@ function SessionStatusTail({ status }: { status: string }) {
   return null;
 }
 
+function HighlightSnippet({ text, needle }: { text: string; needle: string }) {
+  const q = needle.trim();
+  if (!q) return <>{text}</>;
+  const idx = text.toLowerCase().indexOf(q.toLowerCase());
+  if (idx < 0) return <>{text}</>;
+  return (
+    <>
+      {text.slice(0, idx)}
+      <mark className="herdr-search-mark">{text.slice(idx, idx + q.length)}</mark>
+      {text.slice(idx + q.length)}
+    </>
+  );
+}
+
+interface FlatSessionEntry {
+  machine: HerdrMachineMeta;
+  project: HerdrProjectMeta;
+  session: HerdrSessionMeta;
+}
+
 interface RowMenuState {
   x: number;
   y: number;
@@ -115,9 +147,18 @@ export interface SidebarProps {
   spaces?: SpacesControl;
   railActions: readonly RailActionLike[];
   selectedKey: string | null;
+  prMap?: Record<string, readonly PrInfo[]>;
+  archivedItems?: readonly ArchivedSessionItem[];
+  onLoadArchived?: () => void;
+  onSearchRemote?: (query: string) => Promise<readonly SearchHit[]>;
   onNewSession: (machineId?: string, project?: HerdrProjectMeta) => void;
   onSelectSession: (machine: HerdrMachineMeta, project: HerdrProjectMeta, session: HerdrSessionMeta) => void;
   onCloseSession: (machineId: string, paneId: string) => void;
+  onPinSession?: (machineId: string, paneId: string, pinned: boolean) => void;
+  onMuteSession?: (machineId: string, paneId: string, muted: boolean) => void;
+  onRenameSession?: (machineId: string, paneId: string, title: string) => void;
+  onArchiveSession?: (machineId: string, paneId: string, archived: boolean) => void;
+  onRestartSession?: (machineId: string, paneId: string) => void;
   onPeekScreen: (machine: HerdrMachineMeta, project: HerdrProjectMeta, session: HerdrSessionMeta) => void;
   onOpenNewProject: (machine: HerdrMachineMeta) => void;
   onOpenMachines: () => void;
@@ -132,9 +173,18 @@ export function HerdrSidebar(props: SidebarProps) {
     spaces,
     railActions,
     selectedKey,
+    prMap,
+    archivedItems = [],
+    onLoadArchived,
+    onSearchRemote,
     onNewSession,
     onSelectSession,
     onCloseSession,
+    onPinSession,
+    onMuteSession,
+    onRenameSession,
+    onArchiveSession,
+    onRestartSession,
     onPeekScreen,
     onOpenNewProject,
     onOpenMachines,
@@ -149,11 +199,26 @@ export function HerdrSidebar(props: SidebarProps) {
   const searchTriggerRef = useRef<HTMLButtonElement>(null);
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState("");
+  const [remoteHits, setRemoteHits] = useState<readonly SearchHit[]>([]);
+  const [searchingRemote, setSearchingRemote] = useState(false);
+  const [viewMode, setViewMode] = useState<"tree" | "recent">(readViewMode);
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [menu, setMenu] = useState<RowMenuState | null>(null);
   const [confirmClose, setConfirmClose] = useState(false);
+  const [renamingKey, setRenamingKey] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
+  const [archiveOpen, setArchiveOpen] = useState(false);
   const confirmTimerRef = useRef(0);
   const menuPanelRef = useRef<HTMLDivElement>(null);
+
+  const switchViewMode = (mode: "tree" | "recent") => {
+    setViewMode(mode);
+    try {
+      localStorage.setItem(VIEW_MODE_KEY, mode);
+    } catch {
+      // 忽略存储受限
+    }
+  };
 
   // 与 Akashic 侧栏共享 localStorage["akashic.chat.rail-width"] 与 --ak-space-rail-width，确保双棱柱同宽无跳变。
   useEffect(() => {
@@ -243,6 +308,34 @@ export function HerdrSidebar(props: SidebarProps) {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
+  // 防抖触发后端全文搜索（标题 + transcript 片段）。
+  useEffect(() => {
+    const clean = query.trim();
+    if (!clean || !onSearchRemote) {
+      setRemoteHits([]);
+      setSearchingRemote(false);
+      return;
+    }
+    let alive = true;
+    setSearchingRemote(true);
+    const timer = window.setTimeout(() => {
+      void onSearchRemote(clean)
+        .then((hits) => {
+          if (alive) setRemoteHits(hits);
+        })
+        .catch(() => {
+          if (alive) setRemoteHits([]);
+        })
+        .finally(() => {
+          if (alive) setSearchingRemote(false);
+        });
+    }, 200);
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+    };
+  }, [query, onSearchRemote]);
+
   // 行菜单外部点击与 Esc 关闭，销毁时清理两步确认计时器。
   useEffect(() => {
     if (!menu) return;
@@ -287,7 +380,7 @@ export function HerdrSidebar(props: SidebarProps) {
     if (offline > 0) return `${offline} 台机器离线`;
     if (fleet.working_count > 0) return `${fleet.working_count} 个会话运行中`;
     const totalSessions = fleet.machines.reduce(
-      (sum, m) => sum + m.projects.reduce((ps, p) => ps + p.sessions.length, 0),
+      (sum, m) => sum + m.projects.reduce((ps, p) => ps + p.sessions.filter((s) => !s.archived).length, 0),
       0,
     );
     const onlineCount = fleet.machines.filter((m) => m.online).length;
@@ -300,22 +393,57 @@ export function HerdrSidebar(props: SidebarProps) {
   const machines = fleet?.machines ?? [];
   const primaryRail = railActions[0];
 
-  const visibleEntries = useMemo(() => {
-    const out: { machine: HerdrMachineMeta; project: HerdrProjectMeta; session: HerdrSessionMeta }[] = [];
+  const allEntries = useMemo<FlatSessionEntry[]>(() => {
+    const out: FlatSessionEntry[] = [];
     for (const m of machines) {
       for (const p of m.projects) {
-        const projMatches = !lowerQuery || p.label.toLowerCase().includes(lowerQuery) || (p.branch || "").toLowerCase().includes(lowerQuery);
-        const list = lowerQuery && !projMatches
-          ? p.sessions.filter((s) => (s.title || "").toLowerCase().includes(lowerQuery) || (s.agent || "").toLowerCase().includes(lowerQuery))
-          : p.sessions;
-        for (const s of list) out.push({ machine: m, project: p, session: s });
+        for (const s of p.sessions) {
+          if (!s.archived) out.push({ machine: m, project: p, session: s });
+        }
       }
     }
     return out;
-  }, [machines, lowerQuery]);
+  }, [machines]);
+
+  const entryByKey = useMemo(() => {
+    const map = new Map<string, FlatSessionEntry>();
+    for (const e of allEntries) map.set(`${e.machine.id}/${e.session.pane_id}`, e);
+    return map;
+  }, [allEntries]);
+
+  const blockedEntries = useMemo(
+    () => allEntries.filter((e) => e.session.agent_status === "blocked"),
+    [allEntries],
+  );
+  const pinnedEntries = useMemo(
+    () => allEntries.filter((e) => e.session.pinned && e.session.agent_status !== "blocked"),
+    [allEntries],
+  );
+  const recentEntries = useMemo(
+    () =>
+      [...allEntries].sort((a, b) => {
+        const aScore = (a.session.agent_status === "blocked" ? 2 : a.session.agent_status === "working" ? 1 : 0);
+        const bScore = (b.session.agent_status === "blocked" ? 2 : b.session.agent_status === "working" ? 1 : 0);
+        if (bScore !== aScore) return bScore - aScore;
+        return (b.session.last_active_ms ?? 0) - (a.session.last_active_ms ?? 0);
+      }),
+    [allEntries],
+  );
+
+  const visibleEntries = useMemo(() => {
+    if (!lowerQuery) return allEntries;
+    return allEntries.filter(
+      ({ project, session }) =>
+        project.label.toLowerCase().includes(lowerQuery) ||
+        (project.branch || "").toLowerCase().includes(lowerQuery) ||
+        (session.title || "").toLowerCase().includes(lowerQuery) ||
+        (session.agent || "").toLowerCase().includes(lowerQuery),
+    );
+  }, [allEntries, lowerQuery]);
 
   const closeSearch = (focusTrigger: boolean) => {
     setQuery("");
+    setRemoteHits([]);
     setSearchOpen(false);
     if (focusTrigger) window.requestAnimationFrame(() => searchTriggerRef.current?.focus({ preventScroll: true }));
   };
@@ -331,10 +459,115 @@ export function HerdrSidebar(props: SidebarProps) {
     setConfirmClose(false);
     setMenu({
       ...next,
-      x: Math.min(window.innerWidth - 180, Math.max(12, rect.left)),
-      y: Math.min(window.innerHeight - 120, rect.bottom + 4),
+      x: Math.min(window.innerWidth - 190, Math.max(12, rect.left)),
+      y: Math.min(window.innerHeight - 240, rect.bottom + 4),
     });
   };
+
+  const commitRename = (machineId: string, paneId: string) => {
+    const clean = renameDraft.trim();
+    setRenamingKey(null);
+    if (clean && onRenameSession) onRenameSession(machineId, paneId, clean);
+  };
+
+  const renderSessionRow = (
+    machine: HerdrMachineMeta,
+    proj: HerdrProjectMeta,
+    sess: HerdrSessionMeta,
+    keyPrefix = "",
+    showProjectSub = false,
+  ) => {
+    const sKey = `${machine.id}/${sess.pane_id}`;
+    const active = selectedKey === sKey;
+    const isRenaming = renamingKey === sKey;
+    const displayTitle =
+      sess.title && sess.title !== sess.agent
+        ? sess.title
+        : sess.agent
+          ? runnerDisplayName(sess.agent)
+          : "终端窗格";
+    const tooltip = [
+      displayTitle,
+      sess.agent ? runnerDisplayName(sess.agent) : "",
+      sess.model || "",
+      proj.label,
+    ]
+      .filter(Boolean)
+      .join(" · ");
+
+    return (
+      <li
+        key={`${keyPrefix}${sKey}`}
+        className={`herdr-session-row${active ? " is-active" : ""}${sess.agent_status === "blocked" ? " is-blocked" : ""}`}
+      >
+        {isRenaming ? (
+          <div className="herdr-session-rename">
+            <HarnessGlyph agent={sess.agent} />
+            <input
+              autoFocus
+              value={renameDraft}
+              aria-label="重命名会话"
+              onChange={(e) => setRenameDraft(e.target.value)}
+              onBlur={() => commitRename(machine.id, sess.pane_id)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  commitRename(machine.id, sess.pane_id);
+                } else if (e.key === "Escape") {
+                  e.preventDefault();
+                  setRenamingKey(null);
+                }
+              }}
+            />
+          </div>
+        ) : (
+          <button
+            type="button"
+            className="herdr-session-open"
+            title={tooltip}
+            onClick={() => {
+              onSelectSession(machine, proj, sess);
+              onCloseMobile();
+            }}
+            onDoubleClick={(ev) => {
+              if (!onRenameSession) return;
+              ev.stopPropagation();
+              setRenameDraft(displayTitle);
+              setRenamingKey(sKey);
+            }}
+          >
+            <HarnessGlyph agent={sess.agent} />
+            <span className="herdr-session-copy">
+              <span className="herdr-session-title">{displayTitle}</span>
+              {showProjectSub ? (
+                <span className="herdr-session-sub">
+                  {proj.label}
+                  {proj.branch ? ` · ${proj.branch}` : ""}
+                </span>
+              ) : null}
+            </span>
+            {sess.muted ? <span className="herdr-session-muted" title="已静音">静</span> : null}
+            {sess.agent_status === "working" || sess.agent_status === "blocked" ? (
+              <span className="herdr-session-tail">
+                <SessionStatusTail status={sess.agent_status} />
+              </span>
+            ) : null}
+          </button>
+        )}
+        <button
+          type="button"
+          className="herdr-row-menu-btn"
+          aria-label={`${displayTitle} 操作`}
+          aria-haspopup="menu"
+          onClick={(ev) => openMenuAt(ev, { kind: "session", machine, project: proj, session: sess })}
+        >
+          <EllipsisGlyph />
+        </button>
+      </li>
+    );
+  };
+
+  const archivedCount = Math.max(fleet?.archived_count ?? 0, archivedItems.length);
 
   return (
     <>
@@ -405,8 +638,8 @@ export function HerdrSidebar(props: SidebarProps) {
                   ref={searchInputRef}
                   type="text"
                   value={query}
-                  placeholder="搜索项目或会话"
-                  aria-label="搜索项目或会话"
+                  placeholder="搜索会话标题与对话内容"
+                  aria-label="搜索会话标题与对话内容"
                   autoFocus
                   onChange={(ev) => setQuery(ev.target.value)}
                   onKeyDown={(ev) => {
@@ -476,141 +709,243 @@ export function HerdrSidebar(props: SidebarProps) {
               </>
             )}
           </div>
+
+          {!searching ? (
+            <div className="herdr-view-switch" role="tablist" aria-label="侧栏列表视角">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={viewMode === "tree"}
+                className={viewMode === "tree" ? "is-active" : ""}
+                onClick={() => switchViewMode("tree")}
+              >
+                按项目
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={viewMode === "recent"}
+                className={viewMode === "recent" ? "is-active" : ""}
+                onClick={() => switchViewMode("recent")}
+              >
+                最近活跃
+              </button>
+            </div>
+          ) : null}
         </div>
 
         <div className="herdr-navigation">
-          {searching && visibleEntries.length === 0 ? (
-            <p className="herdr-search-empty" role="status">没有匹配的会话或项目</p>
-          ) : null}
-
-          {machines.map((machine) => (
-            <section key={machine.id} className="herdr-section" aria-label={machine.label}>
-              <header className="herdr-section-header">
-                <span className="herdr-section-title" title={machine.ssh_target || "local"}>
-                  {machine.label}
-                  {machine.transport === "ssh" ? <span className="herdr-section-sub"> · SSH</span> : null}
-                  {!machine.online ? <span className="herdr-section-offline"> · 离线</span> : null}
-                </span>
-                <button
-                  type="button"
-                  className="herdr-section-icon"
-                  onClick={() => onOpenNewProject(machine)}
-                  title={`在 ${machine.label} 新建项目`}
-                  aria-label={`在 ${machine.label} 新建项目`}
-                >
-                  <PlusGlyph />
-                </button>
-              </header>
-
-              {!machine.online ? (
-                <p className="herdr-machine-hint">{machine.error || "离线或 Herdr 未启动"}</p>
+          {searching ? (
+            <div className="herdr-search-results">
+              {remoteHits.length > 0 ? (
+                <section className="herdr-section" aria-label="全文搜索命中">
+                  <header className="herdr-section-header">
+                    <span className="herdr-section-title">全文匹配 ({remoteHits.length})</span>
+                  </header>
+                  <ul className="herdr-flat-sessions">
+                    {remoteHits.map((hit) => {
+                      const entry = entryByKey.get(`${hit.machine_id}/${hit.pane_id}`);
+                      if (!entry) return null;
+                      return (
+                        <li key={`hit:${hit.machine_id}/${hit.pane_id}`} className="herdr-search-hit">
+                          <button
+                            type="button"
+                            className="herdr-search-hit__btn"
+                            onClick={() => {
+                              onSelectSession(entry.machine, entry.project, entry.session);
+                              closeSearch(false);
+                              onCloseMobile();
+                            }}
+                          >
+                            <span className="herdr-search-hit__top">
+                              <HarnessGlyph agent={hit.agent} />
+                              <strong className="herdr-search-hit__title">
+                                <HighlightSnippet text={hit.title} needle={query} />
+                              </strong>
+                              <span className="herdr-search-hit__proj">{hit.project_label}</span>
+                            </span>
+                            {hit.snippet ? (
+                              <span className="herdr-search-hit__snippet">
+                                <HighlightSnippet text={hit.snippet} needle={query} />
+                              </span>
+                            ) : null}
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </section>
+              ) : visibleEntries.length > 0 ? (
+                <section className="herdr-section" aria-label="匹配会话">
+                  <ul className="herdr-flat-sessions">
+                    {visibleEntries.map((e) => renderSessionRow(e.machine, e.project, e.session, "search:", true))}
+                  </ul>
+                </section>
+              ) : (
+                <p className="herdr-search-empty" role="status">
+                  {searchingRemote ? "正在检索对话记录…" : "没有匹配的会话或对话片段"}
+                </p>
+              )}
+            </div>
+          ) : (
+            <>
+              {blockedEntries.length > 0 ? (
+                <section className="herdr-section herdr-section--attention" aria-label="需要确认">
+                  <header className="herdr-section-header">
+                    <span className="herdr-section-title is-attention">需要确认 ({blockedEntries.length})</span>
+                  </header>
+                  <ul className="herdr-flat-sessions">
+                    {blockedEntries.map((e) => renderSessionRow(e.machine, e.project, e.session, "attn:", true))}
+                  </ul>
+                </section>
               ) : null}
 
-              {machine.projects.map((proj) => {
-                const projKey = `${machine.id}:${proj.workspace_id}`;
-                const projMatches =
-                  !lowerQuery ||
-                  proj.label.toLowerCase().includes(lowerQuery) ||
-                  (proj.branch || "").toLowerCase().includes(lowerQuery);
-                const filteredSessions = lowerQuery && !projMatches
-                  ? proj.sessions.filter(
-                      (s) =>
-                        (s.title || "").toLowerCase().includes(lowerQuery) ||
-                        (s.agent || "").toLowerCase().includes(lowerQuery),
-                    )
-                  : proj.sessions;
-                if (lowerQuery && !projMatches && filteredSessions.length === 0) return null;
+              {pinnedEntries.length > 0 ? (
+                <section className="herdr-section" aria-label="置顶会话">
+                  <header className="herdr-section-header">
+                    <span className="herdr-section-title">置顶</span>
+                  </header>
+                  <ul className="herdr-flat-sessions">
+                    {pinnedEntries.map((e) => renderSessionRow(e.machine, e.project, e.session, "pin:", true))}
+                  </ul>
+                </section>
+              ) : null}
 
-                const isOpen = searching || !collapsed[projKey];
-                return (
-                  <div key={projKey} className="herdr-group">
-                    <div className={`herdr-group-row${isOpen ? " is-open" : ""}`}>
+              {viewMode === "recent" ? (
+                <section className="herdr-section" aria-label="最近活跃会话">
+                  <header className="herdr-section-header">
+                    <span className="herdr-section-title">最近活跃</span>
+                  </header>
+                  <ul className="herdr-flat-sessions">
+                    {recentEntries.map((e) => renderSessionRow(e.machine, e.project, e.session, "rec:", true))}
+                  </ul>
+                </section>
+              ) : (
+                machines.map((machine) => (
+                  <section key={machine.id} className="herdr-section" aria-label={machine.label}>
+                    <header className="herdr-section-header">
+                      <span className="herdr-section-title" title={machine.ssh_target || "local"}>
+                        {machine.label}
+                        {machine.transport === "ssh" ? <span className="herdr-section-sub"> · SSH</span> : null}
+                        {!machine.online ? <span className="herdr-section-offline"> · 离线</span> : null}
+                      </span>
                       <button
                         type="button"
-                        className="herdr-group-open"
-                        aria-expanded={isOpen}
-                        onClick={() => toggleProject(projKey)}
-                      >
-                        <FolderGlyph open={isOpen} />
-                        <span className="herdr-group-name">{proj.label}</span>
-                        {proj.branch ? <span className="herdr-group-branch">{proj.branch}</span> : null}
-                      </button>
-                      <button
-                        type="button"
-                        className="herdr-group-new"
-                        onClick={() => {
-                          onNewSession(machine.id, proj);
-                          onCloseMobile();
-                        }}
-                        title={`在 ${proj.label} 新建会话`}
-                        aria-label={`在 ${proj.label} 新建会话`}
+                        className="herdr-section-icon"
+                        onClick={() => onOpenNewProject(machine)}
+                        title={`在 ${machine.label} 新建项目`}
+                        aria-label={`在 ${machine.label} 新建项目`}
                       >
                         <PlusGlyph />
                       </button>
-                      <button
-                        type="button"
-                        className="herdr-row-menu-btn"
-                        aria-label={`${proj.label} 操作`}
-                        aria-haspopup="menu"
-                        onClick={(ev) => openMenuAt(ev, { kind: "project", machine, project: proj })}
-                      >
-                        <EllipsisGlyph />
-                      </button>
-                    </div>
+                    </header>
 
-                    {isOpen && filteredSessions.length > 0 ? (
-                      <ul className="herdr-group-sessions">
-                        {filteredSessions.map((sess) => {
-                          const sKey = `${machine.id}/${sess.pane_id}`;
-                          const active = selectedKey === sKey;
-                          const displayTitle = sess.title && sess.title !== sess.agent
-                            ? sess.title
-                            : sess.agent
-                              ? runnerDisplayName(sess.agent)
-                              : "终端窗格";
-                          const tooltip = [
-                            displayTitle,
-                            sess.agent ? runnerDisplayName(sess.agent) : "",
-                            sess.model || "",
-                          ].filter(Boolean).join(" · ");
-                          return (
-                            <li key={sKey} className={`herdr-session-row${active ? " is-active" : ""}`}>
-                              <button
-                                type="button"
-                                className="herdr-session-open"
-                                title={tooltip}
-                                onClick={() => {
-                                  onSelectSession(machine, proj, sess);
-                                  onCloseMobile();
-                                }}
-                              >
-                                <HarnessGlyph agent={sess.agent} />
-                                <span className="herdr-session-title">{displayTitle}</span>
-                                {sess.agent_status === "working" || sess.agent_status === "blocked" ? (
-                                  <span className="herdr-session-tail">
-                                    <SessionStatusTail status={sess.agent_status} />
-                                  </span>
-                                ) : null}
-                              </button>
-                              <button
-                                type="button"
-                                className="herdr-row-menu-btn"
-                                aria-label={`${displayTitle} 操作`}
-                                aria-haspopup="menu"
-                                onClick={(ev) => openMenuAt(ev, { kind: "session", machine, project: proj, session: sess })}
-                              >
-                                <EllipsisGlyph />
-                              </button>
-                            </li>
-                          );
-                        })}
-                      </ul>
+                    {!machine.online ? (
+                      <p className="herdr-machine-hint">{machine.error || "离线或 Herdr 未启动"}</p>
                     ) : null}
-                  </div>
-                );
-              })}
-            </section>
-          ))}
+
+                    {machine.projects.map((proj) => {
+                      const projKey = `${machine.id}:${proj.workspace_id}`;
+                      const activeSessions = proj.sessions.filter((s) => !s.archived);
+                      const isOpen = !collapsed[projKey];
+                      const prs = prMap?.[`${machine.id}:${proj.cwd}`] ?? [];
+                      const topPr = prs[0];
+
+                      return (
+                        <div key={projKey} className="herdr-group">
+                          <div className={`herdr-group-row${isOpen ? " is-open" : ""}`}>
+                            <button
+                              type="button"
+                              className="herdr-group-open"
+                              aria-expanded={isOpen}
+                              onClick={() => toggleProject(projKey)}
+                            >
+                              <FolderGlyph open={isOpen} />
+                              <span className="herdr-group-name">{proj.label}</span>
+                              {proj.branch ? <span className="herdr-group-branch">{proj.branch}</span> : null}
+                              {topPr ? (
+                                <span
+                                  className={`herdr-pr-badge${topPr.checks === "fail" ? " is-fail" : topPr.checks === "pass" ? " is-pass" : ""}`}
+                                  title={`PR #${topPr.number}: ${topPr.title}`}
+                                >
+                                  #{topPr.number}
+                                  {topPr.checks === "pass" ? " ✓" : topPr.checks === "fail" ? " ✗" : ""}
+                                </span>
+                              ) : null}
+                            </button>
+                            <button
+                              type="button"
+                              className="herdr-group-new"
+                              onClick={() => {
+                                onNewSession(machine.id, proj);
+                                onCloseMobile();
+                              }}
+                              title={`在 ${proj.label} 新建会话`}
+                              aria-label={`在 ${proj.label} 新建会话`}
+                            >
+                              <PlusGlyph />
+                            </button>
+                            <button
+                              type="button"
+                              className="herdr-row-menu-btn"
+                              aria-label={`${proj.label} 操作`}
+                              aria-haspopup="menu"
+                              onClick={(ev) => openMenuAt(ev, { kind: "project", machine, project: proj })}
+                            >
+                              <EllipsisGlyph />
+                            </button>
+                          </div>
+
+                          {isOpen && activeSessions.length > 0 ? (
+                            <ul className="herdr-group-sessions">
+                              {activeSessions.map((sess) => renderSessionRow(machine, proj, sess, "tree:", false))}
+                            </ul>
+                          ) : null}
+                        </div>
+                      );
+                    })}
+                  </section>
+                ))
+              )}
+
+              {archivedCount > 0 ? (
+                <section className="herdr-archive-drawer" aria-label="已归档会话">
+                  <button
+                    type="button"
+                    className="herdr-archive-toggle"
+                    aria-expanded={archiveOpen}
+                    onClick={() => {
+                      const next = !archiveOpen;
+                      setArchiveOpen(next);
+                      if (next) onLoadArchived?.();
+                    }}
+                  >
+                    <span>已归档会话 ({archivedCount})</span>
+                    <span>{archiveOpen ? "收起" : "展开"}</span>
+                  </button>
+                  {archiveOpen ? (
+                    <ul className="herdr-archive-list">
+                      {archivedItems.map((item) => (
+                        <li key={item.key} className="herdr-archive-row">
+                          <HarnessGlyph agent={item.agent} />
+                          <span className="herdr-archive-title" title={item.title}>{item.title || item.pane_id}</span>
+                          {onArchiveSession ? (
+                            <button
+                              type="button"
+                              className="herdr-archive-restore"
+                              onClick={() => onArchiveSession(item.machine_id, item.pane_id, false)}
+                            >
+                              恢复
+                            </button>
+                          ) : null}
+                        </li>
+                      ))}
+                    </ul>
+                  ) : null}
+                </section>
+              ) : null}
+            </>
+          )}
         </div>
 
         <footer className="herdr-sidebar__footer">
@@ -645,79 +980,149 @@ export function HerdrSidebar(props: SidebarProps) {
         />
       </aside>
 
-      {menu ? createPortal(
-        <div
-          ref={menuPanelRef}
-          className="herdr-row-menu"
-          role="menu"
-          style={{ left: menu.x, top: menu.y }}
-          onMouseDown={(ev) => ev.stopPropagation()}
-        >
-          {menu.kind === "project" ? (
-            <>
-              <button
-                type="button"
-                role="menuitem"
-                className="herdr-row-menu__item"
-                onClick={() => {
-                  onNewSession(menu.machine.id, menu.project);
-                  setMenu(null);
-                  onCloseMobile();
-                }}
-              >
-                新建会话
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                className="herdr-row-menu__item"
-                onClick={() => {
-                  onRefresh();
-                  setMenu(null);
-                }}
-              >
-                刷新状态
-              </button>
-            </>
-          ) : menu.session ? (
-            <>
-              <button
-                type="button"
-                role="menuitem"
-                className="herdr-row-menu__item"
-                onClick={() => {
-                  onPeekScreen(menu.machine, menu.project, menu.session!);
-                  setMenu(null);
-                  onCloseMobile();
-                }}
-              >
-                查看原始终端
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                className="herdr-row-menu__item is-danger"
-                onClick={() => {
-                  if (!confirmClose) {
-                    setConfirmClose(true);
-                    window.clearTimeout(confirmTimerRef.current);
-                    confirmTimerRef.current = window.setTimeout(() => setConfirmClose(false), 3000);
-                    return;
-                  }
-                  const mId = menu.machine.id;
-                  const pId = menu.session!.pane_id;
-                  setMenu(null);
-                  setConfirmClose(false);
-                  onCloseSession(mId, pId);
-                }}
-              >
-                {confirmClose ? "确认关闭会话" : "关闭会话"}
-              </button>
-            </>
-          ) : null}
-        </div>,
-        asideRef.current?.closest(".herdr-root") ?? document.body,
-      ) : null}
+      {menu
+        ? createPortal(
+            <div
+              ref={menuPanelRef}
+              className="herdr-row-menu"
+              role="menu"
+              style={{ left: menu.x, top: menu.y }}
+              onMouseDown={(ev) => ev.stopPropagation()}
+            >
+              {menu.kind === "project" ? (
+                <>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="herdr-row-menu__item"
+                    onClick={() => {
+                      onNewSession(menu.machine.id, menu.project);
+                      setMenu(null);
+                      onCloseMobile();
+                    }}
+                  >
+                    新建会话
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="herdr-row-menu__item"
+                    onClick={() => {
+                      onRefresh();
+                      setMenu(null);
+                    }}
+                  >
+                    刷新状态
+                  </button>
+                </>
+              ) : menu.session ? (
+                <>
+                  {onPinSession ? (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="herdr-row-menu__item"
+                      onClick={() => {
+                        onPinSession(menu.machine.id, menu.session!.pane_id, !menu.session!.pinned);
+                        setMenu(null);
+                      }}
+                    >
+                      {menu.session.pinned ? "取消置顶" : "置顶会话"}
+                    </button>
+                  ) : null}
+                  {onRenameSession ? (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="herdr-row-menu__item"
+                      onClick={() => {
+                        const s = menu.session!;
+                        const sKey = `${menu.machine.id}/${s.pane_id}`;
+                        setRenameDraft(s.title && s.title !== s.agent ? s.title : runnerDisplayName(s.agent));
+                        setRenamingKey(sKey);
+                        setMenu(null);
+                      }}
+                    >
+                      重命名
+                    </button>
+                  ) : null}
+                  {onRestartSession ? (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="herdr-row-menu__item"
+                      onClick={() => {
+                        onRestartSession(menu.machine.id, menu.session!.pane_id);
+                        setMenu(null);
+                      }}
+                    >
+                      无损重启 (--resume)
+                    </button>
+                  ) : null}
+                  {onMuteSession ? (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="herdr-row-menu__item"
+                      onClick={() => {
+                        onMuteSession(menu.machine.id, menu.session!.pane_id, !menu.session!.muted);
+                        setMenu(null);
+                      }}
+                    >
+                      {menu.session.muted ? "取消静音" : "静音通知"}
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="herdr-row-menu__item"
+                    onClick={() => {
+                      onPeekScreen(menu.machine, menu.project, menu.session!);
+                      setMenu(null);
+                      onCloseMobile();
+                    }}
+                  >
+                    查看原始终端
+                  </button>
+                  {onArchiveSession ? (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="herdr-row-menu__item"
+                      onClick={() => {
+                        onArchiveSession(menu.machine.id, menu.session!.pane_id, true);
+                        setMenu(null);
+                      }}
+                    >
+                      归档会话
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="herdr-row-menu__item is-danger"
+                    onClick={() => {
+                      if (!confirmClose) {
+                        setConfirmClose(true);
+                        window.clearTimeout(confirmTimerRef.current);
+                        confirmTimerRef.current = window.setTimeout(() => setConfirmClose(false), 3000);
+                        return;
+                      }
+                      const mId = menu.machine.id;
+                      const pId = menu.session!.pane_id;
+                      setMenu(null);
+                      setConfirmClose(false);
+                      onCloseSession(mId, pId);
+                    }}
+                  >
+                    {confirmClose ? "确认关闭会话" : "关闭会话"}
+                  </button>
+                </>
+              ) : null}
+            </div>,
+            asideRef.current?.closest(".herdr-root") ?? document.body,
+          )
+        : null}
     </>
   );
 }

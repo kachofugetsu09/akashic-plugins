@@ -1,6 +1,16 @@
-/** Herdr 前端 API 客户端：封装 HTTP、图片上传回显与 WebSocket 实时事件订阅。 */
+/** Herdr 前端 API 客户端：封装尾优先分页、逐窗格 WS、命令/文件补全、全文搜索、PR 与侧栏持久化操作。 */
 import type { WebHostContextV1 } from "@akashic/web-ui-v1";
-import type { ChatResponse, DirListResponse, FleetSnapshot, ModelCatalog } from "./types";
+import type {
+  ArchivedSessionItem,
+  ChatResponse,
+  CommandItem,
+  DirListResponse,
+  FileEntry,
+  FleetSnapshot,
+  ModelCatalog,
+  PrInfo,
+  SearchHit,
+} from "./types";
 
 const BASE = "/api/dashboard/herdr";
 
@@ -103,8 +113,27 @@ export class HerdrApi {
     return this.json(`/sessions?${q.toString()}`, { method: "DELETE" });
   }
 
+  /** 增量拉取（since offset）。 */
   chat(machineId: string, paneId: string, offset = 0): Promise<ChatResponse> {
-    const q = new URLSearchParams({ machine_id: machineId, pane_id: paneId, offset: String(offset) });
+    const q = new URLSearchParams({ machine_id: machineId, pane_id: paneId, offset: String(offset), mode: "since" });
+    return this.json(`/chat?${q.toString()}`);
+  }
+
+  /** 尾优先打开：直接从 transcript EOF 逆向读取最近 limit 条，122MB 会话 <30ms 首屏落位。 */
+  chatTail(machineId: string, paneId: string, limit = 60): Promise<ChatResponse> {
+    const q = new URLSearchParams({ machine_id: machineId, pane_id: paneId, mode: "tail", limit: String(limit) });
+    return this.json(`/chat?${q.toString()}`);
+  }
+
+  /** 向上分页加载更早对话（before = 当前窗口 start_offset）。 */
+  chatOlder(machineId: string, paneId: string, before: number, limit = 60): Promise<ChatResponse> {
+    const q = new URLSearchParams({
+      machine_id: machineId,
+      pane_id: paneId,
+      mode: "tail",
+      before: String(before),
+      limit: String(limit),
+    });
     return this.json(`/chat?${q.toString()}`);
   }
 
@@ -113,8 +142,77 @@ export class HerdrApi {
     return this.json(`/screen?${q.toString()}`);
   }
 
-  setSessionModel(machineId: string, paneId: string, model: string, effort: string): Promise<{ model: string; effort: string }> {
-    return this.json("/session-model", { method: "POST", body: { machine_id: machineId, pane_id: paneId, model, effort } });
+  setSessionModel(
+    machineId: string,
+    paneId: string,
+    model: string,
+    effort: string,
+  ): Promise<{ model: string; effort: string; queued?: boolean }> {
+    return this.json("/session-model", {
+      method: "POST",
+      body: { machine_id: machineId, pane_id: paneId, model, effort },
+    });
+  }
+
+  setPermissionMode(machineId: string, paneId: string, permission: string): Promise<{ permission: string }> {
+    return this.json("/permission-mode", {
+      method: "POST",
+      body: { machine_id: machineId, pane_id: paneId, permission },
+    });
+  }
+
+  compactSession(machineId: string, paneId: string): Promise<{ ok: boolean }> {
+    return this.json("/compact", {
+      method: "POST",
+      body: { machine_id: machineId, pane_id: paneId },
+    });
+  }
+
+  restartSession(machineId: string, paneId: string): Promise<{ pane_id?: string; ok?: boolean }> {
+    return this.json("/restart", {
+      method: "POST",
+      body: { machine_id: machineId, pane_id: paneId },
+    });
+  }
+
+  commands(machineId: string, agent: string, cwd = "", kind = "all"): Promise<{ commands: readonly CommandItem[] }> {
+    const q = new URLSearchParams({ machine_id: machineId, agent, cwd, kind });
+    return this.json(`/commands?${q.toString()}`);
+  }
+
+  files(machineId: string, cwd: string, query = "", limit = 40): Promise<{ files: readonly FileEntry[] }> {
+    const q = new URLSearchParams({ machine_id: machineId, cwd, q: query, limit: String(limit) });
+    return this.json(`/files?${q.toString()}`);
+  }
+
+  search(query: string): Promise<{ hits: readonly SearchHit[] }> {
+    const q = new URLSearchParams({ q: query });
+    return this.json(`/search?${q.toString()}`);
+  }
+
+  prs(machineId: string, cwd: string): Promise<{ prs: readonly PrInfo[] }> {
+    const q = new URLSearchParams({ machine_id: machineId, cwd });
+    return this.json(`/prs?${q.toString()}`);
+  }
+
+  setPin(machineId: string, paneId: string, pinned: boolean): Promise<{ pinned: boolean }> {
+    return this.json("/pins", { method: "POST", body: { machine_id: machineId, pane_id: paneId, pinned } });
+  }
+
+  setMute(machineId: string, paneId: string, muted: boolean): Promise<{ muted: boolean }> {
+    return this.json("/mutes", { method: "POST", body: { machine_id: machineId, pane_id: paneId, muted } });
+  }
+
+  renameSession(machineId: string, paneId: string, title: string): Promise<{ title: string }> {
+    return this.json("/rename", { method: "POST", body: { machine_id: machineId, pane_id: paneId, title } });
+  }
+
+  archiveSession(machineId: string, paneId: string, archived: boolean): Promise<{ archived: boolean }> {
+    return this.json("/archive", { method: "POST", body: { machine_id: machineId, pane_id: paneId, archived } });
+  }
+
+  listArchived(): Promise<{ items: readonly ArchivedSessionItem[] }> {
+    return this.json("/archive");
   }
 
   sendPrompt(machineId: string, paneId: string, text: string, imagePaths?: string[]): Promise<unknown> {
@@ -127,7 +225,7 @@ export class HerdrApi {
   answer(
     machineId: string,
     paneId: string,
-    body: { option?: number; text?: string; cancel?: boolean; expected_fingerprint?: string },
+    body: { option?: number; options?: number[]; text?: string; cancel?: boolean; expected_fingerprint?: string },
   ): Promise<unknown> {
     return this.json("/answer", { method: "POST", body: { machine_id: machineId, pane_id: paneId, ...body } });
   }
@@ -195,5 +293,14 @@ export class HerdrApi {
 
   eventsUrl(): string {
     return this.ctx.http.webSocketUrl(`${BASE}/events`);
+  }
+
+  chatWsUrl(machineId: string, paneId: string, offset = 0): string {
+    const q = new URLSearchParams({
+      machine_id: machineId,
+      pane_id: paneId,
+      from_offset: String(Math.max(0, offset)),
+    });
+    return this.ctx.http.webSocketUrl(`${BASE}/chat-ws?${q.toString()}`);
   }
 }

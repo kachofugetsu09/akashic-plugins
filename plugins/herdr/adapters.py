@@ -1531,3 +1531,240 @@ def extract_session_meta(agent: str, path: Path) -> dict[str, str]:
         _SESSION_META_CACHE.clear()
     _SESSION_META_CACHE[key] = result
     return result
+
+
+def _parse_frontmatter_desc(path: Path) -> tuple[str, str]:
+    """轻量读取 SKILL.md / prompt.md 的 frontmatter name 与 description。"""
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace")[:4096]
+    except OSError:
+        return "", ""
+    name = ""
+    desc = ""
+    if raw.startswith("---"):
+        end = raw.find("\n---", 3)
+        block = raw[3:end] if end > 0 else raw[3:1024]
+        for ln in block.splitlines():
+            s = ln.strip()
+            if s.startswith("name:"):
+                name = s[5:].strip().strip("\"'")
+            elif s.startswith("description:"):
+                desc = s[12:].strip().strip("\"'")
+        if not desc and end > 0:
+            body = raw[end + 4 :].strip().splitlines()
+            desc = next((b.strip().lstrip("# ") for b in body if b.strip()), "")
+    else:
+        body = raw.strip().splitlines()
+        desc = next((b.strip().lstrip("# ") for b in body if b.strip()), "")
+    return name, desc[:180]
+
+
+def _walk_skill_dirs(roots: list[Path], source: str) -> list[dict[str, str]]:
+    found: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for root in roots:
+        if not root.is_dir():
+            continue
+        try:
+            children = sorted(root.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            continue
+        for child in children:
+            skill_md = child / "SKILL.md" if child.is_dir() else (child if child.suffix.lower() == ".md" else None)
+            if not skill_md or not skill_md.is_file():
+                continue
+            fm_name, desc = _parse_frontmatter_desc(skill_md)
+            token = (fm_name or (child.name if child.is_dir() else child.stem)).strip()
+            if not token or token in seen:
+                continue
+            seen.add(token)
+            found.append({
+                "name": token,
+                "description": desc or f"{source} skill",
+                "source": source,
+            })
+    return found
+
+
+def discover_commands(agent: str, cwd: str = "", kind: str = "slash") -> list[dict[str, str]]:
+    """发现各 Harness 的 `$skill` 与 `/` 命令目录（含 Codex `$skill`、Claude `/` 与 Agy `/workflow` + `$skill`）。"""
+    ag = agent.strip().lower()
+    k = kind.strip().lower()
+    home = Path.home()
+    codex_home = Path(os.environ.get("CODEX_HOME") or (home / ".codex"))
+    cwd_path = Path(cwd).expanduser().resolve() if cwd else None
+
+    # 向上溯源至 git 根目录的 .codex/skills、.agents/skills、.claude/skills
+    project_roots: list[Path] = []
+    if cwd_path and cwd_path.is_dir():
+        cur = cwd_path
+        for _ in range(5):
+            project_roots.append(cur)
+            if (cur / ".git").exists() or cur == cur.parent:
+                break
+            cur = cur.parent
+
+    if k in {"mentions", "all"}:
+        # Codex `$skill` 与 Agy `$skill` 补全
+        skill_dirs: list[Path] = []
+        for pr in project_roots:
+            skill_dirs.extend([pr / ".codex" / "skills", pr / ".agents" / "skills"])
+        skill_dirs.extend([
+            codex_home / "skills",
+            codex_home / "skills" / ".system",
+            home / ".agents" / "skills",
+        ])
+        if ag == "agy":
+            skill_dirs.append(home / ".gemini" / "antigravity" / "builtin" / "skills")
+        mentions = [{**item, "sigil": "$"} for item in _walk_skill_dirs(skill_dirs, "skill")]
+        if k == "mentions":
+            return mentions
+    else:
+        mentions = []
+
+    # Slash commands
+    cmds: list[dict[str, str]] = []
+    seen: set[str] = set()
+
+    def add_cmd(name: str, desc: str, source: str) -> None:
+        if not name or name in seen:
+            return
+        seen.add(name)
+        cmds.append({"name": name, "sigil": "/", "description": desc, "source": source})
+
+    if ag == "codex":
+        for name, desc in (
+            ("compact", "压缩当前上下文并保留核心摘要"),
+            ("review", "审阅当前工作区变更或 PR Diff"),
+            ("model", "切换当前会话模型与推理强度"),
+            ("diff", "查看当前未提交的 Git 改动"),
+            ("status", "显示当前会话状态、上下文用量与配置"),
+        ):
+            add_cmd(name, desc, "builtin")
+        prompts_dir = codex_home / "prompts"
+        if prompts_dir.is_dir():
+            for md in sorted(prompts_dir.glob("*.md"), key=lambda p: p.name.lower()):
+                _, desc = _parse_frontmatter_desc(md)
+                add_cmd(f"prompts:{md.stem}", desc or "Codex 自定义 Prompt", "prompt")
+    elif ag == "agy":
+        # 超越 Alma：直接支持 Agy 内置斜杠工作流 + 本地技能！
+        for name, desc in (
+            ("goal", "设定长期目标并持续自主推进直到完成"),
+            ("plan", "复杂任务先做分步规划与方案对齐"),
+            ("compact", "压缩当前对话上下文释放窗口"),
+            ("grill-me", "通过深度反问压力测试当前设计方案"),
+            ("boost", "开启深度思考、多视角规划与严格核验"),
+            ("learn", "把本次纠偏或配置沉淀为长期规则"),
+            ("browser", "通过内置浏览器执行网页交互任务"),
+        ):
+            add_cmd(name, desc, "workflow")
+        wf_dirs = [*(pr / ".agents" / "workflows" for pr in project_roots), home / ".agents" / "workflows"]
+        for wdir in wf_dirs:
+            if not wdir.is_dir():
+                continue
+            for md in sorted(wdir.glob("*.md"), key=lambda p: p.name.lower()):
+                _, desc = _parse_frontmatter_desc(md)
+                add_cmd(md.stem, desc or "工作流", "workflow")
+        skill_dirs = [*(pr / ".agents" / "skills" for pr in project_roots), home / ".agents" / "skills"]
+        for sk in _walk_skill_dirs(skill_dirs, "skill"):
+            add_cmd(sk["name"], sk["description"], "skill")
+    elif ag == "claude":
+        for name, desc in (
+            ("compact", "压缩对话历史并保留摘要"),
+            ("clear", "清空当前会话上下文"),
+            ("context", "查看当前上下文占用分布"),
+            ("cost", "查看本会话耗时与费用"),
+            ("review", "代码审查"),
+            ("init", "生成项目 CLAUDE.md 说明"),
+        ):
+            add_cmd(name, desc, "builtin")
+        cmd_dirs = [*(pr / ".claude" / "commands" for pr in project_roots), home / ".claude" / "commands"]
+        for cdir in cmd_dirs:
+            if not cdir.is_dir():
+                continue
+            for md in sorted(cdir.rglob("*.md")):
+                rel = md.relative_to(cdir).with_suffix("")
+                cname = ":".join(rel.parts)
+                _, desc = _parse_frontmatter_desc(md)
+                add_cmd(cname, desc or "Claude 命令", "command")
+        skill_dirs = [*(pr / ".claude" / "skills" for pr in project_roots), home / ".claude" / "skills", home / ".agents" / "skills"]
+        for sk in _walk_skill_dirs(skill_dirs, "skill"):
+            add_cmd(sk["name"], sk["description"], "skill")
+    else:
+        add_cmd("compact", "压缩当前对话上下文", "builtin")
+    return mentions + cmds
+
+
+def compute_diff_stats(diff_text: str) -> tuple[int, int]:
+    """统计 unified diff 的增删行数。"""
+    added = 0
+    removed = 0
+    for ln in diff_text.splitlines():
+        if ln.startswith("+") and not ln.startswith("+++"):
+            added += 1
+        elif ln.startswith("-") and not ln.startswith("---"):
+            removed += 1
+    return added, removed
+
+
+def enrich_items_for_ui(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """为解析出的 ChatItem 补充 changed_files 统计与 Subagent 任务卡元信息。"""
+    for item in items:
+        tool = item.get("tool")
+        if not isinstance(tool, dict):
+            continue
+        tname = str(tool.get("name") or "")
+        low = tname.lower()
+        inp = tool.get("input") if isinstance(tool.get("input"), dict) else {}
+        diff = str(tool.get("diff") or "")
+        if diff and not tool.get("diff_stats"):
+            a, r = compute_diff_stats(diff)
+            files = []
+            for ln in diff.splitlines():
+                if ln.startswith("+++ b/"):
+                    files.append(ln[6:].strip())
+            tool["diff_stats"] = {"added": a, "removed": r, "files": files}
+        # 识别 Subagent / 委派任务调用，供 Akashic 原生 ToolTaskSummary 渲染
+        if low in {"agent", "task", "invoke_subagent", "subagent", "spawn_agent"} and not tool.get("task_summary"):
+            role = str(inp.get("Role") or inp.get("subagent_type") or inp.get("role") or inp.get("description") or tname).strip()
+            prompt = str(inp.get("Prompt") or inp.get("prompt") or inp.get("description") or "").strip()
+            model = str(inp.get("Model") or inp.get("model") or "").strip()
+            tags = [x for x in (str(inp.get("TypeName") or inp.get("subagent_type") or "").strip(),) if x]
+            preview = str(tool.get("result") or "").strip().splitlines()[0][:120] if tool.get("done") and tool.get("result") else (prompt[:120] if prompt else "正在执行子任务…")
+            tool["task_summary"] = {
+                "kind": "task",
+                "title": role or "子代理任务",
+                "tags": tags,
+                "detail": model,
+                "preview": preview,
+                "state": {
+                    "label": "失败" if tool.get("is_error") else ("完成" if tool.get("done") else "运行中"),
+                    "tone": "error" if tool.get("is_error") else ("done" if tool.get("done") else "live"),
+                },
+            }
+    return items
+
+
+def search_transcript_snippet(path: Path, query: str, max_bytes: int = 512 * 1024) -> str:
+    """在本地 transcript 尾窗检索关键词，返回命中上下文短片段。"""
+    q = query.strip()
+    if not q or not path.is_file():
+        return ""
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as fh:
+            if size > max_bytes:
+                fh.seek(size - max_bytes)
+            text = fh.read(max_bytes).decode("utf-8", errors="ignore")
+    except OSError:
+        return ""
+    idx = text.lower().rfind(q.lower())
+    if idx < 0:
+        return ""
+    lo = max(0, idx - 32)
+    hi = min(len(text), idx + len(q) + 64)
+    snippet = text[lo:hi]
+    snippet = re.sub(r'\\n|\\t|[\r\n\t]+', " ", snippet)
+    snippet = re.sub(r'["{}\[\]]+', " ", snippet)
+    snippet = re.sub(r"\s+", " ", snippet).strip()
+    return ("…" if lo > 0 else "") + snippet[:110] + ("…" if hi < len(text) else "")

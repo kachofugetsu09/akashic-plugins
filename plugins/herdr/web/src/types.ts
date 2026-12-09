@@ -1,4 +1,4 @@
-/** Herdr 空间前端类型定义：与后端快照、对话项、审批卡片与 Shell 空间契约对齐。 */
+/** Herdr 空间前端类型定义：与后端快照、尾优先增量对话、审批风控与 Shell 空间契约对齐。 */
 import type { WebUiDisposer } from "@akashic/web-ui-v1";
 
 export interface SpaceStatus {
@@ -53,6 +53,8 @@ export interface HarnessModelOption {
   readonly note: string;
   readonly efforts?: readonly string[];
   readonly default_effort?: string;
+  readonly context_window?: number;
+  readonly vision?: boolean;
 }
 
 export interface ModelCatalog {
@@ -69,6 +71,11 @@ export interface HarnessDescriptor {
   readonly supports_worktree: boolean;
 }
 
+export interface PendingModelSwitch {
+  readonly model: string;
+  readonly effort: string;
+}
+
 export interface HerdrSessionMeta {
   readonly pane_id: string;
   readonly tab_id: string;
@@ -82,6 +89,13 @@ export interface HerdrSessionMeta {
   readonly exited: boolean;
   readonly model?: string;
   readonly effort?: string;
+  readonly pinned?: boolean;
+  readonly muted?: boolean;
+  readonly archived?: boolean;
+  readonly sleeping?: boolean;
+  readonly last_active_ms?: number;
+  readonly permission?: string;
+  readonly pending_model?: PendingModelSwitch | null;
 }
 
 export interface HerdrProjectMeta {
@@ -109,6 +123,29 @@ export interface FleetSnapshot {
   readonly harnesses: readonly HarnessDescriptor[];
   readonly blocked_count: number;
   readonly working_count: number;
+  readonly archived_count?: number;
+  readonly recent_dirs?: Record<string, readonly string[]>;
+  readonly worktree_prefs?: Record<string, { enabled?: boolean; branch?: string }>;
+}
+
+export interface ToolDiffStats {
+  readonly added: number;
+  readonly removed: number;
+  readonly files?: readonly string[];
+}
+
+export interface ToolTaskSummaryPayload {
+  readonly kind?: "task";
+  readonly title: string;
+  readonly status?: "running" | "done" | "error";
+  readonly tags?: readonly string[];
+  readonly detail?: string;
+  readonly preview?: string;
+  readonly state?: { readonly label: string; readonly tone: "live" | "done" | "error" | "idle" };
+  readonly steps?: number;
+  readonly duration_ms?: number;
+  readonly summary?: string;
+  readonly tools?: readonly { readonly name: string; readonly count: number }[];
 }
 
 export interface ChatToolPayload {
@@ -117,6 +154,8 @@ export interface ChatToolPayload {
   readonly summary: string;
   readonly input?: Record<string, unknown>;
   readonly diff?: string;
+  readonly diff_stats?: ToolDiffStats;
+  readonly task_summary?: ToolTaskSummaryPayload;
   readonly result?: string | null;
   readonly is_error?: boolean;
   readonly done?: boolean;
@@ -136,6 +175,9 @@ export interface ApprovalOption {
   readonly label: string;
   readonly selected: boolean;
   readonly checked: boolean | null;
+  readonly is_always?: boolean;
+  readonly blocked_by_danger?: boolean;
+  readonly allows_text?: boolean;
 }
 
 export interface BlockedApproval {
@@ -146,6 +188,9 @@ export interface BlockedApproval {
   readonly hints: string;
   readonly cursor: number;
   readonly fingerprint?: string;
+  readonly dangerous?: boolean;
+  readonly danger_reason?: string;
+  readonly multi_select?: boolean;
 }
 
 export interface SessionSettings {
@@ -154,6 +199,7 @@ export interface SessionSettings {
   readonly effort?: string;
   readonly cwd?: string;
   readonly git_branch?: string;
+  readonly permission?: string;
 }
 
 export interface ChatResponse {
@@ -162,17 +208,75 @@ export interface ChatResponse {
   readonly status: string;
   readonly transcript_path: string | null;
   readonly offset: number;
+  readonly start_offset?: number;
+  readonly end_offset?: number;
+  readonly has_older?: boolean;
   readonly size: number;
   readonly reset?: boolean;
   readonly items: readonly ChatItem[];
   readonly approval: BlockedApproval | null;
   readonly settings?: SessionSettings;
+  readonly pending_model?: PendingModelSwitch | null;
+}
+
+export interface DirEntry {
+  readonly name: string;
+  readonly is_git_repo?: boolean;
+  readonly git_branch?: string;
 }
 
 export interface DirListResponse {
   readonly path: string;
   readonly parent: string;
   readonly dirs: readonly string[];
+  readonly entries?: readonly DirEntry[];
+  readonly is_git_repo?: boolean;
+  readonly git_branch?: string;
+}
+
+export interface CommandItem {
+  readonly name: string;
+  readonly sigil: "$" | "/";
+  readonly description: string;
+  readonly source: string;
+  readonly kind?: string;
+}
+
+export interface FileEntry {
+  readonly path: string;
+  readonly name: string;
+  readonly is_dir?: boolean;
+}
+
+export interface SearchHit {
+  readonly machine_id: string;
+  readonly machine_label: string;
+  readonly workspace_id: string;
+  readonly project_label: string;
+  readonly pane_id: string;
+  readonly title: string;
+  readonly agent: string;
+  readonly snippet: string;
+  readonly match_field: "title" | "content" | "project";
+}
+
+export interface PrInfo {
+  readonly number: number;
+  readonly title: string;
+  readonly state: string;
+  readonly url: string;
+  readonly head_ref?: string;
+  readonly checks?: "pass" | "fail" | "pending" | "none" | string;
+}
+
+export interface ArchivedSessionItem {
+  readonly key: string;
+  readonly machine_id: string;
+  readonly pane_id: string;
+  readonly title: string;
+  readonly agent: string;
+  readonly cwd: string;
+  readonly archived_at?: number;
 }
 
 export interface UploadedImage {

@@ -1,5 +1,5 @@
-/** 机器管理与目录新建弹窗：统一纸墨轻弹层，支持增删 SSH 远端机与浏览/新建远端目录。 */
-import { useEffect, useState } from "react";
+/** 机器管理与单面板交互式目录/Worktree 浏览器：支持机器切换、最近目录、面包屑、Git 分支标示、行内建目录与 Worktree。 */
+import { useEffect, useMemo, useState } from "react";
 import type { HerdrApi } from "./api";
 import type { DirListResponse, HerdrMachineMeta } from "./types";
 
@@ -111,27 +111,53 @@ export function MachineManagerDialog({
 
 export function NewProjectDialog({
   api,
-  machine,
+  machine: initialMachine,
+  machines,
+  recentDirsByMachine,
+  worktreePrefs,
   onClose,
   onCreated,
 }: {
   api: HerdrApi;
   machine: HerdrMachineMeta;
+  machines?: readonly HerdrMachineMeta[];
+  recentDirsByMachine?: Record<string, readonly string[]>;
+  worktreePrefs?: Record<string, { enabled?: boolean; branch?: string }>;
   onClose: () => void;
-  onCreated: () => void;
+  onCreated: (selected?: { machineId: string; cwd: string; worktreeBranch: string }) => void;
 }) {
+  const [machineId, setMachineId] = useState(initialMachine.id);
+  const machine = useMemo(
+    () => (machines?.find((m) => m.id === machineId) ?? initialMachine),
+    [machines, machineId, initialMachine],
+  );
   const [listing, setListing] = useState<DirListResponse | null>(null);
+  const [filter, setFilter] = useState("");
   const [label, setLabel] = useState("");
   const [newDirName, setNewDirName] = useState("");
+  const [showMkdir, setShowMkdir] = useState(false);
+  const [useWorktree, setUseWorktree] = useState(false);
+  const [worktreeBranch, setWorktreeBranch] = useState("");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
+
+  const recentDirs = recentDirsByMachine?.[machine.id] ?? [];
 
   const loadPath = async (targetPath: string) => {
     setBusy(true);
     setErr("");
+    setFilter("");
     try {
       const res = await api.listDirs(machine.id, targetPath);
       setListing(res);
+      const savedPref = worktreePrefs?.[`${machine.id}:${res.path}`];
+      if (savedPref) {
+        setUseWorktree(Boolean(savedPref.enabled));
+        setWorktreeBranch(savedPref.branch || "");
+      } else {
+        setUseWorktree(false);
+        setWorktreeBranch("");
+      }
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
     } finally {
@@ -143,6 +169,26 @@ export function NewProjectDialog({
     void loadPath("");
   }, [machine.id]);
 
+  const breadcrumbs = useMemo(() => {
+    if (!listing?.path) return [];
+    const parts = listing.path.split("/").filter(Boolean);
+    const crumbs: { name: string; path: string }[] = [{ name: "/", path: "/" }];
+    let acc = "";
+    for (const part of parts) {
+      acc += `/${part}`;
+      crumbs.push({ name: part, path: acc });
+    }
+    return crumbs.length > 5 ? [crumbs[0], { name: "…", path: "" }, ...crumbs.slice(-3)] : crumbs;
+  }, [listing?.path]);
+
+  const entries = useMemo(() => {
+    const raw = listing?.entries?.length
+      ? listing.entries
+      : (listing?.dirs ?? []).map((name) => ({ name, is_git_repo: false, git_branch: "" }));
+    const q = filter.trim().toLowerCase();
+    return q ? raw.filter((e) => e.name.toLowerCase().includes(q)) : raw;
+  }, [listing, filter]);
+
   const handleMkdir = async () => {
     if (!listing || !newDirName.trim()) return;
     setBusy(true);
@@ -150,6 +196,7 @@ export function NewProjectDialog({
     try {
       const res = await api.mkdir(machine.id, listing.path, newDirName.trim());
       setNewDirName("");
+      setShowMkdir(false);
       await loadPath(res.path);
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
@@ -163,7 +210,11 @@ export function NewProjectDialog({
     setErr("");
     try {
       await api.createProject(machine.id, listing.path, label.trim());
-      onCreated();
+      onCreated({
+        machineId: machine.id,
+        cwd: listing.path,
+        worktreeBranch: useWorktree ? worktreeBranch.trim() : "",
+      });
       onClose();
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
@@ -172,12 +223,51 @@ export function NewProjectDialog({
   };
 
   return (
-    <div className="herdr-modal-scrim" role="dialog" aria-modal="true" aria-label="新建项目" onClick={onClose}>
-      <div className="herdr-modal" onClick={(e) => e.stopPropagation()}>
+    <div className="herdr-modal-scrim" role="dialog" aria-modal="true" aria-label="浏览目录与工作区" onClick={onClose}>
+      <div className="herdr-modal herdr-modal--wide" onClick={(e) => e.stopPropagation()}>
         <header className="herdr-modal-head">
-          <h3>在 {machine.label} 选择项目目录</h3>
+          <h3>选择项目目录 · {machine.label}</h3>
           <button type="button" className="herdr-icon-btn" onClick={onClose} aria-label="关闭">×</button>
         </header>
+
+        {machines && machines.length > 1 ? (
+          <div className="herdr-pop-chips herdr-dir-machines" role="tablist" aria-label="切换机器">
+            {machines.map((m) => (
+              <button
+                key={m.id}
+                type="button"
+                role="tab"
+                aria-selected={m.id === machine.id}
+                className={`herdr-pop-chip${m.id === machine.id ? " is-active" : ""}`}
+                onClick={() => setMachineId(m.id)}
+              >
+                {m.label}
+              </button>
+            ))}
+          </div>
+        ) : null}
+
+        {recentDirs.length > 0 ? (
+          <div className="herdr-dir-recents">
+            <span className="herdr-dir-recents__label">最近目录</span>
+            <div className="herdr-dir-recents__chips">
+              {recentDirs.slice(0, 5).map((dir) => {
+                const short = dir.split("/").filter(Boolean).at(-1) || dir;
+                return (
+                  <button
+                    key={dir}
+                    type="button"
+                    className={`herdr-dir-recent-chip${listing?.path === dir ? " is-active" : ""}`}
+                    title={dir}
+                    onClick={() => void loadPath(dir)}
+                  >
+                    {short}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        ) : null}
 
         <div className="herdr-dir-bar">
           <button
@@ -186,36 +276,107 @@ export function NewProjectDialog({
             disabled={!listing || listing.parent === listing.path || busy}
             onClick={() => listing && void loadPath(listing.parent)}
           >
-            上一级
+            上级
           </button>
-          <code className="herdr-dir-path">{listing?.path ?? "加载中…"}</code>
+          <nav className="herdr-dir-crumbs" aria-label="当前路径">
+            {breadcrumbs.map((c, idx) => (
+              <span key={`${c.path}-${idx}`} className="herdr-dir-crumb-wrap">
+                {idx > 0 ? <span className="herdr-dir-crumb-sep">/</span> : null}
+                {c.path ? (
+                  <button type="button" className="herdr-dir-crumb" onClick={() => void loadPath(c.path)}>
+                    {c.name}
+                  </button>
+                ) : (
+                  <span className="herdr-dir-crumb-ellipsis">…</span>
+                )}
+              </span>
+            ))}
+          </nav>
+          {listing?.is_git_repo ? (
+            <span className="herdr-git-tag" title="当前目录为 Git 仓库">
+              git{listing.git_branch ? ` · ${listing.git_branch}` : ""}
+            </span>
+          ) : null}
         </div>
 
+        <div className="herdr-dir-filter-row">
+          <input
+            type="search"
+            value={filter}
+            onChange={(e) => setFilter(e.target.value)}
+            placeholder="过滤当前目录下的子文件夹…"
+            aria-label="过滤子文件夹"
+          />
+          <button
+            type="button"
+            className="herdr-btn-secondary"
+            onClick={() => setShowMkdir((v) => !v)}
+          >
+            {showMkdir ? "收起新建" : "+ 新建目录"}
+          </button>
+        </div>
+
+        {showMkdir ? (
+          <div className="herdr-mkdir-row">
+            <input
+              autoFocus
+              value={newDirName}
+              onChange={(e) => setNewDirName(e.target.value)}
+              placeholder="输入新目录名后回车…"
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && newDirName.trim()) void handleMkdir();
+              }}
+            />
+            <button type="button" className="herdr-btn-primary" disabled={busy || !newDirName.trim()} onClick={handleMkdir}>
+              创建并进入
+            </button>
+          </div>
+        ) : null}
+
         <div className="herdr-dir-list">
-          {(listing?.dirs ?? []).map((dir) => (
+          {entries.map((entry) => (
             <button
-              key={dir}
+              key={entry.name}
               type="button"
               className="herdr-dir-item"
-              onClick={() => listing && void loadPath(`${listing.path.replace(/\/$/, "")}/${dir}`)}
+              onClick={() => listing && void loadPath(`${listing.path.replace(/\/$/, "")}/${entry.name}`)}
             >
-              <span>{dir}</span>
+              <span className="herdr-dir-item-main">
+                <span>{entry.name}</span>
+                {entry.is_git_repo ? (
+                  <span className="herdr-git-tag is-subtle">
+                    git{entry.git_branch ? ` · ${entry.git_branch}` : ""}
+                  </span>
+                ) : null}
+              </span>
               <span className="herdr-dir-arrow">›</span>
             </button>
           ))}
-          {listing && listing.dirs.length === 0 && <p className="herdr-empty-note">当前目录下没有子文件夹</p>}
+          {listing && entries.length === 0 && (
+            <p className="herdr-empty-note">{filter ? "没有匹配的子文件夹" : "当前目录下没有子文件夹"}</p>
+          )}
         </div>
 
-        <div className="herdr-mkdir-row">
-          <input
-            value={newDirName}
-            onChange={(e) => setNewDirName(e.target.value)}
-            placeholder="新建子目录名…"
-          />
-          <button type="button" className="herdr-btn-secondary" disabled={busy || !newDirName.trim()} onClick={handleMkdir}>
-            新建目录
-          </button>
-        </div>
+        {listing?.is_git_repo ? (
+          <div className="herdr-wt-box">
+            <label className="herdr-wt-toggle">
+              <input
+                type="checkbox"
+                checked={useWorktree}
+                onChange={(e) => setUseWorktree(e.target.checked)}
+              />
+              <span>在独立 Git Worktree 分支中隔离工作</span>
+            </label>
+            {useWorktree ? (
+              <input
+                className="herdr-wt-input"
+                value={worktreeBranch}
+                onChange={(e) => setWorktreeBranch(e.target.value)}
+                placeholder="分支名（例如 feat/herdr-demo，留空自动命名）"
+              />
+            ) : null}
+          </div>
+        ) : null}
 
         <label className="herdr-inline-field">
           <span>项目别名（可选）</span>

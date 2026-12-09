@@ -1,6 +1,14 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import type { FleetSnapshot, HerdrMachineMeta, ModelCatalog, SessionSettings } from "./types";
+import { ModelCapsulePicker, type ChatModelRuntime } from "@akashic/chat-app-v1";
+import type {
+  FleetSnapshot,
+  HarnessDescriptor,
+  HerdrMachineMeta,
+  ModelCatalog,
+  PendingModelSwitch,
+  SessionSettings,
+} from "./types";
 
 export interface NewSessionSelection {
   machineId: string;
@@ -10,7 +18,7 @@ export interface NewSessionSelection {
   agentKind: string;
   model: string;
   effort: string;
-  permission: "ask" | "auto";
+  permission: "ask" | "accept_edits" | "auto";
 }
 
 const RUNNER_LABELS: Record<string, string> = {
@@ -20,16 +28,16 @@ const RUNNER_LABELS: Record<string, string> = {
   opencode: "OpenCode",
 };
 
-const EFFORT_LABELS: Record<string, string> = {
-  none: "关",
-  minimal: "极低",
-  low: "低",
-  medium: "中",
-  high: "高",
-  xhigh: "极高",
-  max: "最大",
-  ultra: "极致",
-};
+export const PERMISSION_OPTIONS: readonly { id: "ask" | "accept_edits" | "auto"; label: string; desc: string }[] = [
+  { id: "ask", label: "按需审批", desc: "执行命令与改写前在界面确认" },
+  { id: "accept_edits", label: "仅编辑放行", desc: "自动放行文件修改，命令仍需确认" },
+  { id: "auto", label: "跳过确认", desc: "全自动执行（高危命令仍受前端拦截）" },
+];
+
+export function permissionLabel(mode?: string): string {
+  const found = PERMISSION_OPTIONS.find((item) => item.id === mode);
+  return found ? found.label : "按需审批";
+}
 
 const problemLabels: Partial<Record<ModelCatalog["state"], string>> = {
   missing: "这台机器未安装此运行器",
@@ -44,6 +52,84 @@ export const catalogProblem = (catalog: ModelCatalog | null) =>
 export function runnerDisplayName(runner: string): string {
   const key = runner.trim().toLowerCase();
   return RUNNER_LABELS[key] ?? (runner || "运行器");
+}
+
+function svgDataUri(pathMarkup: string, extraAttrs = ""): string {
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="%233a352f" ${extraAttrs}>${pathMarkup}</svg>`;
+  return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
+}
+
+const HARNESS_ICON_URLS: Record<string, string> = {
+  claude: svgDataUri(
+    '<path d="M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z"/>',
+  ),
+  codex: svgDataUri(
+    '<path d="M9.064 3.344a4.578 4.578 0 012.285-.312c1 .115 1.891.54 2.673 1.275.01.01.024.017.037.021a.09.09 0 00.043 0 4.55 4.55 0 013.046.275l.047.022.116.057a4.581 4.581 0 012.188 2.399c.209.51.313 1.041.315 1.595a4.24 4.24 0 01-.134 1.223.123.123 0 00.03.115c.594.607.988 1.33 1.183 2.17.289 1.425-.007 2.71-.887 3.854l-.136.166a4.548 4.548 0 01-2.201 1.388.123.123 0 00-.081.076c-.191.551-.383 1.023-.74 1.494-.9 1.187-2.222 1.846-3.711 1.838-1.187-.006-2.239-.44-3.157-1.302a.107.107 0 00-.105-.024c-.388.125-.78.143-1.204.138a4.441 4.441 0 01-1.945-.466 4.544 4.544 0 01-1.61-1.335c-.152-.202-.303-.392-.414-.617a5.81 5.81 0 01-.37-.961 4.582 4.582 0 01-.014-2.298.124.124 0 00.006-.056.085.085 0 00-.027-.048 4.467 4.467 0 01-1.034-1.651 3.896 3.896 0 01-.251-1.192 5.189 5.189 0 01.141-1.6c.337-1.112.982-1.985 1.933-2.618.212-.141.413-.251.601-.33.215-.089.43-.164.646-.227a.098.098 0 00.065-.066 4.51 4.51 0 01.829-1.615 4.535 4.535 0 011.837-1.388zm3.482 10.565a.637.637 0 000 1.272h3.636a.637.637 0 100-1.272h-3.636zM8.462 9.23a.637.637 0 00-1.106.631l1.272 2.224-1.266 2.136a.636.636 0 101.095.649l1.454-2.455a.636.636 0 00.005-.64L8.462 9.23z"/>',
+  ),
+  agy: svgDataUri(
+    '<path d="M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z"/>',
+    'fill-rule="evenodd"',
+  ),
+  opencode: svgDataUri('<path d="M16 6H8v12h8V6zm4 16H4V2h16v20z"/>', 'fill-rule="evenodd"'),
+};
+
+function defaultContextWindow(runner: string, modelId: string): number {
+  const low = modelId.toLowerCase();
+  if (low.includes("gemini") || low.includes("hydrogen")) return 1_000_000;
+  if (low.includes("claude")) return 200_000;
+  if (runner === "codex" || low.includes("gpt-") || low.includes("astra") || low.includes("luna")) return 256_000;
+  return 128_000;
+}
+
+/** 将 Herdr ModelCatalog 映射为 Akashic 全装共享的 ChatModelRuntime[]，供原生 ModelCapsulePicker 渲染。 */
+export function toChatRuntimes(
+  runner: string,
+  catalog: ModelCatalog | null,
+  harness?: HarnessDescriptor,
+  fallbackModelId?: string,
+  fallbackLabel?: string,
+): ChatModelRuntime[] {
+  const key = runner.trim().toLowerCase();
+  const sourceName = harness?.label || runnerDisplayName(key);
+  const icon = HARNESS_ICON_URLS[key] ?? "";
+  const list = catalog?.models ?? [];
+  const runtimes: ChatModelRuntime[] = list.map((m) => {
+    const efforts = m.efforts?.length
+      ? [...m.efforts]
+      : key === "codex"
+        ? (harness?.efforts?.length ? [...harness.efforts] : ["low", "medium", "high", "xhigh"])
+        : [];
+    return {
+      id: m.id,
+      model: m.label || m.id,
+      provider: key,
+      sourceId: key,
+      sourceName,
+      icon,
+      roles: ["chat"],
+      contextWindow: m.context_window ?? defaultContextWindow(key, m.id),
+      inputModalities: m.vision === false ? ["text"] : ["text", "image"],
+      reasoningEffort: m.default_effort ?? (efforts.includes("medium") ? "medium" : efforts[0] ?? ""),
+      supportedReasoningEfforts: efforts,
+    };
+  });
+  if (fallbackModelId && !runtimes.some((r) => r.id.toLowerCase() === fallbackModelId.toLowerCase())) {
+    const efforts = key === "codex" ? (harness?.efforts?.length ? [...harness.efforts] : ["low", "medium", "high", "xhigh"]) : [];
+    runtimes.unshift({
+      id: fallbackModelId,
+      model: fallbackLabel || fallbackModelId,
+      provider: key,
+      sourceId: key,
+      sourceName,
+      icon,
+      roles: ["chat"],
+      contextWindow: defaultContextWindow(key, fallbackModelId),
+      inputModalities: ["text", "image"],
+      reasoningEffort: efforts.includes("medium") ? "medium" : efforts[0] ?? "",
+      supportedReasoningEfforts: efforts,
+    });
+  }
+  return runtimes;
 }
 
 /** 官方真实品牌单色矢量徽标（Claude 12瓣日芒 / Codex 云花终端 / Antigravity 拱弧 / OpenCode 框标），对齐 Alma 与 Akashic 纸墨视觉。 */
@@ -85,10 +171,6 @@ export function HarnessGlyph({ agent, className = "herdr-session-glyph" }: { age
   );
 }
 
-function effortLabel(effort: string): string {
-  return EFFORT_LABELS[effort.trim().toLowerCase()] ?? effort;
-}
-
 function ChevronDown() {
   return (
     <svg className="herdr-pill-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.75" aria-hidden="true">
@@ -105,15 +187,6 @@ function CheckMark() {
   );
 }
 
-function RefreshGlyph() {
-  return (
-    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
-      <path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9L13.5 5.6" strokeLinecap="round" strokeLinejoin="round" />
-      <path d="M13.5 2.5v3.1h-3.1" strokeLinecap="round" strokeLinejoin="round" />
-    </svg>
-  );
-}
-
 function FolderGlyph() {
   return (
     <svg className="herdr-pill-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" aria-hidden="true">
@@ -122,10 +195,15 @@ function FolderGlyph() {
   );
 }
 
-/**
- * 锚定在触发钮上方的 Paper & Ink 浮层（对齐 Akashic ModelCapsulePicker 的 useFixedPanelStyle）。
- * 支持视口边界钳制、点击外部关闭与 Esc 归还焦点。
- */
+function ShieldGlyph() {
+  return (
+    <svg className="herdr-pill-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" aria-hidden="true">
+      <path d="M12 3 5 6v6c0 4.5 3 7.8 7 9 4-1.2 7-4.5 7-9V6l-7-3Z" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+/** 锚定在触发钮上方的 Paper & Ink 浮层：先量位再挂，0 跳变。 */
 function AnchoredPopover({
   open,
   anchorRef,
@@ -216,7 +294,6 @@ function AnchoredPopover({
   }, [open, onClose, anchorRef, reposition]);
 
   if (!open || !style) return null;
-  // 必须挂载在带 [data-akashic-style] 作用域的 .herdr-root 内，否则插件隔离样式表不会命中浮层！
   const portalTarget = anchorRef.current?.closest(".herdr-root") ?? document.body;
   return createPortal(
     <div
@@ -233,59 +310,58 @@ function AnchoredPopover({
   );
 }
 
-/** 独立推理强度档位钮（对齐 design.md §3.9：仅在当前模型支持推理时出现）。 */
-function EffortPill({
-  efforts,
+/** 独立权限模式胶囊（新建会话与运行中会话共用）：按需审批 / 仅编辑放行 / 跳过确认。 */
+function PermissionModePill({
   value,
-  defaultEffort,
   disabled,
   onSelect,
 }: {
-  efforts: readonly string[];
   value: string;
-  defaultEffort?: string;
   disabled?: boolean;
-  onSelect: (effort: string) => void;
+  onSelect: (mode: "ask" | "accept_edits" | "auto") => void;
 }) {
   const [open, setOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
-  if (!efforts.length) return null;
-  const shown = value || defaultEffort || "";
-  const label = shown ? effortLabel(shown) : "默认";
+  const current = (value || "ask") as "ask" | "accept_edits" | "auto";
+  const label = permissionLabel(current);
 
   return (
     <>
       <button
         ref={triggerRef}
         type="button"
-        className={`herdr-composer-pill herdr-effort-pill${open ? " is-open" : ""}`}
+        className={`herdr-composer-pill herdr-perm-pill${open ? " is-open" : ""}${current === "auto" ? " is-auto" : ""}`}
         aria-haspopup="listbox"
         aria-expanded={open}
-        aria-label={`推理强度：${label}`}
-        title="推理强度"
+        aria-label={`审批模式：${label}`}
+        title={`审批模式：${label}`}
         disabled={disabled}
         onClick={() => setOpen((v) => !v)}
       >
-        <span>{label}</span>
+        <ShieldGlyph />
+        <span className="herdr-pill-text">{label}</span>
         <ChevronDown />
       </button>
-      <AnchoredPopover open={open} anchorRef={triggerRef} onClose={() => setOpen(false)} label="选择推理强度" width={144}>
-        <div className="herdr-pop-list" role="listbox" aria-label="推理强度">
-          {efforts.map((eff) => {
-            const active = (value || defaultEffort || "") === eff;
+      <AnchoredPopover open={open} anchorRef={triggerRef} onClose={() => setOpen(false)} label="选择审批模式" width={250}>
+        <div className="herdr-pop-list" role="listbox" aria-label="审批模式">
+          {PERMISSION_OPTIONS.map((opt) => {
+            const active = opt.id === current;
             return (
               <button
-                key={eff}
+                key={opt.id}
                 type="button"
                 role="option"
                 aria-selected={active}
                 className={`herdr-pop-row${active ? " is-selected" : ""}`}
                 onClick={() => {
-                  onSelect(eff);
+                  onSelect(opt.id);
                   setOpen(false);
                 }}
               >
-                <span className="herdr-pop-row-main">{effortLabel(eff)}</span>
+                <span className="herdr-pop-row-copy">
+                  <span className="herdr-pop-row-main">{opt.label}</span>
+                  <span className="herdr-pop-row-sub">{opt.desc}</span>
+                </span>
                 {active ? <CheckMark /> : null}
               </button>
             );
@@ -296,7 +372,7 @@ function EffortPill({
   );
 }
 
-/** 新建会话工具行：[📁 机器 · 项目 ⌄]  [Codex · 模型 ⌄]  [推理档位 ⌄] */
+/** 新建会话工具行：[📁 机器 · 项目 ⌄]  [运行器 ⌄]  [共享 Akashic ModelCapsulePicker]  [审批模式 ⌄] */
 export function HerdrTools({
   fleet,
   catalog,
@@ -315,18 +391,15 @@ export function HerdrTools({
   refresh(): void;
 }) {
   const [scopeOpen, setScopeOpen] = useState(false);
-  const [modelOpen, setModelOpen] = useState(false);
-  const [search, setSearch] = useState("");
+  const [runnerOpen, setRunnerOpen] = useState(false);
   const scopeBtnRef = useRef<HTMLButtonElement>(null);
-  const modelBtnRef = useRef<HTMLButtonElement>(null);
+  const runnerBtnRef = useRef<HTMLButtonElement>(null);
 
   const machines = fleet?.machines ?? [];
   const harnesses = fleet?.harnesses ?? [];
   const machine = machines.find(({ id }) => id === selection.machineId) ?? machines[0];
   const project = machine?.projects.find(({ workspace_id }) => workspace_id === selection.workspaceId);
   const harness = harnesses.find(({ id }) => id === selection.agentKind);
-  const selectedModel = catalog?.models.find(({ id }) => id === selection.model);
-  const efforts = selectedModel?.efforts?.length ? selectedModel.efforts : (harness?.efforts ?? []);
 
   const scopeText = useMemo(() => {
     const mLabel = machine?.label || "本机";
@@ -335,18 +408,11 @@ export function HerdrTools({
     return wt ? `${mLabel} · ${pLabel} (${wt})` : `${mLabel} · ${pLabel}`;
   }, [machine, project, selection.cwd, selection.worktreeBranch]);
 
-  const modelText = useMemo(() => {
-    const hLabel = harness?.label || runnerDisplayName(selection.agentKind);
-    if (selectedModel?.label) return `${hLabel} · ${selectedModel.label}`;
-    return hLabel;
-  }, [harness, selection.agentKind, selectedModel]);
-
-  const filteredModels = useMemo(() => {
-    const list = catalog?.models ?? [];
-    const q = search.trim().toLowerCase();
-    if (!q) return list;
-    return list.filter((m) => m.label.toLowerCase().includes(q) || m.id.toLowerCase().includes(q) || m.note.toLowerCase().includes(q));
-  }, [catalog, search]);
+  const runtimes = useMemo(
+    () => toChatRuntimes(selection.agentKind, catalog, harness),
+    [selection.agentKind, catalog, harness],
+  );
+  const defaultRuntimeId = runtimes[0]?.id ?? "";
 
   return (
     <div className="herdr-composer-tools">
@@ -356,12 +422,14 @@ export function HerdrTools({
         className={`herdr-composer-pill herdr-scope-pill${scopeOpen ? " is-open" : ""}`}
         aria-haspopup="dialog"
         aria-expanded={scopeOpen}
-        title="选择机器、项目目录、Worktree 与权限"
-        onClick={() => { setModelOpen(false); setScopeOpen((v) => !v); }}
+        title="选择机器、项目目录与 Git Worktree"
+        onClick={() => {
+          setRunnerOpen(false);
+          setScopeOpen((v) => !v);
+        }}
       >
         <FolderGlyph />
         <span className="herdr-pill-text">{scopeText}</span>
-        {selection.permission === "auto" ? <span className="herdr-pill-dot" title="自动批准" /> : null}
         <ChevronDown />
       </button>
 
@@ -369,7 +437,16 @@ export function HerdrTools({
         <div className="herdr-pop-section">
           <div className="herdr-pop-section-head">
             <span>机器</span>
-            <button type="button" className="herdr-pop-link" onClick={() => { setScopeOpen(false); openMachines(); }}>管理</button>
+            <button
+              type="button"
+              className="herdr-pop-link"
+              onClick={() => {
+                setScopeOpen(false);
+                openMachines();
+              }}
+            >
+              管理
+            </button>
           </div>
           <div className="herdr-pop-chips" role="radiogroup" aria-label="目标机器">
             {machines.map((m) => {
@@ -406,8 +483,15 @@ export function HerdrTools({
           <div className="herdr-pop-section-head">
             <span>项目目录</span>
             {machine ? (
-              <button type="button" className="herdr-pop-link" onClick={() => { setScopeOpen(false); addProject(machine); }}>
-                浏览目录…
+              <button
+                type="button"
+                className="herdr-pop-link"
+                onClick={() => {
+                  setScopeOpen(false);
+                  addProject(machine);
+                }}
+              >
+                浏览目录 / Worktree…
               </button>
             ) : null}
           </div>
@@ -427,7 +511,10 @@ export function HerdrTools({
                   }}
                 >
                   <span className="herdr-pop-row-copy">
-                    <span className="herdr-pop-row-main">{p.label}</span>
+                    <span className="herdr-pop-row-main">
+                      {p.label}
+                      {p.branch ? <span className="herdr-pop-branch">{p.branch}</span> : null}
+                    </span>
                     <span className="herdr-pop-row-sub">{p.cwd}</span>
                   </span>
                   {active ? <CheckMark /> : null}
@@ -450,10 +537,10 @@ export function HerdrTools({
           </div>
         </div>
 
-        <div className="herdr-pop-section herdr-pop-options">
-          {selection.workspaceId ? (
+        {selection.workspaceId ? (
+          <div className="herdr-pop-section herdr-pop-options">
             <label className="herdr-pop-field">
-              <span>Worktree 分支</span>
+              <span>Git Worktree 分支（可选）</span>
               <input
                 type="text"
                 value={selection.worktreeBranch}
@@ -461,297 +548,184 @@ export function HerdrTools({
                 onChange={(ev) => change({ ...selection, worktreeBranch: ev.target.value })}
               />
             </label>
-          ) : null}
-          <div className="herdr-pop-inline-row">
-            <span className="herdr-pop-field-label">权限模式</span>
-            <div className="herdr-pop-segment" role="radiogroup" aria-label="权限模式">
-              <button
-                type="button"
-                role="radio"
-                aria-checked={selection.permission === "ask"}
-                className={selection.permission === "ask" ? "is-active" : ""}
-                onClick={() => change({ ...selection, permission: "ask" })}
-              >
-                操作前确认
-              </button>
-              <button
-                type="button"
-                role="radio"
-                aria-checked={selection.permission === "auto"}
-                className={selection.permission === "auto" ? "is-active" : ""}
-                onClick={() => change({ ...selection, permission: "auto" })}
-              >
-                自动批准
-              </button>
-            </div>
           </div>
-        </div>
+        ) : null}
       </AnchoredPopover>
 
       <button
-        ref={modelBtnRef}
+        ref={runnerBtnRef}
         type="button"
-        className={`herdr-composer-pill herdr-model-pill${modelOpen ? " is-open" : ""}`}
-        aria-haspopup="dialog"
-        aria-expanded={modelOpen}
-        title="选择运行器与模型"
-        onClick={() => { setScopeOpen(false); setSearch(""); setModelOpen((v) => !v); }}
+        className={`herdr-composer-pill herdr-runner-pill${runnerOpen ? " is-open" : ""}`}
+        aria-haspopup="listbox"
+        aria-expanded={runnerOpen}
+        title="切换运行器"
+        onClick={() => {
+          setScopeOpen(false);
+          setRunnerOpen((v) => !v);
+        }}
       >
         <HarnessGlyph agent={selection.agentKind} className="herdr-pill-glyph" />
-        <span className="herdr-pill-text">{modelText}</span>
+        <span className="herdr-pill-text">{harness?.label || runnerDisplayName(selection.agentKind)}</span>
         <ChevronDown />
       </button>
 
-      <AnchoredPopover open={modelOpen} anchorRef={modelBtnRef} onClose={() => setModelOpen(false)} label="选择运行器与模型" width={420}>
-        <div className="herdr-model-picker-grid">
-          <div className="herdr-model-picker-rail" role="tablist" aria-label="运行器">
-            {harnesses.map((h) => {
-              const active = h.id === selection.agentKind;
-              return (
-                <button
-                  key={h.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  className={`herdr-model-rail-item${active ? " is-active" : ""}`}
-                  onClick={() => {
-                    change({ ...selection, agentKind: h.id, model: "", effort: "" });
-                    setSearch("");
-                  }}
-                >
-                  <HarnessGlyph agent={h.id} className="herdr-rail-glyph" />
-                  <span>{h.label}</span>
-                </button>
-              );
-            })}
-          </div>
-          <div className="herdr-model-picker-body">
-            <div className="herdr-pop-search-bar">
-              <input
-                type="search"
-                className="herdr-pop-search-input"
-                placeholder="搜索模型…"
-                aria-label="搜索模型"
-                value={search}
-                onChange={(ev) => setSearch(ev.target.value)}
-              />
-              <button type="button" className="herdr-pop-icon-btn" title="刷新实时模型目录" aria-label="刷新实时模型目录" onClick={refresh}>
-                <RefreshGlyph />
-              </button>
-            </div>
-            <div className="herdr-pop-list" role="listbox" aria-label="可用模型">
+      <AnchoredPopover open={runnerOpen} anchorRef={runnerBtnRef} onClose={() => setRunnerOpen(false)} label="选择运行器" width={200}>
+        <div className="herdr-pop-list" role="listbox" aria-label="运行器">
+          {harnesses.map((h) => {
+            const active = h.id === selection.agentKind;
+            return (
               <button
+                key={h.id}
                 type="button"
                 role="option"
-                aria-selected={!selection.model}
-                className={`herdr-pop-row${!selection.model ? " is-selected" : ""}`}
+                aria-selected={active}
+                className={`herdr-pop-row${active ? " is-selected" : ""}`}
                 onClick={() => {
-                  change({ ...selection, model: "", effort: "" });
-                  setModelOpen(false);
+                  change({ ...selection, agentKind: h.id, model: "", effort: "" });
+                  setRunnerOpen(false);
                 }}
               >
-                <span className="herdr-pop-row-copy">
-                  <span className="herdr-pop-row-main">跟随运行器默认</span>
-                  <span className="herdr-pop-row-sub">使用目标机器上的默认模型配置</span>
+                <span className="herdr-pop-runner-entry">
+                  <HarnessGlyph agent={h.id} className="herdr-rail-glyph" />
+                  <span className="herdr-pop-row-main">{h.label}</span>
                 </span>
-                {!selection.model ? <CheckMark /> : null}
+                {active ? <CheckMark /> : null}
               </button>
-              {catalog?.state === "ready" ? (
-                filteredModels.length ? filteredModels.map((m) => {
-                  const active = m.id === selection.model;
-                  return (
-                    <button
-                      key={m.id}
-                      type="button"
-                      role="option"
-                      aria-selected={active}
-                      className={`herdr-pop-row${active ? " is-selected" : ""}`}
-                      onClick={() => {
-                        change({ ...selection, model: m.id, effort: "" });
-                        setModelOpen(false);
-                      }}
-                    >
-                      <span className="herdr-pop-row-copy">
-                        <span className="herdr-pop-row-main">{m.label}</span>
-                        {m.label !== m.id || m.note ? (
-                          <span className="herdr-pop-row-sub">{m.note || m.id}</span>
-                        ) : null}
-                      </span>
-                      {active ? <CheckMark /> : null}
-                    </button>
-                  );
-                }) : <p className="herdr-pop-empty">没有匹配的模型</p>
-              ) : (
-                <p className="herdr-pop-empty" role="status">{catalogProblem(catalog)}</p>
-              )}
-            </div>
-          </div>
+            );
+          })}
         </div>
       </AnchoredPopover>
 
-      <EffortPill
-        efforts={efforts}
-        value={selection.effort}
-        defaultEffort={selectedModel?.default_effort}
-        onSelect={(effort) => change({ ...selection, effort })}
+      {runtimes.length > 0 ? (
+        <ModelCapsulePicker
+          defaultRuntime={defaultRuntimeId}
+          runtimes={runtimes}
+          selectedRuntimeId={selection.model}
+          selectedEffort={selection.effort}
+          disabled={false}
+          follow={{
+            label: "跟随运行器默认",
+            detail: `${runtimes[0].model} · ${runtimes[0].sourceName}`,
+          }}
+          footerAction={{ label: "刷新可用模型目录", onClick: refresh }}
+          onChange={(runtimeId, effort) => change({ ...selection, model: runtimeId, effort })}
+        />
+      ) : (
+        <span className="herdr-composer-pill is-static" title={catalogProblem(catalog)}>
+          <span className="herdr-pill-text">{catalog ? (catalog.state === "unsupported" ? "默认模型" : "模型未就绪") : "读取模型…"}</span>
+        </span>
+      )}
+
+      <PermissionModePill
+        value={selection.permission}
+        onSelect={(permission) => change({ ...selection, permission })}
       />
     </div>
   );
 }
 
-/** 已有会话工具行：显示真实运行器与当前模型，支持 Codex / Agy / Claude 在线切换模型与推理档位。 */
+/** 已有会话工具行：完全复用全装 Akashic 的 ModelCapsulePicker + 思考强度 + 运行中排队切换 + 权限模式胶囊。 */
 export function HerdrPaneModel({
   catalog,
+  harness,
   runner,
   model,
   effort,
   settings,
-  disabled,
+  permission,
+  pendingModel,
+  running,
+  online,
   switching,
   refresh,
   apply,
+  onChangePermission,
+  onCompact,
 }: {
   catalog: ModelCatalog | null;
+  harness?: HarnessDescriptor;
   runner: string;
   model: string;
   effort: string;
   settings?: SessionSettings;
-  disabled: boolean;
+  permission?: string;
+  pendingModel?: PendingModelSwitch | null;
+  running: boolean;
+  online: boolean;
   switching: boolean;
   refresh(): void;
   apply(model: string, effort: string): Promise<void>;
+  onChangePermission?: (mode: "ask" | "accept_edits" | "auto") => Promise<void>;
+  onCompact?: () => Promise<void>;
 }) {
-  const [open, setOpen] = useState(false);
-  const [search, setSearch] = useState("");
-  const [error, setError] = useState("");
-  const triggerRef = useRef<HTMLButtonElement>(null);
-
   const normalizedRunner = runner.trim().toLowerCase();
   const canSwitch = normalizedRunner === "codex" || normalizedRunner === "agy" || normalizedRunner === "claude";
 
-  const activeModelId = model || settings?.model || "";
-  const activeEffort = effort || settings?.effort || "";
-  const matchedModel = useMemo(() => {
-    if (!catalog?.models.length) return undefined;
+  const activeModelId = pendingModel?.model || model || settings?.model || "";
+  const activeEffort = pendingModel?.effort || effort || settings?.effort || "";
+
+  const runtimes = useMemo(
+    () => toChatRuntimes(normalizedRunner, catalog, harness, activeModelId, settings?.model_label),
+    [normalizedRunner, catalog, harness, activeModelId, settings?.model_label],
+  );
+
+  const matchedRuntime = useMemo(() => {
+    if (!runtimes.length) return undefined;
     if (activeModelId) {
-      const byId = catalog.models.find((m) => m.id.toLowerCase() === activeModelId.toLowerCase());
+      const byId = runtimes.find((r) => r.id.toLowerCase() === activeModelId.toLowerCase());
       if (byId) return byId;
     }
     if (settings?.model_label) {
       const target = settings.model_label.toLowerCase();
-      return catalog.models.find((m) => m.label.toLowerCase() === target);
+      return runtimes.find((r) => r.model.toLowerCase() === target);
     }
-    return undefined;
-  }, [catalog, activeModelId, settings?.model_label]);
+    return runtimes[0];
+  }, [runtimes, activeModelId, settings?.model_label]);
 
-  const modelDisplay = matchedModel?.label || settings?.model_label || activeModelId;
-  const triggerText = switching
-    ? "正在切换模型…"
-    : modelDisplay
-      ? `${runnerDisplayName(normalizedRunner)} · ${modelDisplay}`
-      : runnerDisplayName(normalizedRunner);
+  const statusHint = pendingModel
+    ? `已预约：本轮结束后将切换至 ${pendingModel.model}${pendingModel.effort ? ` (${pendingModel.effort})` : ""}`
+    : running
+      ? "运行中切换将在本轮回复结束后自动生效"
+      : undefined;
 
-  const filteredModels = useMemo(() => {
-    const list = catalog?.models ?? [];
-    const q = search.trim().toLowerCase();
-    if (!q) return list;
-    return list.filter((m) => m.label.toLowerCase().includes(q) || m.id.toLowerCase().includes(q) || m.note.toLowerCase().includes(q));
-  }, [catalog, search]);
-
-  const handleApply = async (nextModelId: string, nextEffort: string) => {
-    setError("");
-    try {
-      await apply(nextModelId, nextEffort);
-      setOpen(false);
-    } catch (issue: unknown) {
-      setError(issue instanceof Error ? issue.message : String(issue));
-    }
-  };
-
-  if (!canSwitch) {
+  if (!canSwitch || !runtimes.length) {
     return (
       <div className="herdr-composer-tools">
         <span className="herdr-composer-pill is-static" title="当前运行器">
-          <span className="herdr-pill-text">{triggerText}</span>
+          <HarnessGlyph agent={normalizedRunner} className="herdr-pill-glyph" />
+          <span className="herdr-pill-text">{settings?.model_label || runnerDisplayName(normalizedRunner)}</span>
         </span>
       </div>
     );
   }
 
-  const supportedEfforts = normalizedRunner === "codex"
-    ? (matchedModel?.efforts?.length ? matchedModel.efforts : ["low", "medium", "high", "xhigh", "max", "ultra"])
-    : [];
-
   return (
     <div className="herdr-composer-tools">
-      <button
-        ref={triggerRef}
-        type="button"
-        className={`herdr-composer-pill herdr-model-pill${open ? " is-open" : ""}`}
-        aria-haspopup="dialog"
-        aria-expanded={open}
-        title={disabled ? "等待当前回复结束后可切换模型" : "切换当前会话模型"}
-        disabled={switching}
-        onClick={() => { setError(""); setSearch(""); setOpen((v) => !v); }}
-      >
-        <HarnessGlyph agent={normalizedRunner} className="herdr-pill-glyph" />
-        <span className="herdr-pill-text">{triggerText}</span>
-        <ChevronDown />
-      </button>
+      <ModelCapsulePicker
+        defaultRuntime={matchedRuntime?.id ?? runtimes[0].id}
+        runtimes={runtimes}
+        selectedRuntimeId={matchedRuntime?.id ?? ""}
+        selectedEffort={activeEffort}
+        disabled={switching || !online}
+        follow={null}
+        triggerPrefix={<HarnessGlyph agent={normalizedRunner} className="herdr-pill-glyph" />}
+        statusHint={statusHint}
+        footerAction={
+          onCompact
+            ? { label: "压缩上下文 (/compact)", hint: running ? "需等待空闲" : "释放窗口", onClick: () => void onCompact(), disabled: running || !online }
+            : { label: "刷新可用模型", onClick: refresh }
+        }
+        onChange={(nextModel, nextEffort) => {
+          const targetId = nextModel || matchedRuntime?.id || runtimes[0].id;
+          void apply(targetId, nextEffort);
+        }}
+      />
 
-      <AnchoredPopover open={open} anchorRef={triggerRef} onClose={() => setOpen(false)} label="切换当前会话模型" width={340}>
-        <div className="herdr-pop-search-bar">
-          <input
-            type="search"
-            className="herdr-pop-search-input"
-            placeholder={`搜索 ${runnerDisplayName(normalizedRunner)} 模型…`}
-            aria-label="搜索模型"
-            value={search}
-            onChange={(ev) => setSearch(ev.target.value)}
-          />
-          <button type="button" className="herdr-pop-icon-btn" title="刷新模型目录" aria-label="刷新模型目录" onClick={refresh}>
-            <RefreshGlyph />
-          </button>
-        </div>
-        {error ? <p className="herdr-pop-error" role="alert">{error}</p> : null}
-        {disabled ? <p className="herdr-pop-hint" role="status">请等待本轮回复结束后再切换模型</p> : null}
-        <div className="herdr-pop-list" role="listbox" aria-label="切换模型">
-          {catalog?.state === "ready" ? (
-            filteredModels.length ? filteredModels.map((m) => {
-              const isCurrent = matchedModel?.id === m.id || (Boolean(activeModelId) && m.id === activeModelId);
-              return (
-                <button
-                  key={m.id}
-                  type="button"
-                  role="option"
-                  aria-selected={isCurrent}
-                  disabled={disabled || switching}
-                  className={`herdr-pop-row${isCurrent ? " is-selected" : ""}`}
-                  onClick={() => void handleApply(m.id, normalizedRunner === "codex" ? (activeEffort || m.default_effort || "") : "")}
-                >
-                  <span className="herdr-pop-row-copy">
-                    <span className="herdr-pop-row-main">{m.label}</span>
-                    {m.label !== m.id || m.note ? (
-                      <span className="herdr-pop-row-sub">{m.note || m.id}</span>
-                    ) : null}
-                  </span>
-                  {isCurrent ? <CheckMark /> : null}
-                </button>
-              );
-            }) : <p className="herdr-pop-empty">没有匹配的模型</p>
-          ) : (
-            <p className="herdr-pop-empty" role="status">{catalogProblem(catalog)}</p>
-          )}
-        </div>
-      </AnchoredPopover>
-
-      {normalizedRunner === "codex" && matchedModel ? (
-        <EffortPill
-          efforts={supportedEfforts}
-          value={activeEffort}
-          defaultEffort={matchedModel.default_effort}
-          disabled={disabled || switching}
-          onSelect={(nextEff) => void handleApply(matchedModel.id, nextEff)}
+      {onChangePermission ? (
+        <PermissionModePill
+          value={permission || settings?.permission || "ask"}
+          disabled={!online}
+          onSelect={(mode) => void onChangePermission(mode)}
         />
       ) : null}
     </div>
