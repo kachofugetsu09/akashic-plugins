@@ -52,6 +52,7 @@ export interface HarnessModelOption {
   readonly label: string;
   readonly note: string;
   readonly efforts?: readonly string[];
+  readonly default_effort?: string;
 }
 
 export interface ModelCatalog {
@@ -79,6 +80,8 @@ export interface HerdrSessionMeta {
   readonly agent_status: "idle" | "working" | "blocked" | "done" | "unknown" | string;
   readonly agent_session?: { agent?: string; kind?: string; value?: string } | null;
   readonly exited: boolean;
+  readonly model?: string;
+  readonly effort?: string;
 }
 
 export interface HerdrProjectMeta {
@@ -113,6 +116,7 @@ export interface ChatToolPayload {
   readonly name: string;
   readonly summary: string;
   readonly input?: Record<string, unknown>;
+  readonly diff?: string;
   readonly result?: string | null;
   readonly is_error?: boolean;
   readonly done?: boolean;
@@ -144,6 +148,14 @@ export interface BlockedApproval {
   readonly fingerprint?: string;
 }
 
+export interface SessionSettings {
+  readonly model?: string;
+  readonly model_label?: string;
+  readonly effort?: string;
+  readonly cwd?: string;
+  readonly git_branch?: string;
+}
+
 export interface ChatResponse {
   readonly pane: HerdrSessionMeta;
   readonly agent: string;
@@ -154,6 +166,7 @@ export interface ChatResponse {
   readonly reset?: boolean;
   readonly items: readonly ChatItem[];
   readonly approval: BlockedApproval | null;
+  readonly settings?: SessionSettings;
 }
 
 export interface DirListResponse {

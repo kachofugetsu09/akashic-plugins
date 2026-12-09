@@ -10,7 +10,28 @@ from .protocol import HerdrError
 
 Call = Callable[..., Awaitable[dict[str, Any]]]
 _ROW = re.compile(r"^\s*(›)?\s*(\d+)\.\s+(.*?)\s*$")
-_EFFORT = {"none": "None", "minimal": "Minimal", "low": "Low", "medium": "Medium", "high": "High", "xhigh": "Extra high", "max": "Max", "ultra": "Ultra"}
+_EFFORT = {
+    "none": "None",
+    "minimal": "Minimal",
+    "low": "Low",
+    "medium": "Medium",
+    "high": "High",
+    "xhigh": "Extra high",
+    "max": "Max",
+    "ultra": "Ultra",
+}
+_IDLE_PLACEHOLDER_HINTS = (
+    "ask codex",
+    "explain ",
+    "find and fix",
+    "summarize ",
+    "improve ",
+    "write tests",
+    "implement ",
+    "refactor ",
+    "review ",
+    "debug ",
+)
 
 
 def _fail(message: str) -> HerdrError:
@@ -19,6 +40,23 @@ def _fail(message: str) -> HerdrError:
 
 def _row_name(text: str) -> str:
     return re.split(r"\s{2,}", text, maxsplit=1)[0].removesuffix(" (current)").removesuffix(" (default)").casefold()
+
+
+def _is_idle_prompt_ready(screen_text: str) -> bool:
+    if "esc back" in screen_text or "esc to interrupt" in screen_text.lower():
+        return False
+    for line in reversed(screen_text.splitlines()):
+        m = re.match(r"^\s*›(?:\s+(.*))?$", line)
+        if not m:
+            continue
+        rest = (m.group(1) or "").strip()
+        if not rest:
+            return True
+        low = rest.lower()
+        if any(low.startswith(h) for h in _IDLE_PLACEHOLDER_HINTS):
+            return True
+        return False
+    return False
 
 
 async def switch_model(call: Call, pane_id: str, model: str, label: str, effort: str) -> str:
@@ -30,8 +68,8 @@ async def switch_model(call: Call, pane_id: str, model: str, label: str, effort:
     async def keys(*values: str) -> None:
         await call("pane.send_keys", {"pane_id": pane_id, "keys": list(values)}, timeout=2.0)
 
-    async def wait_for(predicate: Callable[[str], bool], message: str) -> str:
-        for _ in range(16):
+    async def wait_for(predicate: Callable[[str], bool], message: str, attempts: int = 20) -> str:
+        for _ in range(attempts):
             current = await screen()
             if predicate(current):
                 return current
@@ -39,8 +77,6 @@ async def switch_model(call: Call, pane_id: str, model: str, label: str, effort:
         raise _fail(message)
 
     async def select(current: str, header: str, name: str) -> str:
-        # The picker scrolls at small pane heights. Follow the selection marker,
-        # checking the menu on every step; wrap by scanning the other direction.
         seen: set[int] = set()
         direction = "down"
         for _ in range(64):
@@ -64,10 +100,8 @@ async def switch_model(call: Call, pane_id: str, model: str, label: str, effort:
         raise _fail(f"Codex 菜单没有可确认的选项：{name}；未发送消息")
 
     before = await screen()
-    if not re.search(r"(?m)^\s*›\s+Ask Codex to do anything\s*$", before) or "esc back" in before:
+    if not _is_idle_prompt_ready(before):
         raise _fail("Codex 输入框不是空闲空白状态；未触碰终端草稿")
-    # Individual keys cause Codex to open its slash-command completions; a
-    # bracketed paste followed by Enter is not equivalent in the TUI.
     await keys(*"/model")
     await wait_for(lambda text: "/model" in text and "choose what model" in text, "无法确认 Codex 斜杠菜单；未提交命令")
     await keys("enter")
@@ -91,20 +125,32 @@ async def switch_model(call: Call, pane_id: str, model: str, label: str, effort:
             menu = await select(menu, header, _EFFORT[effort])
         if "s session" not in menu:
             raise _fail("此 Codex 版本没有确认仅对当前会话生效的入口")
-        confirmation = re.compile(rf"Model changed to {re.escape(model)} (\S+) for this session only")
+        confirmation = re.compile(rf"Model changed to {re.escape(model)}(?:\s+(\S+))?\s+for this session only", re.I)
+        before_hits = len(confirmation.findall(" ".join(before.split())))
         await keys("s")
         applied = True
         after = await wait_for(
-            lambda text: len(confirmation.findall(" ".join(text.split()))) > len(confirmation.findall(" ".join(before.split())))
-            or ("esc back" not in text and re.search(rf"(?m)^\s*{re.escape(label)}\s+\S+\s+·", text) is not None),
+            lambda text: len(confirmation.findall(" ".join(text.split()))) > before_hits
+            or ("esc back" not in text and re.search(rf"(?mi)^\s*{re.escape(label)}\s+\S+\s+·", text) is not None),
             "Codex 未确认当前会话的新模型；请检查窗格后再试",
         )
-        match = re.search(rf"(?m)^\s*{re.escape(label)}\s+(\S+)\s+·", after)
-        if match is None or (effort and match[1] != effort):
+        # Prefer explicit confirmation line (safe even when narrow panes truncate the footer).
+        conf_matches = confirmation.findall(" ".join(after.split()))
+        if len(conf_matches) > before_hits:
+            confirmed_eff = str(conf_matches[-1] or "").strip().lower()
+            if effort and confirmed_eff and confirmed_eff != effort.lower():
+                raise _fail(f"Codex 确认的推理强度为 {confirmed_eff}，与请求的 {effort} 不一致")
+            return confirmed_eff or effort
+        match = re.search(rf"(?mi)^\s*{re.escape(label)}\s+(\S+)\s+·", after)
+        if match is None or (effort and match[1].lower() != effort.lower()):
             raise _fail("Codex 未确认请求的推理强度")
-        return match[1]
+        return match[1].lower()
     finally:
         if not applied:
-            current = await screen()
-            if "esc back" in current and any(h in current for h in ("Select Model", "Select Reasoning Level", "Advanced Reasoning")):
-                await keys("esc")
+            for _ in range(3):
+                current = await screen()
+                if "esc back" in current and any(h in current for h in ("Select Model", "Select Reasoning Level", "Advanced Reasoning")):
+                    await keys("esc")
+                    await asyncio.sleep(0.08)
+                else:
+                    break

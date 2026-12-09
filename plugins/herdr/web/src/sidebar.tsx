@@ -1,5 +1,6 @@
-/** Herdr 侧栏：顶部品牌卡与紧凑空间入口 + 机器/项目/Agent 树 + 统一底栏。 */
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+/** Herdr 侧栏：像素级对齐 Akashic DesktopSidebar 的拓扑、手感、轴线与交互合同。 */
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { createPortal } from "react-dom";
 import type {
   FleetSnapshot,
   HerdrMachineMeta,
@@ -10,11 +11,17 @@ import type {
   SpacesControl,
   SpacesSnapshot,
 } from "./types";
+import { runnerDisplayName } from "./composer";
 
-// Ram path from herdrdev/herdr-app (Apache-2.0); see THIRD_PARTY_NOTICES.md.
-export const HERDR_ICON_SVG = "<svg viewBox=\"0 0 1024 1024\" aria-hidden=\"true\"><defs><clipPath id=\"herdr-tile-clip\"><rect x=\"64\" y=\"64\" width=\"896\" height=\"896\" rx=\"192\"/></clipPath></defs>  <rect x=\"64\" y=\"64\" width=\"896\" height=\"896\" rx=\"192\" fill=\"#f4f1e9\" />  <rect x=\"65\" y=\"65\" width=\"894\" height=\"894\" rx=\"191\" fill=\"none\" stroke=\"#c9c6bd\" stroke-width=\"2\" />  <rect x=\"69\" y=\"69\" width=\"886\" height=\"886\" rx=\"187\" fill=\"none\" stroke=\"#fffefa\" stroke-opacity=\"0.5\" stroke-width=\"2\" />  <g clip-path=\"url(#herdr-tile-clip)\">    <g>      <path d=\"M2794 3710 c-129 -33 -299 -135 -359 -214 -21 -28 -26 -42 -21 -63 9 -38 154 -178 199 -192 32 -11 41 -9 104 23 171 86 354 70 475 -43 150 -138 150 -379 0 -511 -107 -95 -278 -94 -386 2 l-46 40 -11 -29 c-16 -40 -14 -122 4 -164 60 -144 264 -222 452 -174 360 92 559 494 430 868 -36 103 -81 173 -175 267 -71 72 -100 93 -180 132 -52 26 -127 54 -167 62 -96 21 -230 20 -319 -4z M2183 3695 c-116 -32 -221 -108 -273 -199 -17 -28 -30 -54 -30 -58 0 -4 20 1 45 12 66 28 220 68 294 76 64 7 65 7 137 83 40 41 71 77 69 79 -2 2 -21 8 -42 13 -55 12 -140 10 -200 -6z M2212 3388 c-159 -22 -390 -122 -559 -241 -299 -210 -585 -600 -609 -828 -12 -118 40 -251 125 -318 96 -76 178 -98 426 -116 110 -8 224 -21 254 -29 125 -34 230 -115 272 -211 11 -24 24 -81 30 -127 20 -170 65 -271 166 -374 34 -35 63 -65 63 -67 0 -1 -10 -27 -22 -57 -29 -76 -37 -259 -14 -350 42 -170 158 -318 311 -397 44 -23 98 -46 120 -52 22 -6 45 -14 51 -18 5 -5 15 -48 22 -96 6 -48 14 -92 17 -97 4 -6 415 -10 1131 -10 l1124 0 0 1584 0 1585 -55 -19 c-84 -29 -143 -68 -232 -154 l-83 -78 -54 49 c-111 102 -233 151 -391 160 -113 6 -199 -10 -298 -54 l-60 -27 -26 34 c-37 51 -120 134 -127 128 -3 -4 0 -34 7 -67 17 -89 7 -268 -21 -356 -103 -328 -377 -545 -688 -545 -161 0 -273 41 -373 137 -37 35 -66 75 -85 116 -79 173 -8 407 124 407 44 0 68 -14 117 -66 74 -78 167 -82 238 -9 60 62 72 147 33 231 -42 90 -120 130 -238 122 -50 -4 -85 -14 -131 -37 -89 -45 -122 -52 -176 -40 -92 20 -262 163 -302 253 -11 25 -21 45 -22 45 -1 -1 -30 -6 -65 -11z m-256 -505 c115 -88 129 -102 132 -131 2 -18 -2 -40 -9 -49 -7 -8 -69 -55 -138 -105 -103 -73 -130 -88 -151 -83 -35 8 -51 34 -48 74 3 31 12 42 83 92 44 31 80 61 82 66 1 4 -30 31 -69 58 -39 28 -77 56 -85 63 -18 19 -16 72 4 94 32 35 63 23 199 -79z m528 -88 c23 -24 28 -52 14 -82 l-13 -28 -141 -3 c-130 -2 -142 -1 -158 17 -23 26 -24 66 -1 91 16 18 32 20 151 20 105 0 136 -3 148 -15z\" transform=\"translate(-80 967) scale(.22 -.22)\" fill=\"#303438\" />    </g>  </g></svg>";
+// Ram silhouette from herdrdev/herdr-app (Apache-2.0); see THIRD_PARTY_NOTICES.md.
+// Monochrome currentColor mark matches Akashic's own Paper & Ink monochrome brand silhouette.
+export const HERDR_ICON_SVG =
+  '<svg viewBox="0 0 1024 1024" aria-hidden="true"><path d="M2794 3710 c-129 -33 -299 -135 -359 -214 -21 -28 -26 -42 -21 -63 9 -38 154 -178 199 -192 32 -11 41 -9 104 23 171 86 354 70 475 -43 150 -138 150 -379 0 -511 -107 -95 -278 -94 -386 2 l-46 40 -11 -29 c-16 -40 -14 -122 4 -164 60 -144 264 -222 452 -174 360 92 559 494 430 868 -36 103 -81 173 -175 267 -71 72 -100 93 -180 132 -52 26 -127 54 -167 62 -96 21 -230 20 -319 -4z M2183 3695 c-116 -32 -221 -108 -273 -199 -17 -28 -30 -54 -30 -58 0 -4 20 1 45 12 66 28 220 68 294 76 64 7 65 7 137 83 40 41 71 77 69 79 -2 2 -21 8 -42 13 -55 12 -140 10 -200 -6z M2212 3388 c-159 -22 -390 -122 -559 -241 -299 -210 -585 -600 -609 -828 -12 -118 40 -251 125 -318 96 -76 178 -98 426 -116 110 -8 224 -21 254 -29 125 -34 230 -115 272 -211 11 -24 24 -81 30 -127 20 -170 65 -271 166 -374 34 -35 63 -65 63 -67 0 -1 -10 -27 -22 -57 -29 -76 -37 -259 -14 -350 42 -170 158 -318 311 -397 44 -23 98 -46 120 -52 22 -6 45 -14 51 -18 5 -5 15 -48 22 -96 6 -48 14 -92 17 -97 4 -6 415 -10 1131 -10 l1124 0 0 1584 0 1585 -55 -19 c-84 -29 -143 -68 -232 -154 l-83 -78 -54 49 c-111 102 -233 151 -391 160 -113 6 -199 -10 -298 -54 l-60 -27 -26 34 c-37 51 -120 134 -127 128 -3 -4 0 -34 7 -67 17 -89 7 -268 -21 -356 -103 -328 -377 -545 -688 -545 -161 0 -273 41 -373 137 -37 35 -66 75 -85 116 -79 173 -8 407 124 407 44 0 68 -14 117 -66 74 -78 167 -82 238 -9 60 62 72 147 33 231 -42 90 -120 130 -238 122 -50 -4 -85 -14 -131 -37 -89 -45 -122 -52 -176 -40 -92 20 -262 163 -302 253 -11 25 -21 45 -22 45 -1 -1 -30 -6 -65 -11z m-256 -505 c115 -88 129 -102 132 -131 2 -18 -2 -40 -9 -49 -7 -8 -69 -55 -138 -105 -103 -73 -130 -88 -151 -83 -35 8 -51 34 -48 74 3 31 12 42 83 92 44 31 80 61 82 66 1 4 -30 31 -69 58 -39 28 -77 56 -85 63 -18 19 -16 72 4 94 32 35 63 23 199 -79z m528 -88 c23 -24 28 -52 14 -82 l-13 -28 -141 -3 c-130 -2 -142 -1 -158 17 -23 26 -24 66 -1 91 16 18 32 20 151 20 105 0 136 -3 148 -15z" transform="translate(-80 967) scale(.22 -.22)" fill="currentColor" /></svg>';
 
 const EMPTY_SPACES: SpacesSnapshot = { activeId: "", items: [] };
+const RAIL_WIDTH_KEY = "akashic.chat.rail-width";
+const RAIL_MIN_REM = 15;
+const RAIL_MAX_REM = 26;
 
 function toRect(el: HTMLElement | null): SpaceRect | undefined {
   if (!el) return undefined;
@@ -22,35 +29,85 @@ function toRect(el: HTMLElement | null): SpaceRect | undefined {
   return r.width > 0 && r.height > 0 ? { left: r.left, top: r.top, width: r.width, height: r.height } : undefined;
 }
 
-function StatusGlyph({ status }: { status: string }) {
-  const ref = useRef<HTMLSpanElement>(null);
-  useEffect(() => {
-    const el = ref.current;
-    if (!el || status !== "working" || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-    const anim = el.animate([{ transform: "rotate(0deg)" }, { transform: "rotate(360deg)" }], {
-      duration: 950,
-      iterations: Infinity,
-      easing: "linear",
-    });
-    return () => anim.cancel();
-  }, [status]);
+/** Solar pen-new-square-linear — 与 Akashic 侧栏新会话完全一致的图标。 */
+function NewChatGlyph() {
+  return (
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M22 10.5V12C22 16.714 22 19.0711 20.5355 20.5355C19.0711 22 16.714 22 12 22C7.28595 22 4.92893 22 3.46447 20.5355C2 19.0711 2 16.714 2 12C2 7.28595 2 4.92893 3.46447 3.46447C4.92893 2 7.28595 2 12 2H13.5" />
+      <path d="M17.3009 2.80624L16.652 3.45506L10.6872 9.41993C10.2832 9.82394 10.0812 10.0259 9.90743 10.2487C9.70249 10.5114 9.52679 10.7957 9.38344 11.0965C9.26191 11.3515 9.17157 11.6225 8.99089 12.1646L8.41242 13.9L8.03811 15.0229C7.9492 15.2897 8.01862 15.5837 8.21744 15.7826C8.41626 15.9814 8.71035 16.0508 8.97709 15.9619L10.1 15.5876L11.8354 15.0091C12.3775 14.8284 12.6485 14.7381 12.9035 14.6166C13.2043 14.4732 13.4886 14.2975 13.7513 14.0926C13.9741 13.9188 14.1761 13.7168 14.5801 13.3128L20.5449 7.34795L21.1938 6.69914C22.2687 5.62415 22.2687 3.88124 21.1938 2.80624C20.1188 1.73125 18.3759 1.73125 17.3009 2.80624Z" />
+      <path d="M16.6522 3.45508C16.6522 3.45508 16.7333 4.83381 17.9499 6.05034C19.1664 7.26687 20.5451 7.34797 20.5451 7.34797M10.1002 15.5876L8.4126 13.9" />
+    </svg>
+  );
+}
 
+function FolderGlyph({ open }: { open: boolean }) {
+  if (open) {
+    return (
+      <svg className="herdr-folder-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2" />
+      </svg>
+    );
+  }
+  return (
+    <svg className="herdr-folder-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" />
+    </svg>
+  );
+}
+
+function PlusGlyph() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
+      <path d="M12 5v14M5 12h14" />
+    </svg>
+  );
+}
+
+function EllipsisGlyph() {
+  return (
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
+      <circle cx="12" cy="12" r="1" />
+      <circle cx="19" cy="12" r="1" />
+      <circle cx="5" cy="12" r="1" />
+    </svg>
+  );
+}
+
+function ServerGlyph() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <rect width="20" height="8" x="2" y="2" rx="2" ry="2" />
+      <rect width="20" height="8" x="2" y="14" rx="2" ry="2" />
+      <line x1="6" x2="6.01" y1="6" y2="6" />
+      <line x1="6" x2="6.01" y1="18" y2="18" />
+    </svg>
+  );
+}
+
+/** 对齐 Akashic SessionStatusMark：空闲完全静默，运行中用 3×3 轻呼吸点阵，等待确认用警示点。 */
+function SessionStatusTail({ status }: { status: string }) {
   if (status === "working") {
     return (
-      <span ref={ref} className="herdr-status-spin" aria-label="运行中">
-        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
-          <path d="M8 2.2a5.8 5.8 0 1 1-4.6 2.3" strokeLinecap="round" />
-        </svg>
+      <span className="herdr-session-swirl" role="status" aria-label="运行中">
+        <span /><span /><span />
+        <span /><span /><span />
+        <span /><span /><span />
       </span>
     );
   }
   if (status === "blocked") {
-    return <span className="herdr-status-dot is-blocked" aria-label="等待确认" />;
+    return <span className="herdr-session-alert-dot" role="status" aria-label="等待确认" />;
   }
-  if (status === "done") {
-    return <span className="herdr-status-dot is-done" aria-label="已完成" />;
-  }
-  return <span className="herdr-status-dot" aria-label="空闲" />;
+  return null;
+}
+
+interface RowMenuState {
+  x: number;
+  y: number;
+  kind: "session" | "project";
+  machine: HerdrMachineMeta;
+  project: HerdrProjectMeta;
+  session?: HerdrSessionMeta;
 }
 
 export interface SidebarProps {
@@ -61,6 +118,7 @@ export interface SidebarProps {
   onNewSession: (machineId?: string, project?: HerdrProjectMeta) => void;
   onSelectSession: (machine: HerdrMachineMeta, project: HerdrProjectMeta, session: HerdrSessionMeta) => void;
   onCloseSession: (machineId: string, paneId: string) => void;
+  onPeekScreen: (machine: HerdrMachineMeta, project: HerdrProjectMeta, session: HerdrSessionMeta) => void;
   onOpenNewProject: (machine: HerdrMachineMeta) => void;
   onOpenMachines: () => void;
   onRefresh: () => void;
@@ -77,6 +135,7 @@ export function HerdrSidebar(props: SidebarProps) {
     onNewSession,
     onSelectSession,
     onCloseSession,
+    onPeekScreen,
     onOpenNewProject,
     onOpenMachines,
     onRefresh,
@@ -86,9 +145,73 @@ export function HerdrSidebar(props: SidebarProps) {
 
   const heroRef = useRef<HTMLDivElement>(null);
   const asideRef = useRef<HTMLElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const searchTriggerRef = useRef<HTMLButtonElement>(null);
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+  const [menu, setMenu] = useState<RowMenuState | null>(null);
+  const [confirmClose, setConfirmClose] = useState(false);
+  const confirmTimerRef = useRef(0);
+  const menuPanelRef = useRef<HTMLDivElement>(null);
+
+  // 与 Akashic 侧栏共享 localStorage["akashic.chat.rail-width"] 与 --ak-space-rail-width，确保双棱柱同宽无跳变。
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem(RAIL_WIDTH_KEY);
+      if (saved) {
+        const rem = Number.parseFloat(saved);
+        if (Number.isFinite(rem) && rem >= RAIL_MIN_REM && rem <= RAIL_MAX_REM) {
+          document.documentElement.style.setProperty("--ak-space-rail-width", `${rem}rem`);
+        }
+      }
+    } catch {
+      // 忽略存储读取受限
+    }
+  }, []);
+
+  const handleResizePointerDown = useCallback((ev: React.PointerEvent<HTMLDivElement>) => {
+    if (ev.button !== 0) return;
+    ev.preventDefault();
+    const el = asideRef.current;
+    if (!el) return;
+    const fontPx = Number.parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+    const minPx = RAIL_MIN_REM * fontPx;
+    const maxPx = RAIL_MAX_REM * fontPx;
+    const startX = ev.clientX;
+    const startW = el.getBoundingClientRect().width;
+    let lastRem: number | null = null;
+    const onMove = (mEv: PointerEvent) => {
+      const px = Math.min(maxPx, Math.max(minPx, startW + (mEv.clientX - startX)));
+      const rem = Math.round((px / fontPx) * 20) / 20;
+      lastRem = rem;
+      document.documentElement.style.setProperty("--ak-space-rail-width", `${rem}rem`);
+    };
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+      if (lastRem !== null) {
+        try {
+          localStorage.setItem(RAIL_WIDTH_KEY, String(lastRem));
+        } catch {
+          // 忽略存储受限
+        }
+      }
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+  }, []);
+
+  const handleResizeReset = useCallback(() => {
+    document.documentElement.style.removeProperty("--ak-space-rail-width");
+    try {
+      localStorage.removeItem(RAIL_WIDTH_KEY);
+    } catch {
+      // 忽略
+    }
+  }, []);
 
   useEffect(() => {
     const el = asideRef.current;
@@ -105,6 +228,47 @@ export function HerdrSidebar(props: SidebarProps) {
     };
   }, [mobileOpen]);
 
+  // ⌘K / Ctrl+K 打开行内搜索，与 Akashic 侧栏一致。
+  useEffect(() => {
+    const onKey = (ev: KeyboardEvent) => {
+      if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "k") {
+        const el = asideRef.current;
+        if (!el || el.getClientRects().length === 0) return;
+        ev.preventDefault();
+        setSearchOpen(true);
+        window.requestAnimationFrame(() => searchInputRef.current?.focus());
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  // 行菜单外部点击与 Esc 关闭，销毁时清理两步确认计时器。
+  useEffect(() => {
+    if (!menu) return;
+    const close = () => {
+      setMenu(null);
+      setConfirmClose(false);
+      window.clearTimeout(confirmTimerRef.current);
+    };
+    const onDown = (ev: MouseEvent) => {
+      if (menuPanelRef.current?.contains(ev.target as Node)) return;
+      close();
+    };
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        close();
+      }
+    };
+    window.addEventListener("mousedown", onDown, true);
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("mousedown", onDown, true);
+      window.removeEventListener("keydown", onKey, true);
+    };
+  }, [menu]);
+
   const spaceSnap = useSyncExternalStore(
     (cb) => (spaces ? spaces.subscribe(cb) : () => {}),
     () => (spaces ? spaces.snapshot() : EMPTY_SPACES),
@@ -115,35 +279,75 @@ export function HerdrSidebar(props: SidebarProps) {
     [spaceSnap],
   );
 
-  const summary = useMemo(() => {
+  // 常态不写字（design.md §1.1）：仅在离线、待确认或运行中给出简洁提示。
+  const abnormalSummary = useMemo(() => {
     if (!fleet) return "连接中…";
-    const online = fleet.machines.filter((m) => m.online).length;
-    if (fleet.blocked_count > 0) return `${online} 台在线 · ${fleet.blocked_count} 待确认`;
-    if (fleet.working_count > 0) return `${online} 台在线 · ${fleet.working_count} 运行中`;
-    return `${online}/${fleet.machines.length} 台机器在线`;
+    if (fleet.blocked_count > 0) return `${fleet.blocked_count} 待确认`;
+    const offline = fleet.machines.filter((m) => !m.online).length;
+    if (offline > 0) return `${offline} 台离线`;
+    if (fleet.working_count > 0) return `${fleet.working_count} 运行中`;
+    return "";
   }, [fleet]);
 
   const lowerQuery = query.trim().toLowerCase();
+  const searching = Boolean(lowerQuery);
   const machines = fleet?.machines ?? [];
   const primaryRail = railActions[0];
+
+  const visibleEntries = useMemo(() => {
+    const out: { machine: HerdrMachineMeta; project: HerdrProjectMeta; session: HerdrSessionMeta }[] = [];
+    for (const m of machines) {
+      for (const p of m.projects) {
+        const projMatches = !lowerQuery || p.label.toLowerCase().includes(lowerQuery) || (p.branch || "").toLowerCase().includes(lowerQuery);
+        const list = lowerQuery && !projMatches
+          ? p.sessions.filter((s) => (s.title || "").toLowerCase().includes(lowerQuery) || (s.agent || "").toLowerCase().includes(lowerQuery))
+          : p.sessions;
+        for (const s of list) out.push({ machine: m, project: p, session: s });
+      }
+    }
+    return out;
+  }, [machines, lowerQuery]);
+
+  const closeSearch = (focusTrigger: boolean) => {
+    setQuery("");
+    setSearchOpen(false);
+    if (focusTrigger) window.requestAnimationFrame(() => searchTriggerRef.current?.focus({ preventScroll: true }));
+  };
 
   const toggleProject = (key: string) => {
     setCollapsed((prev) => ({ ...prev, [key]: !prev[key] }));
   };
 
+  const openMenuAt = (ev: React.MouseEvent<HTMLButtonElement>, next: Omit<RowMenuState, "x" | "y">) => {
+    ev.stopPropagation();
+    const rect = ev.currentTarget.getBoundingClientRect();
+    window.clearTimeout(confirmTimerRef.current);
+    setConfirmClose(false);
+    setMenu({
+      ...next,
+      x: Math.min(window.innerWidth - 180, Math.max(12, rect.left)),
+      y: Math.min(window.innerHeight - 120, rect.bottom + 4),
+    });
+  };
+
   return (
     <>
       {mobileOpen && <div className="herdr-drawer-scrim" onClick={onCloseMobile} aria-hidden="true" />}
-      <aside ref={asideRef} className={`herdr-sidebar${mobileOpen ? " is-open" : ""}`} aria-label="Herdr 多机器会话">
-        <div className="herdr-sidebar-top">
-          <div ref={heroRef} className="herdr-hero-card">
-            <span className="herdr-hero-mark" dangerouslySetInnerHTML={{ __html: HERDR_ICON_SVG }} />
-            <span className="herdr-hero-copy">
-              <strong className="herdr-hero-title">Herdr</strong>
-              <span className="herdr-hero-sub">{summary}</span>
+      <aside
+        ref={asideRef}
+        className={`herdr-sidebar${mobileOpen ? " is-open" : ""}`}
+        data-space-region="sidebar"
+        aria-label="Herdr 多机器会话"
+      >
+        <div className="herdr-sidebar__toolbar">
+          <div ref={heroRef} className="herdr-brand-row" data-space-hero="">
+            <span className="herdr-brand-main">
+              <span className="herdr-brand-mark" aria-hidden="true" dangerouslySetInnerHTML={{ __html: HERDR_ICON_SVG }} />
+              <strong className="herdr-brand-title">Herdr</strong>
+              {abnormalSummary ? <span className="herdr-brand-status">{abnormalSummary}</span> : null}
             </span>
-            <button type="button" className="herdr-icon-btn" onClick={onRefresh} title="刷新拓扑" aria-label="刷新拓扑">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
+            <button type="button" className="herdr-brand-refresh" onClick={onRefresh} title="刷新机器与会话" aria-label="刷新机器与会话">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
                 <path d="M21 12a9 9 0 1 1-2.6-6.4L21 8" strokeLinecap="round" strokeLinejoin="round" />
                 <path d="M21 3v5h-5" strokeLinecap="round" strokeLinejoin="round" />
               </svg>
@@ -151,14 +355,15 @@ export function HerdrSidebar(props: SidebarProps) {
           </div>
 
           {otherSpaces.length > 0 && spaces && (
-            <nav className="herdr-space-dock" aria-label="切换空间">
+            <nav className="herdr-space-dock" aria-label="切换工作空间">
               {otherSpaces.map((item) => (
                 <button
                   key={item.id}
                   type="button"
                   className="herdr-space-tile"
+                  data-space-id={item.id}
                   title={item.summary ? `${item.label} · ${item.summary}` : item.label}
-                  aria-label={`切换到 ${item.label}`}
+                  aria-label={`切换至 ${item.label}`}
                   onClick={(ev) => {
                     onCloseMobile();
                     spaces.activate(item.id, {
@@ -176,73 +381,122 @@ export function HerdrSidebar(props: SidebarProps) {
             </nav>
           )}
 
-          <div className="herdr-actions-row">
-            <button
-              type="button"
-              className="herdr-new-btn"
-              onClick={() => {
-                onNewSession();
-                onCloseMobile();
-              }}
-            >
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
-                <path d="M12 20h9" strokeLinecap="round" />
-                <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" strokeLinejoin="round" />
-              </svg>
-              <span>新会话</span>
-            </button>
-            <button
-              type="button"
-              className={`herdr-icon-btn${searchOpen ? " is-active" : ""}`}
-              onClick={() => {
-                setSearchOpen((v) => !v);
-                if (searchOpen) setQuery("");
-              }}
-              aria-label="搜索会话"
-              title="搜索会话"
-            >
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
-                <circle cx="11" cy="11" r="7" />
-                <path d="m20 20-3.5-3.5" strokeLinecap="round" />
-              </svg>
-            </button>
-          </div>
-
-          {searchOpen && (
-            <input
-              className="herdr-search-input"
-              type="search"
-              placeholder="筛项目、分支或 Agent…"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              autoFocus
-            />
-          )}
-        </div>
-
-        <div className="herdr-tree-scroll">
-          {machines.map((machine) => (
-            <section key={machine.id} className="herdr-machine-group">
-              <div className="herdr-machine-head">
-                <span className={`herdr-machine-dot${machine.online ? " is-online" : ""}`} aria-hidden="true" />
-                <span className="herdr-machine-label" title={machine.ssh_target || "local"}>
-                  {machine.label}
-                </span>
-                {machine.transport === "ssh" && <span className="herdr-machine-tag">SSH</span>}
+          <div className="herdr-search-row">
+            {searchOpen || searching ? (
+              <label
+                className="herdr-search-box"
+                onBlur={(ev) => {
+                  if (!query && !ev.currentTarget.contains(ev.relatedTarget as Node | null)) setSearchOpen(false);
+                }}
+              >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
+                  <circle cx="11" cy="11" r="7" />
+                  <path d="m20 20-3.5-3.5" strokeLinecap="round" />
+                </svg>
+                <input
+                  ref={searchInputRef}
+                  type="text"
+                  value={query}
+                  placeholder="搜索项目或会话"
+                  aria-label="搜索项目或会话"
+                  autoFocus
+                  onChange={(ev) => setQuery(ev.target.value)}
+                  onKeyDown={(ev) => {
+                    if (ev.nativeEvent.isComposing) return;
+                    if (ev.key === "Escape") {
+                      ev.preventDefault();
+                      if (query) setQuery("");
+                      else closeSearch(true);
+                    } else if (ev.key === "Enter" && visibleEntries.length > 0) {
+                      ev.preventDefault();
+                      const first = visibleEntries[0];
+                      onSelectSession(first.machine, first.project, first.session);
+                      closeSearch(false);
+                      onCloseMobile();
+                    }
+                  }}
+                />
                 <button
                   type="button"
-                  className="herdr-mini-plus"
+                  className="herdr-search-clear"
+                  aria-label={query ? "清除搜索" : "收起搜索"}
+                  title={query ? "清除搜索" : "收起搜索"}
+                  onMouseDown={(ev) => ev.preventDefault()}
+                  onClick={() => {
+                    if (query) {
+                      setQuery("");
+                      searchInputRef.current?.focus();
+                    } else {
+                      closeSearch(true);
+                    }
+                  }}
+                >
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">
+                    <path d="M18 6 6 18M6 6l12 12" />
+                  </svg>
+                </button>
+              </label>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className="herdr-new-row"
+                  onClick={() => {
+                    onNewSession();
+                    onCloseMobile();
+                  }}
+                >
+                  <NewChatGlyph />
+                  <span>新会话</span>
+                </button>
+                <button
+                  ref={searchTriggerRef}
+                  type="button"
+                  className="herdr-search-trigger"
+                  aria-label="搜索会话"
+                  title="搜索会话 (⌘K)"
+                  onClick={() => {
+                    setSearchOpen(true);
+                    window.requestAnimationFrame(() => searchInputRef.current?.focus());
+                  }}
+                >
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" aria-hidden="true">
+                    <circle cx="11" cy="11" r="7" />
+                    <path d="m20 20-3.5-3.5" strokeLinecap="round" />
+                  </svg>
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+
+        <div className="herdr-navigation">
+          {searching && visibleEntries.length === 0 ? (
+            <p className="herdr-search-empty" role="status">没有匹配的会话或项目</p>
+          ) : null}
+
+          {machines.map((machine) => (
+            <section key={machine.id} className="herdr-section" aria-label={machine.label}>
+              <header className="herdr-section-header">
+                <span className="herdr-section-title" title={machine.ssh_target || "local"}>
+                  {machine.label}
+                  {machine.transport === "ssh" ? <span className="herdr-section-sub"> · SSH</span> : null}
+                  {!machine.online ? <span className="herdr-section-offline"> · 离线</span> : null}
+                </span>
+                <button
+                  type="button"
+                  className="herdr-section-icon"
                   onClick={() => onOpenNewProject(machine)}
                   title={`在 ${machine.label} 新建项目`}
                   aria-label={`在 ${machine.label} 新建项目`}
                 >
-                  +
+                  <PlusGlyph />
                 </button>
-              </div>
+              </header>
 
-              {!machine.online && (
+              {!machine.online ? (
                 <p className="herdr-machine-hint">{machine.error || "离线或 Herdr 未启动"}</p>
-              )}
+              ) : null}
 
               {machine.projects.map((proj) => {
                 const projKey = `${machine.id}:${proj.workspace_id}`;
@@ -253,27 +507,29 @@ export function HerdrSidebar(props: SidebarProps) {
                 const filteredSessions = lowerQuery && !projMatches
                   ? proj.sessions.filter(
                       (s) =>
-                        s.title.toLowerCase().includes(lowerQuery) ||
-                        s.agent.toLowerCase().includes(lowerQuery),
+                        (s.title || "").toLowerCase().includes(lowerQuery) ||
+                        (s.agent || "").toLowerCase().includes(lowerQuery),
                     )
                   : proj.sessions;
-                if (lowerQuery && !projMatches && filteredSessions.length === 0) {
-                  return null;
-                }
-                const isCollapsed = !!collapsed[projKey];
+                if (lowerQuery && !projMatches && filteredSessions.length === 0) return null;
+
+                const isOpen = searching || !collapsed[projKey];
                 return (
-                  <div key={projKey} className="herdr-project-block">
-                    <div className="herdr-project-row">
-                      <button type="button" className="herdr-project-btn" onClick={() => toggleProject(projKey)}>
-                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
-                          <path d="M3 7.5A2.5 2.5 0 0 1 5.5 5H10l2 2h6.5A2.5 2.5 0 0 1 21 9.5v8a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5Z" />
-                        </svg>
-                        <span className="herdr-project-name">{proj.label}</span>
-                        {proj.branch && <span className="herdr-project-branch">{proj.branch}</span>}
+                  <div key={projKey} className="herdr-group">
+                    <div className={`herdr-group-row${isOpen ? " is-open" : ""}`}>
+                      <button
+                        type="button"
+                        className="herdr-group-open"
+                        aria-expanded={isOpen}
+                        onClick={() => toggleProject(projKey)}
+                      >
+                        <FolderGlyph open={isOpen} />
+                        <span className="herdr-group-name">{proj.label}</span>
+                        {proj.branch ? <span className="herdr-group-branch">{proj.branch}</span> : null}
                       </button>
                       <button
                         type="button"
-                        className="herdr-mini-plus herdr-project-add"
+                        className="herdr-group-new"
                         onClick={() => {
                           onNewSession(machine.id, proj);
                           onCloseMobile();
@@ -281,68 +537,162 @@ export function HerdrSidebar(props: SidebarProps) {
                         title={`在 ${proj.label} 新建会话`}
                         aria-label={`在 ${proj.label} 新建会话`}
                       >
-                        +
+                        <PlusGlyph />
+                      </button>
+                      <button
+                        type="button"
+                        className="herdr-row-menu-btn"
+                        aria-label={`${proj.label} 操作`}
+                        aria-haspopup="menu"
+                        onClick={(ev) => openMenuAt(ev, { kind: "project", machine, project: proj })}
+                      >
+                        <EllipsisGlyph />
                       </button>
                     </div>
 
-                    {!isCollapsed && filteredSessions.length > 0 && (
-                      <ul className="herdr-session-list">
+                    {isOpen && filteredSessions.length > 0 ? (
+                      <ul className="herdr-group-sessions">
                         {filteredSessions.map((sess) => {
                           const sKey = `${machine.id}/${sess.pane_id}`;
                           const active = selectedKey === sKey;
+                          const displayTitle = sess.title && sess.title !== sess.agent
+                            ? sess.title
+                            : sess.agent
+                              ? runnerDisplayName(sess.agent)
+                              : "终端窗格";
                           return (
-                            <li key={sKey} className={`herdr-session-item${active ? " is-active" : ""}`}>
+                            <li key={sKey} className={`herdr-session-row${active ? " is-active" : ""}`}>
                               <button
                                 type="button"
-                                className="herdr-session-btn"
+                                className="herdr-session-open"
                                 onClick={() => {
                                   onSelectSession(machine, proj, sess);
                                   onCloseMobile();
                                 }}
                               >
-                                <StatusGlyph status={sess.agent_status} />
-                                <span className="herdr-session-title">{sess.title || sess.agent || "会话"}</span>
-                                {sess.agent && <span className="herdr-session-agent">{sess.agent}</span>}
+                                <span className="herdr-session-title">{displayTitle}</span>
+                                <span className="herdr-session-tail">
+                                  {sess.agent ? <span className="herdr-session-runner">{runnerDisplayName(sess.agent)}</span> : null}
+                                  <SessionStatusTail status={sess.agent_status} />
+                                </span>
                               </button>
                               <button
                                 type="button"
-                                className="herdr-session-close"
-                                title="关闭窗格"
-                                aria-label={`关闭 ${sess.title || sess.pane_id}`}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  onCloseSession(machine.id, sess.pane_id);
-                                }}
+                                className="herdr-row-menu-btn"
+                                aria-label={`${displayTitle} 操作`}
+                                aria-haspopup="menu"
+                                onClick={(ev) => openMenuAt(ev, { kind: "session", machine, project: proj, session: sess })}
                               >
-                                ×
+                                <EllipsisGlyph />
                               </button>
                             </li>
                           );
                         })}
                       </ul>
-                    )}
+                    ) : null}
                   </div>
                 );
               })}
             </section>
           ))}
-
-          <button type="button" className="herdr-add-machine-btn" onClick={onOpenMachines}>
-            + 管理本机与远端机器
-          </button>
         </div>
 
-        <footer className="herdr-sidebar-footer">
+        <footer className="herdr-sidebar__footer">
+          <button type="button" className="herdr-sidebar__action" onClick={onOpenMachines}>
+            <span className="herdr-sidebar__action-icon" aria-hidden="true"><ServerGlyph /></span>
+            <span>管理机器</span>
+          </button>
           {primaryRail ? (
-            <button type="button" className="herdr-footer-btn" onClick={() => primaryRail.onActivate()}>
-              <span className="herdr-footer-icon" aria-hidden="true" dangerouslySetInnerHTML={{ __html: primaryRail.iconSvg }} />
+            <button type="button" className="herdr-sidebar__action" onClick={() => primaryRail.onActivate()}>
+              <span className="herdr-sidebar__action-icon" aria-hidden="true" dangerouslySetInnerHTML={{ __html: primaryRail.iconSvg }} />
               <span>{primaryRail.label}</span>
             </button>
-          ) : (
-            <span className="herdr-footer-note">Herdr Space</span>
-          )}
+          ) : null}
         </footer>
+
+        <div
+          className="herdr-sidebar__resizer"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="调整侧栏宽度"
+          onPointerDown={handleResizePointerDown}
+          onDoubleClick={handleResizeReset}
+        />
       </aside>
+
+      {menu ? createPortal(
+        <div
+          ref={menuPanelRef}
+          className="herdr-row-menu"
+          role="menu"
+          style={{ left: menu.x, top: menu.y }}
+          onMouseDown={(ev) => ev.stopPropagation()}
+        >
+          {menu.kind === "project" ? (
+            <>
+              <button
+                type="button"
+                role="menuitem"
+                className="herdr-row-menu__item"
+                onClick={() => {
+                  onNewSession(menu.machine.id, menu.project);
+                  setMenu(null);
+                  onCloseMobile();
+                }}
+              >
+                新建会话
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="herdr-row-menu__item"
+                onClick={() => {
+                  onRefresh();
+                  setMenu(null);
+                }}
+              >
+                刷新状态
+              </button>
+            </>
+          ) : menu.session ? (
+            <>
+              <button
+                type="button"
+                role="menuitem"
+                className="herdr-row-menu__item"
+                onClick={() => {
+                  onPeekScreen(menu.machine, menu.project, menu.session!);
+                  setMenu(null);
+                  onCloseMobile();
+                }}
+              >
+                查看原始终端
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="herdr-row-menu__item is-danger"
+                onClick={() => {
+                  if (!confirmClose) {
+                    setConfirmClose(true);
+                    window.clearTimeout(confirmTimerRef.current);
+                    confirmTimerRef.current = window.setTimeout(() => setConfirmClose(false), 3000);
+                    return;
+                  }
+                  const mId = menu.machine.id;
+                  const pId = menu.session!.pane_id;
+                  setMenu(null);
+                  setConfirmClose(false);
+                  onCloseSession(mId, pId);
+                }}
+              >
+                {confirmClose ? "确认关闭会话" : "关闭会话"}
+              </button>
+            </>
+          ) : null}
+        </div>,
+        document.body,
+      ) : null}
     </>
   );
 }

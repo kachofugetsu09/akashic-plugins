@@ -85,7 +85,7 @@ class LocalHerdrClient:
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
         )
         try:
-            raw, _ = await asyncio.wait_for(proc.communicate(), timeout=12)
+            raw, _ = await asyncio.wait_for(proc.communicate(), timeout=22)
         finally:
             if proc.returncode is None:
                 proc.kill()

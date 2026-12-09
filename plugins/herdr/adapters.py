@@ -5,12 +5,19 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 from pathlib import Path
 from typing import Any
 
 _SESSION_ID_RE = re.compile(r"^[0-9a-fA-F-]{6,80}$")
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 _USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
+_USER_REQ_OPEN_RE = re.compile(r"<USER_REQUEST>\s*(.*)", re.DOTALL)
+_AGY_META_STRIP_RE = re.compile(
+    r"\s*<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>.*?(?:</(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>|$)",
+    re.DOTALL,
+)
+_AGY_MODEL_CHANGE_RE = re.compile(r"Model Selection`\s+from\s+.*?\s+to\s+([^\n.(]+(?:\([^)]+\))?)", re.I)
 _AGY_TS_HEADER_RE = re.compile(r"^(?:Created At:[^\n]*\n)?(?:Completed At:[^\n]*\n)?")
 _CODEX_SYS_PREFIXES = (
     "# AGENTS.md instructions",
@@ -18,7 +25,50 @@ _CODEX_SYS_PREFIXES = (
     "<permissions instructions>",
     "<INSTRUCTIONS>",
     "<collaboration_mode>",
+    "<turn_aborted>",
+    "<user_instructions>",
+    "The following is the Codex agent history",
+    ">>> RETAINED USER INSTRUCTIONS START",
 )
+_SCRIPT_HEADER_RE = re.compile(
+    r"^Script (completed|failed|running(?: with cell ID [^\n]+)?)\n(?:Wall time [^\n]*\n)?(?:Output:\n?)?",
+    re.M,
+)
+_PATCH_FILE_RE = re.compile(r"^\*\*\* (?:Add|Update|Delete) File:\s*(.+?)\s*$", re.M)
+_PATCH_MOVE_RE = re.compile(r"^\*\*\* Move to:\s*(.+?)\s*$", re.M)
+_ATTACH_IMG_RE = re.compile(r"^\s*附件图片路径:\s*(.+?)\s*$", re.MULTILINE)
+
+_AGY_TOOL_ALIASES: dict[str, str] = {
+    "run_command": "Bash",
+    "command_status": "Bash",
+    "send_command_input": "Bash",
+    "view_file": "Read",
+    "read_file": "Read",
+    "view_file_outline": "Read",
+    "view_code_item": "Read",
+    "write_to_file": "Write",
+    "write_file": "Write",
+    "replace_file_content": "Edit",
+    "edit_file": "Edit",
+    "multi_replace_file_content": "MultiEdit",
+    "search_web": "WebSearch",
+    "read_url_content": "WebFetch",
+    "grep_search": "Grep",
+    "find_by_name": "Glob",
+    "list_dir": "Glob",
+    "ask_question": "ask_user_question",
+}
+
+_AGY_RESULT_RECORD_TYPES = frozenset({
+    "GENERIC",
+    "RUN_COMMAND",
+    "VIEW_FILE",
+    "LIST_DIRECTORY",
+    "GREP_SEARCH",
+    "CODE_ACTION",
+    "FIND_BY_NAME",
+    "SEARCH_WEB",
+})
 
 HARNESS_CATALOG: tuple[dict[str, Any], ...] = (
     {
@@ -26,7 +76,7 @@ HARNESS_CATALOG: tuple[dict[str, Any], ...] = (
         "label": "Codex",
         "short": "OpenAI CLI",
         "supports_worktree": True,
-        "efforts": ["low", "medium", "high"],
+        "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"],
         "models": [],
     },
     {
@@ -72,6 +122,51 @@ def clean_input_obj(obj: Any, depth: int = 0) -> Any:
     return obj
 
 
+def _extract_patch_files(patch: str) -> list[str]:
+    files = [m.group(1).strip() for m in _PATCH_FILE_RE.finditer(patch)]
+    if not files:
+        files = [m.group(1).strip() for m in _PATCH_MOVE_RE.finditer(patch)]
+    return files
+
+
+def _patch_to_unified_diff(patch: str) -> str:
+    """将 Codex `*** Begin Patch` 格式转为标准 unified diff，供 Akashic 原生 Diff 视图着色。"""
+    lines = patch.splitlines()
+    out: list[str] = []
+    cur_file = ""
+    for line in lines:
+        if line.startswith("*** Begin Patch") or line.startswith("*** End Patch"):
+            continue
+        if line.startswith("*** Add File: "):
+            cur_file = line[len("*** Add File: ") :].strip()
+            out.append("--- /dev/null")
+            out.append(f"+++ b/{cur_file}")
+            out.append("@@ -0,0 +1 @@")
+            continue
+        if line.startswith("*** Update File: "):
+            cur_file = line[len("*** Update File: ") :].strip()
+            out.append(f"--- a/{cur_file}")
+            out.append(f"+++ b/{cur_file}")
+            continue
+        if line.startswith("*** Delete File: "):
+            cur_file = line[len("*** Delete File: ") :].strip()
+            out.append(f"--- a/{cur_file}")
+            out.append("+++ /dev/null")
+            continue
+        if line.startswith("*** Move to: "):
+            cur_file = line[len("*** Move to: ") :].strip()
+            out.append(f"+++ b/{cur_file}")
+            continue
+        if line.startswith("@@"):
+            out.append(line if "@@" in line[2:] else f"@@ -1 +1 @@ {line[2:].strip()}".rstrip())
+            continue
+        if line.startswith(("+", "-", " ")):
+            out.append(line)
+        elif cur_file and line:
+            out.append(" " + line)
+    return "\n".join(out) if out else patch
+
+
 def summarize_tool(name: str, args: dict[str, Any]) -> str | None:
     def pick(*keys: str) -> str:
         for k in keys:
@@ -81,14 +176,26 @@ def summarize_tool(name: str, args: dict[str, Any]) -> str | None:
         return ""
 
     low = name.lower()
+    if low == "apply_patch":
+        path = pick("path", "file_path")
+        if path:
+            return clip_text(path, 140)
+        patch = pick("patch", "input")
+        files = _extract_patch_files(patch)
+        if files:
+            return clip_text(files[0] if len(files) == 1 else f"{files[0]} 等 {len(files)} 个文件", 140)
+        return None
     if low in {"bash", "shell", "exec_command", "run_command", "container.exec"}:
-        summary = pick("description", "toolSummary", "CommandLine", "command", "cmd")
-    elif low in {"read", "read_file", "edit", "edit_file", "write", "write_file"}:
-        summary = pick("Path", "file_path", "path", "target")
-    elif low in {"grep", "glob", "search", "search_web"}:
-        summary = pick("pattern", "query", "Query")
+        summary = pick("description", "toolSummary", "toolAction", "CommandLine", "command", "cmd")
+    elif low in {"read", "read_file", "view_file", "edit", "edit_file", "multiedit", "write", "write_file", "write_to_file"}:
+        summary = pick("toolAction", "toolSummary", "AbsolutePath", "TargetFile", "Path", "file_path", "path", "target")
+    elif low in {"grep", "glob", "search", "websearch", "webfetch", "search_web"}:
+        summary = pick("toolAction", "toolSummary", "Query", "query", "Pattern", "pattern", "Url", "url", "SearchPath", "SearchDirectory")
     else:
-        summary = pick("description", "toolSummary", "title", "command", "CommandLine", "Path", "path", "query", "url")
+        summary = pick(
+            "toolAction", "toolSummary", "description", "title",
+            "CommandLine", "command", "cmd", "AbsolutePath", "TargetFile", "Path", "path", "query", "Query", "url", "Url",
+        )
     if not summary:
         return None
     compact = " ".join(summary.split())
@@ -106,7 +213,7 @@ def build_launch_args(kind: str, model: str = "", effort: str = "", permission: 
     if k == "codex":
         if m:
             args.extend(["-m", m])
-        if eff in {"low", "medium", "high", "xhigh"}:
+        if eff in {"low", "medium", "high", "xhigh", "max", "ultra"}:
             args.extend(["-c", f'model_reasoning_effort="{eff}"'])
         if perm == "auto":
             args.extend(["-a", "never"])
@@ -135,8 +242,142 @@ def build_launch_args(kind: str, model: str = "", effort: str = "", permission: 
     return args
 
 
-def locate_local_transcript(agent: str, kind: str, value: str, cwd: str = "") -> Path | None:
-    """将 pane.agent_session 映射到本机落盘 Transcript 文件。"""
+def _agy_app_roots() -> list[Path]:
+    roots: list[Path] = []
+    for env_key in ("ANTIGRAVITY_APP_DATA_DIR", "JETSKI_APP_DATA_DIR"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            p = Path(val).expanduser()
+            if p.is_dir() and p not in roots:
+                roots.append(p)
+    gem_dir = Path(os.environ.get("ANTIGRAVITY_GEMINI_DIR") or (Path.home() / ".gemini"))
+    for name in ("antigravity-cli", "antigravity"):
+        p = gem_dir / name
+        if p.is_dir() and p not in roots:
+            roots.append(p)
+    if gem_dir.is_dir():
+        try:
+            for child in gem_dir.iterdir():
+                if child.is_dir() and child not in roots and ((child / "brain").is_dir() or (child / "presence").is_dir()):
+                    roots.append(child)
+        except OSError:
+            pass
+    return roots
+
+
+def _scan_proc_for_pane(agent: str, pane_id: str, cwd: str) -> str | None:
+    """扫描 /proc 查找持有 rollout-*.jsonl（Codex）或 presence/<uuid>.lock（Agy）的活进程（借鉴 Alma zP/fJt）。"""
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return None
+    want_pane = pane_id.strip()
+    resolved_cwd = str(Path(cwd).expanduser().resolve()) if cwd else ""
+    fallback: str | None = None
+    try:
+        entries = [d for d in proc_root.iterdir() if d.name.isdigit()]
+    except OSError:
+        return None
+    for pdir in entries:
+        try:
+            cmdline = (pdir / "cmdline").read_bytes().decode("utf-8", errors="ignore").lower()
+        except OSError:
+            continue
+        if agent == "codex" and "codex" not in cmdline:
+            continue
+        if agent == "agy" and "agy" not in cmdline and "antigravity" not in cmdline:
+            continue
+        pane_match = False
+        if want_pane:
+            try:
+                env_raw = (pdir / "environ").read_bytes()
+                for item in env_raw.split(b"\x00"):
+                    if item.startswith((b"HERDR_PANE_ID=", b"HC_TERMINAL_ID=")):
+                        if item.split(b"=", 1)[1].decode("utf-8", errors="ignore") == want_pane:
+                            pane_match = True
+                            break
+            except OSError:
+                pass
+        cwd_match = False
+        if resolved_cwd and not pane_match:
+            try:
+                pcwd = os.readlink(pdir / "cwd")
+                cwd_match = pcwd == resolved_cwd
+            except OSError:
+                pass
+        if not pane_match and not cwd_match:
+            continue
+        fd_dir = pdir / "fd"
+        try:
+            for fd in fd_dir.iterdir():
+                try:
+                    target = os.readlink(fd)
+                except OSError:
+                    continue
+                if agent == "codex" and "/sessions/" in target and target.endswith(".jsonl") and "rollout-" in target:
+                    if Path(target).is_file():
+                        if pane_match:
+                            return target
+                        fallback = target
+                elif agent == "agy" and "/presence/" in target and target.endswith(".lock"):
+                    cid = Path(target).stem
+                    if _SESSION_ID_RE.match(cid):
+                        if pane_match:
+                            return cid
+                        fallback = cid
+        except OSError:
+            continue
+    return fallback
+
+
+def _locate_codex_by_cwd(cwd: str) -> Path | None:
+    if not cwd:
+        return None
+    resolved_cwd = str(Path(cwd).expanduser().resolve())
+    codex_home = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
+    # 1. Try state_*.sqlite threads table first (fast O(1) index).
+    for db_path in sorted(codex_home.glob("state_*.sqlite"), key=lambda p: p.stat().st_mtime, reverse=True):
+        try:
+            con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)
+            try:
+                rows = con.execute(
+                    "SELECT id FROM threads WHERE cwd = ? ORDER BY updated_at DESC LIMIT 3",
+                    (resolved_cwd,),
+                ).fetchall()
+            finally:
+                con.close()
+            for (tid,) in rows:
+                if isinstance(tid, str) and _SESSION_ID_RE.match(tid):
+                    hit = locate_local_transcript("codex", "id", tid, cwd)
+                    if hit:
+                        return hit
+        except (sqlite3.Error, OSError):
+            continue
+    # 2. Fallback: inspect newest 30 rollout files' first line session_meta.cwd.
+    sess_root = codex_home / "sessions"
+    if not sess_root.is_dir():
+        return None
+    cands: list[tuple[float, Path]] = []
+    for p in sess_root.rglob("rollout-*.jsonl"):
+        try:
+            cands.append((p.stat().st_mtime, p))
+        except OSError:
+            continue
+    cands.sort(key=lambda pair: pair[0], reverse=True)
+    for _, p in cands[:40]:
+        try:
+            with p.open("rb") as fh:
+                first = fh.readline(32768)
+            obj = json.loads(first.decode("utf-8", errors="replace"))
+            meta_cwd = (obj.get("payload") or {}).get("cwd") if isinstance(obj, dict) else None
+            if isinstance(meta_cwd, str) and str(Path(meta_cwd).expanduser().resolve()) == resolved_cwd:
+                return p
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def locate_local_transcript(agent: str, kind: str, value: str, cwd: str = "", pane_id: str = "") -> Path | None:
+    """将 pane.agent_session 映射到本机落盘 Transcript 文件，缺失时按 /proc 与 cwd 回退发现。"""
     if kind == "path" and value:
         p = Path(value).expanduser()
         return p if p.is_file() else None
@@ -144,9 +385,15 @@ def locate_local_transcript(agent: str, kind: str, value: str, cwd: str = "") ->
     a = agent.lower()
     if a == "agy":
         conv_id = value.strip() if value and _SESSION_ID_RE.match(value) else ""
+        if not conv_id:
+            proc_hit = _scan_proc_for_pane("agy", pane_id, cwd)
+            if proc_hit and _SESSION_ID_RE.match(proc_hit):
+                conv_id = proc_hit
         if not conv_id and cwd:
-            cache_file = home / ".gemini" / "antigravity-cli" / "cache" / "last_conversations.json"
-            if cache_file.is_file():
+            for root in _agy_app_roots():
+                cache_file = root / "cache" / "last_conversations.json"
+                if not cache_file.is_file():
+                    continue
                 try:
                     mapping = json.loads(cache_file.read_text(encoding="utf-8"))
                     if isinstance(mapping, dict):
@@ -154,18 +401,22 @@ def locate_local_transcript(agent: str, kind: str, value: str, cwd: str = "") ->
                         raw_id = mapping.get(cwd) or mapping.get(resolved) or ""
                         if isinstance(raw_id, str) and _SESSION_ID_RE.match(raw_id):
                             conv_id = raw_id
+                            break
                 except (OSError, json.JSONDecodeError):
                     pass
         if not conv_id:
             return None
-        for root_name in ("antigravity-cli", "antigravity"):
-            cand = home / ".gemini" / root_name / "brain" / conv_id.lower() / ".system_generated" / "logs" / "transcript.jsonl"
+        for root in _agy_app_roots():
+            cand = root / "brain" / conv_id.lower() / ".system_generated" / "logs" / "transcript.jsonl"
             if cand.is_file():
                 return cand
         return None
-    if not value or not _SESSION_ID_RE.match(value):
-        return None
     if a == "codex":
+        if not value or not _SESSION_ID_RE.match(value):
+            proc_hit = _scan_proc_for_pane("codex", pane_id, cwd)
+            if proc_hit and Path(proc_hit).is_file():
+                return Path(proc_hit)
+            return _locate_codex_by_cwd(cwd)
         roots = [Path(os.environ.get("CODEX_HOME") or home / ".codex") / "sessions"]
         best: Path | None = None
         best_mtime = -1.0
@@ -182,6 +433,8 @@ def locate_local_transcript(agent: str, kind: str, value: str, cwd: str = "") ->
                     if mtime > best_mtime:
                         best, best_mtime = p, mtime
         return best
+    if not value or not _SESSION_ID_RE.match(value):
+        return None
     if a == "claude":
         proj_root = Path(os.environ.get("CLAUDE_CONFIG_DIR") or home / ".claude") / "projects"
         if cwd:
@@ -201,9 +454,6 @@ def _hash_id(prefix: str, raw: bytes) -> str:
     return f"{prefix}-{hashlib.sha1(raw).hexdigest()[:14]}"
 
 
-_ATTACH_IMG_RE = re.compile(r"^\s*附件图片路径:\s*(.+?)\s*$", re.MULTILINE)
-
-
 def _merge_attached_images(text: str, existing: list[str]) -> list[str]:
     seen = list(existing)
     for m in _ATTACH_IMG_RE.finditer(text):
@@ -211,6 +461,296 @@ def _merge_attached_images(text: str, existing: list[str]) -> list[str]:
         if p and p not in seen:
             seen.append(p)
     return seen
+
+
+def _is_codex_guardian_json(text: str) -> bool:
+    s = text.strip()
+    if not (s.startswith("{") and s.endswith("}")):
+        return False
+    if '"risk_level"' not in s:
+        return False
+    return any(k in s for k in ('"outcome"', '"user_authorization"', '"rationale"'))
+
+
+def _strip_shell_wrapper(cmd: Any) -> str:
+    if isinstance(cmd, list):
+        parts = [str(x) for x in cmd]
+        if len(parts) == 3 and parts[1] in {"-c", "-lc"} and parts[0].endswith(("sh", "bash", "zsh")):
+            return parts[2]
+        return " ".join(parts)
+    return str(cmd or "")
+
+
+# ---- Codex V8 JS isolate (`name == "exec"`) cell parser (借鉴 Alma yKr + 扩展 apply_patch) ----
+
+def _read_js_string(src: str, pos: int) -> tuple[str | None, int]:
+    if pos >= len(src):
+        return None, pos
+    if src.startswith("String.raw`", pos):
+        end = src.find("`", pos + 11)
+        if end < 0:
+            return None, pos
+        return src[pos + 11 : end], end + 1
+    quote = src[pos]
+    if quote not in {'"', "'", "`"}:
+        return None, pos
+    i = pos + 1
+    out: list[str] = []
+    n = len(src)
+    while i < n:
+        ch = src[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = src[i + 1]
+            esc_map = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", '"': '"', "'": "'", "`": "`"}
+            if nxt in esc_map:
+                out.append(esc_map[nxt])
+                i += 2
+            elif nxt == "u" and i + 5 < n:
+                hex_part = src[i + 2 : i + 6]
+                try:
+                    out.append(chr(int(hex_part, 16)))
+                    i += 6
+                except ValueError:
+                    out.append(nxt)
+                    i += 2
+            else:
+                out.append(nxt)
+                i += 2
+            continue
+        if ch == quote:
+            return "".join(out), i + 1
+        out.append(ch)
+        i += 1
+    return None, pos
+
+
+def _skip_ws(src: str, pos: int) -> int:
+    n = len(src)
+    while pos < n and src[pos] in " \t\r\n":
+        pos += 1
+    return pos
+
+
+def _find_matching_delim(src: str, pos: int, open_ch: str, close_ch: str) -> int:
+    depth = 0
+    i = pos
+    n = len(src)
+    while i < n:
+        ch = src[i]
+        if ch in {'"', "'", "`"}:
+            _, nxt = _read_js_string(src, i)
+            i = nxt if nxt > i else i + 1
+            continue
+        if ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def _extract_js_var_strings(src: str) -> dict[str, str]:
+    env: dict[str, str] = {}
+    for m in re.finditer(r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*", src):
+        val, _ = _read_js_string(src, m.end())
+        if val is not None:
+            env[m.group(1)] = val
+    return env
+
+
+def _parse_js_object_shallow(obj_src: str, var_env: dict[str, str]) -> dict[str, Any]:
+    res: dict[str, Any] = {}
+    i = 1
+    n = len(obj_src) - 1
+    while i < n:
+        i = _skip_ws(obj_src, i)
+        if i >= n:
+            break
+        if obj_src[i] == ",":
+            i += 1
+            continue
+        if obj_src[i] in {'"', "'"}:
+            key, i = _read_js_string(obj_src, i)
+            if key is None:
+                break
+        else:
+            km = re.match(r"([A-Za-z_$][\w$]*)", obj_src[i:])
+            if not km:
+                i += 1
+                continue
+            key = km.group(1)
+            i += len(key)
+        i = _skip_ws(obj_src, i)
+        if i >= n or obj_src[i] != ":":
+            # Shorthand property like {cmd}
+            if key in var_env:
+                res[key] = var_env[key]
+            continue
+        i = _skip_ws(obj_src, i + 1)
+        if i >= n:
+            break
+        if obj_src[i] in {'"', "'", "`"} or obj_src.startswith("String.raw`", i):
+            val, nxt = _read_js_string(obj_src, i)
+            if val is not None:
+                res[key] = val
+                i = nxt
+                continue
+        if obj_src[i] == "{":
+            end = _find_matching_delim(obj_src, i, "{", "}")
+            i = (end + 1) if end >= 0 else n
+            continue
+        if obj_src[i] == "[":
+            end = _find_matching_delim(obj_src, i, "[", "]")
+            i = (end + 1) if end >= 0 else n
+            continue
+        vm = re.match(r"([A-Za-z0-9_$.+-]+)", obj_src[i:])
+        if vm:
+            tok = vm.group(1)
+            i += len(tok)
+            if tok == "true":
+                res[key] = True
+            elif tok == "false":
+                res[key] = False
+            elif tok == "null":
+                res[key] = None
+            elif tok in var_env:
+                res[key] = var_env[tok]
+            else:
+                try:
+                    res[key] = int(tok) if tok.isdigit() else float(tok)
+                except ValueError:
+                    res[key] = tok
+        else:
+            i += 1
+    return res
+
+
+def _extract_codex_js_calls(code: str) -> tuple[list[tuple[str, dict[str, Any]]], bool]:
+    """解析 Codex `exec` V8 isolate 脚本中的 `tools.<fn>(...)` 调用。返回 (calls, is_pure_poll)。"""
+    var_env = _extract_js_var_strings(code)
+    calls: list[tuple[str, dict[str, Any]]] = []
+    all_polls = True
+    found_any = False
+
+    for m in re.finditer(r"\btools\.([A-Za-z_][\w]*)\s*\(", code):
+        fn = m.group(1)
+        open_idx = m.end() - 1
+        close_idx = _find_matching_delim(code, open_idx, "(", ")")
+        if close_idx < 0:
+            continue
+        arg_src = code[open_idx + 1 : close_idx].strip()
+        found_any = True
+
+        if fn == "write_stdin":
+            parsed = _parse_js_object_shallow(arg_src, var_env) if arg_src.startswith("{") else {}
+            if not str(parsed.get("chars") or ""):
+                continue
+            all_polls = False
+            calls.append(("Bash", {"command": f"[stdin] {parsed.get('chars')}"}))
+            continue
+
+        all_polls = False
+        if fn in {"exec_command", "shell", "shell_command"}:
+            parsed = _parse_js_object_shallow(arg_src, var_env) if arg_src.startswith("{") else {}
+            cmd = str(parsed.get("cmd") or parsed.get("command") or "")
+            if not cmd and arg_src:
+                sval, _ = _read_js_string(arg_src, 0)
+                if sval is not None:
+                    cmd = sval
+            args: dict[str, Any] = {"command": cmd}
+            if parsed.get("workdir"):
+                args["workdir"] = str(parsed["workdir"])
+            if parsed.get("justification"):
+                args["justification"] = str(parsed["justification"])
+            calls.append(("Bash", args))
+        elif fn == "apply_patch":
+            patch_str: str | None = None
+            if arg_src.startswith("{"):
+                parsed = _parse_js_object_shallow(arg_src, var_env)
+                raw_p = parsed.get("patch") or parsed.get("input")
+                if isinstance(raw_p, str):
+                    patch_str = raw_p
+            elif arg_src:
+                sval, _ = _read_js_string(arg_src, 0)
+                if sval is not None:
+                    patch_str = sval
+                elif arg_src in var_env:
+                    patch_str = var_env[arg_src]
+            patch_val = patch_str or arg_src
+            files = _extract_patch_files(patch_val)
+            args = {"patch": patch_val}
+            if files:
+                args["path"] = files[0]
+            calls.append(("apply_patch", args))
+        else:
+            if arg_src.startswith("{"):
+                parsed = _parse_js_object_shallow(arg_src, var_env)
+                calls.append((fn, parsed))
+            else:
+                sval, _ = _read_js_string(arg_src, 0)
+                calls.append((fn, {"input": sval if sval is not None else arg_src}))
+
+    return calls, (found_any and all_polls)
+
+
+def _parse_codex_cell_output(out: Any) -> tuple[list[dict[str, Any]], str, bool]:
+    """解析 Codex 0.175.0 `custom_tool_call_output`（剥离 Script completed 头与 chunk_id JSON 块）。"""
+    blocks: list[str] = []
+    if isinstance(out, list):
+        for part in out:
+            if isinstance(part, dict) and part.get("type") in {"input_text", "output_text", "text"} and isinstance(part.get("text"), str):
+                blocks.append(part["text"])
+            elif isinstance(part, str):
+                blocks.append(part)
+    elif isinstance(out, str):
+        blocks.append(out)
+    elif out is not None:
+        blocks.append(json.dumps(out, ensure_ascii=False))
+
+    combined = "\n".join(b.rstrip("\n") for b in blocks)
+    combined = _ANSI_RE.sub("", combined)
+    is_script_failed = combined.lstrip().startswith("Script failed")
+
+    parsed_entries: list[dict[str, Any]] = []
+    plain_parts: list[str] = []
+    for raw_block in blocks:
+        clean = _ANSI_RE.sub("", raw_block).strip()
+        clean = _SCRIPT_HEADER_RE.sub("", clean).strip()
+        if not clean:
+            continue
+        # Handle JSON object output blocks like {"chunk_id":..., "exit_code":0, "output":"..."}
+        if clean.startswith("{") and clean.endswith("}"):
+            try:
+                obj = json.loads(clean)
+                if isinstance(obj, dict):
+                    if obj == {}:
+                        parsed_entries.append({"output": "", "exit_code": 0, "empty_ok": True})
+                        continue
+                    if "output" in obj or "exit_code" in obj or "chunk_id" in obj or "error" in obj:
+                        parsed_entries.append(obj)
+                        continue
+            except json.JSONDecodeError:
+                pass
+        # Handle legacy [index, {output, exit_code}] lines
+        if clean.startswith("["):
+            try:
+                arr = json.loads(clean)
+                if isinstance(arr, list) and len(arr) == 2 and isinstance(arr[1], dict):
+                    parsed_entries.append(arr[1])
+                    continue
+                if isinstance(arr, list) and all(isinstance(x, dict) for x in arr):
+                    for x in arr:
+                        val = x.get("value") if isinstance(x.get("value"), dict) else x
+                        parsed_entries.append(val)
+                    continue
+            except json.JSONDecodeError:
+                pass
+        plain_parts.append(clean)
+
+    plain = "\n".join(p for p in plain_parts if p).strip()
+    return parsed_entries, plain, is_script_failed
 
 
 def _normalize_codex_call(payload: dict[str, Any]) -> tuple[str, dict[str, Any]]:
@@ -223,28 +763,42 @@ def _normalize_codex_call(payload: dict[str, Any]) -> tuple[str, dict[str, Any]]
         except json.JSONDecodeError:
             args = {"input": raw_args}
     elif isinstance(raw_args, dict):
-        args = raw_args
+        args = dict(raw_args)
     elif payload.get("input") is not None:
         args = {"input": payload.get("input")}
     elif isinstance(payload.get("action"), dict):
         args = dict(payload["action"])
     else:
         args = {}
+    if raw_name == "apply_patch":
+        patch = str(args.get("patch") or args.get("input") or "")
+        files = _extract_patch_files(patch)
+        return "apply_patch", {"patch": patch, **({"path": files[0]} if files else {})}
     if raw_name in {"shell", "container.exec", "exec_command"} or payload.get("type") == "local_shell_call":
-        cmd = args.get("cmd") or args.get("command")
-        if isinstance(cmd, list):
-            cmd = " ".join(str(x) for x in cmd)
-        return "Bash", {"command": cmd or "", **({"workdir": args["workdir"]} if args.get("workdir") else {})}
+        cmd = _strip_shell_wrapper(args.get("cmd") or args.get("command") or "")
+        return "Bash", {"command": cmd, **({"workdir": args["workdir"]} if args.get("workdir") else {})}
     return raw_name, args
 
 
-def parse_codex_chunk(raw: bytes, pending_tools: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+def parse_codex_chunk(
+    raw: bytes,
+    pending_tools: dict[str, dict[str, Any]],
+    settings: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     emitted: set[str] = set()
     for line in raw.splitlines():
         if not line.strip():
             continue
-        if b'"response_item"' not in line and b'"turn_aborted"' not in line and b'"compacted"' not in line:
+        if (
+            b'"response_item"' not in line
+            and b'"turn_aborted"' not in line
+            and b'"compacted"' not in line
+            and b'"CommandExecution"' not in line
+            and b'"turn_context"' not in line
+            and b'"thread_settings_applied"' not in line
+            and b'"session_meta"' not in line
+        ):
             continue
         try:
             obj = json.loads(line.decode("utf-8", errors="replace"))
@@ -256,13 +810,65 @@ def parse_codex_chunk(raw: bytes, pending_tools: dict[str, dict[str, Any]]) -> l
             continue
         ts = obj.get("timestamp")
         item_id = str(payload.get("id") or _hash_id("codex", line))
+
+        if rec_type == "session_meta":
+            if settings is not None:
+                if payload.get("cwd"):
+                    settings["cwd"] = str(payload["cwd"])
+                git_info = payload.get("git")
+                if isinstance(git_info, dict) and git_info.get("branch"):
+                    settings["git_branch"] = str(git_info["branch"])
+            continue
+
+        if rec_type == "turn_context":
+            if settings is not None:
+                if payload.get("model"):
+                    settings["model"] = str(payload["model"])
+                if payload.get("effort"):
+                    settings["effort"] = str(payload["effort"])
+                if payload.get("cwd"):
+                    settings["cwd"] = str(payload["cwd"])
+            continue
+
         if rec_type == "compacted":
             items.append({"id": item_id, "kind": "notice", "time": ts, "text": "上下文已压缩"})
             continue
+
         if rec_type == "event_msg":
-            if payload.get("type") == "turn_aborted":
+            ev_type = payload.get("type")
+            if ev_type == "turn_aborted":
                 items.append({"id": item_id, "kind": "notice", "time": ts, "text": "本轮已中断"})
+            elif ev_type == "thread_settings_applied" and settings is not None:
+                if payload.get("model"):
+                    settings["model"] = str(payload["model"])
+                if payload.get("effort") or payload.get("reasoning_effort"):
+                    settings["effort"] = str(payload.get("effort") or payload.get("reasoning_effort"))
+            elif ev_type == "item_completed":
+                ev_item = payload.get("item")
+                if isinstance(ev_item, dict) and ev_item.get("type") == "CommandExecution":
+                    cmd_str = _strip_shell_wrapper(ev_item.get("command") or "")
+                    agg = _ANSI_RE.sub("", str(ev_item.get("aggregated_output") or "")).strip()
+                    ec = ev_item.get("exit_code")
+                    st = str(ev_item.get("status") or "")
+                    failed = st in {"failed", "declined"} or (isinstance(ec, int) and ec != 0)
+                    # Match pending Bash sub-call by command text first.
+                    matched: dict[str, Any] | None = None
+                    for cand in pending_tools.values():
+                        t = cand.get("tool")
+                        if not isinstance(t, dict) or t.get("name") != "Bash" or t.get("done"):
+                            continue
+                        if str((t.get("input") or {}).get("command") or "").strip() == cmd_str.strip():
+                            matched = cand
+                            break
+                    if matched:
+                        matched["tool"]["result"] = clip_text(agg, 6000) if agg else None
+                        matched["tool"]["is_error"] = failed
+                        matched["tool"]["done"] = True
+                        if matched["id"] not in emitted:
+                            emitted.add(matched["id"])
+                            items.append(matched)
             continue
+
         if rec_type != "response_item":
             continue
         ptype = payload.get("type")
@@ -279,7 +885,8 @@ def parse_codex_chunk(raw: bytes, pending_tools: dict[str, dict[str, Any]]) -> l
             ]
             body = "\n".join(texts).strip()
             if role == "user":
-                if any(body.lstrip().startswith(pref) for pref in _CODEX_SYS_PREFIXES):
+                stripped = body.lstrip()
+                if any(stripped.startswith(pref) for pref in _CODEX_SYS_PREFIXES):
                     continue
                 images = _merge_attached_images(
                     body,
@@ -294,7 +901,7 @@ def parse_codex_chunk(raw: bytes, pending_tools: dict[str, dict[str, Any]]) -> l
                     if images:
                         row["images"] = images
                     items.append(row)
-            elif body:
+            elif body and not _is_codex_guardian_json(body):
                 items.append({"id": item_id, "kind": "assistant", "time": ts, "text": body})
         elif ptype == "reasoning":
             raw_summary = payload.get("summary")
@@ -304,6 +911,39 @@ def parse_codex_chunk(raw: bytes, pending_tools: dict[str, dict[str, Any]]) -> l
                 items.append({"id": item_id, "kind": "thinking", "time": ts, "text": clip_text(text, 8000)})
         elif ptype in {"function_call", "custom_tool_call", "local_shell_call"}:
             call_id = str(payload.get("call_id") or item_id)
+            raw_name = str(payload.get("name") or "")
+            if ptype == "function_call" and raw_name == "wait":
+                continue
+            if ptype == "custom_tool_call" and raw_name == "exec":
+                code_str = str(payload.get("input") or "")
+                sub_calls, pure_poll = _extract_codex_js_calls(code_str)
+                if pure_poll:
+                    continue
+                if sub_calls:
+                    sub_ids: list[str] = []
+                    for idx, (sname, sargs) in enumerate(sub_calls):
+                        sub_id = f"{call_id}#{idx}"
+                        sub_item_id = f"{item_id}#{idx}"
+                        tool_item: dict[str, Any] = {
+                            "id": sub_item_id,
+                            "kind": "tool",
+                            "time": ts,
+                            "tool": {
+                                "id": sub_id,
+                                "name": sname,
+                                "summary": summarize_tool(sname, sargs),
+                                "input": clean_input_obj(sargs),
+                                "done": False,
+                            },
+                        }
+                        if sname == "apply_patch" and isinstance(sargs.get("patch"), str):
+                            tool_item["tool"]["diff"] = _patch_to_unified_diff(sargs["patch"])
+                        pending_tools[sub_id] = tool_item
+                        sub_ids.append(sub_id)
+                        emitted.add(sub_item_id)
+                        items.append(tool_item)
+                    pending_tools[f"__cell__:{call_id}"] = {"sub_ids": sub_ids}
+                    continue
             tname, targs = _normalize_codex_call(payload)
             tool_item = {
                 "id": item_id,
@@ -317,27 +957,137 @@ def parse_codex_chunk(raw: bytes, pending_tools: dict[str, dict[str, Any]]) -> l
                     "done": False,
                 },
             }
+            if tname == "apply_patch" and isinstance(targs.get("patch"), str):
+                tool_item["tool"]["diff"] = _patch_to_unified_diff(targs["patch"])
             pending_tools[call_id] = tool_item
             emitted.add(item_id)
             items.append(tool_item)
         elif ptype in {"function_call_output", "custom_tool_call_output"}:
             call_id = str(payload.get("call_id") or "")
-            tool_item = pending_tools.get(call_id)
-            if not tool_item:
-                continue
             out = payload.get("output")
-            if isinstance(out, list) and all(isinstance(part, dict) and part.get("type") in {"input_text", "output_text", "text"} and isinstance(part.get("text"), str) for part in out):
-                text = "\n".join(str(part["text"]).rstrip("\n") for part in out)
+            cell_ref = pending_tools.get(f"__cell__:{call_id}")
+            if cell_ref and isinstance(cell_ref.get("sub_ids"), list):
+                entries, plain, script_failed = _parse_codex_cell_output(out)
+                sub_ids = cell_ref["sub_ids"]
+                for idx, sid in enumerate(sub_ids):
+                    sub_item = pending_tools.get(sid)
+                    if not sub_item or not isinstance(sub_item.get("tool"), dict):
+                        continue
+                    tool_obj = sub_item["tool"]
+                    if idx < len(entries):
+                        ent = entries[idx]
+                        out_txt = _ANSI_RE.sub("", str(ent.get("output") or ent.get("error") or "")).strip()
+                        ec = ent.get("exit_code")
+                        failed = script_failed or bool(ent.get("error")) or (isinstance(ec, int) and ec != 0)
+                        if tool_obj.get("name") == "apply_patch" and not out_txt and not failed:
+                            # Show clean unified diff as result for apply_patch!
+                            diff_txt = tool_obj.get("diff") or ""
+                            tool_obj["result"] = clip_text(diff_txt, 6000) if diff_txt else "已应用修改"
+                        elif out_txt:
+                            tool_obj["result"] = clip_text(out_txt, 6000)
+                        elif not tool_obj.get("result"):
+                            tool_obj["result"] = None
+                        tool_obj["is_error"] = failed
+                    elif not tool_obj.get("done"):
+                        if tool_obj.get("name") == "apply_patch" and not script_failed:
+                            diff_txt = tool_obj.get("diff") or ""
+                            tool_obj["result"] = clip_text(diff_txt, 6000) if diff_txt else "已应用修改"
+                        elif plain:
+                            tool_obj["result"] = clip_text(plain, 6000)
+                        tool_obj["is_error"] = script_failed or bool(payload.get("is_error"))
+                    tool_obj["done"] = True
+                    if sub_item["id"] not in emitted:
+                        emitted.add(sub_item["id"])
+                        items.append(sub_item)
+                continue
+
+            found_codex_tool = pending_tools.get(call_id)
+            if not found_codex_tool or not isinstance(found_codex_tool.get("tool"), dict):
+                continue
+            tool_item = found_codex_tool
+            entries, plain, script_failed = _parse_codex_cell_output(out)
+            if entries:
+                ent = entries[0]
+                text = _ANSI_RE.sub("", str(ent.get("output") or ent.get("error") or "")).strip()
+                ec = ent.get("exit_code")
+                failed = script_failed or bool(payload.get("is_error")) or bool(ent.get("error")) or (isinstance(ec, int) and ec != 0)
             else:
-                text = out if isinstance(out, str) else json.dumps(out, ensure_ascii=False)
-            text = _ANSI_RE.sub("", text)
-            tool_item["tool"]["result"] = clip_text(text, 6000) if text.strip() else None
-            tool_item["tool"]["is_error"] = bool(payload.get("is_error"))
+                text = plain
+                failed = script_failed or bool(payload.get("is_error"))
+            if tool_item["tool"].get("name") == "apply_patch" and not text and not failed:
+                diff_txt = tool_item["tool"].get("diff") or ""
+                tool_item["tool"]["result"] = clip_text(diff_txt, 6000) if diff_txt else "已应用修改"
+            else:
+                tool_item["tool"]["result"] = clip_text(text, 6000) if text else None
+            tool_item["tool"]["is_error"] = failed
             tool_item["tool"]["done"] = True
             if tool_item["id"] not in emitted:
                 emitted.add(tool_item["id"])
                 items.append(tool_item)
     return items
+
+
+def _decode_agy_arg(value: Any) -> Any:
+    """Agy transcript 里的 tool_calls[].args 值常被双重 JSON 编码（如 `"\"/path\""`），逐项解包。"""
+    if not isinstance(value, str):
+        return value
+    s = value.strip()
+    if len(s) >= 2 and ((s[0] == '"' and s[-1] == '"') or (s[0] in "{[" and s[-1] in "}]") or s in {"true", "false", "null"}):
+        try:
+            decoded = json.loads(s)
+            if isinstance(decoded, str) and len(decoded) >= 2 and decoded[0] == '"' and decoded[-1] == '"':
+                try:
+                    return json.loads(decoded)
+                except json.JSONDecodeError:
+                    return decoded
+            return decoded
+        except json.JSONDecodeError:
+            if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+                return s[1:-1]
+    return value
+
+
+def _normalize_agy_call(raw_name: str, raw_args: Any) -> tuple[str, dict[str, Any], str | None]:
+    decoded: dict[str, Any] = {}
+    if isinstance(raw_args, dict):
+        for k, v in raw_args.items():
+            decoded[str(k)] = _decode_agy_arg(v)
+    elif isinstance(raw_args, str) and raw_args.strip():
+        val = _decode_agy_arg(raw_args)
+        decoded = val if isinstance(val, dict) else {"input": val}
+
+    action_summary = ""
+    for sk in ("toolAction", "toolSummary"):
+        sv = decoded.pop(sk, None)
+        if isinstance(sv, str) and sv.strip() and not action_summary:
+            action_summary = sv.strip()
+
+    low = raw_name.strip().lower()
+    norm_name = _AGY_TOOL_ALIASES.get(low, raw_name or "tool")
+    if norm_name == "Bash":
+        cmd = decoded.get("CommandLine") or decoded.get("command") or decoded.get("cmd") or ""
+        if isinstance(cmd, str) and cmd:
+            decoded.setdefault("command", cmd)
+    elif norm_name in {"Read", "Write", "Edit", "MultiEdit"}:
+        path = decoded.get("AbsolutePath") or decoded.get("TargetFile") or decoded.get("Path") or decoded.get("file_path") or ""
+        if isinstance(path, str) and path:
+            decoded.setdefault("path", path)
+    summary = clip_text(" ".join(action_summary.split()), 140) if action_summary else summarize_tool(norm_name, decoded)
+    return norm_name, decoded, summary
+
+
+def _extract_agy_user_text(raw_content: str, settings: dict[str, Any] | None = None) -> str:
+    if settings is not None:
+        mm = _AGY_MODEL_CHANGE_RE.search(raw_content)
+        if mm:
+            settings["model_label"] = mm.group(1).strip()
+    m = _USER_REQ_RE.search(raw_content)
+    if m:
+        return m.group(1).strip()
+    m_open = _USER_REQ_OPEN_RE.search(raw_content)
+    if m_open:
+        return _AGY_META_STRIP_RE.sub("", m_open.group(1)).strip()
+    return _AGY_META_STRIP_RE.sub("", raw_content).strip()
 
 
 def _load_agy_full_map(transcript_path: Path | None) -> dict[int, dict[str, Any]]:
@@ -363,14 +1113,18 @@ def parse_agy_chunk(
     raw: bytes,
     pending_tools: dict[str, dict[str, Any]],
     transcript_path: Path | None = None,
+    settings: dict[str, Any] | None = None,
+    full_map_override: dict[int, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
-    fifo: list[dict[str, Any]] = [
-        t for t in pending_tools.values() if t.get("tool") and not t["tool"].get("done")
-    ]
-    full_map: dict[int, dict[str, Any]] | None = None
+    # Keep active FIFO strictly scoped to the latest PLANNER_RESPONSE step (借鉴 Alma EKr).
+    fifo_holder = pending_tools.setdefault("__agy_fifo__", {"list": []})
+    fifo: list[dict[str, Any]] = fifo_holder["list"]
+    full_map: dict[int, dict[str, Any]] | None = full_map_override
     emitted: set[str] = set()
+    last_step_holder = pending_tools.setdefault("__agy_last_step__", {"step": -1})
 
+    records: list[dict[str, Any]] = []
     for line in raw.splitlines():
         if not line.strip():
             continue
@@ -380,20 +1134,34 @@ def parse_agy_chunk(
             continue
         if not isinstance(rec, dict) or not isinstance(rec.get("step_index"), int):
             continue
+        records.append(rec)
+
+    # Drop superseded steps on rewind (keep latest occurrence of any rewound step_index).
+    kept: list[dict[str, Any]] = []
+    min_step: int | None = None
+    for rec in reversed(records):
+        st = int(rec["step_index"])
+        if min_step is not None and st >= min_step:
+            continue
+        min_step = st
+        kept.append(rec)
+    kept.reverse()
+
+    for rec in kept:
         if rec.get("truncated_fields"):
             if full_map is None:
                 full_map = _load_agy_full_map(transcript_path)
             rec = full_map.get(rec["step_index"], rec)
 
-        step = rec["step_index"]
+        step = int(rec["step_index"])
+        last_step_holder["step"] = step
         mid = f"agy:{step}"
         ts = rec.get("created_at")
-        rtype = rec.get("type")
+        rtype = str(rec.get("type") or "")
 
         if rtype == "USER_INPUT":
             raw_content = str(rec.get("content") or "")
-            m = _USER_REQ_RE.search(raw_content)
-            text = (m.group(1) if m else raw_content).strip()
+            text = _extract_agy_user_text(raw_content, settings)
             images = _merge_attached_images(
                 text,
                 re.findall(r"^\s*-\s+(/[^\s]+\.(?:png|jpe?g|webp|gif))\s*$", raw_content, re.MULTILINE | re.IGNORECASE),
@@ -405,6 +1173,8 @@ def parse_agy_chunk(
                 items.append(row)
         elif rtype == "PLANNER_RESPONSE":
             fifo.clear()
+            if settings is not None and isinstance(rec.get("model"), str) and rec["model"].strip():
+                settings["model"] = rec["model"].strip()
             thinking = str(rec.get("thinking") or "").strip()
             if thinking:
                 items.append({"id": f"{mid}:thinking", "kind": "thinking", "time": ts, "text": clip_text(thinking, 8000)})
@@ -416,9 +1186,8 @@ def parse_agy_chunk(
             for idx, call in enumerate(tcalls):
                 if not isinstance(call, dict):
                     continue
-                tname = str(call.get("name") or "tool")
-                raw_targs = call.get("args")
-                targs: dict[str, Any] = raw_targs if isinstance(raw_targs, dict) else {}
+                raw_tname = str(call.get("name") or "tool")
+                norm_name, decoded_args, summary = _normalize_agy_call(raw_tname, call.get("args"))
                 tid = f"{mid}:{idx}"
                 tool_item = {
                     "id": tid,
@@ -426,9 +1195,9 @@ def parse_agy_chunk(
                     "time": ts,
                     "tool": {
                         "id": tid,
-                        "name": tname,
-                        "summary": summarize_tool(tname, targs),
-                        "input": clean_input_obj(targs),
+                        "name": norm_name,
+                        "summary": summary,
+                        "input": clean_input_obj(decoded_args),
                         "done": False,
                     },
                 }
@@ -436,7 +1205,7 @@ def parse_agy_chunk(
                 pending_tools[tid] = tool_item
                 emitted.add(tid)
                 items.append(tool_item)
-        elif rtype == "GENERIC":
+        elif rtype in _AGY_RESULT_RECORD_TYPES:
             if not fifo:
                 continue
             tool_item = fifo.pop(0)
@@ -444,7 +1213,7 @@ def parse_agy_chunk(
             cleaned = _AGY_TS_HEADER_RE.sub("", _ANSI_RE.sub("", raw_res)).strip()
             tool_item["tool"]["result"] = clip_text(cleaned, 6000) if cleaned else None
             tool_item["tool"]["is_error"] = rec.get("status") == "ERROR"
-            tool_item["tool"]["done"] = True
+            tool_item["tool"]["done"] = rec.get("status") != "RUNNING"
             if tool_item["id"] not in emitted:
                 emitted.add(tool_item["id"])
                 items.append(tool_item)
@@ -457,7 +1226,11 @@ def parse_agy_chunk(
     return items
 
 
-def parse_claude_chunk(raw: bytes, pending_tools: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+def parse_claude_chunk(
+    raw: bytes,
+    pending_tools: dict[str, dict[str, Any]],
+    settings: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     emitted: set[str] = set()
     for line in raw.splitlines():
@@ -475,7 +1248,10 @@ def parse_claude_chunk(raw: bytes, pending_tools: dict[str, dict[str, Any]]) -> 
             continue
         if rtype not in {"user", "assistant"}:
             continue
-        content = (rec.get("message") or {}).get("content")
+        msg = rec.get("message") or {}
+        if settings is not None and rtype == "assistant" and isinstance(msg.get("model"), str) and msg["model"].strip():
+            settings["model"] = msg["model"].strip()
+        content = msg.get("content")
         parts = [{"type": "text", "text": content}] if isinstance(content, str) else (content if isinstance(content, list) else [])
         uid = str(rec.get("uuid") or _hash_id("cl", line))
         ts = rec.get("timestamp")
@@ -508,9 +1284,10 @@ def parse_claude_chunk(raw: bytes, pending_tools: dict[str, dict[str, Any]]) -> 
                 items.append(tool_item)
             elif ptype == "tool_result":
                 tid = str(p.get("tool_use_id") or "")
-                tool_item = pending_tools.get(tid)
-                if not tool_item:
+                found_tool = pending_tools.get(tid)
+                if not found_tool:
                     continue
+                tool_item = found_tool
                 rc: Any = p.get("content")
                 if isinstance(rc, str):
                     text = rc
@@ -540,12 +1317,14 @@ def parse_transcript_chunk(
     raw: bytes,
     pending_tools: dict[str, dict[str, Any]],
     transcript_path: Path | None = None,
+    settings: dict[str, Any] | None = None,
+    full_map_override: dict[int, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     a = agent.lower()
     if a == "codex":
-        return parse_codex_chunk(raw, pending_tools)
+        return parse_codex_chunk(raw, pending_tools, settings)
     if a == "agy":
-        return parse_agy_chunk(raw, pending_tools, transcript_path)
+        return parse_agy_chunk(raw, pending_tools, transcript_path, settings, full_map_override)
     if a == "claude":
-        return parse_claude_chunk(raw, pending_tools)
+        return parse_claude_chunk(raw, pending_tools, settings)
     return []

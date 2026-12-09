@@ -67,8 +67,9 @@ export class HerdrApi {
     return this.json(`/fleet${refresh ? "?refresh=1" : ""}`);
   }
 
-  models(machineId: string, kind: string): Promise<ModelCatalog> {
+  models(machineId: string, kind: string, refresh = false): Promise<ModelCatalog> {
     const query = new URLSearchParams({ machine_id: machineId, kind });
+    if (refresh) query.set("refresh", "1");
     return this.json(`/models?${query}`);
   }
 
