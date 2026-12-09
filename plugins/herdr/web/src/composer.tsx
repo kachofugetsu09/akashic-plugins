@@ -177,6 +177,8 @@ function AnchoredPopover({
   }, [open, onClose, anchorRef, reposition]);
 
   if (!open || !style) return null;
+  // 必须挂载在带 [data-akashic-style] 作用域的 .herdr-root 内，否则插件隔离样式表不会命中浮层！
+  const portalTarget = anchorRef.current?.closest(".herdr-root") ?? document.body;
   return createPortal(
     <div
       ref={panelRef}
@@ -188,7 +190,7 @@ function AnchoredPopover({
     >
       {children}
     </div>,
-    document.body,
+    portalTarget,
   );
 }
 

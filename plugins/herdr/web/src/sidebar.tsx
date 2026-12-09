@@ -750,7 +750,7 @@ export function HerdrSidebar(props: SidebarProps) {
             </>
           ) : null}
         </div>,
-        document.body,
+        asideRef.current?.closest(".herdr-root") ?? document.body,
       ) : null}
     </>
   );
