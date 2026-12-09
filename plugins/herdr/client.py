@@ -13,7 +13,6 @@ from typing import Any
 
 from .model_catalog import PROBE_SOURCE, read_probe_output
 from .protocol import (
-    EVENT_KINDS,
     PANE_TOPOLOGY_EVENTS,
     HerdrError,
     HerdrTimeoutError,
