@@ -171,14 +171,6 @@ export function HarnessGlyph({ agent, className = "herdr-session-glyph" }: { age
   );
 }
 
-function ChevronDown() {
-  return (
-    <svg className="herdr-pill-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.75" aria-hidden="true">
-      <path d="M4.25 6.25 8 10l3.75-3.75" strokeLinecap="round" strokeLinejoin="round" />
-    </svg>
-  );
-}
-
 function CheckMark() {
   return (
     <svg className="herdr-pop-check" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
@@ -340,7 +332,6 @@ function PermissionModePill({
       >
         <ShieldGlyph />
         <span className="herdr-pill-text">{label}</span>
-        <ChevronDown />
       </button>
       <AnchoredPopover open={open} anchorRef={triggerRef} onClose={() => setOpen(false)} label="选择审批模式" width={250}>
         <div className="herdr-pop-list" role="listbox" aria-label="审批模式">
@@ -416,24 +407,24 @@ export function HerdrTools({
 
   return (
     <div className="herdr-composer-tools">
-      <button
-        ref={scopeBtnRef}
-        type="button"
-        className={`herdr-composer-pill herdr-scope-pill${scopeOpen ? " is-open" : ""}`}
-        aria-haspopup="dialog"
-        aria-expanded={scopeOpen}
-        title="选择机器、项目目录与 Git Worktree"
-        onClick={() => {
-          setRunnerOpen(false);
-          setScopeOpen((v) => !v);
-        }}
-      >
-        <FolderGlyph />
-        <span className="herdr-pill-text">{scopeText}</span>
-        <ChevronDown />
-      </button>
+      <div className="herdr-chin-lead">
+        <button
+          ref={scopeBtnRef}
+          type="button"
+          className={`herdr-composer-pill herdr-scope-pill${scopeOpen ? " is-open" : ""}`}
+          aria-haspopup="dialog"
+          aria-expanded={scopeOpen}
+          title="选择机器、项目目录与 Git Worktree"
+          onClick={() => {
+            setRunnerOpen(false);
+            setScopeOpen((v) => !v);
+          }}
+        >
+          <FolderGlyph />
+          <span className="herdr-pill-text">{scopeText}</span>
+        </button>
 
-      <AnchoredPopover open={scopeOpen} anchorRef={scopeBtnRef} onClose={() => setScopeOpen(false)} label="选择机器与项目" width={340}>
+        <AnchoredPopover open={scopeOpen} anchorRef={scopeBtnRef} onClose={() => setScopeOpen(false)} label="选择机器与项目" width={340}>
         <div className="herdr-pop-section">
           <div className="herdr-pop-section-head">
             <span>机器</span>
@@ -552,74 +543,80 @@ export function HerdrTools({
         ) : null}
       </AnchoredPopover>
 
-      <button
-        ref={runnerBtnRef}
-        type="button"
-        className={`herdr-composer-pill herdr-runner-pill${runnerOpen ? " is-open" : ""}`}
-        aria-haspopup="listbox"
-        aria-expanded={runnerOpen}
-        title="切换运行器"
-        onClick={() => {
-          setScopeOpen(false);
-          setRunnerOpen((v) => !v);
-        }}
-      >
-        <HarnessGlyph agent={selection.agentKind} className="herdr-pill-glyph" />
-        <span className="herdr-pill-text">{harness?.label || runnerDisplayName(selection.agentKind)}</span>
-        <ChevronDown />
-      </button>
+        <span className="herdr-chin-sep" aria-hidden="true" />
 
-      <AnchoredPopover open={runnerOpen} anchorRef={runnerBtnRef} onClose={() => setRunnerOpen(false)} label="选择运行器" width={200}>
-        <div className="herdr-pop-list" role="listbox" aria-label="运行器">
-          {harnesses.map((h) => {
-            const active = h.id === selection.agentKind;
-            return (
-              <button
-                key={h.id}
-                type="button"
-                role="option"
-                aria-selected={active}
-                className={`herdr-pop-row${active ? " is-selected" : ""}`}
-                onClick={() => {
-                  change({ ...selection, agentKind: h.id, model: "", effort: "" });
-                  setRunnerOpen(false);
-                }}
-              >
-                <span className="herdr-pop-runner-entry">
-                  <HarnessGlyph agent={h.id} className="herdr-rail-glyph" />
-                  <span className="herdr-pop-row-main">{h.label}</span>
-                </span>
-                {active ? <CheckMark /> : null}
-              </button>
-            );
-          })}
-        </div>
-      </AnchoredPopover>
-
-      {runtimes.length > 0 ? (
-        <ModelCapsulePicker
-          defaultRuntime={defaultRuntimeId}
-          runtimes={runtimes}
-          selectedRuntimeId={selection.model}
-          selectedEffort={selection.effort}
-          disabled={false}
-          follow={{
-            label: "跟随运行器默认",
-            detail: `${runtimes[0].model} · ${runtimes[0].sourceName}`,
-          }}
-          footerAction={{ label: "刷新可用模型目录", onClick: refresh }}
-          onChange={(runtimeId, effort) => change({ ...selection, model: runtimeId, effort })}
+        <PermissionModePill
+          value={selection.permission}
+          onSelect={(permission) => change({ ...selection, permission })}
         />
-      ) : (
-        <span className="herdr-composer-pill is-static" title={catalogProblem(catalog)}>
-          <span className="herdr-pill-text">{catalog ? (catalog.state === "unsupported" ? "默认模型" : "模型未就绪") : "读取模型…"}</span>
-        </span>
-      )}
+      </div>
 
-      <PermissionModePill
-        value={selection.permission}
-        onSelect={(permission) => change({ ...selection, permission })}
-      />
+      <div className="herdr-chin-trail">
+        <button
+          ref={runnerBtnRef}
+          type="button"
+          className={`herdr-composer-pill herdr-runner-pill${runnerOpen ? " is-open" : ""}`}
+          aria-haspopup="listbox"
+          aria-expanded={runnerOpen}
+          title="切换运行器"
+          onClick={() => {
+            setScopeOpen(false);
+            setRunnerOpen((v) => !v);
+          }}
+        >
+          <HarnessGlyph agent={selection.agentKind} className="herdr-pill-glyph" />
+          <span className="herdr-pill-text">{harness?.label || runnerDisplayName(selection.agentKind)}</span>
+        </button>
+
+        <AnchoredPopover open={runnerOpen} anchorRef={runnerBtnRef} onClose={() => setRunnerOpen(false)} label="选择运行器" width={200}>
+          <div className="herdr-pop-list" role="listbox" aria-label="运行器">
+            {harnesses.map((h) => {
+              const active = h.id === selection.agentKind;
+              return (
+                <button
+                  key={h.id}
+                  type="button"
+                  role="option"
+                  aria-selected={active}
+                  className={`herdr-pop-row${active ? " is-selected" : ""}`}
+                  onClick={() => {
+                    change({ ...selection, agentKind: h.id, model: "", effort: "" });
+                    setRunnerOpen(false);
+                  }}
+                >
+                  <span className="herdr-pop-runner-entry">
+                    <HarnessGlyph agent={h.id} className="herdr-rail-glyph" />
+                    <span className="herdr-pop-row-main">{h.label}</span>
+                  </span>
+                  {active ? <CheckMark /> : null}
+                </button>
+              );
+            })}
+          </div>
+        </AnchoredPopover>
+
+        <span className="herdr-chin-sep" aria-hidden="true" />
+
+        {runtimes.length > 0 ? (
+          <ModelCapsulePicker
+            defaultRuntime={defaultRuntimeId}
+            runtimes={runtimes}
+            selectedRuntimeId={selection.model}
+            selectedEffort={selection.effort}
+            disabled={false}
+            follow={{
+              label: "跟随运行器默认",
+              detail: `${runtimes[0].model} · ${runtimes[0].sourceName}`,
+            }}
+            footerAction={{ label: "刷新可用模型目录", onClick: refresh }}
+            onChange={(runtimeId, effort) => change({ ...selection, model: runtimeId, effort })}
+          />
+        ) : (
+          <span className="herdr-composer-pill is-static" title={catalogProblem(catalog)}>
+            <span className="herdr-pill-text">{catalog ? (catalog.state === "unsupported" ? "默认模型" : "模型未就绪") : "读取模型…"}</span>
+          </span>
+        )}
+      </div>
     </div>
   );
 }
@@ -691,43 +688,50 @@ export function HerdrPaneModel({
   if (!canSwitch || !runtimes.length) {
     return (
       <div className="herdr-composer-tools">
-        <span className="herdr-composer-pill is-static" title="当前运行器">
-          <HarnessGlyph agent={normalizedRunner} className="herdr-pill-glyph" />
-          <span className="herdr-pill-text">{settings?.model_label || runnerDisplayName(normalizedRunner)}</span>
-        </span>
+        <div className="herdr-chin-lead" />
+        <div className="herdr-chin-trail">
+          <span className="herdr-composer-pill is-static" title="当前运行器">
+            <HarnessGlyph agent={normalizedRunner} className="herdr-pill-glyph" />
+            <span className="herdr-pill-text">{settings?.model_label || runnerDisplayName(normalizedRunner)}</span>
+          </span>
+        </div>
       </div>
     );
   }
 
   return (
     <div className="herdr-composer-tools">
-      <ModelCapsulePicker
-        defaultRuntime={matchedRuntime?.id ?? runtimes[0].id}
-        runtimes={runtimes}
-        selectedRuntimeId={matchedRuntime?.id ?? ""}
-        selectedEffort={activeEffort}
-        disabled={switching || !online}
-        follow={null}
-        triggerPrefix={<HarnessGlyph agent={normalizedRunner} className="herdr-pill-glyph" />}
-        statusHint={statusHint}
-        footerAction={
-          onCompact
-            ? { label: "压缩上下文 (/compact)", hint: running ? "需等待空闲" : "释放窗口", onClick: () => void onCompact(), disabled: running || !online }
-            : { label: "刷新可用模型", onClick: refresh }
-        }
-        onChange={(nextModel, nextEffort) => {
-          const targetId = nextModel || matchedRuntime?.id || runtimes[0].id;
-          void apply(targetId, nextEffort);
-        }}
-      />
+      <div className="herdr-chin-lead">
+        {onChangePermission ? (
+          <PermissionModePill
+            value={permission || settings?.permission || "ask"}
+            disabled={!online}
+            onSelect={(mode) => void onChangePermission(mode)}
+          />
+        ) : null}
+      </div>
 
-      {onChangePermission ? (
-        <PermissionModePill
-          value={permission || settings?.permission || "ask"}
-          disabled={!online}
-          onSelect={(mode) => void onChangePermission(mode)}
+      <div className="herdr-chin-trail">
+        <ModelCapsulePicker
+          defaultRuntime={matchedRuntime?.id ?? runtimes[0].id}
+          runtimes={runtimes}
+          selectedRuntimeId={matchedRuntime?.id ?? ""}
+          selectedEffort={activeEffort}
+          disabled={switching || !online}
+          follow={null}
+          triggerPrefix={<HarnessGlyph agent={normalizedRunner} className="herdr-pill-glyph" />}
+          statusHint={statusHint}
+          footerAction={
+            onCompact
+              ? { label: "压缩上下文 (/compact)", hint: running ? "需等待空闲" : "释放窗口", onClick: () => void onCompact(), disabled: running || !online }
+              : { label: "刷新可用模型", onClick: refresh }
+          }
+          onChange={(nextModel, nextEffort) => {
+            const targetId = nextModel || matchedRuntime?.id || runtimes[0].id;
+            void apply(targetId, nextEffort);
+          }}
         />
-      ) : null}
+      </div>
     </div>
   );
 }

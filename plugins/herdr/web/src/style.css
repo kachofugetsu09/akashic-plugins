@@ -684,29 +684,48 @@
   line-height: 1.25;
 }
 
-/* ---- Composer 工具行胶囊与锚定浮层（对齐 Akashic ModelCapsulePicker & NewChatScope） ---- */
+/* ---- Composer 静底栏（对齐 Claude Desktop Chin 与 Akashic ModelCapsulePicker） ---- */
 .herdr-composer-tools {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  min-width: 0;
+}
+.herdr-chin-lead,
+.herdr-chin-trail {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
   min-width: 0;
-  max-width: 100%;
+}
+.herdr-chin-trail {
+  margin-inline-start: auto;
+}
+.herdr-chin-sep {
+  width: 1px;
+  height: 11px;
+  flex: none;
+  margin: 0 2px;
+  background: var(--ak-rule-default);
 }
 .herdr-composer-pill {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 28px;
+  height: 24px;
   max-width: 100%;
   min-width: 0;
-  padding: 0 8px;
+  padding: 0 6px;
   border: 0;
   border-radius: var(--ak-radius-sm);
   background: transparent;
   color: var(--ak-ink-secondary);
   font: inherit;
   font-size: 0.75rem;
-  font-weight: 500;
+  font-weight: 450;
   cursor: pointer;
   transition: background-color 120ms ease, color 120ms ease;
 }
