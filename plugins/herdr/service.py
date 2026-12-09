@@ -199,12 +199,24 @@ class HerdrService:
     def unsubscribe_updates(self, q: asyncio.Queue[dict[str, Any]]) -> None:
         self._subscribers.discard(q)
 
+    def _has_active_work(self, machine_id: str) -> bool:
+        snap = self._snapshots.get(machine_id)
+        if not isinstance(snap, dict) or not snap.get("online"):
+            return False
+        for proj in snap.get("projects") or []:
+            for sess in proj.get("sessions") or []:
+                if sess.get("agent_status") in ("working", "blocked"):
+                    return True
+        return False
+
     async def _watch_machine(self, machine_id: str, stop: asyncio.Event) -> None:
         backoff = 1.0
         while not stop.is_set() and not self._closed:
             cfg = self.registry.get(machine_id)
             if not cfg:
                 break
+            reconcile_stop = asyncio.Event()
+            reconcile_task: asyncio.Task[None] | None = None
             try:
                 await self.refresh_machine(machine_id)
                 backoff = 1.0
@@ -214,6 +226,16 @@ class HerdrService:
                     await self.refresh_machine(machine_id)
                     self._broadcast({"type": "event", "machine_id": machine_id, "event": ev.get("event")})
 
+                async def reconcile_loop() -> None:
+                    while not stop.is_set() and not reconcile_stop.is_set():
+                        interval = 3.0 if self._has_active_work(machine_id) else 30.0
+                        try:
+                            await asyncio.wait_for(reconcile_stop.wait(), timeout=interval)
+                            break
+                        except asyncio.TimeoutError:
+                            await self.refresh_machine(machine_id)
+
+                reconcile_task = asyncio.create_task(reconcile_loop(), name=f"herdr-reconcile-{machine_id}")
                 await client.subscribe(on_event, stop)
             except asyncio.CancelledError:
                 break
@@ -233,6 +255,14 @@ class HerdrService:
                     await asyncio.wait_for(stop.wait(), timeout=backoff)
                 except asyncio.TimeoutError:
                     backoff = min(15.0, backoff * 1.8)
+            finally:
+                reconcile_stop.set()
+                if reconcile_task is not None:
+                    reconcile_task.cancel()
+                    try:
+                        await reconcile_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
 
     async def refresh_machine(self, machine_id: str, *, broadcast: bool = True) -> dict[str, Any]:
         cfg = self.registry.get(machine_id)

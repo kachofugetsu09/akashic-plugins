@@ -14,11 +14,14 @@ from typing import Any
 from .model_catalog import PROBE_SOURCE, read_probe_output
 from .protocol import (
     EVENT_KINDS,
+    PANE_TOPOLOGY_EVENTS,
     HerdrError,
     HerdrTimeoutError,
     HerdrUnavailableError,
     MAX_LINE_BYTES,
     MachineConfig,
+    build_event_subscriptions,
+    extract_snapshot_pane_ids,
     resolve_local_socket,
 )
 
@@ -163,42 +166,64 @@ class LocalHerdrClient:
         sock = self.socket_path()
         if not sock.exists():
             raise HerdrUnavailableError(f"herdr socket 不存在: {sock}")
-        reader, writer = await asyncio.open_unix_connection(str(sock), limit=MAX_LINE_BYTES)
-        try:
-            subs = [{"type": kind} for kind in EVENT_KINDS]
-            req = json.dumps({"id": self._next_id(), "method": "events.subscribe", "params": {"subscriptions": subs}})
-            writer.write((req + "\n").encode("utf-8"))
-            await writer.drain()
-            ack_raw = await asyncio.wait_for(reader.readline(), timeout=5.0)
-            if not ack_raw:
-                raise HerdrUnavailableError("herdr 订阅握手失败")
-            ack = json.loads(ack_raw.decode("utf-8", errors="replace"))
-            if ack.get("error"):
-                err = ack["error"]
-                raise HerdrError(str(err.get("code") or "subscribe_failed"), str(err.get("message") or "subscribe failed"))
-            while not stop.is_set():
-                read_task = asyncio.create_task(reader.readline())
-                stop_task = asyncio.create_task(stop.wait())
-                done, pending = await asyncio.wait({read_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
-                for task in pending:
-                    task.cancel()
-                if stop_task in done:
-                    break
-                line = read_task.result()
-                if not line:
-                    raise HerdrUnavailableError("herdr 事件流已关闭")
+        include_panes = True
+        while not stop.is_set():
+            pane_ids: list[str] = []
+            if include_panes:
                 try:
-                    event = json.loads(line.decode("utf-8", errors="replace"))
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(event, dict) and isinstance(event.get("event"), str):
-                    await on_event(event)
-        finally:
-            writer.close()
+                    raw_snap = await self.snapshot()
+                    pane_ids = extract_snapshot_pane_ids(raw_snap)
+                except HerdrUnavailableError:
+                    raise
+                except HerdrError:
+                    pane_ids = []
+            reader, writer = await asyncio.open_unix_connection(str(sock), limit=MAX_LINE_BYTES)
+            resubscribe = False
             try:
-                await writer.wait_closed()
-            except OSError:
-                pass
+                subs = build_event_subscriptions(pane_ids if include_panes else ())
+                req = json.dumps({"id": self._next_id(), "method": "events.subscribe", "params": {"subscriptions": subs}})
+                writer.write((req + "\n").encode("utf-8"))
+                await writer.drain()
+                ack_raw = await asyncio.wait_for(reader.readline(), timeout=5.0)
+                if not ack_raw:
+                    raise HerdrUnavailableError("herdr 订阅握手失败")
+                ack = json.loads(ack_raw.decode("utf-8", errors="replace"))
+                if ack.get("error"):
+                    err = ack["error"]
+                    code = str(err.get("code") or "subscribe_failed")
+                    if include_panes and pane_ids and code in {"pane_not_found", "invalid_request"}:
+                        include_panes = False
+                        continue
+                    raise HerdrError(code, str(err.get("message") or "subscribe failed"))
+                include_panes = True
+                while not stop.is_set():
+                    read_task = asyncio.create_task(reader.readline())
+                    stop_task = asyncio.create_task(stop.wait())
+                    done, pending = await asyncio.wait({read_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
+                    for task in pending:
+                        task.cancel()
+                    if stop_task in done:
+                        break
+                    line = read_task.result()
+                    if not line:
+                        raise HerdrUnavailableError("herdr 事件流已关闭")
+                    try:
+                        event = json.loads(line.decode("utf-8", errors="replace"))
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(event, dict) and isinstance(event.get("event"), str):
+                        await on_event(event)
+                        if event["event"] in PANE_TOPOLOGY_EVENTS:
+                            resubscribe = True
+                            break
+            finally:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except OSError:
+                    pass
+            if not resubscribe:
+                break
 
     async def read_file_slice(self, path: str, offset: int = 0, limit: int = 512 * 1024) -> dict[str, Any]:
         target = Path(path)

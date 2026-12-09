@@ -12,6 +12,8 @@ from typing import Any
 from .model_catalog import PROBE_SOURCE
 from .protocol import (
     EVENT_KINDS,
+    PANE_EVENT_KINDS,
+    PANE_TOPOLOGY_EVENTS,
     HerdrError,
     HerdrTimeoutError,
     HerdrUnavailableError,
@@ -28,6 +30,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 _CFG = json.loads(base64.b64decode(sys.argv[2]).decode("utf-8"))
 EVENT_KINDS = _CFG["event_kinds"]
+PANE_EVENT_KINDS = _CFG.get("pane_event_kinds") or []
+PANE_TOPOLOGY_EVENTS = set(_CFG.get("pane_topology_events") or [])
 SESSION = _CFG["session"]
 EXPLICIT_SOCK = _CFG["socket_path"]
 HERDR_BIN = _CFG["herdr_bin"]
@@ -105,20 +109,67 @@ def ensure_server():
                 pass
     raise RuntimeError("herdr_unavailable:failed to start remote herdr server")
 
+def _extract_pane_ids(snap):
+    seen = set()
+    out = []
+    def add(pid):
+        if isinstance(pid, str):
+            c = pid.strip()
+            if c and c not in seen:
+                seen.add(c)
+                out.append(c)
+    for ag in (snap or {}).get("agents") or []:
+        if isinstance(ag, dict):
+            add(ag.get("pane_id"))
+    for ws in (snap or {}).get("workspaces") or []:
+        if not isinstance(ws, dict):
+            continue
+        for tab in ws.get("tabs") or []:
+            if not isinstance(tab, dict):
+                continue
+            for pane in tab.get("panes") or []:
+                if isinstance(pane, dict):
+                    add(pane.get("pane_id"))
+    return out
+
 def start_sub_thread():
     def loop():
+        include_panes = True
         while True:
+            s = None
             try:
                 sp = sock_path()
                 if not sp.exists():
                     time.sleep(1.5)
                     continue
+                pane_ids = []
+                if include_panes and PANE_EVENT_KINDS:
+                    try:
+                        pane_ids = _extract_pane_ids((rpc_once("session.snapshot", {}, 5.0) or {}).get("snapshot"))
+                    except Exception:
+                        pane_ids = []
                 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                 s.connect(str(sp))
                 subs = [{"type": k} for k in EVENT_KINDS]
+                if include_panes:
+                    for pid in pane_ids:
+                        for k in PANE_EVENT_KINDS:
+                            subs.append({"type": k, "pane_id": pid})
                 s.sendall((json.dumps({"id": "sub", "method": "events.subscribe", "params": {"subscriptions": subs}}) + "\n").encode("utf-8"))
                 fh = s.makefile("rb")
-                _ = fh.readline()
+                ack_raw = fh.readline()
+                if not ack_raw:
+                    raise RuntimeError("subscribe ack empty")
+                ack = json.loads(ack_raw.decode("utf-8", errors="replace"))
+                if ack.get("error"):
+                    err = ack["error"]
+                    code = str(err.get("code") or "subscribe_failed")
+                    if include_panes and pane_ids and code in ("pane_not_found", "invalid_request"):
+                        include_panes = False
+                        s.close()
+                        continue
+                    raise RuntimeError(f"{code}:{err.get('message') or 'subscribe failed'}")
+                include_panes = True
                 emit({"kind": "ready"})
                 for raw in fh:
                     if not raw:
@@ -129,8 +180,15 @@ def start_sub_thread():
                         continue
                     if isinstance(ev, dict) and isinstance(ev.get("event"), str):
                         emit({"kind": "event", "payload": ev})
+                        if ev["event"] in PANE_TOPOLOGY_EVENTS:
+                            break
                 s.close()
             except Exception as exc:
+                if s is not None:
+                    try:
+                        s.close()
+                    except Exception:
+                        pass
                 emit({"kind": "sub_error", "message": str(exc)})
                 time.sleep(1.5)
     t = threading.Thread(target=loop, daemon=True)
@@ -483,6 +541,8 @@ class RemoteHerdrClient:
             json.dumps(
                 {
                     "event_kinds": list(EVENT_KINDS),
+                    "pane_event_kinds": list(PANE_EVENT_KINDS),
+                    "pane_topology_events": sorted(PANE_TOPOLOGY_EVENTS),
                     "session": self.machine.session or "default",
                     "socket_path": self.machine.socket_path or "",
                     "herdr_bin": self.machine.herdr_bin or "",
