@@ -1,6 +1,6 @@
 /** Herdr 前端 API 客户端：封装 HTTP、图片上传回显与 WebSocket 实时事件订阅。 */
 import type { WebHostContextV1 } from "@akashic/web-ui-v1";
-import type { ChatResponse, DirListResponse, FleetSnapshot } from "./types";
+import type { ChatResponse, DirListResponse, FleetSnapshot, ModelCatalog } from "./types";
 
 const BASE = "/api/dashboard/herdr";
 
@@ -65,6 +65,11 @@ export class HerdrApi {
 
   fleet(refresh = false): Promise<FleetSnapshot> {
     return this.json(`/fleet${refresh ? "?refresh=1" : ""}`);
+  }
+
+  models(machineId: string, kind: string): Promise<ModelCatalog> {
+    const query = new URLSearchParams({ machine_id: machineId, kind });
+    return this.json(`/models?${query}`);
   }
 
   upsertMachine(payload: MachineUpsertPayload): Promise<unknown> {

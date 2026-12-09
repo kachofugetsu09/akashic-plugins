@@ -1,11 +1,14 @@
 /** Herdr 空间页面入口：向 shell.pages.v1 注册 space 页面，联动 WS 实时流、增量 Transcript 与空间状态角标。 */
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useLayoutEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import type { WebHostContextV1, WebUiDisposer } from "@akashic/web-ui-v1";
 import "./style.css";
 import { HerdrApi } from "./api";
-import { HerdrChatView } from "./chat-view";
-import { HerdrComposer, type NewSessionSelection } from "./composer";
+import * as chatApp from "@akashic/chat-app-v1";
+import type { ConversationSurfaceState } from "@akashic/chat-app-v1";
+import { ApprovalCard, HerdrImage } from "./chat-view";
+import { toTimeline } from "./timeline";
+import { catalogProblem, HerdrTools, type NewSessionSelection } from "./composer";
 import { MachineManagerDialog, NewProjectDialog } from "./machine-dialog";
 import { HERDR_ICON_SVG, HerdrSidebar } from "./sidebar";
 import type {
@@ -18,8 +21,22 @@ import type {
   RailActionLike,
   SpacesControl,
   SpaceStatus,
-  UploadedImage,
+  ModelCatalog,
 } from "./types";
+
+function SharedConversation({ state }: { state: ConversationSurfaceState }) {
+  const host = useRef<HTMLDivElement>(null);
+  const mounted = useRef<ReturnType<typeof chatApp.mountConversationSurface> | null>(null);
+  useLayoutEffect(() => {
+    const root = host.current;
+    if (!root || typeof chatApp.mountConversationSurface !== "function") return;
+    const view = chatApp.mountConversationSurface(root);
+    mounted.current = view;
+    return () => { mounted.current = null; queueMicrotask(() => view.dispose()); };
+  }, []);
+  useLayoutEffect(() => { mounted.current?.update(state); }, [state]);
+  return <div className="herdr-stage" ref={host}>{typeof chatApp.mountConversationSurface !== "function" ? <p role="status">此版本需要更新 Akashic Core 才能显示对话。</p> : null}</div>;
+}
 
 interface ShellPropsLike {
   railActions?: readonly RailActionLike[];
@@ -70,26 +87,45 @@ function HerdrSpaceApp({
   const [active, setActive] = useState<ActivePaneRef | null>(null);
   const [items, setItems] = useState<ChatItem[]>([]);
   const [approval, setApproval] = useState<BlockedApproval | null>(null);
-  const [fallbackText, setFallbackText] = useState("");
+  const [catalogResult, setCatalog] = useState<{key: string; result: ModelCatalog} | null>(null);
+  const [catalogGeneration, refreshCatalog] = useState(0);
+  const [optimistic, setOptimistic] = useState<{ target: string; item: ChatItem; knownIds: Set<string> } | null>(null);
+  const [readState, setReadState] = useState<"loading" | "ready" | "unavailable">("loading");
   const [paneStatus, setPaneStatus] = useState("idle");
-  const [rawOpen, setRawOpen] = useState(false);
-  const [rawText, setRawText] = useState("");
   const [busySend, setBusySend] = useState(false);
   const [busyAnswer, setBusyAnswer] = useState(false);
   const [machinesModalOpen, setMachinesModalOpen] = useState(false);
   const [newProjectMachine, setNewProjectMachine] = useState<HerdrMachineMeta | null>(null);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [actionErr, setActionErr] = useState("");
+  const [previewImage, setPreviewImage] = useState("");
+  const [activeModel, setActiveModel] = useState<{key: string; model: string} | null>(null);
   const [selection, setSelection] = useState<NewSessionSelection>({
     machineId: "local",
     workspaceId: "",
     cwd: "",
     worktreeBranch: "",
     agentKind: "codex",
-    model: "gpt-6-luna",
-    effort: "medium",
+    model: "",
+    effort: "",
     permission: "ask",
   });
+
+  const catalogKey = `${selection.machineId}/${selection.agentKind}/${catalogGeneration}`;
+  const catalog = catalogResult?.key === catalogKey ? catalogResult.result : null;
+  const hasFleet = Boolean(fleet);
+  const hasActive = Boolean(active);
+  useEffect(() => {
+    if (!hasFleet || hasActive) return;
+    let cancelled = false;
+    const { machineId, agentKind } = selection;
+    void api.models(machineId, agentKind).then((result) => {
+      if (!cancelled) setCatalog({ key: catalogKey, result });
+    }).catch(() => {
+      if (!cancelled) setCatalog({ key: catalogKey, result: { state: "unavailable", models: [] } });
+    });
+    return () => { cancelled = true; };
+  }, [api, catalogKey, selection.machineId, selection.agentKind, hasFleet, hasActive]);
 
   const offsetRef = useRef(0);
   const transcriptPathRef = useRef<string | null>(null);
@@ -146,7 +182,8 @@ function HerdrSpaceApp({
         setActionErr("");
         setItems([]);
         setApproval(null);
-        setFallbackText("");
+        setReadState("loading");
+        setPaneStatus("idle");
       }
       try {
         const res = await api.chat(target.machineId, target.paneId, reset ? 0 : offsetRef.current);
@@ -163,7 +200,7 @@ function HerdrSpaceApp({
           offsetRef.current = fresh.offset;
           setPaneStatus(fresh.status);
           setApproval(fresh.approval);
-          setFallbackText(fresh.fallback_text || "");
+          setReadState("ready");
           setItems([...fresh.items]);
           return;
         }
@@ -171,7 +208,7 @@ function HerdrSpaceApp({
         offsetRef.current = res.offset;
         setPaneStatus(res.status);
         setApproval(res.approval);
-        setFallbackText(res.fallback_text || "");
+        setReadState("ready");
         if (res.reset || res.items.length > 0) {
           setItems((prev) => {
             const next = reset || res.reset ? [] : [...prev];
@@ -191,6 +228,7 @@ function HerdrSpaceApp({
         }
       } catch (err) {
         if (activeKeyRef.current !== key || pollGenRef.current !== gen) return;
+        setReadState("unavailable");
         const status = (err as { status?: number })?.status;
         if (status === 404) {
           paneClosedRef.current = true;
@@ -249,33 +287,12 @@ function HerdrSpaceApp({
       return;
     }
     activeKeyRef.current = `${active.machineId}/${active.paneId}`;
-    setRawOpen(false);
-    setRawText("");
     void pollChat(active, true);
     const interval = window.setInterval(() => {
       void pollChat(active, false);
     }, 1500);
     return () => window.clearInterval(interval);
   }, [active, pollChat]);
-
-  useEffect(() => {
-    if (!rawOpen || !active) return;
-    let cancelled = false;
-    const fetchScreen = async () => {
-      try {
-        const res = await api.screen(active.machineId, active.paneId, 140);
-        if (!cancelled) setRawText(res.text);
-      } catch {
-        // 忽略读取失败
-      }
-    };
-    void fetchScreen();
-    const t = window.setInterval(() => void fetchScreen(), 2000);
-    return () => {
-      cancelled = true;
-      window.clearInterval(t);
-    };
-  }, [api, rawOpen, active]);
 
   const activeMeta = useMemo(() => {
     if (!active || !fleet) return null;
@@ -290,17 +307,24 @@ function HerdrSpaceApp({
 
   const handleStartNew = (machineId?: string, project?: HerdrProjectMeta) => {
     setActive(null);
+    setItems([]);
+    setOptimistic(null);
+    setActionErr("");
     if (machineId) {
       setSelection((prev) => ({
         ...prev,
         machineId,
-        workspaceId: project?.workspace_id ?? prev.workspaceId,
-        cwd: project?.cwd ?? prev.cwd,
+        workspaceId: project?.workspace_id ?? (prev.machineId === machineId ? prev.workspaceId : ""),
+        cwd: project?.cwd ?? (prev.machineId === machineId ? prev.cwd : ""),
+        model: prev.machineId === machineId ? prev.model : "",
+        effort: prev.machineId === machineId ? prev.effort : "",
       }));
     }
   };
 
   const handleSelectSession = (machine: HerdrMachineMeta, project: HerdrProjectMeta, session: HerdrSessionMeta) => {
+    setItems([]);
+    setOptimistic(null);
     setActive({ machineId: machine.id, workspaceId: project.workspace_id, paneId: session.pane_id });
   };
 
@@ -308,7 +332,7 @@ function HerdrSpaceApp({
     try {
       await api.closeSession(machineId, paneId);
       if (activeRef.current?.machineId === machineId && activeRef.current?.paneId === paneId) {
-        setActive(null);
+        handleStartNew(machineId);
       }
       await loadFleet(true);
     } catch (e) {
@@ -316,30 +340,45 @@ function HerdrSpaceApp({
     }
   };
 
-  const handleSend = async (text: string, images: UploadedImage[]) => {
+  const selectedKey = active ? `${active.machineId}/${active.paneId}` : null;
+  const surfaceId = selectedKey ? `herdr:${selectedKey}` : `new:herdr:${selection.machineId}/${selection.workspaceId}`;
+  const chosenModel = catalog?.models.some(({id}) => id === selection.model) ? selection.model : "";
+  const handleSend: ConversationSurfaceState["send"] = async (text, files) => {
     setBusySend(true);
     setActionErr("");
+    setOptimistic({ target: surfaceId, knownIds: new Set(items.map(({ id }) => id)), item: {
+      id: crypto.randomUUID(), kind: "user", text, time: new Date().toISOString(),
+    } });
     try {
-      const imagePaths = images.map((i) => i.path);
+      const machineId = active?.machineId ?? selection.machineId;
+      const imagePaths: string[] = [];
+      for (const file of files) {
+        if (!file.mediaType?.startsWith("image/") || !file.url) throw new Error("Herdr 仅支持图片附件。");
+        const blob = await (await fetch(file.url)).blob();
+        imagePaths.push((await api.uploadImage(machineId, new File([blob], file.filename ?? "image.png", { type: file.mediaType }))).path);
+      }
       if (!active) {
         const res = await api.createSession({
-          machine_id: selection.machineId,
-          workspace_id: selection.workspaceId,
-          cwd: selection.cwd,
-          worktree_branch: selection.worktreeBranch,
-          agent_kind: selection.agentKind,
-          model: selection.model,
-          effort: selection.effort,
-          permission: selection.permission,
-          prompt: text,
-          image_paths: imagePaths,
+          machine_id: selection.machineId, workspace_id: selection.workspaceId, cwd: selection.cwd,
+          worktree_branch: selection.worktreeBranch, agent_kind: selection.agentKind, model: chosenModel,
+          effort: selection.effort, permission: selection.permission, prompt: text, image_paths: imagePaths,
         });
-        await loadFleet(true);
-        setActive({ machineId: res.machine_id, workspaceId: res.workspace_id, paneId: res.pane_id });
-      } else {
-        await api.sendPrompt(active.machineId, active.paneId, text, imagePaths);
-        await pollChat(active, false);
+        const key = `${res.machine_id}/${res.pane_id}`;
+        const id = `herdr:${key}`;
+        setActiveModel({ key, model: chosenModel });
+        if (!activeRef.current) {
+          setOptimistic((prev) => prev?.target === surfaceId ? { ...prev, target: id } : prev);
+          setActive({ machineId: res.machine_id, workspaceId: res.workspace_id, paneId: res.pane_id });
+        }
+        void loadFleet(true);
+        return id;
       }
+      await api.sendPrompt(active.machineId, active.paneId, text, imagePaths);
+      void pollChat(active, false);
+      return undefined;
+    } catch (issue) {
+      setOptimistic((prev) => prev?.target === surfaceId ? null : prev);
+      throw issue;
     } finally {
       setBusySend(false);
     }
@@ -361,7 +400,12 @@ function HerdrSpaceApp({
     }
   };
 
-  const selectedKey = active ? `${active.machineId}/${active.paneId}` : null;
+  const pendingVisible = optimistic && optimistic.target === surfaceId && !items.some((item) => item.kind === "user" && !optimistic.knownIds.has(item.id));
+  const isRunning = busySend || paneStatus === "working";
+  const timeline = useMemo(() => toTimeline(pendingVisible ? [...items, optimistic.item] : items, surfaceId, isRunning),
+    [items, optimistic, pendingVisible, surfaceId, isRunning]);
+  const machine = fleet?.machines.find(({ id }) => id === (active?.machineId ?? selection.machineId));
+  const canStart = Boolean(machine?.online) && (catalog?.state === "ready" || catalog?.state === "unsupported");
 
   return (
     <div className="herdr-root">
@@ -380,95 +424,29 @@ function HerdrSpaceApp({
         onCloseMobile={() => setMobileOpen(false)}
       />
 
-      <main className="herdr-stage">
-        <header className="herdr-stage-bar">
-          <div className="herdr-stage-crumb">
-            <button
-              type="button"
-              className="herdr-icon-btn herdr-mobile-menu-btn"
-              onClick={() => setMobileOpen(true)}
-              aria-label="打开侧栏"
-            >
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
-                <path d="M4 7h16M4 12h16M4 17h16" strokeLinecap="round" />
-              </svg>
-            </button>
-            {activeMeta ? (
-              <>
-                <span>{activeMeta.machine.label}</span>
-                <span aria-hidden="true">/</span>
-                <span>{activeMeta.project.label}</span>
-                <span aria-hidden="true">/</span>
-                <strong>{activeMeta.session.title || activeMeta.session.agent}</strong>
-              </>
-            ) : (
-              <strong>Herdr / 新会话</strong>
-            )}
-          </div>
-
-          {active && (
-            <div className="herdr-stage-tools">
-              <button
-                type="button"
-                className={`herdr-pill-btn${rawOpen ? " is-active" : ""}`}
-                onClick={() => setRawOpen((v) => !v)}
-              >
-                {rawOpen ? "收起原始终端" : "原始终端"}
-              </button>
-            </div>
-          )}
-        </header>
-
-        {actionErr && (
-          <div className="herdr-stage-alert" role="alert">
-            {actionErr}
-          </div>
-        )}
-
-        {!active ? (
-          <div className="herdr-hero-stage">
-            <HerdrComposer
-              mode="hero"
-              api={api}
-              fleet={fleet}
-              selection={selection}
-              onChangeSelection={setSelection}
-              onOpenProjectPicker={(m) => setNewProjectMachine(m)}
-              activeMachineId={selection.machineId}
-              busy={busySend}
-              onSend={handleSend}
-            />
-          </div>
-        ) : (
-          <>
-            <HerdrChatView
-              api={api}
-              machineId={active.machineId}
-              items={items}
-              approval={approval}
-              status={paneStatus}
-              fallbackText={fallbackText}
-              rawScreenOpen={rawOpen}
-              rawScreenText={rawText}
-              approvalBusy={busyAnswer}
-              onAnswer={handleAnswer}
-            />
-            <HerdrComposer
-              mode="docked"
-              api={api}
-              fleet={fleet}
-              selection={selection}
-              onChangeSelection={setSelection}
-              onOpenProjectPicker={(m) => setNewProjectMachine(m)}
-              activeMachineId={active.machineId}
-              sessionStatus={paneStatus}
-              busy={busySend}
-              onSend={handleSend}
-              onInterrupt={() => void api.sendKeys(active.machineId, active.paneId, ["ctrl+c"])}
-            />
-          </>
-        )}
-      </main>
+      <SharedConversation state={{
+        id: surfaceId, messages: timeline, busy: isRunning, canSend: !isRunning && (active ? Boolean(machine?.online) && paneStatus !== "blocked" && readState !== "unavailable" : canStart),
+        send: handleSend,
+        stop: active && paneStatus === "working" ? () => { void api.sendKeys(active.machineId, active.paneId, ["ctrl+c"]).catch((e) => setActionErr(String(e))); } : undefined,
+        waiting: active ? readState === "loading" ? "正在读取消息…" : readState === "unavailable" ? "无法读取对话记录" : "正在等待结构化消息…" : undefined,
+        sendProblem: !active ? machine && !machine.online ? "机器未连接" : catalog?.state !== "ready" ? catalogProblem(catalog) : undefined : undefined,
+        error: actionErr || undefined, attachmentAccept: "image/*",
+        renderAttachment: ({ artifact_id }) => machine ? <HerdrImage api={api} machineId={machine.id} path={artifact_id} onOpen={setPreviewImage} /> : null,
+        title: activeMeta?.session.title || activeMeta?.session.agent || (active ? "新对话" : "新会话"),
+        subtitle: activeMeta ? `${activeMeta.machine.label} / ${activeMeta.project.label}` : undefined,
+        navigation:
+          <button type="button" className="herdr-icon-btn herdr-mobile-menu-btn" aria-label="打开侧栏" onClick={() => setMobileOpen(true)}>
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+          </button>,
+        tools: <HerdrTools fleet={fleet} catalog={catalog} selection={active ? {
+          ...selection, agentKind: activeMeta?.session.agent || selection.agentKind,
+          model: activeModel && activeModel.key === selectedKey ? activeModel.model : "",
+        } : selection} change={setSelection} addProject={setNewProjectMachine} refresh={() => refreshCatalog((n) => n + 1)} locked={Boolean(active)} />,
+        afterMessages: approval ? <ApprovalCard key={approval.fingerprint} approval={approval} busy={busyAnswer} onAnswer={handleAnswer} /> : null,
+      }} />
+      {previewImage ? <div className="herdr-modal-scrim" role="dialog" aria-modal="true" aria-label="图片预览" onClick={() => setPreviewImage("")}>
+        <img className="herdr-lightbox-img" src={previewImage} alt="放大预览" />
+      </div> : null}
 
       {machinesModalOpen && (
         <MachineManagerDialog

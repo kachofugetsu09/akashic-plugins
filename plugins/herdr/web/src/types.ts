@@ -51,6 +51,12 @@ export interface HarnessModelOption {
   readonly id: string;
   readonly label: string;
   readonly note: string;
+  readonly efforts?: readonly string[];
+}
+
+export interface ModelCatalog {
+  readonly state: "ready" | "missing" | "login_required" | "unavailable" | "unsupported";
+  readonly models: readonly HarnessModelOption[];
 }
 
 export interface HarnessDescriptor {
@@ -148,7 +154,6 @@ export interface ChatResponse {
   readonly reset?: boolean;
   readonly items: readonly ChatItem[];
   readonly approval: BlockedApproval | null;
-  readonly fallback_text: string;
 }
 
 export interface DirListResponse {

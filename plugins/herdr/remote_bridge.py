@@ -9,6 +9,7 @@ from collections.abc import Callable, Coroutine
 from pathlib import Path
 from typing import Any
 
+from .model_catalog import PROBE_SOURCE
 from .protocol import (
     EVENT_KINDS,
     HerdrError,
@@ -20,9 +21,10 @@ from .protocol import (
 
 EventCallback = Callable[[dict[str, Any]], Coroutine[Any, Any, None]]
 
-REMOTE_BRIDGE_SCRIPT = r'''
+REMOTE_BRIDGE_SCRIPT = PROBE_SOURCE + r'''
 import base64, json, os, secrets, shutil, socket, subprocess, sys, threading, time
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 
 _CFG = json.loads(base64.b64decode(sys.argv[2]).decode("utf-8"))
 EVENT_KINDS = _CFG["event_kinds"]
@@ -187,6 +189,8 @@ def locate_transcript(agent, kind, value, cwd):
 def handle(req):
     op = req.get("op")
     p = req.get("params") or {}
+    if op == "model_catalog":
+        return probe_catalog(p.get("kind"))
     if op == "rpc":
         return rpc_once(p["method"], p.get("params"), float(p.get("timeout", 10.0)))
     if op == "ensure_server":
@@ -258,13 +262,7 @@ def handle(req):
         return {"b64": base64.b64encode(raw_bytes).decode("ascii")}
     raise RuntimeError(f"bad_request:unknown op {op}")
 
-start_sub_thread()
-emit({"kind": "hello", "home": str(Path.home())})
-for raw in sys.stdin:
-    raw = raw.strip()
-    if not raw:
-        continue
-    req = json.loads(raw)
+def respond(req):
     rid = req.get("id")
     try:
         emit({"kind": "res", "id": rid, "result": handle(req)})
@@ -272,6 +270,18 @@ for raw in sys.stdin:
         text = str(exc)
         code, msg = text.split(":", 1) if ":" in text else ("error", text)
         emit({"kind": "res", "id": rid, "error": {"code": code, "message": msg}})
+
+start_sub_thread()
+emit({"kind": "hello", "home": str(Path.home())})
+with ThreadPoolExecutor(max_workers=2) as catalog_pool:
+    for raw in sys.stdin:
+        if not raw.strip():
+            continue
+        req = json.loads(raw)
+        if req.get("op") == "model_catalog":
+            catalog_pool.submit(respond, req)
+        else:
+            respond(req)
 '''
 
 
@@ -534,6 +544,9 @@ class RemoteHerdrClient:
             raise HerdrTimeoutError(f"远端操作超时: {op}") from exc
         finally:
             self._pending.pop(rid, None)
+
+    async def model_catalog(self, kind: str) -> dict[str, object]:
+        return await self._request("model_catalog", {"kind": kind}, timeout=15.0)
 
     async def ensure_server(self) -> None:
         await self._request("ensure_server", {}, timeout=20.0)

@@ -66,6 +66,12 @@ async def register_operations(ctx: Context, service: HerdrService) -> None:
             handler=_wrap(lambda d: f"{len(d.get('machines', []))} 台机器", lambda r: service.fleet_snapshot(refresh=_opt_bool(r, "refresh"))),
         ),
         OperationSpec(
+            operation_id="herdr.models", path=("herdr", "models"), summary="实时查询目标机器上指定运行器的可用模型",
+            options=(m_opt, OptionSpec("kind", "运行器（codex/agy/claude/opencode）", required=True)),
+            mirrors=("http:herdr:GET /api/dashboard/herdr/models",),
+            handler=_wrap(lambda d: f"模型目录状态：{d.get('state')}", lambda r: service.model_catalog(_opt_str(r, "machine_id", "local"), _opt_str(r, "kind"))),
+        ),
+        OperationSpec(
             operation_id="herdr.machine.upsert", path=("herdr", "machine", "upsert"), summary="新增或更新本机/SSH 远端机器配置",
             options=(
                 OptionSpec("id", "机器 ID", required=True), OptionSpec("label", "展示名"),
