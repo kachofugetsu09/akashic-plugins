@@ -57,14 +57,14 @@
   padding: 10px 10px 0;
 }
 
-/* 顶部 3×5 品牌行：与 Akashic .chat-sidebar__brand-row 像素同高同圆角 */
+/* 顶部 3×5 品牌卡：与 Akashic 54px 双行顶卡像素同高同圆角 */
 .herdr-brand-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  min-height: 36px;
-  padding: 0 4px 0 10px;
+  min-height: 54px;
+  padding: 8px 6px 8px 10px;
   border: 1px solid var(--ak-rule-subtle);
   border-radius: var(--ak-radius-md);
   background: transparent;
@@ -72,29 +72,37 @@
 .herdr-brand-main {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
   min-width: 0;
   flex: 1;
 }
 .herdr-brand-mark {
   display: inline-grid;
-  width: 20px;
-  height: 20px;
+  width: 28px;
+  height: 28px;
   flex: none;
   place-items: center;
+  border-radius: var(--ak-radius-full);
+  background: color-mix(in oklab, var(--ak-ink-primary) 5%, transparent);
   color: var(--ak-ink-primary);
 }
 .herdr-brand-mark svg { width: 20px; height: 20px; }
+.herdr-brand-copy {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 1px;
+}
 .herdr-brand-title {
   font-size: 0.9375rem;
   font-weight: 650;
   line-height: 1.25;
   color: var(--ak-ink-primary);
 }
-.herdr-brand-status {
-  margin-inline-start: 2px;
+.herdr-brand-sub {
   font-size: 0.75rem;
-  font-weight: 500;
+  font-weight: 450;
+  line-height: 1.3;
   color: var(--ak-ink-muted);
   white-space: nowrap;
   overflow: hidden;
@@ -453,6 +461,17 @@
   cursor: pointer;
 }
 .herdr-session-row.is-active .herdr-session-open { font-weight: 550; }
+.herdr-session-glyph {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  color: var(--ak-ink-muted);
+  opacity: 0.78;
+}
+.herdr-session-row.is-active .herdr-session-glyph {
+  color: var(--ak-ink-primary);
+  opacity: 0.92;
+}
 .herdr-session-title {
   flex: 1;
   min-width: 0;
@@ -532,18 +551,35 @@
 }
 .herdr-row-menu__item.is-danger { color: var(--ak-color-status-error); }
 
-/* 侧栏底栏：与 Akashic .chat-sidebar__footer 像素对齐 */
+/* 侧栏底栏：单行横排，与 Akashic .chat-sidebar__footer 像素对齐 */
 .herdr-sidebar__footer {
   display: flex;
-  flex-direction: column;
+  flex-direction: row;
+  align-items: center;
   gap: 2px;
   flex: 0 0 auto;
   border-block-start: 1px solid var(--ak-rule-subtle);
   padding: 8px 10px max(8px, env(safe-area-inset-bottom, 0px));
 }
+.herdr-sidebar__icon-action {
+  display: inline-grid;
+  width: 36px;
+  height: 36px;
+  flex: none;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--ak-radius-sm);
+  background: transparent;
+  color: var(--ak-ink-muted);
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+.herdr-sidebar__icon-action svg { width: 18px; height: 18px; }
 .herdr-sidebar__action {
-  display: flex;
-  width: 100%;
+  display: inline-flex;
+  flex: 1 1 auto;
+  min-width: 0;
   min-height: 36px;
   align-items: center;
   gap: 10px;
@@ -569,13 +605,16 @@
 }
 .herdr-sidebar__action-icon svg { width: 18px; height: 18px; }
 @media (hover: hover) {
-  .herdr-sidebar__action:hover { background: color-mix(in oklab, var(--ak-ink-primary) 6%, transparent); }
+  .herdr-sidebar__icon-action:hover,
+  .herdr-sidebar__action:hover {
+    background: color-mix(in oklab, var(--ak-ink-primary) 6%, transparent);
+    color: var(--ak-ink-primary);
+  }
   .herdr-sidebar__action:hover .herdr-sidebar__action-icon { color: var(--ak-ink-primary); }
 }
 
 /* ---- 主对话区与顶栏操作 ---- */
 .herdr-stage { flex: 1; min-width: 0; height: 100%; }
-.herdr-mobile-menu-btn { display: none; }
 .herdr-header-actions {
   display: inline-flex;
   align-items: center;
@@ -595,6 +634,7 @@
   cursor: pointer;
   transition: background-color 120ms ease, color 120ms ease;
 }
+.herdr-header-btn.herdr-mobile-menu-btn { display: none; }
 @media (hover: hover) {
   .herdr-header-btn:hover,
   .herdr-header-btn.is-active {
@@ -603,12 +643,35 @@
   }
 }
 
-.herdr-empty-hero {
+.herdr-home-state {
   display: flex;
+  width: 100%;
   flex-direction: column;
   align-items: center;
+  justify-content: center;
+  padding: 24px 24px 18px;
   text-align: center;
-  margin-bottom: 18px;
+}
+.herdr-home-hero {
+  display: grid;
+  gap: 10px;
+  justify-items: center;
+  max-width: 30rem;
+}
+.herdr-home-hero__greeting {
+  margin: 0;
+  color: var(--ak-ink-muted);
+  font-size: 0.8125rem;
+  letter-spacing: 0.04em;
+}
+.herdr-home-hero__title {
+  margin: 0;
+  color: var(--ak-ink-primary);
+  font-family: var(--ak-type-reading);
+  font-size: clamp(1.6rem, 3.2vw, 2.1rem);
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  line-height: 1.25;
 }
 
 /* ---- Composer 工具行胶囊与锚定浮层（对齐 Akashic ModelCapsulePicker & NewChatScope） ---- */
@@ -1065,6 +1128,6 @@
   .herdr-sidebar.is-open { transform: translateX(0); }
   .herdr-sidebar__resizer { display: none; }
   .herdr-drawer-scrim { display: block; position: fixed; inset: 0; z-index: 45; background: var(--ak-scrim-overlay); }
-  .herdr-mobile-menu-btn { display: grid; }
+  .herdr-header-btn.herdr-mobile-menu-btn { display: grid; }
   .herdr-model-picker-grid { grid-template-columns: 96px minmax(0, 1fr); }
 }

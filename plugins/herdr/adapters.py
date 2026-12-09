@@ -1328,3 +1328,156 @@ def parse_transcript_chunk(
     if a == "claude":
         return parse_claude_chunk(raw, pending_tools, settings)
     return []
+
+
+_GENERIC_TITLE_RE = re.compile(
+    r"^(?:\d+|pane[-_ ]?\d+|tab[-_ ]?\d+|claude(?:\s+code)?|codex|agy|antigravity|shell|bash|zsh|fish|sh)$",
+    re.IGNORECASE,
+)
+_XML_BLOCK_NOISE_RE = re.compile(
+    r"<(?:command-name|command-message|command-args|local-command-[a-z-]+|system-reminder|environment_context|permissions|collaboration_mode|INSTRUCTIONS)[^>]*>.*?</(?:command-name|command-message|command-args|local-command-[a-z-]+|system-reminder|environment_context|permissions|collaboration_mode|INSTRUCTIONS)>",
+    re.DOTALL | re.IGNORECASE,
+)
+_IMAGE_REF_RE = re.compile(r"\[Image #\d+\]", re.IGNORECASE)
+_SESSION_META_CACHE: dict[tuple[str, int, int], dict[str, str]] = {}
+
+
+def is_generic_pane_title(title: str) -> bool:
+    s = title.strip()
+    return not s or bool(_GENERIC_TITLE_RE.match(s))
+
+
+def _clean_derived_title(raw: str, max_len: int = 56) -> str:
+    s = _XML_BLOCK_NOISE_RE.sub(" ", raw)
+    s = re.sub(r"<pasted_content[^>]*>.*?</pasted_content>", " ", s, flags=re.DOTALL | re.IGNORECASE)
+    s = re.sub(r"</?(?:USER_REQUEST|ADDITIONAL_METADATA|user_action)[^>]*>", " ", s, flags=re.IGNORECASE)
+    s = _IMAGE_REF_RE.sub(" ", s)
+    s = re.sub(r"<[^>]+>", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    if not s or len(s) <= 1 or s.startswith(("/", "$")):
+        return ""
+    if len(s) > max_len:
+        return s[: max_len - 1].rstrip() + "…"
+    return s
+
+
+def extract_session_meta(agent: str, path: Path) -> dict[str, str]:
+    """参考 Alma Rla/dYr：轻量提取会话标题（custom-title / summary / 首条用户消息）与当前模型。"""
+    try:
+        st = path.stat()
+    except OSError:
+        return {}
+    key = (str(path), st.st_mtime_ns, st.st_size)
+    cached = _SESSION_META_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    a = agent.lower()
+    title = ""
+    model = ""
+    effort = ""
+    try:
+        with path.open("rb") as f:
+            head = f.read(96 * 1024)
+            tail = b""
+            if st.st_size > 96 * 1024:
+                f.seek(max(0, st.st_size - 32 * 1024))
+                tail = f.read(32 * 1024)
+    except OSError:
+        return {}
+
+    head_lines = head.decode("utf-8", errors="replace").splitlines()
+    tail_lines = tail.decode("utf-8", errors="replace").splitlines()[1:] if tail else []
+
+    if a == "claude":
+        custom = ""
+        summary = ""
+        first_user = ""
+        for line in head_lines + tail_lines:
+            if not line.startswith("{"):
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            rtype = rec.get("type")
+            if rtype == "custom-title" and isinstance(rec.get("customTitle"), str):
+                custom = rec["customTitle"].strip()
+            elif rtype == "summary" and isinstance(rec.get("summary"), str) and not summary:
+                summary = rec["summary"].strip()
+            elif rtype == "assistant":
+                msg = rec.get("message")
+                if isinstance(msg, dict) and isinstance(msg.get("model"), str) and msg["model"].strip():
+                    model = msg["model"].strip()
+            elif rtype == "user" and not rec.get("isMeta") and not rec.get("isSidechain") and not first_user:
+                msg = rec.get("message")
+                content = msg.get("content") if isinstance(msg, dict) else None
+                text = ""
+                if isinstance(content, str):
+                    text = content
+                elif isinstance(content, list):
+                    if any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
+                        continue
+                    text = " ".join(str(b.get("text") or "") for b in content if isinstance(b, dict) and b.get("type") == "text")
+                cleaned = _clean_derived_title(text)
+                if cleaned:
+                    first_user = cleaned
+        title = _clean_derived_title(custom) or _clean_derived_title(summary) or first_user
+    elif a == "codex":
+        first_user = ""
+        for line in head_lines + tail_lines:
+            if not line.startswith("{"):
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            rtype = rec.get("type")
+            payload = rec.get("payload")
+            if not isinstance(payload, dict):
+                continue
+            if rtype == "turn_context":
+                if isinstance(payload.get("model"), str) and payload["model"].strip():
+                    model = payload["model"].strip()
+                if isinstance(payload.get("effort"), str) and payload["effort"].strip():
+                    effort = payload["effort"].strip()
+            elif rtype == "event_msg" and payload.get("type") == "user_message" and not first_user:
+                msg = payload.get("message")
+                if isinstance(msg, str):
+                    first_user = _clean_derived_title(msg)
+            elif rtype == "response_item" and payload.get("type") == "message" and payload.get("role") == "user" and not first_user:
+                parts = payload.get("content")
+                if isinstance(parts, list):
+                    raw_text = " ".join(
+                        str(p.get("text") or "")
+                        for p in parts
+                        if isinstance(p, dict) and p.get("type") in {"input_text", "text"}
+                    )
+                    if not raw_text.lstrip().startswith(_CODEX_SYS_PREFIXES):
+                        first_user = _clean_derived_title(raw_text)
+        title = first_user
+    elif a == "agy":
+        first_user = ""
+        for line in head_lines + tail_lines:
+            if not line.startswith("{"):
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if rec.get("type") == "user" and not first_user:
+                raw_text = str(rec.get("text") or rec.get("content") or "")
+                m = re.search(r"<USER_REQUEST>\s*(.*?)(?:</USER_REQUEST>|$)", raw_text, re.DOTALL)
+                candidate = m.group(1) if m else raw_text
+                first_user = _clean_derived_title(candidate)
+            elif rec.get("type") in {"model", "assistant", "response", "turn_end", "meta"}:
+                lbl = rec.get("modelLabel") or rec.get("model_label") or rec.get("model")
+                if isinstance(lbl, str) and lbl.strip():
+                    model = lbl.strip()
+        title = first_user
+
+    result = {k: v for k, v in (("title", title), ("model", model), ("effort", effort)) if v}
+    if len(_SESSION_META_CACHE) > 2048:
+        _SESSION_META_CACHE.clear()
+    _SESSION_META_CACHE[key] = result
+    return result

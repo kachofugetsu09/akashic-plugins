@@ -11,7 +11,14 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .adapters import HARNESS_CATALOG, build_launch_args, locate_local_transcript, parse_transcript_chunk
+from .adapters import (
+    HARNESS_CATALOG,
+    build_launch_args,
+    extract_session_meta,
+    is_generic_pane_title,
+    locate_local_transcript,
+    parse_transcript_chunk,
+)
 from .blocked import build_answer_steps, parse_blocked_screen
 from .client import LocalHerdrClient
 from .codex_model import _EFFORT, switch_model
@@ -212,6 +219,7 @@ class HerdrService:
                 snap = self._snapshots[cfg.id]
             machines.append(snap)
             for proj in snap.get("projects", []):
+                proj_cwd = str(proj.get("cwd") or "")
                 for sess in proj.get("sessions", []):
                     st = sess.get("agent_status")
                     if st == "blocked":
@@ -219,12 +227,35 @@ class HerdrService:
                     elif st == "working":
                         working_count += 1
                     pid = str(sess.get("pane_id") or "")
+                    agent_sess = sess.get("agent_session") if isinstance(sess.get("agent_session"), dict) else None
+                    agent = str(sess.get("agent") or "")
+                    if not agent and agent_sess and agent_sess.get("agent"):
+                        agent = str(agent_sess["agent"])
+                        sess["agent"] = agent
                     cached_cfg = self._pane_settings.get(f"{cfg.id}/{pid}")
                     if cached_cfg:
                         if cached_cfg.get("model"):
                             sess["model"] = cached_cfg["model"]
                         if cached_cfg.get("effort"):
                             sess["effort"] = cached_cfg["effort"]
+                    if cfg.transport == "local" and agent:
+                        path = locate_local_transcript(
+                            agent,
+                            str(agent_sess.get("kind") or "") if agent_sess else "",
+                            str(agent_sess.get("value") or "") if agent_sess else "",
+                            str(sess.get("cwd") or proj_cwd),
+                            pane_id=pid,
+                        )
+                        if path:
+                            meta = extract_session_meta(agent, path)
+                            raw_title = str(sess.get("title") or "")
+                            if meta.get("title") and is_generic_pane_title(raw_title):
+                                sess["raw_title"] = raw_title
+                                sess["title"] = meta["title"]
+                            if meta.get("model") and not sess.get("model"):
+                                sess["model"] = meta["model"]
+                            if meta.get("effort") and not sess.get("effort"):
+                                sess["effort"] = meta["effort"]
         return {
             "machines": machines,
             "harnesses": list(HARNESS_CATALOG),

@@ -84,6 +84,40 @@ function ServerGlyph() {
   );
 }
 
+/** 参考 Alma：用极简 14px 单色品牌徽标代替右侧冗长英文标签，把行宽完整留给可读的会话标题。 */
+function HarnessGlyph({ agent }: { agent?: string }) {
+  const kind = (agent || "").trim().toLowerCase();
+  if (kind === "claude") {
+    return (
+      <svg className="herdr-session-glyph" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
+        <path d="M12 3v18M4.5 7.5l15 9M19.5 7.5l-15 9" />
+      </svg>
+    );
+  }
+  if (kind === "codex") {
+    return (
+      <svg className="herdr-session-glyph" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <path d="M12 2.8a4.2 4.2 0 0 1 3.7 2.2l3.8 2.2a4.2 4.2 0 0 1 1.6 5.4l-1.9 3.3a4.2 4.2 0 0 1-5.1 1.9L12 21.2a4.2 4.2 0 0 1-3.7-2.2l-3.8-2.2a4.2 4.2 0 0 1-1.6-5.4l1.9-3.3A4.2 4.2 0 0 1 9.9 6.2Z" />
+        <circle cx="12" cy="12" r="2.2" />
+      </svg>
+    );
+  }
+  if (kind === "agy" || kind === "antigravity") {
+    return (
+      <svg className="herdr-session-glyph" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <path d="M12 3 5.5 19.5h3.2l1.4-3.8h3.8l1.4 3.8h3.2L12 3Z" />
+        <path d="M9.6 13.5 12 7.2l2.4 6.3" />
+      </svg>
+    );
+  }
+  return (
+    <svg className="herdr-session-glyph" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <polyline points="5 17 10 12 5 7" />
+      <line x1="12" x2="19" y1="17" y2="17" />
+    </svg>
+  );
+}
+
 /** 对齐 Akashic SessionStatusMark：空闲完全静默，运行中用 3×3 轻呼吸点阵，等待确认用警示点。 */
 function SessionStatusTail({ status }: { status: string }) {
   if (status === "working") {
@@ -279,14 +313,20 @@ export function HerdrSidebar(props: SidebarProps) {
     [spaceSnap],
   );
 
-  // 常态不写字（design.md §1.1）：仅在离线、待确认或运行中给出简洁提示。
-  const abnormalSummary = useMemo(() => {
-    if (!fleet) return "连接中…";
-    if (fleet.blocked_count > 0) return `${fleet.blocked_count} 待确认`;
+  // 顶部 3×5 品牌卡双行摘要：与 Akashic 54px 顶卡同高对齐，常态静默呈现在线概况，异常优先提醒。
+  const brandSubtitle = useMemo(() => {
+    if (!fleet) return "正在连接工作区…";
+    if (fleet.blocked_count > 0) return `${fleet.blocked_count} 个会话等待确认`;
     const offline = fleet.machines.filter((m) => !m.online).length;
-    if (offline > 0) return `${offline} 台离线`;
-    if (fleet.working_count > 0) return `${fleet.working_count} 运行中`;
-    return "";
+    if (offline > 0) return `${offline} 台机器离线`;
+    if (fleet.working_count > 0) return `${fleet.working_count} 个会话运行中`;
+    const totalSessions = fleet.machines.reduce(
+      (sum, m) => sum + m.projects.reduce((ps, p) => ps + p.sessions.length, 0),
+      0,
+    );
+    const onlineCount = fleet.machines.filter((m) => m.online).length;
+    if (totalSessions === 0) return "点这里开始一段编码会话";
+    return onlineCount > 1 ? `${onlineCount} 台机器 · ${totalSessions} 个会话` : `${totalSessions} 个活跃会话`;
   }, [fleet]);
 
   const lowerQuery = query.trim().toLowerCase();
@@ -343,8 +383,10 @@ export function HerdrSidebar(props: SidebarProps) {
           <div ref={heroRef} className="herdr-brand-row" data-space-hero="">
             <span className="herdr-brand-main">
               <span className="herdr-brand-mark" aria-hidden="true" dangerouslySetInnerHTML={{ __html: HERDR_ICON_SVG }} />
-              <strong className="herdr-brand-title">Herdr</strong>
-              {abnormalSummary ? <span className="herdr-brand-status">{abnormalSummary}</span> : null}
+              <span className="herdr-brand-copy">
+                <strong className="herdr-brand-title">Herdr</strong>
+                <span className="herdr-brand-sub">{brandSubtitle}</span>
+              </span>
             </span>
             <button type="button" className="herdr-brand-refresh" onClick={onRefresh} title="刷新机器与会话" aria-label="刷新机器与会话">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
@@ -560,21 +602,29 @@ export function HerdrSidebar(props: SidebarProps) {
                             : sess.agent
                               ? runnerDisplayName(sess.agent)
                               : "终端窗格";
+                          const tooltip = [
+                            displayTitle,
+                            sess.agent ? runnerDisplayName(sess.agent) : "",
+                            sess.model || "",
+                          ].filter(Boolean).join(" · ");
                           return (
                             <li key={sKey} className={`herdr-session-row${active ? " is-active" : ""}`}>
                               <button
                                 type="button"
                                 className="herdr-session-open"
+                                title={tooltip}
                                 onClick={() => {
                                   onSelectSession(machine, proj, sess);
                                   onCloseMobile();
                                 }}
                               >
+                                <HarnessGlyph agent={sess.agent} />
                                 <span className="herdr-session-title">{displayTitle}</span>
-                                <span className="herdr-session-tail">
-                                  {sess.agent ? <span className="herdr-session-runner">{runnerDisplayName(sess.agent)}</span> : null}
-                                  <SessionStatusTail status={sess.agent_status} />
-                                </span>
+                                {sess.agent_status === "working" || sess.agent_status === "blocked" ? (
+                                  <span className="herdr-session-tail">
+                                    <SessionStatusTail status={sess.agent_status} />
+                                  </span>
+                                ) : null}
                               </button>
                               <button
                                 type="button"
@@ -598,16 +648,25 @@ export function HerdrSidebar(props: SidebarProps) {
         </div>
 
         <footer className="herdr-sidebar__footer">
-          <button type="button" className="herdr-sidebar__action" onClick={onOpenMachines}>
-            <span className="herdr-sidebar__action-icon" aria-hidden="true"><ServerGlyph /></span>
-            <span>管理机器</span>
+          <button
+            type="button"
+            className="herdr-sidebar__icon-action"
+            onClick={onOpenMachines}
+            title="管理机器"
+            aria-label="管理机器"
+          >
+            <ServerGlyph />
           </button>
           {primaryRail ? (
             <button type="button" className="herdr-sidebar__action" onClick={() => primaryRail.onActivate()}>
               <span className="herdr-sidebar__action-icon" aria-hidden="true" dangerouslySetInnerHTML={{ __html: primaryRail.iconSvg }} />
               <span>{primaryRail.label}</span>
             </button>
-          ) : null}
+          ) : (
+            <button type="button" className="herdr-sidebar__action" onClick={onOpenMachines}>
+              <span>管理机器</span>
+            </button>
+          )}
         </footer>
 
         <div

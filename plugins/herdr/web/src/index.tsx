@@ -497,12 +497,14 @@ function HerdrSpaceApp({
     ? (activeMeta.session.title && activeMeta.session.title !== activeMeta.session.agent
       ? activeMeta.session.title
       : runnerDisplayName(activeMeta.session.agent))
-    : (active ? "新对话" : "新会话");
+    : "";
 
   const emptyHero = (
-    <div className="chat-empty-hero herdr-empty-hero">
-      <p className="chat-empty-hero__greeting">{timeOfDayGreeting()}</p>
-      <h2 className="chat-empty-hero__title">布置下一件事</h2>
+    <div className="home-state herdr-home-state">
+      <div className="home-hero herdr-home-hero">
+        <p className="home-hero__greeting herdr-home-hero__greeting">{timeOfDayGreeting()}</p>
+        <h1 className="home-hero__title herdr-home-hero__title">布置下一件事</h1>
+      </div>
     </div>
   );
 
