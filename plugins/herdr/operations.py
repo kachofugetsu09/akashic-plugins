@@ -1,0 +1,187 @@
+"""Herdr self-CLI 与 Agent 操作镜像：与浏览器入口一一对应。"""
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable
+from typing import Any
+
+from agent.plugin_composition import Context
+from plugins.operations.contract import (
+    OPERATIONS_V1,
+    OperationRequest,
+    OperationResult,
+    OperationSpec,
+    OptionSpec,
+)
+
+from .protocol import HerdrError, HerdrUnavailableError
+from .service import HerdrService
+
+
+def _opt_str(req: OperationRequest, key: str, default: str = "") -> str:
+    val = req.args.get(key)
+    return str(val).strip() if val is not None else default
+
+
+def _opt_int(req: OperationRequest, key: str, default: int = 0) -> int:
+    val = req.args.get(key)
+    return int(val) if isinstance(val, int) and not isinstance(val, bool) else default
+
+
+def _opt_maybe_int(req: OperationRequest, key: str) -> int | None:
+    val = req.args.get(key)
+    return int(val) if isinstance(val, int) and not isinstance(val, bool) else None
+
+
+def _opt_bool(req: OperationRequest, key: str, default: bool = False) -> bool:
+    val = req.args.get(key)
+    return bool(val) if isinstance(val, bool) else default
+
+
+def _wrap(
+    summary_fn: Callable[[dict[str, Any]], str],
+    fn: Callable[[OperationRequest], Awaitable[dict[str, Any]]],
+) -> Callable[[OperationRequest], Awaitable[OperationResult]]:
+    async def handler(req: OperationRequest) -> OperationResult:
+        try:
+            data = await fn(req)
+            return OperationResult(True, summary_fn(data), data=data)
+        except HerdrUnavailableError as exc:
+            return OperationResult(False, str(exc), error_code="unavailable")
+        except (HerdrError, ValueError) as exc:
+            return OperationResult(False, str(exc), error_code="invalid")
+
+    return handler
+
+
+async def register_operations(ctx: Context, service: HerdrService) -> None:
+    ops = ctx.require(OPERATIONS_V1)
+    m_opt = OptionSpec("machine_id", "机器 ID（默认 local）", default="local")
+    p_opt = OptionSpec("pane_id", "窗格 ID", required=True)
+
+    specs: list[OperationSpec] = [
+        OperationSpec(
+            operation_id="herdr.fleet", path=("herdr", "fleet"), summary="列出全部机器、项目与 Agent 会话拓扑",
+            options=(OptionSpec("refresh", "是否强制刷新", "bool", default=False),),
+            mirrors=("http:herdr:GET /api/dashboard/herdr/fleet",),
+            handler=_wrap(lambda d: f"{len(d.get('machines', []))} 台机器", lambda r: service.fleet_snapshot(refresh=_opt_bool(r, "refresh"))),
+        ),
+        OperationSpec(
+            operation_id="herdr.machine.upsert", path=("herdr", "machine", "upsert"), summary="新增或更新本机/SSH 远端机器配置",
+            options=(
+                OptionSpec("id", "机器 ID", required=True), OptionSpec("label", "展示名"),
+                OptionSpec("transport", "local 或 ssh", default="ssh"), OptionSpec("ssh_target", "SSH 目标"),
+                OptionSpec("session", "Herdr 会话名", default="default"),
+            ),
+            mirrors=("http:herdr:POST /api/dashboard/herdr/machines",),
+            handler=_wrap(lambda d: f"已保存机器 {d.get('id')}", lambda r: service.upsert_machine(dict(r.args))),
+        ),
+        OperationSpec(
+            operation_id="herdr.machine.remove", path=("herdr", "machine", "remove"), summary="移除远端机器配置",
+            options=(OptionSpec("machine_id", "机器 ID", required=True),),
+            mirrors=("http:herdr:DELETE /api/dashboard/herdr/machines/{machine_id}",),
+            handler=_wrap(
+                lambda d: f"已移除机器 {d.get('id')}",
+                lambda r: _remove_machine(service, _opt_str(r, "machine_id")),
+            ),
+        ),
+        OperationSpec(
+            operation_id="herdr.dirs.list", path=("herdr", "dirs", "list"), summary="浏览机器上的子目录",
+            options=(m_opt, OptionSpec("path", "基准路径", default="")),
+            mirrors=("http:herdr:GET /api/dashboard/herdr/dirs",),
+            handler=_wrap(lambda d: f"{d.get('path')}", lambda r: service.list_dirs(_opt_str(r, "machine_id", "local"), _opt_str(r, "path"))),
+        ),
+        OperationSpec(
+            operation_id="herdr.dirs.mkdir", path=("herdr", "dirs", "mkdir"), summary="在机器上新建目录",
+            options=(m_opt, OptionSpec("parent", "父目录", required=True), OptionSpec("name", "目录名", required=True)),
+            mirrors=("http:herdr:POST /api/dashboard/herdr/dirs",),
+            handler=_wrap(lambda d: f"已创建 {d.get('path')}", lambda r: service.mkdir(_opt_str(r, "machine_id", "local"), _opt_str(r, "parent"), _opt_str(r, "name"))),
+        ),
+        OperationSpec(
+            operation_id="herdr.project.create", path=("herdr", "project", "create"), summary="在机器上为目录新建项目（workspace）",
+            options=(m_opt, OptionSpec("cwd", "目录路径", required=True), OptionSpec("label", "项目展示名", default="")),
+            mirrors=("http:herdr:POST /api/dashboard/herdr/projects",),
+            handler=_wrap(lambda _: "已创建项目", lambda r: service.create_project(_opt_str(r, "machine_id", "local"), _opt_str(r, "cwd"), _opt_str(r, "label"))),
+        ),
+        OperationSpec(
+            operation_id="herdr.session.create", path=("herdr", "session", "create"), summary="在项目下新建并启动 Agent 会话",
+            options=(
+                m_opt, OptionSpec("workspace_id", "所属 workspace ID", default=""), OptionSpec("cwd", "目录路径", default=""),
+                OptionSpec("worktree_branch", "新建 worktree 分支名", default=""), OptionSpec("agent_kind", "Harness（codex/agy/claude/opencode）", default="codex"),
+                OptionSpec("model", "模型标识", default=""), OptionSpec("effort", "推理强度", default=""),
+                OptionSpec("permission", "权限策略（ask/auto）", default="ask"), OptionSpec("title", "标签标题", default=""),
+                OptionSpec("prompt", "首条指令", default=""),
+            ),
+            mirrors=("http:herdr:POST /api/dashboard/herdr/sessions",),
+            handler=_wrap(
+                lambda d: f"已启动 {d.get('agent')} ({d.get('pane_id')})",
+                lambda r: service.create_session(
+                    machine_id=_opt_str(r, "machine_id", "local"), workspace_id=_opt_str(r, "workspace_id"),
+                    cwd=_opt_str(r, "cwd"), worktree_branch=_opt_str(r, "worktree_branch"),
+                    agent_kind=_opt_str(r, "agent_kind", "codex"), model=_opt_str(r, "model"),
+                    effort=_opt_str(r, "effort"), permission=_opt_str(r, "permission", "ask"),
+                    title=_opt_str(r, "title"), prompt=_opt_str(r, "prompt"),
+                ),
+            ),
+        ),
+        OperationSpec(
+            operation_id="herdr.session.close", path=("herdr", "session", "close"), summary="关闭指定 Agent 会话窗格",
+            options=(m_opt, p_opt),
+            mirrors=("http:herdr:DELETE /api/dashboard/herdr/sessions",),
+            handler=_wrap(lambda _: "已关闭会话", lambda r: service.close_session(_opt_str(r, "machine_id", "local"), _opt_str(r, "pane_id"))),
+        ),
+        OperationSpec(
+            operation_id="herdr.chat", path=("herdr", "chat"), summary="增量读取 Agent 会话的结构化对话流与审批卡片",
+            options=(m_opt, p_opt, OptionSpec("offset", "字节偏移", "int", default=0)),
+            mirrors=("http:herdr:GET /api/dashboard/herdr/chat",),
+            handler=_wrap(lambda d: f"{len(d.get('items', []))} 条增量项", lambda r: service.get_chat(_opt_str(r, "machine_id", "local"), _opt_str(r, "pane_id"), from_offset=_opt_int(r, "offset"))),
+        ),
+        OperationSpec(
+            operation_id="herdr.screen", path=("herdr", "screen"), summary="读取窗格近期原始屏幕文本",
+            options=(m_opt, p_opt, OptionSpec("lines", "行数（10..500）", "int", default=120)),
+            mirrors=("http:herdr:GET /api/dashboard/herdr/screen",),
+            handler=_wrap(lambda _: "已读取原始屏幕", lambda r: service.read_screen(_opt_str(r, "machine_id", "local"), _opt_str(r, "pane_id"), lines=max(10, min(500, _opt_int(r, "lines", 120))))),
+        ),
+        OperationSpec(
+            operation_id="herdr.prompt", path=("herdr", "prompt"), summary="向正在运行的 Agent 会话发送新消息",
+            options=(m_opt, p_opt, OptionSpec("text", "消息内容", required=True)),
+            mirrors=("http:herdr:POST /api/dashboard/herdr/prompt",),
+            handler=_wrap(lambda _: "已发送指令", lambda r: service.send_prompt(_opt_str(r, "machine_id", "local"), _opt_str(r, "pane_id"), _opt_str(r, "text"))),
+        ),
+        OperationSpec(
+            operation_id="herdr.answer", path=("herdr", "answer"), summary="响应 blocked 状态的交互审批卡片",
+            options=(
+                m_opt, p_opt, OptionSpec("option", "选项编号（1-based）", "int"),
+                OptionSpec("text", "补充文本", default=""), OptionSpec("cancel", "是否取消", "bool", default=False),
+                OptionSpec("expected_fingerprint", "审批问题指纹（防止过期误确认）", default=""),
+            ),
+            mirrors=("http:herdr:POST /api/dashboard/herdr/answer",),
+            handler=_wrap(
+                lambda _: "已提交确认",
+                lambda r: service.answer_blocked(
+                    _opt_str(r, "machine_id", "local"), _opt_str(r, "pane_id"),
+                    option=_opt_maybe_int(r, "option"),
+                    text=_opt_str(r, "text") or None, cancel=_opt_bool(r, "cancel"),
+                    expected_fingerprint=_opt_str(r, "expected_fingerprint"),
+                ),
+            ),
+        ),
+        OperationSpec(
+            operation_id="herdr.keys", path=("herdr", "keys"), summary="向窗格发送控制按键（如 ctrl+c / esc）",
+            options=(m_opt, p_opt, OptionSpec("keys", "以逗号分隔的按键列表", required=True)),
+            mirrors=("http:herdr:POST /api/dashboard/herdr/keys",),
+            handler=_wrap(
+                lambda _: "已发送按键",
+                lambda r: service.send_keys(
+                    _opt_str(r, "machine_id", "local"), _opt_str(r, "pane_id"),
+                    [k.strip() for k in _opt_str(r, "keys").split(",") if k.strip()],
+                ),
+            ),
+        ),
+    ]
+    for spec in specs:
+        _ = await ops.register(ctx, spec)
+
+
+async def _remove_machine(service: HerdrService, machine_id: str) -> dict[str, Any]:
+    await service.remove_machine(machine_id)
+    return {"ok": True, "id": machine_id}
