@@ -1113,7 +1113,8 @@ class HerdrService:
         for _ in range(12):
             await asyncio.sleep(0.3)
             snap = await client.snapshot()
-            agents = snap.get("agents") if isinstance(snap.get("agents"), list) else []
+            raw_agents = snap.get("agents")
+            agents: list[Any] = raw_agents if isinstance(raw_agents, list) else []
             cur = next((a for a in agents if isinstance(a, dict) and a.get("pane_id") == pane_id), None)
             if not cur or not cur.get("agent"):
                 break

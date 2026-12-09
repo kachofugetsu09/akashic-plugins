@@ -191,9 +191,119 @@ async def register_operations(ctx: Context, service: HerdrService) -> None:
                 ),
             ),
         ),
+        OperationSpec(
+            operation_id="herdr.commands", path=("herdr", "commands"), summary="列出指定运行器的斜杠命令与技能目录",
+            options=(
+                m_opt,
+                OptionSpec("agent", "运行器（codex/agy/claude）", default="codex"),
+                OptionSpec("cwd", "项目目录路径", default=""),
+                OptionSpec("kind", "slash 或 skill", default="slash"),
+            ),
+            mirrors=("http:herdr:GET /api/dashboard/herdr/commands",),
+            handler=_wrap(
+                lambda d: f"{len(d.get('items', []))} 条命令/技能",
+                lambda r: service.list_commands(
+                    _opt_str(r, "machine_id", "local"),
+                    _opt_str(r, "agent", "codex"),
+                    cwd=_opt_str(r, "cwd"),
+                    kind=_opt_str(r, "kind", "slash"),
+                ),
+            ),
+        ),
+        OperationSpec(
+            operation_id="herdr.files", path=("herdr", "files"), summary="列出或筛选工作区内的文件列表",
+            options=(m_opt, OptionSpec("cwd", "目录路径", default=""), OptionSpec("q", "过滤关键词", default="")),
+            mirrors=("http:herdr:GET /api/dashboard/herdr/files",),
+            handler=_wrap(
+                lambda d: f"{len(d.get('files', []))} 个文件",
+                lambda r: service.list_files(_opt_str(r, "machine_id", "local"), _opt_str(r, "cwd"), query=_opt_str(r, "q")),
+            ),
+        ),
+        OperationSpec(
+            operation_id="herdr.search", path=("herdr", "search"), summary="按标题或正文检索跨机器 Herdr 会话",
+            options=(OptionSpec("q", "检索关键词", default=""),),
+            mirrors=("http:herdr:GET /api/dashboard/herdr/search",),
+            handler=_wrap(lambda d: f"命中 {len(d.get('hits', []))} 条会话", lambda r: service.search_sessions(_opt_str(r, "q"))),
+        ),
+        OperationSpec(
+            operation_id="herdr.prs", path=("herdr", "prs"), summary="查询指定项目目录关联的 GitHub Pull Requests",
+            options=(m_opt, OptionSpec("cwd", "目录路径", default="")),
+            mirrors=("http:herdr:GET /api/dashboard/herdr/prs",),
+            handler=_wrap(
+                lambda d: f"{len(d.get('prs', []))} 个 PR",
+                lambda r: service.list_prs(_opt_str(r, "machine_id", "local"), _opt_str(r, "cwd")),
+            ),
+        ),
+        OperationSpec(
+            operation_id="herdr.session.pin", path=("herdr", "session", "pin"), summary="置顶或取消置顶指定 Herdr 会话",
+            options=(m_opt, p_opt, OptionSpec("pinned", "是否置顶", "bool", default=True)),
+            mirrors=("http:herdr:POST /api/dashboard/herdr/pins",),
+            handler=_wrap(
+                lambda d: "已更新置顶状态" if d.get("ok") else "更新失败",
+                lambda r: _sync_call(lambda: service.set_pin(_opt_str(r, "machine_id", "local"), _opt_str(r, "pane_id"), _opt_bool(r, "pinned", True))),
+            ),
+        ),
+        OperationSpec(
+            operation_id="herdr.session.mute", path=("herdr", "session", "mute"), summary="静音或取消静音指定 Herdr 会话提醒",
+            options=(m_opt, p_opt, OptionSpec("muted", "是否静音", "bool", default=True)),
+            mirrors=("http:herdr:POST /api/dashboard/herdr/mutes",),
+            handler=_wrap(
+                lambda d: "已更新静音状态" if d.get("ok") else "更新失败",
+                lambda r: _sync_call(lambda: service.set_mute(_opt_str(r, "machine_id", "local"), _opt_str(r, "pane_id"), _opt_bool(r, "muted", True))),
+            ),
+        ),
+        OperationSpec(
+            operation_id="herdr.session.rename", path=("herdr", "session", "rename"), summary="重命名 Herdr 会话展示标题",
+            options=(m_opt, p_opt, OptionSpec("title", "新标题（留空恢复默认）", default="")),
+            mirrors=("http:herdr:POST /api/dashboard/herdr/rename",),
+            handler=_wrap(
+                lambda _: "已更新会话标题",
+                lambda r: _sync_call(lambda: service.rename_session(_opt_str(r, "machine_id", "local"), _opt_str(r, "pane_id"), _opt_str(r, "title"))),
+            ),
+        ),
+        OperationSpec(
+            operation_id="herdr.archive.list", path=("herdr", "archive", "list"), summary="列出已归档的 Herdr 会话",
+            options=(),
+            mirrors=("http:herdr:GET /api/dashboard/herdr/archive",),
+            handler=_wrap(lambda d: f"{len(d.get('items', []))} 条归档会话", lambda _: _sync_call(service.list_archived)),
+        ),
+        OperationSpec(
+            operation_id="herdr.archive.set", path=("herdr", "archive", "set"), summary="归档或还原指定 Herdr 会话",
+            options=(m_opt, p_opt, OptionSpec("archived", "是否归档", "bool", default=True)),
+            mirrors=("http:herdr:POST /api/dashboard/herdr/archive",),
+            handler=_wrap(
+                lambda _: "已更新归档状态",
+                lambda r: _sync_call(lambda: service.archive_session(_opt_str(r, "machine_id", "local"), _opt_str(r, "pane_id"), _opt_bool(r, "archived", True))),
+            ),
+        ),
+        OperationSpec(
+            operation_id="herdr.session.restart", path=("herdr", "session", "restart"), summary="在原窗格重启并续接 Agent 会话",
+            options=(m_opt, p_opt),
+            mirrors=("http:herdr:POST /api/dashboard/herdr/restart",),
+            handler=_wrap(lambda _: "已重启会话", lambda r: service.restart_session(_opt_str(r, "machine_id", "local"), _opt_str(r, "pane_id"))),
+        ),
+        OperationSpec(
+            operation_id="herdr.session.compact", path=("herdr", "session", "compact"), summary="向空闲 Agent 会话发送上下文压缩指令（/compact）",
+            options=(m_opt, p_opt),
+            mirrors=("http:herdr:POST /api/dashboard/herdr/compact",),
+            handler=_wrap(lambda _: "已触发上下文压缩", lambda r: service.compact_session(_opt_str(r, "machine_id", "local"), _opt_str(r, "pane_id"))),
+        ),
+        OperationSpec(
+            operation_id="herdr.session.permission", path=("herdr", "session", "permission"), summary="切换指定 Agent 会话的审批模式（ask/accept_edits/auto）",
+            options=(m_opt, p_opt, OptionSpec("permission", "权限策略（ask/accept_edits/auto）", default="ask")),
+            mirrors=("http:herdr:POST /api/dashboard/herdr/permission-mode",),
+            handler=_wrap(
+                lambda d: f"已切换审批模式为 {d.get('permission')}",
+                lambda r: service.set_permission_mode(_opt_str(r, "machine_id", "local"), _opt_str(r, "pane_id"), _opt_str(r, "permission", "ask")),
+            ),
+        ),
     ]
     for spec in specs:
         _ = await ops.register(ctx, spec)
+
+
+async def _sync_call(fn: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+    return fn()
 
 
 async def _remove_machine(service: HerdrService, machine_id: str) -> dict[str, Any]:
