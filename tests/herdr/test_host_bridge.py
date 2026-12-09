@@ -35,12 +35,12 @@ class _FakeCtx:
         finally:
             self.scope_depth -= 1
 
-    def entrypoint(self, fn: Any) -> Any:
-        async def _wrapped(*args: Any, **kwargs: Any) -> Any:
+    async def spawn(self, coroutine: Any, *, name: str) -> asyncio.Task[Any]:
+        async def run() -> Any:
             async with self.runtime_scope():
-                return await fn(*args, **kwargs)
+                return await coroutine
 
-        return _wrapped
+        return asyncio.create_task(run(), name=name)
 
 
 class _FakeProcessStreams:
@@ -133,3 +133,59 @@ def test_service_switches_local_machine_to_host_bridge_stream(tmp_path: Path, mo
     assert isinstance(client, RemoteHerdrClient)
     assert client._local_on_host is True
     assert client._host_streams == (ctx, streams)
+
+
+@pytest.mark.asyncio
+async def test_fiber_drains_idle_bridge_readers_before_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent.plugin_composition import CompositionRoot, Context
+    from agent.plugin_composition.context import drain_deadline
+    from plugins.host_execution.contract import PROCESS_STREAMS
+
+    class IdleStreams(_FakeProcessStreams):
+        def __init__(self) -> None:
+            super().__init__()
+            self.readers: set[str] = set()
+            self.idle = asyncio.Event()
+
+        async def open(self, ctx, owner_key, **kwargs):
+            return "stream-1"
+
+        async def read(self, ctx, owner_key, *, identity, stream, offset):
+            self.readers.add(stream)
+            if self.readers == {"stdout", "stderr"}:
+                self.idle.set()
+            await asyncio.Future()
+
+        async def close(self, ctx, owner_key, *, identity):
+            self.closed.append(identity)
+            return True
+
+    monkeypatch.setenv("AKASHIC_EXECUTION_MODE", "host-bridge")
+    root = CompositionRoot("herdr-idle-bridge-shutdown")
+    service = HerdrService(tmp_path)
+    streams = IdleStreams()
+
+    async def provide(ctx: Context) -> None:
+        await ctx.provide(PROCESS_STREAMS, streams)
+
+    async def attach(ctx: Context) -> None:
+        service.attach_process_streams(ctx, ctx.require(PROCESS_STREAMS))
+        await ctx.effect(lambda: service.detach_process_streams, label="herdr-host-streams-cleanup")
+
+    await root.mount(provide, name="host-execution")
+    fiber = await root.mount(attach, name="herdr-host-streams", inject=(PROCESS_STREAMS,))
+    client = service._client_for("local")
+    assert isinstance(client, RemoteHerdrClient)
+    try:
+        await client._ensure_bridge()
+        await asyncio.wait_for(streams.idle.wait(), timeout=2)
+        deadline = drain_deadline.set(asyncio.get_running_loop().time() + 0.4)
+        try:
+            await fiber.dispose()
+        finally:
+            drain_deadline.reset(deadline)
+        assert streams.closed == ["stream-1"]
+        assert client._reader_task is None and client._stderr_task is None
+    finally:
+        await client.close()
+        await root.dispose()
