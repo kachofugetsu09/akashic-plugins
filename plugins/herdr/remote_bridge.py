@@ -1,0 +1,620 @@
+"""远端机器 SSH 单文件轻桥客户端：一条 stdio NDJSON 管道复用 RPC、事件流、Transcript 增量读与图片上传。"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import secrets
+from collections.abc import Callable, Coroutine
+from pathlib import Path
+from typing import Any
+
+from .protocol import (
+    EVENT_KINDS,
+    HerdrError,
+    HerdrTimeoutError,
+    HerdrUnavailableError,
+    MAX_LINE_BYTES,
+    MachineConfig,
+)
+
+EventCallback = Callable[[dict[str, Any]], Coroutine[Any, Any, None]]
+
+REMOTE_BRIDGE_SCRIPT = r'''
+import base64, json, os, secrets, shutil, socket, subprocess, sys, threading, time
+from pathlib import Path
+
+_CFG = json.loads(base64.b64decode(sys.argv[2]).decode("utf-8"))
+EVENT_KINDS = _CFG["event_kinds"]
+SESSION = _CFG["session"]
+EXPLICIT_SOCK = _CFG["socket_path"]
+HERDR_BIN = _CFG["herdr_bin"]
+OUT_LOCK = threading.Lock()
+
+def emit(obj):
+    line = json.dumps(obj, ensure_ascii=False) + "\n"
+    with OUT_LOCK:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+
+def sock_path():
+    if EXPLICIT_SOCK:
+        return Path(EXPLICIT_SOCK).expanduser()
+    cfg = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "herdr"
+    return cfg / "herdr.sock" if (not SESSION or SESSION == "default") else cfg / "sessions" / SESSION / "herdr.sock"
+
+def rpc_once(method, params, timeout=10.0):
+    sp = sock_path()
+    if not sp.exists():
+        raise RuntimeError(f"herdr_unavailable:socket not found {sp}")
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect(str(sp))
+        req = json.dumps({"id": secrets.token_hex(4), "method": method, "params": params or {}}) + "\n"
+        s.sendall(req.encode("utf-8"))
+        buf = bytearray()
+        while True:
+            ch = s.recv(65536)
+            if not ch:
+                break
+            buf.extend(ch)
+            if b"\n" in ch:
+                break
+        line = bytes(buf).split(b"\n", 1)[0]
+        if not line:
+            raise RuntimeError("herdr_unavailable:empty response")
+        msg = json.loads(line.decode("utf-8", errors="replace"))
+        if msg.get("error"):
+            err = msg["error"]
+            raise RuntimeError(f"{err.get('code','error')}:{err.get('message','error')}")
+        return msg.get("result") or {}
+    finally:
+        s.close()
+
+def ensure_server():
+    if sock_path().exists():
+        try:
+            rpc_once("ping", {}, 2.0)
+            return {"ok": True}
+        except Exception:
+            pass
+    env = dict(os.environ)
+    extra_bins = [str(Path.home() / ".local" / "bin"), str(Path.home() / ".cargo" / "bin"), "/usr/local/bin"]
+    cur_path = env.get("PATH", "")
+    parts = [p for p in extra_bins if p not in cur_path.split(":")]
+    if parts:
+        env["PATH"] = ":".join(parts + ([cur_path] if cur_path else []))
+    binary = HERDR_BIN or shutil.which("herdr", path=env["PATH"]) or str(Path.home() / ".local" / "bin" / "herdr")
+    if not Path(binary).exists():
+        raise RuntimeError("herdr_unavailable:herdr binary not found on remote host")
+    cmd = [binary]
+    if SESSION and SESSION != "default":
+        cmd.extend(["--session", SESSION])
+    cmd.append("server")
+    subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    for _ in range(40):
+        time.sleep(0.15)
+        if sock_path().exists():
+            try:
+                rpc_once("ping", {}, 1.5)
+                return {"ok": True}
+            except Exception:
+                pass
+    raise RuntimeError("herdr_unavailable:failed to start remote herdr server")
+
+def start_sub_thread():
+    def loop():
+        while True:
+            try:
+                sp = sock_path()
+                if not sp.exists():
+                    time.sleep(1.5)
+                    continue
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                s.connect(str(sp))
+                subs = [{"type": k} for k in EVENT_KINDS]
+                s.sendall((json.dumps({"id": "sub", "method": "events.subscribe", "params": {"subscriptions": subs}}) + "\n").encode("utf-8"))
+                fh = s.makefile("rb")
+                _ = fh.readline()
+                emit({"kind": "ready"})
+                for raw in fh:
+                    if not raw:
+                        break
+                    try:
+                        ev = json.loads(raw.decode("utf-8", errors="replace"))
+                    except Exception:
+                        continue
+                    if isinstance(ev, dict) and isinstance(ev.get("event"), str):
+                        emit({"kind": "event", "payload": ev})
+                s.close()
+            except Exception as exc:
+                emit({"kind": "sub_error", "message": str(exc)})
+                time.sleep(1.5)
+    t = threading.Thread(target=loop, daemon=True)
+    t.start()
+
+def locate_transcript(agent, kind, value, cwd):
+    home = Path.home()
+    if kind == "path" and value:
+        p = Path(value).expanduser()
+        return str(p) if p.is_file() else None
+    if agent == "agy":
+        conv_id = value.strip() if value else ""
+        if not conv_id and cwd:
+            cf = home / ".gemini" / "antigravity-cli" / "cache" / "last_conversations.json"
+            if cf.is_file():
+                try:
+                    mp = json.loads(cf.read_text(encoding="utf-8"))
+                    if isinstance(mp, dict):
+                        conv_id = str(mp.get(cwd) or mp.get(str(Path(cwd).expanduser().resolve())) or "")
+                except Exception:
+                    conv_id = ""
+        if not conv_id:
+            return None
+        for rn in ("antigravity-cli", "antigravity"):
+            p = home / ".gemini" / rn / "brain" / conv_id.lower() / ".system_generated" / "logs" / "transcript.jsonl"
+            if p.is_file():
+                return str(p)
+        return None
+    if not value:
+        return None
+    if agent == "codex":
+        sess_root = home / ".codex" / "sessions"
+        best, best_m = None, -1.0
+        if sess_root.is_dir():
+            for p in sess_root.rglob("rollout-*.jsonl"):
+                n = p.name
+                if n.endswith(f"-{value}.jsonl") or f"-{value}_" in n or n.endswith(f"_{value}.jsonl"):
+                    m = p.stat().st_mtime
+                    if m > best_m:
+                        best, best_m = str(p), m
+        return best
+    if agent == "claude":
+        proj_root = home / ".claude" / "projects"
+        if cwd:
+            slug = "".join(c if c.isalnum() else "-" for c in cwd)
+            cand = proj_root / slug / f"{value}.jsonl"
+            if cand.is_file():
+                return str(cand)
+        if proj_root.is_dir():
+            for d in proj_root.iterdir():
+                cand = d / f"{value}.jsonl"
+                if cand.is_file():
+                    return str(cand)
+    return None
+
+def handle(req):
+    op = req.get("op")
+    p = req.get("params") or {}
+    if op == "rpc":
+        return rpc_once(p["method"], p.get("params"), float(p.get("timeout", 10.0)))
+    if op == "ensure_server":
+        return ensure_server()
+    if op == "locate_transcript":
+        return {"path": locate_transcript(p.get("agent",""), p.get("kind",""), p.get("value",""), p.get("cwd","")), "home": str(Path.home())}
+    if op == "read_slice":
+        t = Path(p["path"])
+        if not t.is_file():
+            return {"exists": False, "size": 0, "offset": 0, "b64": ""}
+        sz = t.stat().st_size
+        start = min(max(0, int(p.get("offset", 0))), sz)
+        lim = max(0, min(int(p.get("limit", 512*1024)), sz - start))
+        with t.open("rb") as fh:
+            fh.seek(start)
+            chunk = fh.read(lim)
+        nl = chunk.rfind(b"\n")
+        if nl >= 0:
+            chunk = chunk[: nl + 1]
+        elif start + len(chunk) < sz and len(chunk) >= int(p.get("limit", 512*1024)):
+            with t.open("rb") as fh:
+                fh.seek(start + len(chunk))
+                chunk = chunk + fh.readline(4 * 1024 * 1024)
+        else:
+            chunk = b""
+        return {"exists": True, "size": sz, "offset": start + len(chunk), "b64": base64.b64encode(chunk).decode("ascii")}
+    if op == "list_dirs":
+        r = Path(p.get("path") or "~").expanduser().resolve()
+        if not r.is_dir():
+            raise RuntimeError(f"not_found:{r}")
+        entries = [{"name": c.name, "path": str(c)} for c in sorted(r.iterdir(), key=lambda x: x.name.lower()) if not c.name.startswith(".") and c.is_dir()]
+        return {"path": str(r), "home": str(Path.home()), "entries": entries[:200]}
+    if op == "mkdir":
+        raw_name = str(p.get("name") or "").strip()
+        name = Path(raw_name).name
+        if not name or name in {".", ".."} or "/" in raw_name or "\\" in raw_name:
+            raise RuntimeError("bad_request:invalid directory name")
+        target = Path(p.get("parent") or "~").expanduser().resolve() / name
+        target.mkdir(parents=True, exist_ok=True)
+        return {"path": str(target)}
+    if op == "write_upload":
+        name = Path(str(p.get("name") or "upload.bin")).name.strip()
+        root_dir = Path.home() / ".cache" / "akashic-herdr-uploads"
+        root_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(root_dir, 0o700)
+        base = root_dir / secrets.token_hex(6)
+        base.mkdir(mode=0o700, parents=True, exist_ok=False)
+        dest = base / name
+        dest.write_bytes(base64.b64decode(p["b64"]))
+        os.chmod(dest, 0o600)
+        return {"path": str(dest)}
+    if op == "read_image":
+        t = Path(p["path"]).expanduser().resolve()
+        home = Path.home().resolve()
+        if not (str(t).startswith(str(home) + os.sep) or str(t).startswith("/tmp/")):
+            raise RuntimeError("forbidden:path outside home/tmp")
+        if not t.is_file() or t.stat().st_size > 20 * 1024 * 1024:
+            raise RuntimeError("not_found:image unavailable")
+        raw_bytes = t.read_bytes()
+        ok_magic = (
+            raw_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+            or raw_bytes.startswith(b"\xff\xd8\xff")
+            or raw_bytes.startswith((b"GIF87a", b"GIF89a"))
+            or (len(raw_bytes) >= 12 and raw_bytes.startswith(b"RIFF") and raw_bytes[8:12] == b"WEBP")
+            or raw_bytes.startswith(b"BM")
+        )
+        if not ok_magic:
+            raise RuntimeError("forbidden:not a valid image file")
+        return {"b64": base64.b64encode(raw_bytes).decode("ascii")}
+    raise RuntimeError(f"bad_request:unknown op {op}")
+
+start_sub_thread()
+emit({"kind": "hello", "home": str(Path.home())})
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    req = json.loads(raw)
+    rid = req.get("id")
+    try:
+        emit({"kind": "res", "id": rid, "result": handle(req)})
+    except Exception as exc:
+        text = str(exc)
+        code, msg = text.split(":", 1) if ":" in text else ("error", text)
+        emit({"kind": "res", "id": rid, "error": {"code": code, "message": msg}})
+'''
+
+
+MAX_STREAM_CHUNK = 512 * 1024
+
+
+class RemoteHerdrClient:
+    """经 SSH 或 Host-Bridge stdio NDJSON 轻桥管理 Herdr 节点，接口与 LocalHerdrClient 保持对称。"""
+
+    def __init__(
+        self,
+        machine: MachineConfig,
+        *,
+        host_streams: tuple[Any, Any] | None = None,
+        local_on_host: bool = False,
+    ) -> None:
+        self.machine = machine
+        self._host_streams = host_streams
+        self._local_on_host = local_on_host
+        self._proc: asyncio.subprocess.Process | None = None
+        self._stream_id: str | None = None
+        self._reader_task: asyncio.Task[None] | None = None
+        self._stderr_task: asyncio.Task[None] | None = None
+        self._disconnected = asyncio.Event()
+        self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self._callbacks: set[EventCallback] = set()
+        self._lock = asyncio.Lock()
+        self._write_lock = asyncio.Lock()
+        self.remote_home: str = ""
+
+    def _owner_key(self) -> str:
+        return f"herdr:{self.machine.id}"
+
+    def _disconnect_error(self) -> HerdrUnavailableError:
+        label = self.machine.ssh_target or self.machine.label or self.machine.id
+        return HerdrUnavailableError(f"Herdr 桥接已断开 ({label})")
+
+    def _handle_line(self, raw: bytes) -> None:
+        if not raw:
+            return
+        try:
+            msg = json.loads(raw.decode("utf-8", errors="replace"))
+        except json.JSONDecodeError:
+            return
+        if not isinstance(msg, dict):
+            return
+        kind = msg.get("kind")
+        if kind == "hello":
+            self.remote_home = str(msg.get("home") or "")
+        elif kind == "res":
+            fut = self._pending.pop(str(msg.get("id") or ""), None)
+            if fut and not fut.done():
+                if msg.get("error"):
+                    err = msg["error"]
+                    code = str(err.get("code") or "error")
+                    message = str(err.get("message") or "error")
+                    if code == "herdr_unavailable":
+                        fut.set_exception(HerdrUnavailableError(message))
+                    else:
+                        fut.set_exception(HerdrError(code, message))
+                else:
+                    fut.set_result(dict(msg.get("result") or {}))
+        elif kind == "event":
+            payload = msg.get("payload")
+            if isinstance(payload, dict):
+                for cb in list(self._callbacks):
+                    asyncio.create_task(cb(payload))
+
+    def _fail_pending(self) -> None:
+        err = self._disconnect_error()
+        for fut in list(self._pending.values()):
+            if not fut.done():
+                fut.set_exception(err)
+        self._pending.clear()
+
+    def _build_argv(self) -> tuple[str, ...]:
+        script_b64 = base64.b64encode(REMOTE_BRIDGE_SCRIPT.encode("utf-8")).decode("ascii")
+        cfg_b64 = base64.b64encode(
+            json.dumps(
+                {
+                    "event_kinds": list(EVENT_KINDS),
+                    "session": self.machine.session or "default",
+                    "socket_path": self.machine.socket_path or "",
+                    "herdr_bin": self.machine.herdr_bin or "",
+                }
+            ).encode("utf-8")
+        ).decode("ascii")
+        if self._local_on_host:
+            return (
+                "python3",
+                "-u",
+                "-c",
+                "import base64,sys; exec(base64.b64decode(sys.argv[1]))",
+                script_b64,
+                cfg_b64,
+            )
+        if not self.machine.ssh_target:
+            raise HerdrUnavailableError(f"机器 {self.machine.id} 未配置 ssh_target")
+        remote_cmd = (
+            "python3 -u -c "
+            "'import base64,sys; exec(base64.b64decode(sys.argv[1]))' "
+            f"{script_b64} {cfg_b64}"
+        )
+        return (
+            "ssh",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=8",
+            "-o",
+            "ServerAliveInterval=15",
+            "-o",
+            "ServerAliveCountMax=3",
+            "--",
+            self.machine.ssh_target,
+            remote_cmd,
+        )
+
+    async def _drain_stderr(self, proc: asyncio.subprocess.Process) -> None:
+        if proc.stderr is None:
+            return
+        try:
+            while await proc.stderr.read(4096):
+                pass
+        except (asyncio.CancelledError, OSError):
+            pass
+
+    async def _drain_stderr_streams(self, ctx: Any, streams: Any, owner_key: str, identity: str) -> None:
+        offset = 0
+        try:
+            while True:
+                out = await streams.read(ctx, owner_key, identity=identity, stream="stderr", offset=offset)
+                offset = out.next_offset
+                if out.eof:
+                    return
+        except (asyncio.CancelledError, Exception):
+            return
+
+    async def _ensure_bridge(self) -> None:
+        async with self._lock:
+            if self._host_streams is not None:
+                if self._stream_id is not None and not self._disconnected.is_set():
+                    return
+                argv = self._build_argv()
+                ctx, streams = self._host_streams
+                owner_key = self._owner_key()
+                async with ctx.runtime_scope():
+                    identity = await streams.open(ctx, owner_key, argv=argv, cwd="/", env={})
+                self._disconnected = asyncio.Event()
+                self._stream_id = identity
+                self._reader_task = asyncio.create_task(
+                    ctx.entrypoint(self._read_loop_streams)(ctx, streams, owner_key, identity, self._disconnected)
+                )
+                self._stderr_task = asyncio.create_task(
+                    ctx.entrypoint(self._drain_stderr_streams)(ctx, streams, owner_key, identity)
+                )
+                return
+
+            if self._proc and self._proc.returncode is None and not self._disconnected.is_set():
+                return
+            argv = self._build_argv()
+            proc = await asyncio.create_subprocess_exec(
+                *argv,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                limit=MAX_LINE_BYTES,
+            )
+            self._disconnected = asyncio.Event()
+            self._proc = proc
+            self._reader_task = asyncio.create_task(self._read_loop(proc, self._disconnected))
+            self._stderr_task = asyncio.create_task(self._drain_stderr(proc))
+
+    async def _read_loop(self, proc: asyncio.subprocess.Process, disconnected: asyncio.Event) -> None:
+        assert proc.stdout is not None
+        try:
+            while True:
+                raw = await proc.stdout.readline()
+                if not raw:
+                    break
+                self._handle_line(raw)
+        finally:
+            disconnected.set()
+            if proc.returncode is None:
+                proc.terminate()
+            self._fail_pending()
+
+    async def _read_loop_streams(
+        self,
+        ctx: Any,
+        streams: Any,
+        owner_key: str,
+        identity: str,
+        disconnected: asyncio.Event,
+    ) -> None:
+        offset = 0
+        buf = bytearray()
+        try:
+            while True:
+                out = await streams.read(ctx, owner_key, identity=identity, stream="stdout", offset=offset)
+                offset = out.next_offset
+                if out.data:
+                    buf.extend(out.data)
+                    while b"\n" in buf:
+                        line, _, tail = buf.partition(b"\n")
+                        buf = bytearray(tail)
+                        self._handle_line(bytes(line))
+                    if len(buf) > MAX_LINE_BYTES:
+                        buf.clear()
+                if out.eof:
+                    if buf:
+                        self._handle_line(bytes(buf))
+                    break
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+        finally:
+            disconnected.set()
+            if self._stream_id == identity:
+                self._stream_id = None
+            try:
+                await streams.close(ctx, owner_key, identity=identity)
+            except Exception:
+                pass
+            self._fail_pending()
+
+    async def _write_payload(self, data: bytes, timeout: float) -> None:
+        async with self._write_lock:
+            if self._host_streams is not None:
+                identity = self._stream_id
+                if not identity:
+                    raise self._disconnect_error()
+                ctx, streams = self._host_streams
+                owner_key = self._owner_key()
+                async with ctx.runtime_scope():
+                    for start in range(0, len(data), MAX_STREAM_CHUNK):
+                        chunk = data[start : start + MAX_STREAM_CHUNK]
+                        await asyncio.wait_for(
+                            streams.write(ctx, owner_key, identity=identity, data=chunk),
+                            timeout=min(10.0, timeout),
+                        )
+                return
+            proc = self._proc
+            if not proc or proc.stdin is None:
+                raise self._disconnect_error()
+            proc.stdin.write(data)
+            await asyncio.wait_for(proc.stdin.drain(), timeout=min(5.0, timeout))
+
+    async def _request(self, op: str, params: dict[str, Any], timeout: float = 15.0) -> dict[str, Any]:
+        await self._ensure_bridge()
+        rid = secrets.token_hex(6)
+        fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        self._pending[rid] = fut
+        payload = (json.dumps({"id": rid, "op": op, "params": params}, ensure_ascii=False) + "\n").encode("utf-8")
+        try:
+            await self._write_payload(payload, timeout)
+            return await asyncio.wait_for(fut, timeout=timeout)
+        except asyncio.TimeoutError as exc:
+            raise HerdrTimeoutError(f"远端操作超时: {op}") from exc
+        finally:
+            self._pending.pop(rid, None)
+
+    async def ensure_server(self) -> None:
+        await self._request("ensure_server", {}, timeout=20.0)
+
+    async def call(self, method: str, params: dict[str, Any] | None = None, timeout: float = 10.0) -> dict[str, Any]:
+        return await self._request("rpc", {"method": method, "params": params or {}, "timeout": timeout}, timeout=timeout + 5.0)
+
+    async def snapshot(self) -> dict[str, Any]:
+        res = await self.call("session.snapshot", {}, timeout=8.0)
+        snap = res.get("snapshot")
+        if not isinstance(snap, dict):
+            raise HerdrUnavailableError("远端 herdr 返回空快照")
+        return snap
+
+    async def subscribe(self, on_event: EventCallback, stop: asyncio.Event) -> None:
+        await self._ensure_bridge()
+        disconnected = self._disconnected
+        self._callbacks.add(on_event)
+        try:
+            stop_task = asyncio.create_task(stop.wait())
+            disc_task = asyncio.create_task(disconnected.wait())
+            done, pending = await asyncio.wait({stop_task, disc_task}, return_when=asyncio.FIRST_COMPLETED)
+            for t in pending:
+                t.cancel()
+            if disc_task in done and not stop.is_set():
+                raise self._disconnect_error()
+        finally:
+            self._callbacks.discard(on_event)
+
+    async def locate_transcript(self, agent: str, kind: str, value: str, cwd: str) -> str | None:
+        res = await self._request("locate_transcript", {"agent": agent, "kind": kind, "value": value, "cwd": cwd})
+        path = res.get("path")
+        return str(path) if isinstance(path, str) and path else None
+
+    async def read_file_slice(self, path: str, offset: int = 0, limit: int = 512 * 1024) -> dict[str, Any]:
+        res = await self._request("read_slice", {"path": path, "offset": offset, "limit": limit})
+        raw = base64.b64decode(res.get("b64") or "")
+        return {"exists": bool(res.get("exists")), "size": int(res.get("size") or 0), "offset": int(res.get("offset") or 0), "data": raw}
+
+    async def list_dirs(self, base_path: str = "") -> dict[str, Any]:
+        return await self._request("list_dirs", {"path": base_path})
+
+    async def mkdir(self, parent: str, name: str) -> dict[str, Any]:
+        return await self._request("mkdir", {"parent": parent, "name": name})
+
+    async def write_upload(self, _upload_root: Path, filename: str, data: bytes) -> str:
+        res = await self._request("write_upload", {"name": filename, "b64": base64.b64encode(data).decode("ascii")}, timeout=30.0)
+        return str(res["path"])
+
+    async def read_image(self, path: str) -> bytes:
+        res = await self._request("read_image", {"path": path}, timeout=20.0)
+        return base64.b64decode(res.get("b64") or "")
+
+    async def close(self) -> None:
+        self._disconnected.set()
+        for task in (self._reader_task, self._stderr_task):
+            if task:
+                task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):
+                    pass
+        self._reader_task = None
+        self._stderr_task = None
+        if self._stream_id and self._host_streams is not None:
+            identity = self._stream_id
+            self._stream_id = None
+            ctx, streams = self._host_streams
+            try:
+                async with ctx.runtime_scope():
+                    await streams.close(ctx, self._owner_key(), identity=identity)
+            except Exception:
+                pass
+        if self._proc and self._proc.returncode is None:
+            self._proc.terminate()
+            try:
+                await asyncio.wait_for(self._proc.wait(), timeout=2.0)
+            except asyncio.TimeoutError:
+                self._proc.kill()
+                try:
+                    await asyncio.wait_for(self._proc.wait(), timeout=2.0)
+                except asyncio.TimeoutError:
+                    pass
+        self._proc = None
