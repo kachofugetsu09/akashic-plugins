@@ -51,9 +51,12 @@ class HerdrService:
         self._transcript_cache: dict[tuple[str, str, str], str] = {}
         self._pane_settings: dict[str, dict[str, str]] = {}
         self._catalog_cache: dict[tuple[str, str], tuple[float, dict[str, object]]] = {}
+        self._catalog_inflight: dict[tuple[str, str], asyncio.Task[dict[str, object]]] = {}
+        self._warmed_machines: set[str] = set()
         self._pane_locks: dict[str, asyncio.Lock] = {}
         self._host_streams: tuple[Any, Any] | None = None
         self._closed = False
+        self._load_catalog_disk_cache()
 
     def attach_process_streams(self, ctx: Any, streams: Any) -> None:
         """绑定宿主进程管道：容器 host-bridge 模式下由宿主机直连本机 Herdr 与 SSH。"""
@@ -102,6 +105,9 @@ class HerdrService:
 
     async def close(self) -> None:
         self._closed = True
+        for task in list(self._catalog_inflight.values()):
+            task.cancel()
+        self._catalog_inflight.clear()
         for stop, task in list(self._watchers.values()):
             stop.set()
             task.cancel()
@@ -256,12 +262,80 @@ class HerdrService:
                                 sess["model"] = meta["model"]
                             if meta.get("effort") and not sess.get("effort"):
                                 sess["effort"] = meta["effort"]
+            if snap.get("online") and cfg.id not in self._warmed_machines and not self._closed:
+                self._warmed_machines.add(cfg.id)
+                for kind in ("codex", "agy", "claude"):
+                    self._schedule_catalog_fetch(cfg.id, kind)
         return {
             "machines": machines,
             "harnesses": list(HARNESS_CATALOG),
             "blocked_count": blocked_count,
             "working_count": working_count,
         }
+
+    def _catalog_cache_path(self) -> Path:
+        return self.data_root / "catalog_cache.json"
+
+    def _load_catalog_disk_cache(self) -> None:
+        path = self._catalog_cache_path()
+        if not path.is_file():
+            return
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        if not isinstance(raw, dict):
+            return
+        now_wall = time.time()
+        now_mono = time.monotonic()
+        for k, entry in raw.items():
+            if not isinstance(k, str) or "|" not in k or not isinstance(entry, dict):
+                continue
+            saved_at = entry.get("saved_at")
+            data = entry.get("data")
+            if not isinstance(saved_at, (int, float)) or not isinstance(data, dict):
+                continue
+            if now_wall - float(saved_at) > 86400 or data.get("state") != "ready":
+                continue
+            mid, kind = k.split("|", 1)
+            # 标记为可立即展示，同时超过 300s 后台自动刷新
+            self._catalog_cache[(mid, kind)] = (now_mono - 240.0, data)
+
+    def _save_catalog_disk_cache(self) -> None:
+        path = self._catalog_cache_path()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            now_wall = time.time()
+            payload: dict[str, object] = {}
+            for (mid, kind), (_, data) in self._catalog_cache.items():
+                if data.get("state") == "ready":
+                    payload[f"{mid}|{kind}"] = {"saved_at": now_wall, "data": data}
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(path)
+        except OSError:
+            pass
+
+    def _schedule_catalog_fetch(self, machine_id: str, kind: str) -> asyncio.Task[dict[str, object]]:
+        key = (machine_id, kind.strip().lower())
+        existing = self._catalog_inflight.get(key)
+        if existing and not existing.done():
+            return existing
+
+        async def _run() -> dict[str, object]:
+            try:
+                data = await self._client_for(machine_id).model_catalog(key[1])
+                self._catalog_cache[key] = (time.monotonic(), data)
+                if data.get("state") == "ready":
+                    self._save_catalog_disk_cache()
+                return data
+            finally:
+                if self._catalog_inflight.get(key) is task:
+                    self._catalog_inflight.pop(key, None)
+
+        task = asyncio.create_task(_run())
+        self._catalog_inflight[key] = task
+        return task
 
     async def model_catalog(self, machine_id: str, kind: str, *, refresh: bool = False) -> dict[str, object]:
         key = (machine_id, kind.strip().lower())
@@ -271,9 +345,12 @@ class HerdrService:
             ttl = 300.0 if cached.get("state") == "ready" else 15.0
             if now - ts < ttl:
                 return cached
-        data = await self._client_for(machine_id).model_catalog(kind)
-        self._catalog_cache[key] = (now, data)
-        return data
+            # 有已就绪缓存时：先返回并静默刷新，不让用户盯着"正在读取模型…"等待 5 秒。
+            if cached.get("state") == "ready":
+                self._schedule_catalog_fetch(machine_id, key[1])
+                return cached
+        task = self._schedule_catalog_fetch(machine_id, key[1])
+        return await task
 
     async def upsert_machine(self, row: dict[str, Any]) -> dict[str, Any]:
         cfg = self.registry.upsert(row)

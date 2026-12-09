@@ -268,10 +268,12 @@
 }
 .herdr-search-clear:hover { color: var(--ak-ink-primary); }
 
-/* 列表滚动区 + 24px 边缘渐隐 */
+/* 列表滚动区：严格禁止水平滚动（避免长会话标题撑宽侧栏） */
 .herdr-navigation {
   flex: 1;
+  min-width: 0;
   min-height: 0;
+  overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
   padding-inline: 10px;
@@ -422,6 +424,8 @@
 /* 1px 树形细线：18px + 9px，精确落于 18px 文件夹图标中心正下方 */
 .herdr-group-sessions {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
   gap: 1px;
   margin: 1px 0 4px 18px;
   padding: 0 0 0 9px;
@@ -433,6 +437,9 @@
 .herdr-session-row {
   position: relative;
   display: flex;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
   align-items: center;
   border-radius: var(--ak-radius-sm);
   transition: background-color 120ms ease;
