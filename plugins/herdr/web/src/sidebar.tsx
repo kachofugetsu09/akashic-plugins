@@ -11,7 +11,7 @@ import type {
   SpacesControl,
   SpacesSnapshot,
 } from "./types";
-import { runnerDisplayName } from "./composer";
+import { HarnessGlyph, runnerDisplayName } from "./composer";
 
 // Ram silhouette from herdrdev/herdr-app (Apache-2.0); see THIRD_PARTY_NOTICES.md.
 // Monochrome currentColor mark matches Akashic's own Paper & Ink monochrome brand silhouette.
@@ -80,40 +80,6 @@ function ServerGlyph() {
       <rect width="20" height="8" x="2" y="14" rx="2" ry="2" />
       <line x1="6" x2="6.01" y1="6" y2="6" />
       <line x1="6" x2="6.01" y1="18" y2="18" />
-    </svg>
-  );
-}
-
-/** 参考 Alma：用极简 14px 单色品牌徽标代替右侧冗长英文标签，把行宽完整留给可读的会话标题。 */
-function HarnessGlyph({ agent }: { agent?: string }) {
-  const kind = (agent || "").trim().toLowerCase();
-  if (kind === "claude") {
-    return (
-      <svg className="herdr-session-glyph" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
-        <path d="M12 3v18M4.5 7.5l15 9M19.5 7.5l-15 9" />
-      </svg>
-    );
-  }
-  if (kind === "codex") {
-    return (
-      <svg className="herdr-session-glyph" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-        <path d="M12 2.8a4.2 4.2 0 0 1 3.7 2.2l3.8 2.2a4.2 4.2 0 0 1 1.6 5.4l-1.9 3.3a4.2 4.2 0 0 1-5.1 1.9L12 21.2a4.2 4.2 0 0 1-3.7-2.2l-3.8-2.2a4.2 4.2 0 0 1-1.6-5.4l1.9-3.3A4.2 4.2 0 0 1 9.9 6.2Z" />
-        <circle cx="12" cy="12" r="2.2" />
-      </svg>
-    );
-  }
-  if (kind === "agy" || kind === "antigravity") {
-    return (
-      <svg className="herdr-session-glyph" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-        <path d="M12 3 5.5 19.5h3.2l1.4-3.8h3.8l1.4 3.8h3.2L12 3Z" />
-        <path d="M9.6 13.5 12 7.2l2.4 6.3" />
-      </svg>
-    );
-  }
-  return (
-    <svg className="herdr-session-glyph" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      <polyline points="5 17 10 12 5 7" />
-      <line x1="12" x2="19" y1="17" y2="17" />
     </svg>
   );
 }

@@ -109,7 +109,7 @@ function HerdrSpaceApp({
   const [active, setActive] = useState<ActivePaneRef | null>(null);
   const [items, setItems] = useState<ChatItem[]>([]);
   const [approval, setApproval] = useState<BlockedApproval | null>(null);
-  const [catalogResult, setCatalog] = useState<{ key: string; result: ModelCatalog } | null>(null);
+  const [catalogMap, setCatalogMap] = useState<Record<string, ModelCatalog>>({});
   const [catalogGeneration, setCatalogGeneration] = useState(0);
   const forceCatalogRefreshRef = useRef(false);
   const [optimistic, setOptimistic] = useState<{ target: string; item: ChatItem; knownIds: Set<string> } | null>(null);
@@ -152,8 +152,8 @@ function HerdrSpaceApp({
 
   const modelMachine = active?.machineId ?? selection.machineId;
   const modelRunner = active ? (activeMeta?.session.agent || "") : selection.agentKind;
-  const catalogKey = `${modelMachine}/${modelRunner}/${catalogGeneration}`;
-  const catalog = catalogResult?.key === catalogKey ? catalogResult.result : null;
+  const cacheSlot = `${modelMachine}/${modelRunner}`;
+  const catalog = modelRunner ? (catalogMap[cacheSlot] ?? null) : null;
   const hasFleet = Boolean(fleet);
 
   const triggerCatalogRefresh = useCallback(() => {
@@ -167,12 +167,16 @@ function HerdrSpaceApp({
     const doRefresh = forceCatalogRefreshRef.current;
     forceCatalogRefreshRef.current = false;
     void api.models(modelMachine, modelRunner, doRefresh).then((result) => {
-      if (!cancelled) setCatalog({ key: catalogKey, result });
+      if (!cancelled) {
+        setCatalogMap((prev) => ({ ...prev, [cacheSlot]: result }));
+      }
     }).catch(() => {
-      if (!cancelled) setCatalog({ key: catalogKey, result: { state: "unavailable", models: [] } });
+      if (!cancelled) {
+        setCatalogMap((prev) => (prev[cacheSlot] ? prev : { ...prev, [cacheSlot]: { state: "unavailable", models: [] } }));
+      }
     });
     return () => { cancelled = true; };
-  }, [api, catalogKey, modelMachine, modelRunner, hasFleet]);
+  }, [api, cacheSlot, catalogGeneration, modelMachine, modelRunner, hasFleet]);
 
   const offsetRef = useRef(0);
   const transcriptPathRef = useRef<string | null>(null);
@@ -489,7 +493,10 @@ function HerdrSpaceApp({
     [items, optimistic, pendingVisible, surfaceId, isRunning],
   );
   const machine = fleet?.machines.find(({ id }) => id === (active?.machineId ?? selection.machineId));
-  const canStart = Boolean(machine?.online) && (catalog?.state === "ready" || catalog?.state === "unsupported");
+  // 切换运行器或首次拉取目录时保持可发送态，避免输入框 placeholder 在"说说想做什么..."与"先写下想说的话..."之间跳变。
+  const canStart = !fleet
+    ? true
+    : Boolean(machine?.online) && (!catalog || catalog.state === "ready" || catalog.state === "unsupported");
 
   const currentSettings = selectedKey ? paneSettings[selectedKey] : undefined;
   const currentPaneModel = selectedKey ? paneModels[selectedKey] : undefined;
