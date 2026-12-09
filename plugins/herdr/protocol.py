@@ -53,6 +53,58 @@ EVENT_KINDS: tuple[str, ...] = (
     "layout.updated",
 )
 
+# 需按 pane_id 逐窗格订阅的事件（herdr 0.8+ 不接受无 pane_id 的全局订阅）
+PANE_EVENT_KINDS: tuple[str, ...] = ("pane.agent_status_changed",)
+
+# 窗格拓扑变化事件：触发重订阅以覆盖新建/销毁窗格的 pane_id
+PANE_TOPOLOGY_EVENTS: frozenset[str] = frozenset({
+    "pane.created",
+    "pane.closed",
+    "pane.exited",
+    "pane.agent_detected",
+    "workspace.closed",
+    "tab.closed",
+})
+
+
+def extract_snapshot_pane_ids(raw_snapshot: dict[str, Any]) -> list[str]:
+    """从 herdr snapshot 原始响应中提取全部去重有序 pane_id。"""
+    seen: set[str] = set()
+    pane_ids: list[str] = []
+
+    def _add(pid: Any) -> None:
+        if isinstance(pid, str):
+            clean = pid.strip()
+            if clean and clean not in seen:
+                seen.add(clean)
+                pane_ids.append(clean)
+
+    for ag in raw_snapshot.get("agents") or []:
+        if isinstance(ag, dict):
+            _add(ag.get("pane_id"))
+    for ws in raw_snapshot.get("workspaces") or []:
+        if not isinstance(ws, dict):
+            continue
+        for tab in ws.get("tabs") or []:
+            if not isinstance(tab, dict):
+                continue
+            for pane in tab.get("panes") or []:
+                if isinstance(pane, dict):
+                    _add(pane.get("pane_id"))
+    return pane_ids
+
+
+def build_event_subscriptions(pane_ids: list[str] | tuple[str, ...] = ()) -> list[dict[str, str]]:
+    """构造 events.subscribe 所需的全局 + 逐窗格订阅列表。"""
+    subs: list[dict[str, str]] = [{"type": kind} for kind in EVENT_KINDS]
+    for pid in pane_ids:
+        clean = pid.strip() if isinstance(pid, str) else ""
+        if not clean:
+            continue
+        for kind in PANE_EVENT_KINDS:
+            subs.append({"type": kind, "pane_id": clean})
+    return subs
+
 
 class HerdrError(Exception):
     """Herdr 调用或桥接失败。"""
