@@ -299,6 +299,7 @@ class HerdrService:
                             str(agent_sess.get("value") or "") if agent_sess else "",
                             str(sess.get("cwd") or proj_cwd),
                             pane_id=pid,
+                            terminal_title=str(sess.get("terminal_title") or ""),
                         )
                         if path:
                             try:
@@ -771,15 +772,16 @@ class HerdrService:
         ag = str((sess_info or {}).get("agent") or agent)
         kind = str((sess_info or {}).get("kind") or "id")
         val = str((sess_info or {}).get("value") or "")
-        if val or (ag.lower() in {"agy", "codex"} and (cwd or pane_id)):
-            cache_key = (machine_id, ag.lower(), val or f"pane:{pane_id}")
+        term_title = str(pane.get("terminal_title") or "")
+        if val or (ag.lower() in {"agy", "codex"} and (cwd or pane_id or term_title)):
+            cache_key = (machine_id, ag.lower(), val or f"pane:{pane_id}:{term_title}")
             cached = self._transcript_cache.get(cache_key)
             if cached and (isinstance(client, RemoteHerdrClient) or Path(cached).is_file()):
                 transcript_path = cached
             elif isinstance(client, RemoteHerdrClient):
                 transcript_path = await client.locate_transcript(ag, kind, val, cwd, pane_id=pane_id)
             else:
-                local_p = locate_local_transcript(ag, kind, val, cwd, pane_id=pane_id)
+                local_p = locate_local_transcript(ag, kind, val, cwd, pane_id=pane_id, terminal_title=term_title)
                 transcript_path = str(local_p) if local_p else None
             if transcript_path:
                 self._transcript_cache[cache_key] = transcript_path
@@ -1176,6 +1178,7 @@ class HerdrService:
                             str((agent_sess or {}).get("value") or ""),
                             str(sess.get("cwd") or proj_cwd),
                             pane_id=pid,
+                            terminal_title=str(sess.get("terminal_title") or ""),
                         )
                         if tp:
                             snippet = search_transcript_snippet(tp, q)

@@ -9,7 +9,12 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
+from .protocol import clean_terminal_title
+
 _SESSION_ID_RE = re.compile(r"^[0-9a-fA-F-]{6,80}$")
+_CODEX_ROLLOUT_ID_RE = re.compile(r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?=\.jsonl$)")
+_CODEX_INTERNAL_TAG_RE = re.compile(r"\s*<oai-mem-citation\b[^>]*>[\s\S]*?</oai-mem-citation>\s*", re.IGNORECASE)
+_CODEX_INDEX_CACHE: tuple[tuple[str, int, int], dict[str, str], dict[str, str]] | None = None
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 _USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
 _USER_REQ_OPEN_RE = re.compile(r"<USER_REQUEST>\s*(.*)", re.DOTALL)
@@ -376,8 +381,70 @@ def _locate_codex_by_cwd(cwd: str) -> Path | None:
     return None
 
 
-def locate_local_transcript(agent: str, kind: str, value: str, cwd: str = "", pane_id: str = "") -> Path | None:
-    """将 pane.agent_session 映射到本机落盘 Transcript 文件，缺失时按 /proc 与 cwd 回退发现。"""
+def _codex_session_index() -> tuple[dict[str, str], dict[str, str]]:
+    """读取并缓存 ~/.codex/session_index.jsonl，提供 thread_name <-> session_id 双向映射。"""
+    global _CODEX_INDEX_CACHE
+    idx_path = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "session_index.jsonl"
+    try:
+        st = idx_path.stat()
+    except OSError:
+        return {}, {}
+    sig = (str(idx_path), st.st_mtime_ns, st.st_size)
+    if _CODEX_INDEX_CACHE is not None and _CODEX_INDEX_CACHE[0] == sig:
+        return _CODEX_INDEX_CACHE[1], _CODEX_INDEX_CACHE[2]
+    id_by_name: dict[str, str] = {}
+    name_by_id: dict[str, str] = {}
+    try:
+        for raw_line in idx_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not raw_line.startswith("{"):
+                continue
+            try:
+                rec = json.loads(raw_line)
+            except json.JSONDecodeError:
+                continue
+            sid = str(rec.get("id") or "").strip()
+            tname = str(rec.get("thread_name") or "").strip()
+            if sid and tname:
+                name_by_id[sid] = tname
+                id_by_name[tname.lower()] = sid
+    except OSError:
+        return {}, {}
+    _CODEX_INDEX_CACHE = (sig, id_by_name, name_by_id)
+    return id_by_name, name_by_id
+
+
+def _clean_codex_assistant_text(text: str) -> str:
+    """剔除 Codex 内部记忆引用标签（<oai-mem-citation>）等不应直接裸露给用户的内部块。"""
+    if not text:
+        return ""
+    if "<oai-mem-citation" in text or "<OAI-MEM-CITATION" in text:
+        text = _CODEX_INTERNAL_TAG_RE.sub("\n\n", text)
+    return text.strip()
+
+
+def _humanize_mcp_tool_name(name: str) -> str:
+    """将 mcp__codex_apps__github_get_pr_info 等原始 MCP 工具名压缩为更克制的可读名称。"""
+    if not name.startswith("mcp__"):
+        return name
+    parts = [p for p in name.split("__") if p]
+    if len(parts) >= 3:
+        tool_part = parts[-1]
+        server_part = parts[1]
+        if server_part in {"codex_apps", "default"}:
+            return tool_part.replace("_", " ")
+        return f"{server_part}: {tool_part}"
+    return parts[-1] if parts else name
+
+
+def locate_local_transcript(
+    agent: str,
+    kind: str,
+    value: str,
+    cwd: str = "",
+    pane_id: str = "",
+    terminal_title: str = "",
+) -> Path | None:
+    """将 pane.agent_session 映射到本机落盘 Transcript 文件，缺失时按终端标题、/proc 与 cwd 回退发现。"""
     if kind == "path" and value:
         p = Path(value).expanduser()
         return p if p.is_file() else None
@@ -413,6 +480,15 @@ def locate_local_transcript(agent: str, kind: str, value: str, cwd: str = "", pa
         return None
     if a == "codex":
         if not value or not _SESSION_ID_RE.match(value):
+            # 优先用 Herdr 上报的终端标题精确匹配 ~/.codex/session_index.jsonl（支持 TUI /resume 恢复任意历史会话）
+            cleaned_tt = clean_terminal_title(terminal_title)
+            if cleaned_tt:
+                id_by_name, _ = _codex_session_index()
+                matched_id = id_by_name.get(cleaned_tt.lower())
+                if matched_id:
+                    hit = locate_local_transcript("codex", "id", matched_id, cwd)
+                    if hit:
+                        return hit
             proc_hit = _scan_proc_for_pane("codex", pane_id, cwd)
             if proc_hit and Path(proc_hit).is_file():
                 return Path(proc_hit)
@@ -777,7 +853,7 @@ def _normalize_codex_call(payload: dict[str, Any]) -> tuple[str, dict[str, Any]]
     if raw_name in {"shell", "container.exec", "exec_command"} or payload.get("type") == "local_shell_call":
         cmd = _strip_shell_wrapper(args.get("cmd") or args.get("command") or "")
         return "Bash", {"command": cmd, **({"workdir": args["workdir"]} if args.get("workdir") else {})}
-    return raw_name, args
+    return _humanize_mcp_tool_name(raw_name), args
 
 
 def parse_codex_chunk(
@@ -902,7 +978,9 @@ def parse_codex_chunk(
                         row["images"] = images
                     items.append(row)
             elif body and not _is_codex_guardian_json(body):
-                items.append({"id": item_id, "kind": "assistant", "time": ts, "text": body})
+                cleaned_body = _clean_codex_assistant_text(body)
+                if cleaned_body:
+                    items.append({"id": item_id, "kind": "assistant", "time": ts, "text": cleaned_body})
         elif ptype == "reasoning":
             raw_summary = payload.get("summary")
             summary: list[Any] = raw_summary if isinstance(raw_summary, list) else []
@@ -1468,8 +1546,21 @@ def extract_session_meta(agent: str, path: Path) -> dict[str, str]:
         tail_lines = tail.decode("utf-8", errors="replace").splitlines()[1:] if tail else []
 
         if a == "codex":
+            indexed_title = ""
+            m_id = _CODEX_ROLLOUT_ID_RE.search(path.name)
+            if m_id:
+                _, name_by_id = _codex_session_index()
+                indexed_title = _clean_derived_title(name_by_id.get(m_id.group(1), ""))
             first_user = ""
-            for line in head_lines + tail_lines:
+            # 若前 128KB 未找到首条用户消息或模型（大系统提示/skills 场景），扩大扫描至 2MB
+            scan_lines = head_lines
+            if st.st_size > 128 * 1024 and not any('"turn_context"' in ln or '"user_message"' in ln for ln in head_lines):
+                try:
+                    with path.open("rb") as f2:
+                        scan_lines = f2.read(2 * 1024 * 1024).decode("utf-8", errors="replace").splitlines()
+                except OSError:
+                    pass
+            for line in scan_lines + tail_lines:
                 if not line.startswith("{"):
                     continue
                 try:
@@ -1499,7 +1590,7 @@ def extract_session_meta(agent: str, path: Path) -> dict[str, str]:
                         )
                         if not raw_text.lstrip().startswith(_CODEX_SYS_PREFIXES):
                             first_user = _clean_derived_title(raw_text)
-            title = first_user
+            title = indexed_title or first_user
         elif a == "agy":
             first_user = ""
             for line in head_lines + tail_lines:
