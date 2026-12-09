@@ -432,11 +432,16 @@ class RemoteHerdrClient:
                     identity = await streams.open(ctx, owner_key, argv=argv, cwd="/", env={})
                 self._disconnected = asyncio.Event()
                 self._stream_id = identity
-                self._reader_task = asyncio.create_task(
-                    ctx.entrypoint(self._read_loop_streams)(ctx, streams, owner_key, identity, self._disconnected)
+                # A task owned by this Fiber is cancelled before call draining.
+                # An arbitrary entrypoint task would keep its lease until detach,
+                # which runs only after the lease has already been released.
+                self._reader_task = await ctx.spawn(
+                    self._read_loop_streams(ctx, streams, owner_key, identity, self._disconnected),
+                    name=f"herdr-bridge-stdout:{self.machine.id}",
                 )
-                self._stderr_task = asyncio.create_task(
-                    ctx.entrypoint(self._drain_stderr_streams)(ctx, streams, owner_key, identity)
+                self._stderr_task = await ctx.spawn(
+                    self._drain_stderr_streams(ctx, streams, owner_key, identity),
+                    name=f"herdr-bridge-stderr:{self.machine.id}",
                 )
                 return
 
