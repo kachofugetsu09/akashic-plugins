@@ -148,6 +148,14 @@ async def register_operations(ctx: Context, service: HerdrService) -> None:
             handler=_wrap(lambda _: "已读取原始屏幕", lambda r: service.read_screen(_opt_str(r, "machine_id", "local"), _opt_str(r, "pane_id"), lines=max(10, min(500, _opt_int(r, "lines", 120))))),
         ),
         OperationSpec(
+            operation_id="herdr.session.model", path=("herdr", "session", "model"), summary="选择空闲 Codex 会话接下来使用的模型（不修改默认设置）",
+            options=(m_opt, p_opt, OptionSpec("model", "模型 ID", required=True), OptionSpec("effort", "推理强度", default="")),
+            mirrors=("http:herdr:POST /api/dashboard/herdr/session-model",),
+            handler=_wrap(lambda d: f"当前会话已切换到 {d['model']} ({d['effort']})", lambda r: service.set_session_model(
+                _opt_str(r, "machine_id", "local"), _opt_str(r, "pane_id"), _opt_str(r, "model"), _opt_str(r, "effort"),
+            )),
+        ),
+        OperationSpec(
             operation_id="herdr.prompt", path=("herdr", "prompt"), summary="向正在运行的 Agent 会话发送新消息",
             options=(m_opt, p_opt, OptionSpec("text", "消息内容", required=True)),
             mirrors=("http:herdr:POST /api/dashboard/herdr/prompt",),

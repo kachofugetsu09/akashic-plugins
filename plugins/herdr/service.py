@@ -12,6 +12,7 @@ from typing import Any
 from .adapters import HARNESS_CATALOG, build_launch_args, locate_local_transcript, parse_transcript_chunk
 from .blocked import build_answer_steps, parse_blocked_screen
 from .client import LocalHerdrClient
+from .codex_model import _EFFORT, switch_model
 from .machines import MachineRegistry, default_local_machine
 from .protocol import HerdrError, is_valid_image_bytes, normalize_snapshot
 from .remote_bridge import RemoteHerdrClient
@@ -381,6 +382,22 @@ class HerdrService:
             lines.append(f"附件图片路径: {p}")
         return "\n".join(lines)
 
+    async def set_session_model(self, machine_id: str, pane_id: str, model: str, effort: str) -> dict[str, Any]:
+        client = self._client_for(machine_id)
+        lock = self._pane_locks.setdefault(f"{machine_id}/{pane_id}", asyncio.Lock())
+        async with lock:
+            catalog = await client.model_catalog("codex")
+            models = catalog.get("models", [])
+            match = next((row for row in models if isinstance(row, dict) and row.get("id") == model), None) if isinstance(models, list) else None
+            if catalog.get("state") != "ready" or match is None or (effort and (effort not in _EFFORT or effort not in match.get("efforts", []))):
+                raise HerdrError("bad_request", "目标机器的实时目录中没有此模型或推理强度")
+            result = await client.call("agent.list", {}, timeout=4.0)
+            pane = next((row for row in result.get("agents", []) if row.get("pane_id") == pane_id), None)
+            if not pane or pane.get("agent") != "codex" or not pane.get("interactive_ready") or pane.get("agent_status") not in ("idle", "done"):
+                raise HerdrError("model_switch_unavailable", "只有空闲的交互式 Codex 会话支持切换模型")
+            actual_effort = await switch_model(client.call, pane_id, model, str(match["label"]), effort)
+            return {"model": model, "effort": actual_effort}
+
     async def send_prompt(
         self,
         machine_id: str,
@@ -388,6 +405,13 @@ class HerdrService:
         text: str,
         image_paths: list[str] | None = None,
         agent_name: str = "",
+    ) -> dict[str, Any]:
+        lock = self._pane_locks.setdefault(f"{machine_id}/{pane_id}", asyncio.Lock())
+        async with lock:
+            return await self._send_prompt(machine_id, pane_id, text, image_paths, agent_name)
+
+    async def _send_prompt(
+        self, machine_id: str, pane_id: str, text: str, image_paths: list[str] | None, agent_name: str,
     ) -> dict[str, Any]:
         full_text = self._compose_prompt_with_images(text, image_paths)
         if not full_text.strip():
@@ -571,7 +595,7 @@ class HerdrService:
                     still_blocked = True
                 if not still_blocked:
                     q_prompt, q_imgs, q_agent_name = self._queued_prompts.pop(q_key)
-                    await self.send_prompt(machine_id, pane_id, q_prompt, image_paths=q_imgs, agent_name=q_agent_name)
+                    await self._send_prompt(machine_id, pane_id, q_prompt, q_imgs, q_agent_name)
             await self.refresh_machine(machine_id)
             return {"ok": True}
 

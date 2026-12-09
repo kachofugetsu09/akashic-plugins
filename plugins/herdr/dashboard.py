@@ -32,6 +32,7 @@ def _http_error(exc: Exception) -> HTTPException:
             "bad_answer": 400,
             "no_prompt": 409,
             "stale_prompt": 409,
+            "model_switch_unavailable": 409,
             "invalid_machine": 400,
         }
         return HTTPException(code_map.get(exc.code, 502), str(exc))
@@ -155,6 +156,16 @@ def register(app: FastAPI, context: DashboardContext) -> None:
     ) -> dict[str, Any]:
         try:
             return await svc().read_screen(machine_id, pane_id, lines=lines)
+        except Exception as exc:
+            raise _http_error(exc) from exc
+
+    @app.post("/api/dashboard/herdr/session-model")
+    async def set_session_model(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        try:
+            return await svc().set_session_model(
+                str(payload.get("machine_id") or "local"), str(payload.get("pane_id") or ""),
+                str(payload.get("model") or ""), str(payload.get("effort") or ""),
+            )
         except Exception as exc:
             raise _http_error(exc) from exc
 
