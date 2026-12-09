@@ -189,3 +189,35 @@ async def test_fiber_drains_idle_bridge_readers_before_cleanup(tmp_path: Path, m
     finally:
         await client.close()
         await root.dispose()
+
+
+def test_remote_bridge_list_dirs_does_not_truncate_at_200(tmp_path: Path) -> None:
+    import base64
+    import subprocess
+    import sys
+    from plugins.herdr.remote_bridge import REMOTE_BRIDGE_SCRIPT
+
+    for i in range(249):
+        (tmp_path / f"dir_{i:03d}").mkdir()
+    (tmp_path / "zzz_akasic_agent").mkdir()
+    (tmp_path / ".hidden").mkdir()
+
+    cfg = base64.b64encode(
+        json.dumps({"event_kinds": [], "session": "default", "socket_path": "", "herdr_bin": "herdr"}).encode("utf-8")
+    ).decode("ascii")
+    req = json.dumps({"id": "req-1", "op": "list_dirs", "params": {"path": str(tmp_path)}}) + "\n"
+    proc = subprocess.run(
+        [sys.executable, "-c", REMOTE_BRIDGE_SCRIPT, "bridge", cfg],
+        input=req,
+        text=True,
+        capture_output=True,
+        timeout=10,
+        check=True,
+    )
+    lines = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+    res = next(item for item in lines if item.get("kind") == "res" and item.get("id") == "req-1")
+    names = [entry["name"] for entry in res["result"]["entries"]]
+    assert len(names) == 250
+    assert "zzz_akasic_agent" in names
+    assert ".hidden" not in names
+
