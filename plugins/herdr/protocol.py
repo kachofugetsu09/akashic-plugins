@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -102,6 +103,28 @@ def resolve_local_socket(session: str = "default", explicit: str = "") -> Path:
     return cfg_root / "sessions" / session / "herdr.sock"
 
 
+_TERM_TITLE_SPINNER_RE = re.compile(r"^[✳⠐⠂⠈⠁⠄⠠⢀⡀⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏•·\s]+")
+_SHELL_PROMPT_TITLE_RE = re.compile(r"^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+:\s*")
+_GENERIC_TERM_TITLES = frozenset({"zsh", "bash", "fish", "sh", "tmux", "codex", "claude", "agy", "node", "python", "python3"})
+
+
+def clean_terminal_title(raw: str) -> str:
+    """从 Herdr terminal_title(_stripped) 提取可读会话名，剔除 shell 提示与尾部仓库名。"""
+    s = _TERM_TITLE_SPINNER_RE.sub("", (raw or "").strip()).strip()
+    if not s:
+        return ""
+    if _SHELL_PROMPT_TITLE_RE.match(s) or s.lower() in _GENERIC_TERM_TITLES:
+        return ""
+    # Codex TUI 标题格式为 "<thread_name> | <cwd_basename>"
+    if " | " in s:
+        left = s.split(" | ", 1)[0].strip()
+        if left:
+            s = left
+    if s.lower() in _GENERIC_TERM_TITLES or s.isdigit():
+        return ""
+    return s
+
+
 def normalize_snapshot(machine: MachineConfig, raw: dict[str, Any]) -> dict[str, Any]:
     """将 Herdr session.snapshot 整理为前端与工具共用的稳定结构。"""
     workspaces = list(raw.get("workspaces") or [])
@@ -111,6 +134,11 @@ def normalize_snapshot(machine: MachineConfig, raw: dict[str, Any]) -> dict[str,
     agents = list(raw.get("agents") or [])
     agent_name_by_pane = {
         str(a.get("pane_id") or ""): str(a.get("name") or "")
+        for a in agents
+        if isinstance(a, dict) and a.get("pane_id")
+    }
+    agent_title_by_pane = {
+        str(a.get("pane_id") or ""): str(a.get("terminal_title_stripped") or a.get("terminal_title") or "")
         for a in agents
         if isinstance(a, dict) and a.get("pane_id")
     }
@@ -141,13 +169,23 @@ def normalize_snapshot(machine: MachineConfig, raw: dict[str, Any]) -> dict[str,
                 pane_cwd = str(pane.get("foreground_cwd") or pane.get("cwd") or ws_cwd or "")
                 if not ws_cwd and pane_cwd:
                     ws_cwd = pane_cwd
+                term_title_raw = str(
+                    pane.get("terminal_title_stripped")
+                    or pane.get("terminal_title")
+                    or agent_title_by_pane.get(pane_id)
+                    or ""
+                )
+                base_title = str(tab.get("label") or tab.get("title") or pane.get("label") or pane.get("title") or agent_name or pane_id)
+                clean_tt = clean_terminal_title(term_title_raw)
+                title = clean_tt if (clean_tt and (base_title.isdigit() or base_title == pane_id)) else base_title
                 sessions.append({
                     "id": f"{machine.id}/{pane_id}",
                     "machine_id": machine.id,
                     "workspace_id": ws_id,
                     "tab_id": tab_id,
                     "pane_id": pane_id,
-                    "title": str(tab.get("label") or tab.get("title") or pane.get("label") or pane.get("title") or agent_name or pane_id),
+                    "title": title,
+                    "terminal_title": term_title_raw,
                     "agent": agent,
                     "agent_name": agent_name,
                     "agent_status": str(pane.get("agent_status") or "unknown"),

@@ -136,33 +136,128 @@ def start_sub_thread():
     t = threading.Thread(target=loop, daemon=True)
     t.start()
 
-def locate_transcript(agent, kind, value, cwd):
+def _scan_proc(agent, pane_id, cwd):
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return None
+    want = (pane_id or "").strip()
+    resolved_cwd = str(Path(cwd).expanduser().resolve()) if cwd else ""
+    fallback = None
+    try:
+        entries = [d for d in proc_root.iterdir() if d.name.isdigit()]
+    except OSError:
+        return None
+    for pdir in entries:
+        try:
+            cmdline = (pdir / "cmdline").read_bytes().decode("utf-8", errors="ignore").lower()
+        except OSError:
+            continue
+        if agent == "codex" and "codex" not in cmdline:
+            continue
+        if agent == "agy" and "agy" not in cmdline and "antigravity" not in cmdline:
+            continue
+        pane_match = False
+        if want:
+            try:
+                for item in (pdir / "environ").read_bytes().split(b"\x00"):
+                    if item.startswith((b"HERDR_PANE_ID=", b"HC_TERMINAL_ID=")):
+                        if item.split(b"=", 1)[1].decode("utf-8", errors="ignore") == want:
+                            pane_match = True
+                            break
+            except OSError:
+                pass
+        cwd_match = False
+        if resolved_cwd and not pane_match:
+            try:
+                cwd_match = os.readlink(pdir / "cwd") == resolved_cwd
+            except OSError:
+                pass
+        if not pane_match and not cwd_match:
+            continue
+        try:
+            for fd in (pdir / "fd").iterdir():
+                try:
+                    target = os.readlink(fd)
+                except OSError:
+                    continue
+                if agent == "codex" and "/sessions/" in target and target.endswith(".jsonl") and "rollout-" in target:
+                    if Path(target).is_file():
+                        if pane_match:
+                            return target
+                        fallback = target
+                elif agent == "agy" and "/presence/" in target and target.endswith(".lock"):
+                    cid = Path(target).stem
+                    if pane_match:
+                        return cid
+                    fallback = cid
+        except OSError:
+            continue
+    return fallback
+
+def _agy_roots():
+    roots = []
+    for k in ("ANTIGRAVITY_APP_DATA_DIR", "JETSKI_APP_DATA_DIR"):
+        v = os.environ.get(k, "").strip()
+        if v:
+            p = Path(v).expanduser()
+            if p.is_dir() and p not in roots:
+                roots.append(p)
+    gd = Path(os.environ.get("ANTIGRAVITY_GEMINI_DIR") or (Path.home() / ".gemini"))
+    for rn in ("antigravity-cli", "antigravity"):
+        p = gd / rn
+        if p.is_dir() and p not in roots:
+            roots.append(p)
+    return roots
+
+def locate_transcript(agent, kind, value, cwd, pane_id=""):
     home = Path.home()
     if kind == "path" and value:
         p = Path(value).expanduser()
         return str(p) if p.is_file() else None
     if agent == "agy":
         conv_id = value.strip() if value else ""
+        if not conv_id:
+            conv_id = _scan_proc("agy", pane_id, cwd) or ""
         if not conv_id and cwd:
-            cf = home / ".gemini" / "antigravity-cli" / "cache" / "last_conversations.json"
-            if cf.is_file():
-                try:
-                    mp = json.loads(cf.read_text(encoding="utf-8"))
-                    if isinstance(mp, dict):
-                        conv_id = str(mp.get(cwd) or mp.get(str(Path(cwd).expanduser().resolve())) or "")
-                except Exception:
-                    conv_id = ""
+            for root in _agy_roots():
+                cf = root / "cache" / "last_conversations.json"
+                if cf.is_file():
+                    try:
+                        mp = json.loads(cf.read_text(encoding="utf-8"))
+                        if isinstance(mp, dict):
+                            conv_id = str(mp.get(cwd) or mp.get(str(Path(cwd).expanduser().resolve())) or "")
+                            if conv_id:
+                                break
+                    except Exception:
+                        pass
         if not conv_id:
             return None
-        for rn in ("antigravity-cli", "antigravity"):
-            p = home / ".gemini" / rn / "brain" / conv_id.lower() / ".system_generated" / "logs" / "transcript.jsonl"
+        for root in _agy_roots():
+            p = root / "brain" / conv_id.lower() / ".system_generated" / "logs" / "transcript.jsonl"
             if p.is_file():
                 return str(p)
         return None
-    if not value:
-        return None
     if agent == "codex":
-        sess_root = home / ".codex" / "sessions"
+        if not value:
+            proc_hit = _scan_proc("codex", pane_id, cwd)
+            if proc_hit and Path(proc_hit).is_file():
+                return proc_hit
+            if cwd:
+                resolved_cwd = str(Path(cwd).expanduser().resolve())
+                sess_root = Path(os.environ.get("CODEX_HOME") or (home / ".codex")) / "sessions"
+                if sess_root.is_dir():
+                    cands = sorted(sess_root.rglob("rollout-*.jsonl"), key=lambda x: x.stat().st_mtime, reverse=True)
+                    for p in cands[:40]:
+                        try:
+                            with p.open("rb") as fh:
+                                obj = json.loads(fh.readline(32768).decode("utf-8", errors="replace"))
+                            mc = (obj.get("payload") or {}).get("cwd") if isinstance(obj, dict) else None
+                            if isinstance(mc, str) and str(Path(mc).expanduser().resolve()) == resolved_cwd:
+                                return str(p)
+                        except Exception:
+                            continue
+            return None
+        sess_root = Path(os.environ.get("CODEX_HOME") or (home / ".codex")) / "sessions"
         best, best_m = None, -1.0
         if sess_root.is_dir():
             for p in sess_root.rglob("rollout-*.jsonl"):
@@ -172,8 +267,10 @@ def locate_transcript(agent, kind, value, cwd):
                     if m > best_m:
                         best, best_m = str(p), m
         return best
+    if not value:
+        return None
     if agent == "claude":
-        proj_root = home / ".claude" / "projects"
+        proj_root = Path(os.environ.get("CLAUDE_CONFIG_DIR") or (home / ".claude")) / "projects"
         if cwd:
             slug = "".join(c if c.isalnum() else "-" for c in cwd)
             cand = proj_root / slug / f"{value}.jsonl"
@@ -196,7 +293,22 @@ def handle(req):
     if op == "ensure_server":
         return ensure_server()
     if op == "locate_transcript":
-        return {"path": locate_transcript(p.get("agent",""), p.get("kind",""), p.get("value",""), p.get("cwd","")), "home": str(Path.home())}
+        return {"path": locate_transcript(p.get("agent",""), p.get("kind",""), p.get("value",""), p.get("cwd",""), p.get("pane_id","")), "home": str(Path.home())}
+    if op == "read_agy_full":
+        t = Path(p["path"]).with_name("transcript_full.jsonl")
+        want_steps = set(int(x) for x in (p.get("steps") or []))
+        records = {}
+        if t.is_file() and want_steps:
+            try:
+                for line in t.read_bytes().splitlines():
+                    if not line.strip():
+                        continue
+                    obj = json.loads(line.decode("utf-8", errors="replace"))
+                    if isinstance(obj, dict) and isinstance(obj.get("step_index"), int) and obj["step_index"] in want_steps:
+                        records[str(obj["step_index"])] = obj
+            except Exception:
+                pass
+        return {"records": records}
     if op == "read_slice":
         t = Path(p["path"])
         if not t.is_file():
@@ -551,7 +663,7 @@ class RemoteHerdrClient:
             self._pending.pop(rid, None)
 
     async def model_catalog(self, kind: str) -> dict[str, object]:
-        return await self._request("model_catalog", {"kind": kind}, timeout=15.0)
+        return await self._request("model_catalog", {"kind": kind}, timeout=25.0)
 
     async def ensure_server(self) -> None:
         await self._request("ensure_server", {}, timeout=20.0)
@@ -581,10 +693,19 @@ class RemoteHerdrClient:
         finally:
             self._callbacks.discard(on_event)
 
-    async def locate_transcript(self, agent: str, kind: str, value: str, cwd: str) -> str | None:
-        res = await self._request("locate_transcript", {"agent": agent, "kind": kind, "value": value, "cwd": cwd})
+    async def locate_transcript(self, agent: str, kind: str, value: str, cwd: str, pane_id: str = "") -> str | None:
+        res = await self._request("locate_transcript", {"agent": agent, "kind": kind, "value": value, "cwd": cwd, "pane_id": pane_id})
         path = res.get("path")
         return str(path) if isinstance(path, str) and path else None
+
+    async def read_agy_full_lines(self, path: str, steps: list[int]) -> dict[int, dict[str, Any]]:
+        if not steps:
+            return {}
+        res = await self._request("read_agy_full", {"path": path, "steps": steps}, timeout=15.0)
+        raw_recs = res.get("records")
+        if not isinstance(raw_recs, dict):
+            return {}
+        return {int(k): v for k, v in raw_recs.items() if str(k).isdigit() and isinstance(v, dict)}
 
     async def read_file_slice(self, path: str, offset: int = 0, limit: int = 512 * 1024) -> dict[str, Any]:
         res = await self._request("read_slice", {"path": path, "offset": offset, "limit": limit})

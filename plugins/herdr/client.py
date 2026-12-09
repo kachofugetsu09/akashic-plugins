@@ -25,6 +25,33 @@ from .protocol import (
 EventCallback = Callable[[dict[str, Any]], Awaitable[None]]
 
 
+def _detect_git_branch(directory: Path) -> tuple[bool, str]:
+    """零子进程快速识别目录是否为 Git 仓库并读取当前分支名。"""
+    git_entry = directory / ".git"
+    if not git_entry.exists():
+        return False, ""
+    head_file = git_entry / "HEAD" if git_entry.is_dir() else None
+    if git_entry.is_file():
+        try:
+            first = git_entry.read_text(encoding="utf-8", errors="ignore").strip()
+            if first.startswith("gitdir:"):
+                gd = Path(first[len("gitdir:") :].strip())
+                if not gd.is_absolute():
+                    gd = (directory / gd).resolve()
+                head_file = gd / "HEAD"
+        except OSError:
+            return True, ""
+    if not head_file or not head_file.is_file():
+        return True, ""
+    try:
+        ref = head_file.read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
+        return True, ""
+    if ref.startswith("ref: refs/heads/"):
+        return True, ref[len("ref: refs/heads/") :]
+    return True, ref[:8] if ref else "HEAD"
+
+
 def _safe_filename(raw: str) -> str:
     base = Path(raw).name.strip().replace("\x00", "")
     if not base or base in {".", ".."}:
@@ -85,7 +112,7 @@ class LocalHerdrClient:
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
         )
         try:
-            raw, _ = await asyncio.wait_for(proc.communicate(), timeout=12)
+            raw, _ = await asyncio.wait_for(proc.communicate(), timeout=22)
         finally:
             if proc.returncode is None:
                 proc.kill()
@@ -198,17 +225,102 @@ class LocalHerdrClient:
             chunk = b""
         return {"exists": True, "size": size, "offset": start + len(chunk), "data": chunk}
 
+    async def read_file_tail(self, path: str, before_offset: int = -1, max_bytes: int = 512 * 1024) -> dict[str, Any]:
+        """参考 Alma ET.readBefore：从 EOF 或 before_offset 向前按行边界反向读取尾窗。"""
+        target = Path(path)
+        if not target.is_file():
+            return {"exists": False, "size": 0, "start_offset": 0, "end_offset": 0, "has_older": False, "data": b""}
+        size = target.stat().st_size
+        if size == 0:
+            return {"exists": True, "size": 0, "start_offset": 0, "end_offset": 0, "has_older": False, "data": b""}
+        end = size if before_offset < 0 or before_offset > size else before_offset
+        if end == 0:
+            return {"exists": True, "size": size, "start_offset": 0, "end_offset": 0, "has_older": False, "data": b""}
+        read_start = max(0, end - max(16 * 1024, max_bytes))
+        with target.open("rb") as fh:
+            fh.seek(read_start)
+            raw = fh.read(end - read_start)
+        # 尾部对齐到最后一个完整换行符（避免写入中的半行 JSONL）
+        if before_offset < 0:
+            last_nl = raw.rfind(b"\n")
+            if last_nl >= 0:
+                end = read_start + last_nl + 1
+                raw = raw[: last_nl + 1]
+            else:
+                return {"exists": True, "size": size, "start_offset": 0, "end_offset": 0, "has_older": False, "data": b""}
+        # 头部若不在字节 0，跳过首个截断残行
+        start = read_start
+        if start > 0:
+            first_nl = raw.find(b"\n")
+            if first_nl >= 0:
+                start = read_start + first_nl + 1
+                raw = raw[first_nl + 1 :]
+            else:
+                # 单行超出当前窗口：回退让调用方倍增 max_bytes
+                return {"exists": True, "size": size, "start_offset": end, "end_offset": end, "has_older": True, "data": b""}
+        return {
+            "exists": True,
+            "size": size,
+            "start_offset": start,
+            "end_offset": end,
+            "has_older": start > 0,
+            "data": raw,
+        }
+
     async def list_dirs(self, base_path: str = "") -> dict[str, Any]:
         root = Path(base_path or "~").expanduser().resolve()
         if not root.is_dir():
             raise HerdrError("not_found", f"目录不存在: {root}")
+        is_git, branch = _detect_git_branch(root)
         entries = []
         for child in sorted(root.iterdir(), key=lambda p: p.name.lower()):
             if child.name.startswith("."):
                 continue
-            if child.is_dir():
-                entries.append({"name": child.name, "path": str(child)})
-        return {"path": str(root), "home": str(Path.home()), "entries": entries[:200]}
+            try:
+                if not child.is_dir():
+                    continue
+                c_git, c_branch = _detect_git_branch(child)
+            except OSError:
+                continue
+            entries.append({
+                "name": child.name,
+                "path": str(child),
+                "is_git_repo": c_git,
+                "git_branch": c_branch,
+            })
+        return {
+            "path": str(root),
+            "home": str(Path.home().resolve()),
+            "is_git_repo": is_git,
+            "git_branch": branch,
+            "entries": entries,
+        }
+
+    async def list_files(self, cwd: str, query: str = "", limit: int = 50) -> list[dict[str, str]]:
+        """轻量扫描工作区相对文件路径，供 Composer `@file` 补全使用。"""
+        root = Path(cwd or "~").expanduser().resolve()
+        if not root.is_dir():
+            return []
+        needle = query.strip().lower()
+        skip_dirs = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", ".next", ".mypy_cache", ".pytest_cache", "target"}
+        results: list[dict[str, str]] = []
+        visited = 0
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs and not d.startswith("."))
+            rel_dir = Path(dirpath).relative_to(root)
+            for fname in sorted(filenames):
+                if fname.startswith("."):
+                    continue
+                visited += 1
+                if visited > 4000:
+                    return results
+                rel = str(rel_dir / fname) if str(rel_dir) != "." else fname
+                if needle and needle not in rel.lower():
+                    continue
+                results.append({"path": rel, "name": fname})
+                if len(results) >= limit:
+                    return results
+        return results
 
     async def mkdir(self, parent: str, name: str) -> dict[str, Any]:
         clean = Path(name.strip()).name

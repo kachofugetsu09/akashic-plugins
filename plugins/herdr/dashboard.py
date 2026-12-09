@@ -53,9 +53,13 @@ def register(app: FastAPI, context: DashboardContext) -> None:
             raise _http_error(exc) from exc
 
     @app.get("/api/dashboard/herdr/models")
-    async def get_models(machine_id: str = Query(min_length=1, max_length=64), kind: str = Query(min_length=1, max_length=24)) -> dict[str, object]:
+    async def get_models(
+        machine_id: str = Query(min_length=1, max_length=64),
+        kind: str = Query(min_length=1, max_length=24),
+        refresh: bool = Query(default=False),
+    ) -> dict[str, object]:
         try:
-            return await svc().model_catalog(machine_id, kind)
+            return await svc().model_catalog(machine_id, kind, refresh=refresh)
         except Exception as exc:
             raise _http_error(exc) from exc
 
@@ -142,9 +146,142 @@ def register(app: FastAPI, context: DashboardContext) -> None:
         machine_id: str = Query(min_length=1, max_length=64),
         pane_id: str = Query(min_length=1, max_length=128),
         offset: int = Query(default=0, ge=0),
+        mode: str = Query(default="since", max_length=16),
+        before: int = Query(default=-1, ge=-1),
+        limit: int = Query(default=60, ge=1, le=400),
     ) -> dict[str, Any]:
         try:
-            return await svc().get_chat(machine_id, pane_id, from_offset=offset)
+            return await svc().get_chat(
+                machine_id,
+                pane_id,
+                from_offset=offset,
+                mode=mode,
+                before=before,
+                limit=limit,
+            )
+        except Exception as exc:
+            raise _http_error(exc) from exc
+
+    @app.get("/api/dashboard/herdr/commands")
+    async def list_commands(
+        machine_id: str = Query(default="local", min_length=1, max_length=64),
+        agent: str = Query(default="codex", max_length=24),
+        cwd: str = Query(default="", max_length=1024),
+        kind: str = Query(default="slash", max_length=16),
+    ) -> dict[str, Any]:
+        try:
+            return await svc().list_commands(machine_id, agent, cwd=cwd, kind=kind)
+        except Exception as exc:
+            raise _http_error(exc) from exc
+
+    @app.get("/api/dashboard/herdr/files")
+    async def list_files(
+        machine_id: str = Query(default="local", min_length=1, max_length=64),
+        cwd: str = Query(default="", max_length=1024),
+        q: str = Query(default="", max_length=256),
+    ) -> dict[str, Any]:
+        try:
+            return await svc().list_files(machine_id, cwd, query=q)
+        except Exception as exc:
+            raise _http_error(exc) from exc
+
+    @app.get("/api/dashboard/herdr/search")
+    async def search_sessions(q: str = Query(default="", max_length=256)) -> dict[str, Any]:
+        try:
+            return await svc().search_sessions(q)
+        except Exception as exc:
+            raise _http_error(exc) from exc
+
+    @app.get("/api/dashboard/herdr/prs")
+    async def list_prs(
+        machine_id: str = Query(default="local", min_length=1, max_length=64),
+        cwd: str = Query(default="", max_length=1024),
+    ) -> dict[str, Any]:
+        try:
+            return await svc().list_prs(machine_id, cwd)
+        except Exception as exc:
+            raise _http_error(exc) from exc
+
+    @app.post("/api/dashboard/herdr/pins")
+    async def set_pin(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        try:
+            return svc().set_pin(
+                str(payload.get("machine_id") or "local"),
+                str(payload.get("pane_id") or ""),
+                bool(payload.get("pinned", True)),
+            )
+        except Exception as exc:
+            raise _http_error(exc) from exc
+
+    @app.post("/api/dashboard/herdr/mutes")
+    async def set_mute(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        try:
+            return svc().set_mute(
+                str(payload.get("machine_id") or "local"),
+                str(payload.get("pane_id") or ""),
+                bool(payload.get("muted", True)),
+            )
+        except Exception as exc:
+            raise _http_error(exc) from exc
+
+    @app.post("/api/dashboard/herdr/rename")
+    async def rename_session(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        try:
+            return svc().rename_session(
+                str(payload.get("machine_id") or "local"),
+                str(payload.get("pane_id") or ""),
+                str(payload.get("title") or ""),
+            )
+        except Exception as exc:
+            raise _http_error(exc) from exc
+
+    @app.get("/api/dashboard/herdr/archive")
+    async def list_archived() -> dict[str, Any]:
+        try:
+            return svc().list_archived()
+        except Exception as exc:
+            raise _http_error(exc) from exc
+
+    @app.post("/api/dashboard/herdr/archive")
+    async def archive_session(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        try:
+            return svc().archive_session(
+                str(payload.get("machine_id") or "local"),
+                str(payload.get("pane_id") or ""),
+                bool(payload.get("archived", True)),
+                meta=payload.get("meta") if isinstance(payload.get("meta"), dict) else None,
+            )
+        except Exception as exc:
+            raise _http_error(exc) from exc
+
+    @app.post("/api/dashboard/herdr/restart")
+    async def restart_session(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        try:
+            return await svc().restart_session(
+                str(payload.get("machine_id") or "local"),
+                str(payload.get("pane_id") or ""),
+            )
+        except Exception as exc:
+            raise _http_error(exc) from exc
+
+    @app.post("/api/dashboard/herdr/compact")
+    async def compact_session(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        try:
+            return await svc().compact_session(
+                str(payload.get("machine_id") or "local"),
+                str(payload.get("pane_id") or ""),
+            )
+        except Exception as exc:
+            raise _http_error(exc) from exc
+
+    @app.post("/api/dashboard/herdr/permission-mode")
+    async def set_permission_mode(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        try:
+            return await svc().set_permission_mode(
+                str(payload.get("machine_id") or "local"),
+                str(payload.get("pane_id") or ""),
+                str(payload.get("permission") or "ask"),
+            )
         except Exception as exc:
             raise _http_error(exc) from exc
 
@@ -165,6 +302,7 @@ def register(app: FastAPI, context: DashboardContext) -> None:
             return await svc().set_session_model(
                 str(payload.get("machine_id") or "local"), str(payload.get("pane_id") or ""),
                 str(payload.get("model") or ""), str(payload.get("effort") or ""),
+                queue_if_busy=bool(payload.get("queue_if_busy", True)),
             )
         except Exception as exc:
             raise _http_error(exc) from exc
@@ -248,6 +386,59 @@ def register(app: FastAPI, context: DashboardContext) -> None:
             return Response(content=raw, media_type=media, headers={"Cache-Control": "private, max-age=300"})
         except Exception as exc:
             raise _http_error(exc) from exc
+
+    @app.websocket("/api/dashboard/herdr/chat-ws")
+    async def chat_stream_ws(
+        socket: WebSocket,
+        machine_id: str = Query(min_length=1, max_length=64),
+        pane_id: str = Query(min_length=1, max_length=128),
+        from_offset: int = Query(default=0, ge=0),
+    ) -> None:
+        """单会话专用字节偏移增量流（每 400ms 仅推新增行与状态/审批差异，避免全量轮询跳动）。"""
+        await socket.accept()
+        service = svc()
+        cur_offset = from_offset
+        last_sig = ""
+        last_tp: str | None = None
+        try:
+            while True:
+                try:
+                    res = await service.get_chat(machine_id, pane_id, from_offset=cur_offset, mode="since")
+                except HerdrError as exc:
+                    if exc.code in {"pane_not_found", "not_found"}:
+                        await socket.send_text(json.dumps({"type": "closed", "message": str(exc)}, ensure_ascii=False))
+                        break
+                    await asyncio.sleep(1.0)
+                    continue
+                tp = res.get("transcript_path")
+                if tp and last_tp and tp != last_tp:
+                    res = await service.get_chat(machine_id, pane_id, mode="tail", limit=60)
+                    res["reset"] = True
+                if tp:
+                    last_tp = str(tp)
+                next_off = int(res.get("offset") or cur_offset)
+                sig = json.dumps(
+                    {
+                        "status": res.get("status"),
+                        "approval": (res.get("approval") or {}).get("fingerprint") if isinstance(res.get("approval"), dict) else None,
+                        "settings": res.get("settings"),
+                        "pending_model": res.get("pending_model"),
+                        "tp": res.get("transcript_path"),
+                    },
+                    sort_keys=True,
+                    ensure_ascii=False,
+                )
+                if res.get("reset") or res.get("items") or sig != last_sig or next_off != cur_offset:
+                    cur_offset = next_off
+                    last_sig = sig
+                    await socket.send_text(json.dumps({"type": "delta", **res}, ensure_ascii=False))
+                await asyncio.sleep(0.45)
+        except (WebSocketDisconnect, RuntimeError):
+            pass
+        finally:
+            if socket.client_state is WebSocketState.CONNECTED:
+                with suppress(Exception):
+                    await socket.close(code=1000)
 
     @app.websocket("/api/dashboard/herdr/events")
     async def events_ws(socket: WebSocket) -> None:

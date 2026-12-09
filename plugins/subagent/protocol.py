@@ -15,7 +15,7 @@ class JsonLines:
         self.streams = ctx.require(PROCESS_STREAMS)
         self.offset = 0
         self.buffer = bytearray()
-        self.stderr = asyncio.create_task(ctx.entrypoint(self._drain_stderr)())
+        self.stderr = asyncio.create_task(ctx.read_entrypoint(self._drain_stderr)())
 
     async def _drain_stderr(self):
         offset = 0
@@ -60,6 +60,7 @@ async def open_json_lines(ctx: Context, owner: str, argv: tuple[str, ...], cwd: 
     finally:
         async def close():
             return await streams.close(ctx, owner, identity=identity)
+        # SAFETY(drain): 保护受管子进程关闭（streams.close 有界返回），避免调用方取消时泄漏进程
         cleanup = asyncio.create_task(ctx.entrypoint(close)())
         try:
             await asyncio.shield(cleanup)

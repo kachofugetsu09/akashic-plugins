@@ -14,6 +14,32 @@ _HINT_RE = re.compile(r"(?:\benter\b|\besc\b|confirm|select|cancel|↑|↓|space
 _NAV_HINT_RE = re.compile(r"(?:↑\s*/\s*↓|navigate|↑.*↓|↓.*↑)", re.IGNORECASE)
 _QUESTION_CUE_RE = re.compile(r"(?:\?|？|\b(?:trust|allow|approve|confirm|review|update|permission|hooks|choose|select)\b|确认|允许|信任|选择)", re.IGNORECASE)
 _YN_RE = re.compile(r"\((?:y/n|Y/n|y/N)\)|\[(?:y/N|Y/n)\]|Approve\?|Allow\?", re.IGNORECASE)
+_DANGEROUS_CMD_RE = re.compile(
+    r"(?:\brm\s+-[a-z]*r[a-z]*f|\brm\s+-rf\b|\bgit\s+reset\s+--hard\b|\bgit\s+push\s+(?:--force|-f)\b"
+    r"|\bsudo\s+|\bdd\s+if=|\bdd\s+of=/dev/|\bmkfs\.|\bchmod\s+-R\s+777\b|>\s*/dev/sd|\bcurl\b[^|\n]*\|\s*(?:ba)?sh\b)",
+    re.IGNORECASE,
+)
+_ALWAYS_ALLOW_RE = re.compile(r"(?:\balways\b|don'?t\s+ask|for\s+this\s+session|始终允许|不再询问|永久允许)", re.IGNORECASE)
+_CUSTOM_INPUT_RE = re.compile(r"(?:type\s+something|custom|other|其他|输入自定义)", re.IGNORECASE)
+
+
+def _annotate_prompt_safety(prompt: dict[str, Any]) -> dict[str, Any]:
+    """检测高危命令并锁定“始终允许”选项，同时标注多选/自定义输入特征。"""
+    haystack = f"{prompt.get('question') or ''}\n{prompt.get('context') or ''}"
+    m = _DANGEROUS_CMD_RE.search(haystack)
+    dangerous = m is not None
+    prompt["dangerous"] = dangerous
+    prompt["danger_reason"] = f"命中高危模式 `{m.group(0).strip()}`，已禁止升级为始终允许" if m else ""
+    opts = list(prompt.get("options") or [])
+    has_checks = any(o.get("checked") is not None for o in opts)
+    prompt["multi_select"] = has_checks
+    for o in opts:
+        lbl = str(o.get("label") or "")
+        o["is_always"] = bool(_ALWAYS_ALLOW_RE.search(lbl))
+        o["blocked_by_danger"] = bool(dangerous and o["is_always"])
+        o["allows_text"] = bool(_CUSTOM_INPUT_RE.search(lbl))
+    prompt["options"] = opts
+    return prompt
 
 
 def prompt_fingerprint(question: str, options: list[dict[str, Any]]) -> str:
@@ -81,7 +107,7 @@ def parse_blocked_screen(visible_text: str) -> dict[str, Any] | None:
         # 防止把普通对话里的编号清单误判为交互审批卡：至少具备光标、按键提示或明确询问语境。
         if has_cursor or hints or _QUESTION_CUE_RE.search(question):
             cursor = next((i for i, o in enumerate(best["options"]) if o["selected"]), 0)
-            return {
+            return _annotate_prompt_safety({
                 "kind": "choices",
                 "question": question,
                 "context": context,
@@ -89,7 +115,7 @@ def parse_blocked_screen(visible_text: str) -> dict[str, Any] | None:
                 "hints": hints,
                 "cursor": cursor,
                 "fingerprint": prompt_fingerprint(question, best["options"]),
-            }
+            })
 
     # 识别无编号的光标选择菜单（必须具备明确的 ↑/↓ 导航提示，避免误判普通对话输入框）
     hint_idx = next((i for i in range(len(tail) - 1, -1, -1) if _NAV_HINT_RE.search(tail[i])), -1)
@@ -127,7 +153,7 @@ def parse_blocked_screen(visible_text: str) -> dict[str, Any] | None:
                     for i, (_, lbl, sel) in enumerate(block)
                 ]
                 cursor = next((i for i, o in enumerate(parsed_opts) if o["selected"]), 0)
-                return {
+                return _annotate_prompt_safety({
                     "kind": "choices",
                     "question": question,
                     "context": context,
@@ -135,7 +161,7 @@ def parse_blocked_screen(visible_text: str) -> dict[str, Any] | None:
                     "hints": tail[hint_idx].strip(),
                     "cursor": cursor,
                     "fingerprint": prompt_fingerprint(question, parsed_opts),
-                }
+                })
 
     # 回退：识别非编号的 Y/N 或命令确认
     non_empty = [ln.strip() for ln in tail if ln.strip() and not _BOX_ONLY_RE.match(ln)]
@@ -144,7 +170,7 @@ def parse_blocked_screen(visible_text: str) -> dict[str, Any] | None:
             {"number": 1, "label": "允许 (y)", "selected": True, "checked": None},
             {"number": 2, "label": "拒绝 (n)", "selected": False, "checked": None},
         ]
-        return {
+        return _annotate_prompt_safety({
             "kind": "confirm",
             "question": non_empty[-1],
             "context": "\n".join(non_empty[-6:-1]),
@@ -152,7 +178,7 @@ def parse_blocked_screen(visible_text: str) -> dict[str, Any] | None:
             "hints": "Enter 确认 / Esc 取消",
             "cursor": 0,
             "fingerprint": prompt_fingerprint(non_empty[-1], yn_opts),
-        }
+        })
     return None
 
 
