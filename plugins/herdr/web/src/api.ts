@@ -112,6 +112,10 @@ export class HerdrApi {
     return this.json(`/screen?${q.toString()}`);
   }
 
+  setSessionModel(machineId: string, paneId: string, model: string, effort: string): Promise<{ model: string; effort: string }> {
+    return this.json("/session-model", { method: "POST", body: { machine_id: machineId, pane_id: paneId, model, effort } });
+  }
+
   sendPrompt(machineId: string, paneId: string, text: string, imagePaths?: string[]): Promise<unknown> {
     return this.json("/prompt", {
       method: "POST",
