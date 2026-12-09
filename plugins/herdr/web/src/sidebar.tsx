@@ -351,7 +351,7 @@ export function HerdrSidebar(props: SidebarProps) {
               <span className="herdr-brand-mark" aria-hidden="true" dangerouslySetInnerHTML={{ __html: HERDR_ICON_SVG }} />
               <span className="herdr-brand-copy">
                 <strong className="herdr-brand-title">Herdr</strong>
-                <span className="herdr-brand-sub">{brandSubtitle}</span>
+                <span className="herdr-brand-sub" aria-hidden={!brandSubtitle || undefined}>{brandSubtitle || "\u00a0"}</span>
               </span>
             </span>
             <button type="button" className="herdr-brand-refresh" onClick={onRefresh} title="刷新机器与会话" aria-label="刷新机器与会话">
