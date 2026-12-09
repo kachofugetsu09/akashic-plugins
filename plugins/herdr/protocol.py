@@ -1,0 +1,193 @@
+"""Herdr Socket Protocol v19 常量、错误类型与多机快照标准化。"""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+MAX_LINE_BYTES = 32 * 1024 * 1024
+
+
+def is_valid_image_bytes(data: bytes) -> bool:
+    """校验常见图片魔数，防止带图片后缀的非图片文件被当作图片字节回显。"""
+    if len(data) < 12:
+        return False
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return True
+    if data.startswith(b"\xff\xd8\xff"):
+        return True
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return True
+    if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        return True
+    if data.startswith(b"BM"):
+        return True
+    return False
+
+EVENT_KINDS: tuple[str, ...] = (
+    "workspace.created",
+    "workspace.updated",
+    "workspace.metadata_updated",
+    "workspace.renamed",
+    "workspace.moved",
+    "workspace.reordered",
+    "workspace.closed",
+    "workspace.focused",
+    "worktree.created",
+    "worktree.opened",
+    "worktree.removed",
+    "tab.created",
+    "tab.closed",
+    "tab.focused",
+    "tab.renamed",
+    "tab.moved",
+    "pane.created",
+    "pane.closed",
+    "pane.updated",
+    "pane.focused",
+    "pane.moved",
+    "pane.exited",
+    "pane.agent_detected",
+    "layout.updated",
+)
+
+
+class HerdrError(Exception):
+    """Herdr 调用或桥接失败。"""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+class HerdrUnavailableError(HerdrError):
+    """目标机器的 Herdr 服务不可达或已关闭。"""
+
+    def __init__(self, message: str) -> None:
+        super().__init__("herdr_unavailable", message)
+
+
+class HerdrTimeoutError(HerdrError):
+    """Herdr 请求超时。"""
+
+    def __init__(self, message: str) -> None:
+        super().__init__("timeout", message)
+
+
+@dataclass(frozen=True)
+class MachineConfig:
+    """单台机器的连接配置；local 表示本机，ssh 表示远端主机。"""
+
+    id: str
+    label: str
+    transport: str = "local"  # "local" | "ssh"
+    ssh_target: str = ""
+    session: str = "default"
+    socket_path: str = ""
+    herdr_bin: str = ""
+
+
+def resolve_local_socket(session: str = "default", explicit: str = "") -> Path:
+    """按 Herdr 约定解析本机 Unix socket 路径。"""
+    if explicit:
+        return Path(explicit).expanduser()
+    env_sock = os.environ.get("HERDR_SOCKET_PATH", "").strip()
+    if env_sock and session == "default":
+        return Path(env_sock).expanduser()
+    cfg_root = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "herdr"
+    if not session or session == "default":
+        return cfg_root / "herdr.sock"
+    return cfg_root / "sessions" / session / "herdr.sock"
+
+
+def normalize_snapshot(machine: MachineConfig, raw: dict[str, Any]) -> dict[str, Any]:
+    """将 Herdr session.snapshot 整理为前端与工具共用的稳定结构。"""
+    workspaces = list(raw.get("workspaces") or [])
+    tabs = list(raw.get("tabs") or [])
+    panes = list(raw.get("panes") or [])
+    worktrees = list(raw.get("worktrees") or [])
+    agents = list(raw.get("agents") or [])
+    agent_name_by_pane = {
+        str(a.get("pane_id") or ""): str(a.get("name") or "")
+        for a in agents
+        if isinstance(a, dict) and a.get("pane_id")
+    }
+
+    tabs_by_ws: dict[str, list[dict[str, Any]]] = {}
+    for tab in tabs:
+        ws_id = str(tab.get("workspace_id") or "")
+        tabs_by_ws.setdefault(ws_id, []).append(tab)
+
+    panes_by_tab: dict[str, list[dict[str, Any]]] = {}
+    for pane in panes:
+        tab_id = str(pane.get("tab_id") or "")
+        panes_by_tab.setdefault(tab_id, []).append(pane)
+
+    projects: list[dict[str, Any]] = []
+    for ws in workspaces:
+        ws_id = str(ws.get("workspace_id") or "")
+        ws_tabs = tabs_by_ws.get(ws_id, [])
+        sessions: list[dict[str, Any]] = []
+        ws_cwd = str(ws.get("cwd") or "")
+        for tab in ws_tabs:
+            tab_id = str(tab.get("tab_id") or "")
+            for pane in panes_by_tab.get(tab_id, []):
+                pane_id = str(pane.get("pane_id") or "")
+                agent = str(pane.get("agent") or pane.get("display_agent") or "")
+                agent_name = agent_name_by_pane.get(pane_id, "")
+                agent_session = pane.get("agent_session")
+                pane_cwd = str(pane.get("foreground_cwd") or pane.get("cwd") or ws_cwd or "")
+                if not ws_cwd and pane_cwd:
+                    ws_cwd = pane_cwd
+                sessions.append({
+                    "id": f"{machine.id}/{pane_id}",
+                    "machine_id": machine.id,
+                    "workspace_id": ws_id,
+                    "tab_id": tab_id,
+                    "pane_id": pane_id,
+                    "title": str(tab.get("label") or tab.get("title") or pane.get("label") or pane.get("title") or agent_name or pane_id),
+                    "agent": agent,
+                    "agent_name": agent_name,
+                    "agent_status": str(pane.get("agent_status") or "unknown"),
+                    "agent_session": agent_session,
+                    "cwd": pane_cwd,
+                    "exited": bool(pane.get("exited")),
+                    "focused": bool(pane.get("focused")),
+                    "revision": int(pane.get("revision") or 0),
+                })
+        ws_wt = ws.get("worktree") if isinstance(ws.get("worktree"), dict) else None
+        ws_wts = [ws_wt] if ws_wt else [wt for wt in worktrees if str(wt.get("workspace_id") or "") == ws_id]
+        if ws_wt and ws_wt.get("path"):
+            ws_cwd = str(ws_wt["path"])
+        ws_label = str(ws.get("label") or (Path(ws_cwd).name if ws_cwd else "") or ws_id)
+        ws_branch = str(
+            (ws_wt.get("branch") if ws_wt else "")
+            or ws.get("branch")
+            or (ws_wts[0].get("branch") if ws_wts and isinstance(ws_wts[0], dict) else "")
+            or ""
+        )
+        projects.append({
+            "id": f"{machine.id}/{ws_id}",
+            "machine_id": machine.id,
+            "workspace_id": ws_id,
+            "label": ws_label,
+            "name": ws_label,
+            "cwd": ws_cwd,
+            "branch": ws_branch,
+            "active": bool(ws.get("focused")),
+            "worktrees": ws_wts,
+            "sessions": sessions,
+        })
+
+    return {
+        "id": machine.id,
+        "label": machine.label,
+        "transport": machine.transport,
+        "ssh_target": machine.ssh_target,
+        "session": machine.session,
+        "online": True,
+        "error": None,
+        "projects": projects,
+    }
