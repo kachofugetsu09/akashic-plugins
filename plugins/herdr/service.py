@@ -55,6 +55,8 @@ class HerdrService:
         self._pending_tools: dict[str, dict[str, dict[str, Any]]] = {}
         self._queued_prompts: dict[str, tuple[str, list[str] | None, str]] = {}
         self._transcript_cache: dict[tuple[str, str, str], str] = {}
+        self._pane_transcript_cache: dict[tuple[str, str, str], tuple[float, str]] = {}
+        self._pane_first_seen: dict[str, float] = {}
         self._pane_settings: dict[str, dict[str, str]] = {}
         self._pending_model_switches: dict[str, tuple[str, str]] = {}
         self._pending_permission_switches: dict[str, str] = {}
@@ -233,6 +235,69 @@ class HerdrService:
     def unsubscribe_updates(self, q: asyncio.Queue[dict[str, Any]]) -> None:
         self._subscribers.discard(q)
 
+    def _pane_seen_since_ms(self, machine_id: str, pane_id: str) -> float:
+        q_key = f"{machine_id}/{pane_id}"
+        seen = self._pane_first_seen.get(q_key)
+        if seen is None:
+            seen = time.time() * 1000.0
+            self._pane_first_seen[q_key] = seen
+        return seen
+
+    @staticmethod
+    def _extract_session_id_from_path(agent: str, path: str) -> str:
+        low = agent.lower()
+        if low == "agy":
+            m = re.search(r"/brain/([0-9a-fA-F-]{6,80})/", path)
+            return m.group(1).lower() if m else ""
+        if low == "codex":
+            m = re.search(r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\.jsonl$", path)
+            return m.group(1).lower() if m else ""
+        return ""
+
+    def _pane_discovery_context(
+        self,
+        machine_id: str,
+        pane_id: str,
+        agent: str,
+        cwd: str,
+    ) -> tuple[float, set[str], bool]:
+        """构造对齐 Alma jGe/Jia 的回退上下文：(since_ms, excluded_ids, has_cwd_rival)。"""
+        since_ms = self._pane_seen_since_ms(machine_id, pane_id)
+        ag_low = agent.lower()
+        excluded: set[str] = set()
+        has_rival = False
+        norm_cwd = cwd.rstrip("/\\") if cwd else ""
+        snap = self._snapshots.get(machine_id)
+        if isinstance(snap, dict):
+            for proj in snap.get("projects") or []:
+                proj_cwd = str(proj.get("cwd") or "")
+                for sess in proj.get("sessions") or []:
+                    other_pid = str(sess.get("pane_id") or "")
+                    if not other_pid or other_pid == pane_id:
+                        continue
+                    other_sess = sess.get("agent_session") if isinstance(sess.get("agent_session"), dict) else None
+                    other_ag = str((other_sess or {}).get("agent") or sess.get("agent") or "").lower()
+                    if other_ag != ag_low:
+                        continue
+                    other_val = str((other_sess or {}).get("value") or "").strip().lower()
+                    if other_val:
+                        excluded.add(other_val)
+                    else:
+                        cached = self._pane_transcript_cache.get((machine_id, ag_low, other_pid))
+                        if cached:
+                            cid = self._extract_session_id_from_path(ag_low, cached[1])
+                            if cid:
+                                excluded.add(cid)
+                        other_cwd = str(sess.get("cwd") or proj_cwd).rstrip("/\\")
+                        if norm_cwd and other_cwd and other_cwd == norm_cwd:
+                            has_rival = True
+        for (mid, cag, cpid), (_, cpath) in self._pane_transcript_cache.items():
+            if mid == machine_id and cag == ag_low and cpid != pane_id:
+                cid = self._extract_session_id_from_path(ag_low, cpath)
+                if cid:
+                    excluded.add(cid)
+        return since_ms, excluded, has_rival
+
     def _has_active_work(self, machine_id: str) -> bool:
         snap = self._snapshots.get(machine_id)
         if not isinstance(snap, dict) or not snap.get("online"):
@@ -257,7 +322,7 @@ class HerdrService:
                 client = self._client_for(machine_id)
 
                 async def on_event(ev: dict[str, Any]) -> None:
-                    await self.refresh_machine(machine_id)
+                    await self.refresh_machine(machine_id, broadcast=False)
                     self._broadcast({"type": "event", "machine_id": machine_id, "event": ev.get("event")})
 
                 async def reconcile_loop() -> None:
@@ -378,13 +443,20 @@ class HerdrService:
                         if cached_cfg.get("permission"):
                             sess["permission"] = cached_cfg["permission"]
                     if cfg.transport == "local" and agent:
+                        sess_cwd = str(sess.get("cwd") or proj_cwd)
+                        since_ms, excluded_ids, has_cwd_rival = self._pane_discovery_context(
+                            cfg.id, pid, agent, sess_cwd
+                        )
                         path = locate_local_transcript(
                             agent,
                             str(agent_sess.get("kind") or "") if agent_sess else "",
                             str(agent_sess.get("value") or "") if agent_sess else "",
-                            str(sess.get("cwd") or proj_cwd),
+                            sess_cwd,
                             pane_id=pid,
                             terminal_title=str(sess.get("terminal_title") or ""),
+                            since_ms=since_ms,
+                            excluded_ids=excluded_ids,
+                            has_cwd_rival=has_cwd_rival,
                         )
                         if path:
                             try:
@@ -602,6 +674,11 @@ class HerdrService:
 
         if not pane_id:
             raise HerdrError("create_failed", "未能获取新建窗格 ID")
+
+        # 立即锚定新窗格的诞生时间并清除可能复用的旧窗格缓存，避免启动首秒串台到同目录历史会话。
+        self._pane_first_seen[f"{machine_id}/{pane_id}"] = time.time() * 1000.0
+        for key in [k for k in self._pane_transcript_cache if k[0] == machine_id and k[2] == pane_id]:
+            self._pane_transcript_cache.pop(key, None)
 
         agent_name = _make_agent_name(agent_kind)
         norm_permission = normalize_permission_mode(agent_kind, permission, strict=False)
@@ -1021,17 +1098,61 @@ class HerdrService:
         val = str((sess_info or {}).get("value") or "")
         term_title = str(pane.get("terminal_title") or "")
         if val or (ag.lower() in {"agy", "codex"} and (cwd or pane_id or term_title)):
-            cache_key = (machine_id, ag.lower(), val or f"pane:{pane_id}:{term_title}")
-            cached = self._transcript_cache.get(cache_key)
-            if cached and (isinstance(client, RemoteHerdrClient) or Path(cached).is_file()):
-                transcript_path = cached
-            elif isinstance(client, RemoteHerdrClient):
-                transcript_path = await client.locate_transcript(ag, kind, val, cwd, pane_id=pane_id)
+            ag_low = ag.lower()
+            if val:
+                cache_key = (machine_id, ag_low, val)
+                cached = self._transcript_cache.get(cache_key)
+                if cached and (isinstance(client, RemoteHerdrClient) or Path(cached).is_file()):
+                    transcript_path = cached
+                elif isinstance(client, RemoteHerdrClient):
+                    transcript_path = await client.locate_transcript(ag, kind, val, cwd, pane_id=pane_id)
+                else:
+                    local_p = locate_local_transcript(ag, kind, val, cwd, pane_id=pane_id, terminal_title=term_title)
+                    transcript_path = str(local_p) if local_p else None
+                if transcript_path:
+                    self._transcript_cache[cache_key] = transcript_path
             else:
-                local_p = locate_local_transcript(ag, kind, val, cwd, pane_id=pane_id, terminal_title=term_title)
-                transcript_path = str(local_p) if local_p else None
-            if transcript_path:
-                self._transcript_cache[cache_key] = transcript_path
+                pane_cache_key = (machine_id, ag_low, pane_id)
+                now_mono = time.monotonic()
+                cached_entry = self._pane_transcript_cache.get(pane_cache_key)
+                if (
+                    cached_entry
+                    and now_mono - cached_entry[0] < 4.0
+                    and (isinstance(client, RemoteHerdrClient) or Path(cached_entry[1]).is_file())
+                ):
+                    transcript_path = cached_entry[1]
+                else:
+                    since_ms, excluded_ids, has_cwd_rival = self._pane_discovery_context(
+                        machine_id, pane_id, ag_low, cwd
+                    )
+                    if isinstance(client, RemoteHerdrClient):
+                        transcript_path = await client.locate_transcript(
+                            ag,
+                            kind,
+                            val,
+                            cwd,
+                            pane_id=pane_id,
+                            since_ms=since_ms,
+                            excluded_ids=excluded_ids,
+                            has_cwd_rival=has_cwd_rival,
+                        )
+                    else:
+                        local_p = locate_local_transcript(
+                            ag,
+                            kind,
+                            val,
+                            cwd,
+                            pane_id=pane_id,
+                            terminal_title=term_title,
+                            since_ms=since_ms,
+                            excluded_ids=excluded_ids,
+                            has_cwd_rival=has_cwd_rival,
+                        )
+                        transcript_path = str(local_p) if local_p else None
+                    if transcript_path:
+                        self._pane_transcript_cache[pane_cache_key] = (now_mono, transcript_path)
+                    else:
+                        self._pane_transcript_cache.pop(pane_cache_key, None)
             agent = ag or agent
 
         items: list[dict[str, Any]] = []
@@ -1073,7 +1194,7 @@ class HerdrService:
 
         if transcript_path:
             key = f"{machine_id}/{pane_id}:{transcript_path}"
-            use_tail = (mode == "tail" or before >= 0) and not isinstance(client, RemoteHerdrClient)
+            use_tail = mode == "tail" or before >= 0
             if use_tail:
                 # 尾部优先自适应倍增读取（参考 Alma ET.readBefore）：122MB 长会话毫秒级只读尾窗！
                 target_before = before if before >= 0 else -1
@@ -1612,13 +1733,20 @@ class HerdrService:
                     title_hit = q_low in title.lower() or q_low in str(proj.get("label") or "").lower()
                     if is_local and sess.get("agent"):
                         agent_sess = sess.get("agent_session") if isinstance(sess.get("agent_session"), dict) else None
+                        sess_cwd = str(sess.get("cwd") or proj_cwd)
+                        since_ms, excluded_ids, has_cwd_rival = self._pane_discovery_context(
+                            mid, pid, str(sess.get("agent") or ""), sess_cwd
+                        )
                         tp = locate_local_transcript(
                             str(sess.get("agent") or ""),
                             str((agent_sess or {}).get("kind") or ""),
                             str((agent_sess or {}).get("value") or ""),
-                            str(sess.get("cwd") or proj_cwd),
+                            sess_cwd,
                             pane_id=pid,
                             terminal_title=str(sess.get("terminal_title") or ""),
+                            since_ms=since_ms,
+                            excluded_ids=excluded_ids,
+                            has_cwd_rival=has_cwd_rival,
                         )
                         if tp:
                             snippet = search_transcript_snippet(tp, q)

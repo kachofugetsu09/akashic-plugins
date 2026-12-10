@@ -6,8 +6,10 @@ import json
 import os
 import re
 import sqlite3
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlparse
 
 from .protocol import clean_terminal_title
 
@@ -505,18 +507,40 @@ def _agy_app_roots() -> list[Path]:
     return roots
 
 
-def _scan_proc_for_pane(agent: str, pane_id: str, cwd: str) -> str | None:
-    """扫描 /proc 查找持有 rollout-*.jsonl（Codex）或 presence/<uuid>.lock（Agy）的活进程（借鉴 Alma zP/fJt）。"""
+_AGY_ISO_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.(\d+))?(.*)$")
+
+
+def _pane_id_matches_env(want_pane: str, env_raw: bytes) -> bool:
+    """精确匹配 HERDR_PANE_ID 或 HC_TERMINAL_ID（兼容 Herdr.app 的 hc:<id> 命名，对齐 Alma pJr）。"""
+    for item in env_raw.split(b"\x00"):
+        if item.startswith(b"HERDR_PANE_ID="):
+            if item[14:].decode("utf-8", errors="ignore").strip() == want_pane:
+                return True
+        elif item.startswith(b"HC_TERMINAL_ID="):
+            raw = item[15:].decode("utf-8", errors="ignore").strip()
+            if raw and (raw == want_pane or (raw if raw.startswith("hc:") else f"hc:{raw}") == want_pane):
+                return True
+    return False
+
+
+def _scan_proc_for_pane(agent: str, pane_id: str, _cwd: str = "") -> tuple[str | None, bool]:
+    """扫描 /proc 精确匹配属于该 pane 的活进程及其打开的会话文件（对齐 Alma fJt，不做 cwd 串台回退）。
+
+    返回 `(matched_value, pane_seen)`：
+    - `pane_seen=True` 表示已确认该 pane 的 agent 进程存在；若尚未打开 lock/rollout，调用方必须等待而不得落入 cwd 启发式回退。
+    - 同一进程持有多个 presence/*.lock 或 rollout-*.jsonl 时取 mtime 最新的一个。
+    """
     proc_root = Path("/proc")
-    if not proc_root.is_dir():
-        return None
     want_pane = pane_id.strip()
-    resolved_cwd = str(Path(cwd).expanduser().resolve()) if cwd else ""
-    fallback: str | None = None
+    if not want_pane or not proc_root.is_dir():
+        return None, False
+    pane_seen = False
+    best_val: str | None = None
+    best_mtime = -1.0
     try:
         entries = [d for d in proc_root.iterdir() if d.name.isdigit()]
     except OSError:
-        return None
+        return None, False
     for pdir in entries:
         try:
             cmdline = (pdir / "cmdline").read_bytes().decode("utf-8", errors="ignore").lower()
@@ -526,26 +550,13 @@ def _scan_proc_for_pane(agent: str, pane_id: str, cwd: str) -> str | None:
             continue
         if agent == "agy" and "agy" not in cmdline and "antigravity" not in cmdline:
             continue
-        pane_match = False
-        if want_pane:
-            try:
-                env_raw = (pdir / "environ").read_bytes()
-                for item in env_raw.split(b"\x00"):
-                    if item.startswith((b"HERDR_PANE_ID=", b"HC_TERMINAL_ID=")):
-                        if item.split(b"=", 1)[1].decode("utf-8", errors="ignore") == want_pane:
-                            pane_match = True
-                            break
-            except OSError:
-                pass
-        cwd_match = False
-        if resolved_cwd and not pane_match:
-            try:
-                pcwd = os.readlink(pdir / "cwd")
-                cwd_match = pcwd == resolved_cwd
-            except OSError:
-                pass
-        if not pane_match and not cwd_match:
+        try:
+            env_raw = (pdir / "environ").read_bytes()
+        except OSError:
             continue
+        if not _pane_id_matches_env(want_pane, env_raw):
+            continue
+        pane_seen = True
         fd_dir = pdir / "fd"
         try:
             for fd in fd_dir.iterdir():
@@ -554,56 +565,176 @@ def _scan_proc_for_pane(agent: str, pane_id: str, cwd: str) -> str | None:
                 except OSError:
                     continue
                 if agent == "codex" and "/sessions/" in target and target.endswith(".jsonl") and "rollout-" in target:
-                    if Path(target).is_file():
-                        if pane_match:
-                            return target
-                        fallback = target
+                    tp = Path(target)
+                    if tp.is_file():
+                        try:
+                            mt = tp.stat().st_mtime
+                        except OSError:
+                            mt = 0.0
+                        if best_val is None or mt > best_mtime:
+                            best_val, best_mtime = target, mt
                 elif agent == "agy" and "/presence/" in target and target.endswith(".lock"):
-                    cid = Path(target).stem
+                    cid = Path(target).stem.lower()
                     if _SESSION_ID_RE.match(cid):
-                        if pane_match:
-                            return cid
-                        fallback = cid
+                        try:
+                            mt = Path(target).stat().st_mtime
+                        except OSError:
+                            mt = 0.0
+                        if best_val is None or mt > best_mtime:
+                            best_val, best_mtime = cid, mt
         except OSError:
             continue
-    return fallback
+    return best_val, pane_seen
 
 
-def _locate_codex_by_cwd(cwd: str) -> Path | None:
+def _parse_agy_iso_ms(raw: Any) -> float:
+    if not isinstance(raw, str):
+        return 0.0
+    m = _AGY_ISO_RE.match(raw.strip())
+    if not m:
+        return 0.0
+    date_part, time_part, frac_part, tz_part = m.groups()
+    frac = f".{frac_part[:6].ljust(6, '0')}" if frac_part else ""
+    tz = (tz_part or "Z").strip()
+    if tz == "Z":
+        tz = "+00:00"
+    try:
+        dt = datetime.fromisoformat(f"{date_part}T{time_part}{frac}{tz}")
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp() * 1000.0
+    except ValueError:
+        return 0.0
+
+
+def _uri_to_resolved_path(uri: str) -> str:
+    if not isinstance(uri, str) or not uri.startswith("file:"):
+        return ""
+    try:
+        parsed = urlparse(uri)
+        raw_path = unquote(parsed.path or "")
+        if not raw_path:
+            return ""
+        return str(Path(raw_path).expanduser().resolve())
+    except OSError:
+        return ""
+
+
+def _locate_agy_by_summaries_db(
+    cwd: str,
+    *,
+    since_ms: float = 0.0,
+    excluded_ids: set[str] | frozenset[str] | None = None,
+) -> str | None:
+    """对齐 Alma Qia/Jia：仅从 conversation_summaries.db 匹配 `since_ms - 5s` 之后更新且未被其他 pane 占用的会话。"""
+    if not cwd or since_ms <= 0.0:
+        return None
+    try:
+        resolved_cwd = str(Path(cwd).expanduser().resolve())
+    except OSError:
+        return None
+    excl = {x.lower() for x in (excluded_ids or ()) if x}
+    cutoff_ms = since_ms - 5000.0
+    best_id: str | None = None
+    best_at = -1.0
+    for root in _agy_app_roots():
+        db_path = root / "conversation_summaries.db"
+        if not db_path.is_file():
+            continue
+        con: sqlite3.Connection | None = None
+        try:
+            con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)
+            rows = con.execute(
+                "SELECT conversation_id, workspace_uris, last_modified_time "
+                "FROM conversation_summaries WHERE step_count > 0"
+            ).fetchall()
+        except (sqlite3.Error, OSError):
+            continue
+        finally:
+            if con is not None:
+                con.close()
+        for cid, uris_raw, modified_raw in rows:
+            if not isinstance(cid, str) or not _SESSION_ID_RE.match(cid):
+                continue
+            cid_low = cid.lower()
+            if cid_low in excl:
+                continue
+            at_ms = _parse_agy_iso_ms(modified_raw)
+            if at_ms < cutoff_ms:
+                continue
+            try:
+                uris = json.loads(uris_raw) if isinstance(uris_raw, str) else []
+            except ValueError:
+                continue
+            if not isinstance(uris, list):
+                continue
+            if any(_uri_to_resolved_path(u) == resolved_cwd for u in uris if isinstance(u, str)):
+                if at_ms > best_at:
+                    best_id, best_at = cid_low, at_ms
+    return best_id
+
+
+def _locate_codex_by_cwd(
+    cwd: str,
+    *,
+    since_ms: float = 0.0,
+    excluded_ids: set[str] | frozenset[str] | None = None,
+) -> Path | None:
     if not cwd:
         return None
     resolved_cwd = str(Path(cwd).expanduser().resolve())
     codex_home = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
+    excl = {x.lower() for x in (excluded_ids or ()) if x}
+    cutoff_s = (since_ms - 5000.0) / 1000.0 if since_ms > 0.0 else 0.0
     # 1. Try state_*.sqlite threads table first (fast O(1) index).
     for db_path in sorted(codex_home.glob("state_*.sqlite"), key=lambda p: p.stat().st_mtime, reverse=True):
         try:
             con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)
             try:
                 rows = con.execute(
-                    "SELECT id FROM threads WHERE cwd = ? ORDER BY updated_at DESC LIMIT 3",
+                    "SELECT id, updated_at FROM threads WHERE cwd = ? ORDER BY updated_at DESC LIMIT 8",
                     (resolved_cwd,),
                 ).fetchall()
             finally:
                 con.close()
-            for (tid,) in rows:
-                if isinstance(tid, str) and _SESSION_ID_RE.match(tid):
-                    hit = locate_local_transcript("codex", "id", tid, cwd)
-                    if hit:
-                        return hit
+            for tid, updated_at in rows:
+                if not isinstance(tid, str) or not _SESSION_ID_RE.match(tid):
+                    continue
+                if tid.lower() in excl:
+                    continue
+                if cutoff_s > 0.0 and isinstance(updated_at, (int, float)):
+                    ts_s = float(updated_at) / 1000.0 if float(updated_at) > 1e12 else float(updated_at)
+                    if ts_s < cutoff_s:
+                        continue
+                hit = locate_local_transcript("codex", "id", tid, cwd)
+                if hit:
+                    if cutoff_s > 0.0:
+                        try:
+                            if hit.stat().st_mtime < cutoff_s:
+                                continue
+                        except OSError:
+                            continue
+                    return hit
         except (sqlite3.Error, OSError):
             continue
-    # 2. Fallback: inspect newest 30 rollout files' first line session_meta.cwd.
+    # 2. Fallback: inspect newest 40 rollout files' first line session_meta.cwd.
     sess_root = codex_home / "sessions"
     if not sess_root.is_dir():
         return None
     cands: list[tuple[float, Path]] = []
     for p in sess_root.rglob("rollout-*.jsonl"):
         try:
-            cands.append((p.stat().st_mtime, p))
+            mtime = p.stat().st_mtime
         except OSError:
             continue
+        if cutoff_s > 0.0 and mtime < cutoff_s:
+            continue
+        cands.append((mtime, p))
     cands.sort(key=lambda pair: pair[0], reverse=True)
     for _, p in cands[:40]:
+        m_id = _CODEX_ROLLOUT_ID_RE.search(p.name)
+        if m_id and m_id.group(1).lower() in excl:
+            continue
         try:
             with p.open("rb") as fh:
                 first = fh.readline(32768)
@@ -678,34 +809,28 @@ def locate_local_transcript(
     cwd: str = "",
     pane_id: str = "",
     terminal_title: str = "",
+    *,
+    since_ms: float = 0.0,
+    excluded_ids: set[str] | frozenset[str] | None = None,
+    has_cwd_rival: bool = False,
 ) -> Path | None:
-    """将 pane.agent_session 映射到本机落盘 Transcript 文件，缺失时按终端标题、/proc 与 cwd 回退发现。"""
+    """将 pane.agent_session 映射到本机落盘 Transcript 文件，缺失时按终端标题、/proc 与时间窗回退发现（对齐 Alma jGe/zP）。"""
     if kind == "path" and value:
         p = Path(value).expanduser()
         return p if p.is_file() else None
     home = Path.home()
     a = agent.lower()
     if a == "agy":
-        conv_id = value.strip() if value and _SESSION_ID_RE.match(value) else ""
+        conv_id = value.strip().lower() if value and _SESSION_ID_RE.match(value) else ""
         if not conv_id:
-            proc_hit = _scan_proc_for_pane("agy", pane_id, cwd)
+            proc_hit, pane_seen = _scan_proc_for_pane("agy", pane_id)
             if proc_hit and _SESSION_ID_RE.match(proc_hit):
-                conv_id = proc_hit
-        if not conv_id and cwd:
-            for root in _agy_app_roots():
-                cache_file = root / "cache" / "last_conversations.json"
-                if not cache_file.is_file():
-                    continue
-                try:
-                    mapping = json.loads(cache_file.read_text(encoding="utf-8"))
-                    if isinstance(mapping, dict):
-                        resolved = str(Path(cwd).expanduser().resolve())
-                        raw_id = mapping.get(cwd) or mapping.get(resolved) or ""
-                        if isinstance(raw_id, str) and _SESSION_ID_RE.match(raw_id):
-                            conv_id = raw_id
-                            break
-                except (OSError, json.JSONDecodeError):
-                    pass
+                conv_id = proc_hit.lower()
+            elif pane_seen:
+                # 活进程已就位但尚未打开 presence/<uuid>.lock，等待其落盘而非回退到历史会话。
+                return None
+        if not conv_id and cwd and not has_cwd_rival:
+            conv_id = _locate_agy_by_summaries_db(cwd, since_ms=since_ms, excluded_ids=excluded_ids) or ""
         if not conv_id:
             return None
         for root in _agy_app_roots():
@@ -724,10 +849,14 @@ def locate_local_transcript(
                     hit = locate_local_transcript("codex", "id", matched_id, cwd)
                     if hit:
                         return hit
-            proc_hit = _scan_proc_for_pane("codex", pane_id, cwd)
+            proc_hit, pane_seen = _scan_proc_for_pane("codex", pane_id)
             if proc_hit and Path(proc_hit).is_file():
                 return Path(proc_hit)
-            return _locate_codex_by_cwd(cwd)
+            if pane_seen:
+                return None
+            if has_cwd_rival:
+                return None
+            return _locate_codex_by_cwd(cwd, since_ms=since_ms, excluded_ids=excluded_ids)
         roots = [Path(os.environ.get("CODEX_HOME") or home / ".codex") / "sessions"]
         best: Path | None = None
         best_mtime = -1.0

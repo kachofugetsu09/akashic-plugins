@@ -1,5 +1,5 @@
 /** Herdr 空间页面入口：尾优先零跳变会话缓存、逐窗格 WS 增量流、原生 $/\/@ 补全、共享全装模型胶囊与 ⌘F 查找。 */
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createRoot } from "react-dom/client";
 import type { WebHostContextV1, WebUiDisposer } from "@akashic/web-ui-v1";
 import "./style.css";
@@ -54,22 +54,141 @@ function timeOfDayGreeting(): string {
   return "晚上好";
 }
 
-function SharedConversation({ state }: { state: ConversationSurfaceState }) {
+const SharedConversation = memo(function SharedConversation({ state }: { state: ConversationSurfaceState }) {
   const host = useRef<HTMLDivElement>(null);
   const mounted = useRef<ReturnType<typeof chatApp.mountConversationSurface> | null>(null);
+  const latestStateRef = useRef(state);
+  latestStateRef.current = state;
+  const lastAppliedRef = useRef<ConversationSurfaceState | null>(null);
+
   useLayoutEffect(() => {
     const root = host.current;
     if (!root || typeof chatApp.mountConversationSurface !== "function") return;
     const view = chatApp.mountConversationSurface(root);
     mounted.current = view;
+    lastAppliedRef.current = latestStateRef.current;
+    view.update(latestStateRef.current);
     return () => {
       mounted.current = null;
+      lastAppliedRef.current = null;
       queueMicrotask(() => view.dispose());
     };
   }, []);
-  useLayoutEffect(() => {
-    mounted.current?.update(state);
+
+  // 后续更新放在 commit 后异步调度，避免在 useLayoutEffect 里同步阻塞主线程帧绘制。
+  useEffect(() => {
+    if (!mounted.current || lastAppliedRef.current === state) return;
+    lastAppliedRef.current = state;
+    mounted.current.update(state);
   }, [state]);
+
+  // 对齐 Akashic 主聊天的窄屏阅读态：向下阅读收起浮动顶栏、向上回翻恢复，并把吸顶工具栏的 --heading-cover 同步到顶栏实测高度，消除缝隙。
+  useEffect(() => {
+    const root = host.current;
+    if (!root) return;
+    let disposed = false;
+    let boundScroller: HTMLElement | null = null;
+    let detach: (() => void) | null = null;
+
+    const isNarrow = (el: HTMLElement): boolean => {
+      // boundary-ok: 读取宿主窄屏断点以与主聊天保持一致的顶栏收起与吸顶偏移
+      const frame = el.closest("[data-chat-width]");
+      const tokens = frame?.getAttribute("data-chat-width") ?? "";
+      return tokens.split(/\s+/).includes("36rem");
+    };
+
+    const bind = () => {
+      if (disposed) return;
+      // boundary-ok: ConversationSurface 暂未暴露阅读态钩子，需同步其顶栏与滚动容器
+      const main = root.querySelector<HTMLElement>(".chat-main");
+      // boundary-ok: 读取 ConversationSurface 顶栏实测高度以对齐 --heading-cover
+      const heading = main?.querySelector<HTMLElement>(".conversation-heading") ?? null;
+      // boundary-ok: 订阅 ConversationSurface 滚动容器的手势滚动方向
+      const scroller = main?.querySelector<HTMLElement>(".conversation > div") ?? main?.querySelector<HTMLElement>(".conversation") ?? null;
+      if (!main || !heading || !scroller || scroller === boundScroller) return;
+      if (main.dataset.readingChrome === "core") {
+        detach?.();
+        return;
+      }
+
+      detach?.();
+      boundScroller = scroller;
+
+      const syncCover = () => {
+        if (!isNarrow(main) || main.classList.contains("is-reading")) {
+          main.style.removeProperty("--heading-cover");
+          return;
+        }
+        const h = Math.round(heading.getBoundingClientRect().height);
+        if (h > 0) main.style.setProperty("--heading-cover", `${h}px`);
+      };
+
+      let last = scroller.scrollTop;
+      let touchedAt = Number.NEGATIVE_INFINITY;
+      const onInput = () => {
+        touchedAt = performance.now();
+      };
+      const onScroll = () => {
+        const top = scroller.scrollTop;
+        const delta = top - last;
+        last = top;
+        if (!isNarrow(main) || top < 64) {
+          if (main.classList.contains("is-reading")) {
+            main.classList.remove("is-reading");
+            syncCover();
+          }
+        } else if (performance.now() - touchedAt > 1200) {
+          return;
+        } else if (delta > 8) {
+          if (!main.classList.contains("is-reading")) {
+            main.classList.add("is-reading");
+            main.style.removeProperty("--heading-cover");
+          }
+        } else if (delta < -8) {
+          if (main.classList.contains("is-reading")) {
+            main.classList.remove("is-reading");
+            syncCover();
+          }
+        }
+      };
+
+      const inputs = ["touchmove", "wheel"] as const;
+      inputs.forEach((type) => scroller.addEventListener(type, onInput, { passive: true }));
+      scroller.addEventListener("scroll", onScroll, { passive: true });
+
+      const ro = typeof ResizeObserver === "function" ? new ResizeObserver(syncCover) : null;
+      ro?.observe(heading);
+      ro?.observe(main);
+      syncCover();
+
+      detach = () => {
+        inputs.forEach((type) => scroller.removeEventListener(type, onInput));
+        scroller.removeEventListener("scroll", onScroll);
+        ro?.disconnect();
+        main.classList.remove("is-reading");
+        main.style.removeProperty("--heading-cover");
+        boundScroller = null;
+      };
+    };
+
+    bind();
+    // ConversationSurface 内部使用独立 React root 异步提交，切会话后下一帧补绑新滚动容器。
+    const raf1 = window.requestAnimationFrame(() => {
+      bind();
+      if (!boundScroller && !disposed) {
+        raf2 = window.requestAnimationFrame(bind);
+      }
+    });
+    let raf2 = 0;
+
+    return () => {
+      disposed = true;
+      window.cancelAnimationFrame(raf1);
+      if (raf2) window.cancelAnimationFrame(raf2);
+      detach?.();
+    };
+  }, [state.id]);
+
   return (
     <div className="herdr-stage" data-space-region="main" ref={host}>
       {typeof chatApp.mountConversationSurface !== "function" ? (
@@ -77,7 +196,7 @@ function SharedConversation({ state }: { state: ConversationSurfaceState }) {
       ) : null}
     </div>
   );
-}
+});
 
 interface ShellPropsLike {
   railActions?: readonly RailActionLike[];
@@ -126,11 +245,12 @@ interface PaneCacheEntry {
   pendingPermission?: string | null;
 }
 
-function mergeChatItems(prev: readonly ChatItem[], incoming: readonly ChatItem[], prepend = false): ChatItem[] {
-  if (!incoming.length) return [...prev];
+function mergeChatItems(prev: ChatItem[], incoming: readonly ChatItem[], prepend = false): ChatItem[] {
+  if (!incoming.length) return prev;
   if (prepend) {
     const seen = new Set(prev.map((x) => x.id));
     const freshOlder = incoming.filter((x) => !seen.has(x.id));
+    if (!freshOlder.length) return prev;
     return [...freshOlder, ...prev];
   }
   const next = [...prev];
@@ -146,6 +266,10 @@ function mergeChatItems(prev: readonly ChatItem[], incoming: readonly ChatItem[]
     }
   }
   return next;
+}
+
+function fleetSignature(snap: FleetSnapshot): string {
+  return JSON.stringify(snap);
 }
 
 function HerdrSpaceApp({
@@ -238,6 +362,19 @@ function HerdrSpaceApp({
   const pollInFlightRef = useRef(false);
   const paneClosedRef = useRef(false);
   const wsConnectedRef = useRef(false);
+  const fleetSigRef = useRef("");
+
+  const subscribeSpaces = useCallback(
+    (cb: () => void) => (spaces ? spaces.subscribe(cb) : () => {}),
+    [spaces],
+  );
+  const getIsSpaceActive = useCallback(
+    () => (!spaces ? true : spaces.snapshot().activeId === "herdr"),
+    [spaces],
+  );
+  const isSpaceActive = useSyncExternalStore(subscribeSpaces, getIsSpaceActive, () => true);
+  const isSpaceActiveRef = useRef(isSpaceActive);
+  isSpaceActiveRef.current = isSpaceActive;
 
   const activeMeta = useMemo(() => {
     if (!active || !fleet) return null;
@@ -302,7 +439,6 @@ function HerdrSpaceApp({
     async (refresh = false) => {
       try {
         const snap = await api.fleet(refresh);
-        setFleet(snap);
         statusBus.publish({
           alert: snap.blocked_count > 0,
           live: snap.working_count > 0,
@@ -313,15 +449,25 @@ function HerdrSpaceApp({
                 ? `${snap.working_count} 运行中`
                 : undefined,
         });
+        const sig = fleetSignature(snap);
+        if (sig !== fleetSigRef.current) {
+          fleetSigRef.current = sig;
+          setFleet(snap);
+        }
         setSelection((prev) => {
           const m = snap.machines.find((x) => x.id === prev.machineId) ?? snap.machines[0];
           if (!m) return prev;
           const p = m.projects.find((x) => x.workspace_id === prev.workspaceId) ?? m.projects[0];
+          const nextWorkspaceId = p?.workspace_id ?? "";
+          const nextCwd = p?.cwd ?? prev.cwd;
+          if (prev.machineId === m.id && prev.workspaceId === nextWorkspaceId && prev.cwd === nextCwd) {
+            return prev;
+          }
           return {
             ...prev,
             machineId: m.id,
-            workspaceId: p?.workspace_id ?? "",
-            cwd: p?.cwd ?? prev.cwd,
+            workspaceId: nextWorkspaceId,
+            cwd: nextCwd,
           };
         });
       } catch {
@@ -390,39 +536,85 @@ function HerdrSpaceApp({
       }
 
       if (res.status !== undefined) {
-        setPaneStatus(res.status);
+        setPaneStatus((prev) => (prev === res.status ? prev : res.status!));
         if (res.status !== "working") setStopping(false);
       }
-      if (res.approval !== undefined) setApproval(res.approval);
-      if (res.pending_model !== undefined) setPendingModel(res.pending_model);
-      if (res.pending_permission !== undefined) setPendingPermission(res.pending_permission);
+      if (res.approval !== undefined) {
+        setApproval((prev) => {
+          const prevFp = prev?.fingerprint ?? "";
+          const nextFp = res.approval?.fingerprint ?? "";
+          if (prev === res.approval || (prev && res.approval && prevFp === nextFp && prev.question === res.approval.question)) {
+            return prev;
+          }
+          return res.approval ?? null;
+        });
+      }
+      if (res.pending_model !== undefined) {
+        setPendingModel((prev) => {
+          if (
+            prev === res.pending_model ||
+            (prev && res.pending_model && prev.model === res.pending_model.model && prev.effort === res.pending_model.effort)
+          ) {
+            return prev;
+          }
+          return res.pending_model ?? null;
+        });
+      }
+      if (res.pending_permission !== undefined) {
+        setPendingPermission((prev) => (prev === (res.pending_permission ?? null) ? prev : (res.pending_permission ?? null)));
+      }
       if (res.settings && Object.keys(res.settings).length > 0) {
-        setPaneSettings((prev) => ({ ...prev, [key]: { ...prev[key], ...res.settings } }));
+        setPaneSettings((prev) => {
+          const cur = prev[key];
+          const incomingSettings = res.settings!;
+          if (
+            cur &&
+            Object.entries(incomingSettings).every(([k, v]) => (cur as Record<string, unknown>)[k] === v)
+          ) {
+            return prev;
+          }
+          return { ...prev, [key]: { ...cur, ...incomingSettings } };
+        });
       }
       setReadState("ready");
 
       const incoming = res.items ?? [];
-      setItems((prev) => {
-        const next =
-          mode === "tail" || res.reset || pathSwitched
+      const shouldReplace = mode === "tail" || Boolean(res.reset) || pathSwitched;
+      if (shouldReplace || incoming.length > 0) {
+        setItems((prev) => {
+          const next = shouldReplace
             ? [...incoming]
             : mode === "older"
               ? mergeChatItems(prev, incoming, true)
               : mergeChatItems(prev, incoming, false);
-        paneCacheRef.current.set(key, {
-          items: next,
-          startOffset: startOffsetRef.current,
-          endOffset: endOffsetRef.current,
-          hasOlder: mode === "since" ? paneCacheRef.current.get(key)?.hasOlder ?? false : Boolean(res.has_older),
-          transcriptPath: transcriptPathRef.current,
-          status: res.status ?? paneCacheRef.current.get(key)?.status ?? "idle",
-          approval: res.approval !== undefined ? res.approval : paneCacheRef.current.get(key)?.approval ?? null,
-          settings: res.settings ?? paneCacheRef.current.get(key)?.settings,
-          pendingModel: res.pending_model !== undefined ? res.pending_model : paneCacheRef.current.get(key)?.pendingModel ?? null,
-          pendingPermission: res.pending_permission !== undefined ? res.pending_permission : paneCacheRef.current.get(key)?.pendingPermission ?? null,
+          paneCacheRef.current.set(key, {
+            items: next,
+            startOffset: startOffsetRef.current,
+            endOffset: endOffsetRef.current,
+            hasOlder: mode === "since" ? paneCacheRef.current.get(key)?.hasOlder ?? false : Boolean(res.has_older),
+            transcriptPath: transcriptPathRef.current,
+            status: res.status ?? paneCacheRef.current.get(key)?.status ?? "idle",
+            approval: res.approval !== undefined ? res.approval : paneCacheRef.current.get(key)?.approval ?? null,
+            settings: res.settings ?? paneCacheRef.current.get(key)?.settings,
+            pendingModel: res.pending_model !== undefined ? res.pending_model : paneCacheRef.current.get(key)?.pendingModel ?? null,
+            pendingPermission: res.pending_permission !== undefined ? res.pending_permission : paneCacheRef.current.get(key)?.pendingPermission ?? null,
+          });
+          return next;
         });
-        return next;
-      });
+      } else {
+        const prevEntry = paneCacheRef.current.get(key);
+        if (prevEntry) {
+          paneCacheRef.current.set(key, {
+            ...prevEntry,
+            startOffset: startOffsetRef.current,
+            endOffset: endOffsetRef.current,
+            status: res.status ?? prevEntry.status,
+            approval: res.approval !== undefined ? res.approval : prevEntry.approval,
+            settings: res.settings ?? prevEntry.settings,
+            pendingModel: res.pending_model !== undefined ? res.pending_model : prevEntry.pendingModel,
+          });
+        }
+      }
     },
     [],
   );
@@ -522,11 +714,20 @@ function HerdrSpaceApp({
     void loadFleet(true);
   }, [loadFleet]);
 
-  // 全局 Fleet 事件 WebSocket。
+  // 全局 Fleet 事件 WebSocket（180ms 合并防抖，切离空间时静默跳过避免后台空转）。
   useEffect(() => {
     let closed = false;
     let ws: WebSocket | null = null;
     let timer = 0;
+    let fleetDebounce = 0;
+    const scheduleFleet = () => {
+      if (fleetDebounce) return;
+      fleetDebounce = window.setTimeout(() => {
+        fleetDebounce = 0;
+        if (closed || !isSpaceActiveRef.current) return;
+        void loadFleet(false);
+      }, 180);
+    };
     const connect = () => {
       if (closed) return;
       try {
@@ -538,7 +739,8 @@ function HerdrSpaceApp({
           } catch {
             return;
           }
-          void loadFleet(false);
+          if (!isSpaceActiveRef.current) return;
+          scheduleFleet();
           if (activeRef.current && !paneClosedRef.current && !wsConnectedRef.current) {
             void pollChat(activeRef.current, false);
           }
@@ -554,6 +756,7 @@ function HerdrSpaceApp({
     return () => {
       closed = true;
       window.clearTimeout(timer);
+      window.clearTimeout(fleetDebounce);
       ws?.close();
     };
   }, [api, loadFleet, pollChat]);
@@ -564,12 +767,26 @@ function HerdrSpaceApp({
     return workbenchLayoutsByKey[activeSessionKey] ?? readWorkbenchLayout(activeSessionKey);
   }, [activeSessionKey, workbenchLayoutsByKey]);
 
-  // 逐窗格专属增量 WebSocket（替代 1.5s 全量轮询；断线时自动回退温和兜底）。
+  // 切回 Herdr 空间时静默刷新一次 fleet 快照，补齐隐藏期间的状态变化。
+  const wasActiveRef = useRef(isSpaceActive);
+  useEffect(() => {
+    const prev = wasActiveRef.current;
+    wasActiveRef.current = isSpaceActive;
+    if (!prev && isSpaceActive) {
+      void loadFleet(false);
+    }
+  }, [isSpaceActive, loadFleet]);
+
+  // 逐窗格专属增量 WebSocket（替代 1.5s 全量轮询；断线时自动回退温和兜底；离开空间时自动休眠）。
   useEffect(() => {
     if (!active) {
       activeKeyRef.current = "";
       wsConnectedRef.current = false;
       setFindOpen(false);
+      return;
+    }
+    if (!isSpaceActive) {
+      wsConnectedRef.current = false;
       return;
     }
     const key = `${active.machineId}/${active.paneId}`;
@@ -643,7 +860,7 @@ function HerdrSpaceApp({
       window.clearInterval(fallbackInterval);
       chatWs?.close();
     };
-  }, [active, api, applyChatDelta, pollChat]);
+  }, [active, api, applyChatDelta, isSpaceActive, pollChat]);
 
   const updateWorkbenchLayout = useCallback((next: WorkbenchLayout) => {
     const key = activeKeyRef.current;
@@ -788,7 +1005,7 @@ function HerdrSpaceApp({
     return [skillsProvider, slashProvider, filesProvider];
   }, [api, modelMachine, modelRunner, activeCwd]);
 
-  const handleStartNew = (machineId?: string, project?: HerdrProjectMeta) => {
+  const handleStartNew = useCallback((machineId?: string, project?: HerdrProjectMeta) => {
     setActive(null);
     setItems([]);
     setHasOlder(false);
@@ -811,55 +1028,120 @@ function HerdrSpaceApp({
         effort: prev.machineId === machineId ? prev.effort : "",
       }));
     }
-  };
+  }, []);
 
-  const handleSelectSession = (machine: HerdrMachineMeta, project: HerdrProjectMeta, session: HerdrSessionMeta) => {
-    setOptimistic(null);
-    setFindOpen(false);
-    setActive({ machineId: machine.id, workspaceId: project.workspace_id, paneId: session.pane_id });
-  };
+  const handleSelectSession = useCallback(
+    (machine: HerdrMachineMeta, project: HerdrProjectMeta, session: HerdrSessionMeta) => {
+      setOptimistic(null);
+      setFindOpen(false);
+      setActive((prev) =>
+        prev &&
+        prev.machineId === machine.id &&
+        prev.workspaceId === project.workspace_id &&
+        prev.paneId === session.pane_id
+          ? prev
+          : { machineId: machine.id, workspaceId: project.workspace_id, paneId: session.pane_id },
+      );
+    },
+    [],
+  );
 
-  const handlePeekScreen = (machine: HerdrMachineMeta, project: HerdrProjectMeta, session: HerdrSessionMeta) => {
-    const key = `${machine.id}/${session.pane_id}`;
-    const prev = readWorkbenchLayout(key);
-    const next: WorkbenchLayout = { ...prev, open: true, activeTab: "terminal", maximized: false };
-    saveWorkbenchLayout(key, next);
-    setWorkbenchLayoutsByKey((prevMap) => ({ ...prevMap, [key]: next }));
-    setActive({ machineId: machine.id, workspaceId: project.workspace_id, paneId: session.pane_id });
-  };
+  const handlePeekScreen = useCallback(
+    (machine: HerdrMachineMeta, project: HerdrProjectMeta, session: HerdrSessionMeta) => {
+      const key = `${machine.id}/${session.pane_id}`;
+      const prev = readWorkbenchLayout(key);
+      const next: WorkbenchLayout = { ...prev, open: true, activeTab: "terminal", maximized: false };
+      saveWorkbenchLayout(key, next);
+      setWorkbenchLayoutsByKey((prevMap) => ({ ...prevMap, [key]: next }));
+      setActive({ machineId: machine.id, workspaceId: project.workspace_id, paneId: session.pane_id });
+    },
+    [],
+  );
 
-  const handleCloseSession = async (machineId: string, paneId: string) => {
-    try {
-      await api.closeSession(machineId, paneId);
-      paneCacheRef.current.delete(`${machineId}/${paneId}`);
-      if (activeRef.current?.machineId === machineId && activeRef.current?.paneId === paneId) {
-        handleStartNew(machineId);
-      }
-      await loadFleet(true);
-    } catch (e) {
-      setActionErr(e instanceof Error ? e.message : String(e));
-    }
-  };
-
-  const handleArchiveSession = async (machineId: string, paneId: string, archived: boolean) => {
-    try {
-      await api.archiveSession(machineId, paneId, archived);
-      if (archived) {
+  const handleCloseSession = useCallback(
+    async (machineId: string, paneId: string) => {
+      try {
+        await api.closeSession(machineId, paneId);
+        paneCacheRef.current.delete(`${machineId}/${paneId}`);
         if (activeRef.current?.machineId === machineId && activeRef.current?.paneId === paneId) {
           handleStartNew(machineId);
         }
-        window.clearTimeout(undoTimerRef.current);
-        setUndoToast({ machineId, paneId, label: "已归档会话" });
-        undoTimerRef.current = window.setTimeout(() => setUndoToast(null), 3500);
-      } else {
-        setUndoToast(null);
+        await loadFleet(true);
+      } catch (e) {
+        setActionErr(e instanceof Error ? e.message : String(e));
       }
-      await loadFleet(true);
-      void api.listArchived().then((r) => setArchivedItems(r.items)).catch(() => {});
-    } catch (e) {
-      setActionErr(e instanceof Error ? e.message : String(e));
-    }
-  };
+    },
+    [api, handleStartNew, loadFleet],
+  );
+
+  const handleArchiveSession = useCallback(
+    async (machineId: string, paneId: string, archived: boolean) => {
+      try {
+        await api.archiveSession(machineId, paneId, archived);
+        if (archived) {
+          if (activeRef.current?.machineId === machineId && activeRef.current?.paneId === paneId) {
+            handleStartNew(machineId);
+          }
+          window.clearTimeout(undoTimerRef.current);
+          setUndoToast({ machineId, paneId, label: "已归档会话" });
+          undoTimerRef.current = window.setTimeout(() => setUndoToast(null), 3500);
+        } else {
+          setUndoToast(null);
+        }
+        await loadFleet(true);
+        void api.listArchived().then((r) => setArchivedItems(r.items)).catch(() => {});
+      } catch (e) {
+        setActionErr(e instanceof Error ? e.message : String(e));
+      }
+    },
+    [api, handleStartNew, loadFleet],
+  );
+
+  const handleLoadArchived = useCallback(() => {
+    void api
+      .listArchived()
+      .then((r) => setArchivedItems(r.items))
+      .catch(() => {});
+  }, [api]);
+
+  const handleSearchRemote = useCallback(async (q: string) => (await api.search(q)).hits, [api]);
+  const handleCloseSessionProp = useCallback((m: string, p: string) => void handleCloseSession(m, p), [handleCloseSession]);
+  const handlePinSession = useCallback(
+    (m: string, p: string, pinned: boolean) => {
+      void api.setPin(m, p, pinned).then(() => loadFleet(false));
+    },
+    [api, loadFleet],
+  );
+  const handleMuteSession = useCallback(
+    (m: string, p: string, muted: boolean) => {
+      void api.setMute(m, p, muted).then(() => loadFleet(false));
+    },
+    [api, loadFleet],
+  );
+  const handleRenameSession = useCallback(
+    (m: string, p: string, title: string) => {
+      void api.renameSession(m, p, title).then(() => loadFleet(false));
+    },
+    [api, loadFleet],
+  );
+  const handleArchiveSessionProp = useCallback(
+    (m: string, p: string, archived: boolean) => void handleArchiveSession(m, p, archived),
+    [handleArchiveSession],
+  );
+  const handleRestartSession = useCallback(
+    (m: string, p: string) => {
+      void api
+        .restartSession(m, p)
+        .then(() => loadFleet(true))
+        .catch((e) => setActionErr(e instanceof Error ? e.message : String(e)));
+    },
+    [api, loadFleet],
+  );
+  const handleOpenNewProject = useCallback((m: HerdrMachineMeta) => setNewProjectMachine(m), []);
+  const handleOpenMachines = useCallback(() => setMachinesModalOpen(true), []);
+  const handleRefreshFleet = useCallback(() => void loadFleet(true), [loadFleet]);
+  const handleCloseMobile = useCallback(() => setMobileOpen(false), []);
+  const handleCloseFind = useCallback(() => setFindOpen(false), []);
 
   const selectedKey = active ? `${active.machineId}/${active.paneId}` : null;
   const surfaceId = selectedKey ? `herdr:${selectedKey}` : `new:herdr:${selection.machineId}/${selection.workspaceId}`;
@@ -987,85 +1269,381 @@ function HerdrSpaceApp({
       : runnerDisplayName(activeMeta.session.agent)
     : "";
 
-  const emptyHero = (
-    // boundary-ok: 复用宿主 ConversationSurface 空态簇布局，与 Akashic 新会话同几何同排版
-    <div className="home-state herdr-home-state">
-      {/* boundary-ok: 复用宿主空态问候标题几何 */}
-      <div className="home-hero herdr-home-hero">
-        {/* boundary-ok: 复用宿主空态问候语字阶 */}
-        <p className="home-hero__greeting herdr-home-hero__greeting">{timeOfDayGreeting()}</p>
-        {/* boundary-ok: 复用宿主空态主标题字阶 */}
-        <h1 className="home-hero__title herdr-home-hero__title">布置下一件事</h1>
-      </div>
-    </div>
+  const handleStop = useCallback(() => {
+    const cur = activeRef.current;
+    if (!cur) return;
+    setStopping(true);
+    void api.sendKeys(cur.machineId, cur.paneId, ["ctrl+c"]).catch((e) => {
+      setStopping(false);
+      setActionErr(String(e));
+    });
+  }, [api]);
+
+  const machineIdForAttachment = machine?.id ?? "";
+  const renderAttachment = useCallback<NonNullable<ConversationSurfaceState["renderAttachment"]>>(
+    ({ artifact_id }) =>
+      machineIdForAttachment ? (
+        <HerdrImage api={api} machineId={machineIdForAttachment} path={artifact_id} onOpen={(url) => openLightbox(url, false)} />
+      ) : null,
+    [api, machineIdForAttachment, openLightbox],
   );
 
-  const headerActions = active ? (
-    <div className="herdr-header-actions">
+  const emptyHero = useMemo(
+    () => (
+      // boundary-ok: 复用宿主 ConversationSurface 空态簇布局，与 Akashic 新会话同几何同排版
+      <div className="home-state herdr-home-state">
+        {/* boundary-ok: 复用宿主空态问候标题几何 */}
+        <div className="home-hero herdr-home-hero">
+          {/* boundary-ok: 复用宿主空态问候语字阶 */}
+          <p className="home-hero__greeting herdr-home-hero__greeting">{timeOfDayGreeting()}</p>
+          {/* boundary-ok: 复用宿主空态主标题字阶 */}
+          <h1 className="home-hero__title herdr-home-hero__title">布置下一件事</h1>
+        </div>
+      </div>
+    ),
+    [],
+  );
+
+  const navigationButton = useMemo(
+    () => (
       <button
         type="button"
-        className={`herdr-header-btn${findOpen ? " is-active" : ""}`}
-        title="在当前对话中查找 (⌘F)"
-        aria-label="在当前对话中查找"
-        aria-pressed={findOpen}
-        onClick={() => setFindOpen((v) => !v)}
+        className="herdr-header-btn herdr-mobile-menu-btn"
+        aria-label="打开侧栏"
+        onClick={() => setMobileOpen(true)}
       >
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-          <circle cx="11" cy="11" r="7" />
-          <path d="m20 20-3.5-3.5" />
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" aria-hidden="true">
+          <path d="M4 6h16M4 12h16M4 18h16" strokeLinecap="round" />
         </svg>
       </button>
-      <button
-        type="button"
-        className={`herdr-header-btn${workbenchLayout.open && workbenchLayout.activeTab === "files" ? " is-active" : ""}`}
-        title="工作区文件"
-        aria-label="工作区文件"
-        aria-pressed={workbenchLayout.open && workbenchLayout.activeTab === "files"}
-        onClick={() => openWorkbenchTab("files", { toggle: true })}
-      >
-        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-          <path
-            fillRule="evenodd"
-            clipRule="evenodd"
-            d="M5.559 2.141C6.065 2.141 6.558 2.302 6.967 2.599L7.818 3.219C8.047 3.385 8.324 3.475 8.607 3.475H11.967C13.287 3.475 14.358 4.546 14.358 5.867V11.467C14.358 12.787 13.287 13.858 11.967 13.858H4.033C2.712 13.858 1.641 12.787 1.641 11.467V4.533C1.642 3.212 2.712 2.142 4.033 2.141H5.559ZM2.692 7.859V11.467C2.692 12.207 3.292 12.808 4.033 12.808H11.967C12.708 12.808 13.308 12.208 13.308 11.467V7.859H2.692ZM4.033 3.192C3.292 3.192 2.692 3.792 2.692 4.533V6.808H13.308V5.867C13.308 5.126 12.708 4.525 11.967 4.525H8.607C8.102 4.525 7.609 4.365 7.2 4.068L6.348 3.448C6.119 3.281 5.843 3.192 5.559 3.192H4.033Z"
-            fill="currentColor"
+    ),
+    [],
+  );
+
+  const headerActions = useMemo(
+    () =>
+      active ? (
+        <div className="herdr-header-actions">
+          <button
+            type="button"
+            className={`herdr-header-btn${findOpen ? " is-active" : ""}`}
+            title="在当前对话中查找 (⌘F)"
+            aria-label="在当前对话中查找"
+            aria-pressed={findOpen}
+            onClick={() => setFindOpen((v) => !v)}
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <circle cx="11" cy="11" r="7" />
+              <path d="m20 20-3.5-3.5" />
+            </svg>
+          </button>
+          <button
+            type="button"
+            className={`herdr-header-btn${workbenchLayout.open && workbenchLayout.activeTab === "files" ? " is-active" : ""}`}
+            title="工作区文件"
+            aria-label="工作区文件"
+            aria-pressed={workbenchLayout.open && workbenchLayout.activeTab === "files"}
+            onClick={() => openWorkbenchTab("files", { toggle: true })}
+          >
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path
+                fillRule="evenodd"
+                clipRule="evenodd"
+                d="M5.559 2.141C6.065 2.141 6.558 2.302 6.967 2.599L7.818 3.219C8.047 3.385 8.324 3.475 8.607 3.475H11.967C13.287 3.475 14.358 4.546 14.358 5.867V11.467C14.358 12.787 13.287 13.858 11.967 13.858H4.033C2.712 13.858 1.641 12.787 1.641 11.467V4.533C1.642 3.212 2.712 2.142 4.033 2.141H5.559ZM2.692 7.859V11.467C2.692 12.207 3.292 12.808 4.033 12.808H11.967C12.708 12.808 13.308 12.208 13.308 11.467V7.859H2.692ZM4.033 3.192C3.292 3.192 2.692 3.792 2.692 4.533V6.808H13.308V5.867C13.308 5.126 12.708 4.525 11.967 4.525H8.607C8.102 4.525 7.609 4.365 7.2 4.068L6.348 3.448C6.119 3.281 5.843 3.192 5.559 3.192H4.033Z"
+                fill="currentColor"
+              />
+            </svg>
+          </button>
+          <button
+            type="button"
+            className={`herdr-header-btn${workbenchLayout.open ? " is-active" : ""}`}
+            title={workbenchLayout.open ? "收起右侧工作台" : "打开右侧工作台（文件 / 改动 / 终端）"}
+            aria-label={workbenchLayout.open ? "收起右侧工作台" : "打开右侧工作台"}
+            aria-pressed={workbenchLayout.open}
+            onClick={() =>
+              updateWorkbenchLayout(
+                workbenchLayout.open
+                  ? { ...workbenchLayout, open: false, maximized: false }
+                  : { ...workbenchLayout, open: true },
+              )
+            }
+            dangerouslySetInnerHTML={{ __html: WORKBENCH_TOGGLE_SVG }}
           />
-        </svg>
-      </button>
-      <button
-        type="button"
-        className={`herdr-header-btn${workbenchLayout.open ? " is-active" : ""}`}
-        title={workbenchLayout.open ? "收起右侧工作台" : "打开右侧工作台（文件 / 改动 / 终端）"}
-        aria-label={workbenchLayout.open ? "收起右侧工作台" : "打开右侧工作台"}
-        aria-pressed={workbenchLayout.open}
-        onClick={() =>
-          updateWorkbenchLayout(
-            workbenchLayout.open
-              ? { ...workbenchLayout, open: false, maximized: false }
-              : { ...workbenchLayout, open: true },
-          )
-        }
-        dangerouslySetInnerHTML={{ __html: WORKBENCH_TOGGLE_SVG }}
-      />
-      <button
-        type="button"
-        className="herdr-header-btn"
-        title="刷新当前会话"
-        aria-label="刷新当前会话"
-        onClick={() => {
-          if (active) {
-            paneCacheRef.current.delete(`${active.machineId}/${active.paneId}`);
-            void pollChat(active, true);
-          }
-        }}
-      >
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-          <path d="M21 12a9 9 0 1 1-2.6-6.4L21 8" />
-          <path d="M21 3v5h-5" />
-        </svg>
-      </button>
-    </div>
-  ) : null;
+          <button
+            type="button"
+            className="herdr-header-btn"
+            title="刷新当前会话"
+            aria-label="刷新当前会话"
+            onClick={() => {
+              const cur = activeRef.current;
+              if (cur) {
+                paneCacheRef.current.delete(`${cur.machineId}/${cur.paneId}`);
+                void pollChat(cur, true);
+              }
+            }}
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M21 12a9 9 0 1 1-2.6-6.4L21 8" />
+              <path d="M21 3v5h-5" />
+            </svg>
+          </button>
+        </div>
+      ) : null,
+    [active, findOpen, openWorkbenchTab, pollChat, updateWorkbenchLayout, workbenchLayout],
+  );
+
+  const handleSendRef = useRef(handleSend);
+  handleSendRef.current = handleSend;
+  const stableSend = useCallback<ConversationSurfaceState["send"]>(
+    (text, files) => handleSendRef.current(text, files),
+    [],
+  );
+
+  const handleAnswerRef = useRef(handleAnswer);
+  handleAnswerRef.current = handleAnswer;
+  const stableAnswer = useCallback(
+    (body: Parameters<typeof handleAnswer>[0]) => handleAnswerRef.current(body),
+    [],
+  );
+
+  const toolsSlot = useMemo(
+    () =>
+      active ? (
+        <HerdrPaneModel
+          key={surfaceId}
+          catalog={catalog}
+          harness={activeHarness}
+          runner={activeMeta?.session.agent || ""}
+          model={currentPaneModel?.model || activeMeta?.session.model || ""}
+          effort={currentPaneModel?.effort || activeMeta?.session.effort || ""}
+          settings={currentSettings}
+          permission={activeMeta?.session.permission || currentSettings?.permission}
+          pendingModel={pendingModel ?? activeMeta?.session.pending_model}
+          pendingPermission={pendingPermission ?? activeMeta?.session.pending_permission}
+          running={isRunning}
+          online={Boolean(activeMeta?.machine.online)}
+          switching={switchingModel}
+          switchingPermission={switchingPermission}
+          refresh={triggerCatalogRefresh}
+          apply={async (model, effort) => {
+            const reqKey = `${active.machineId}/${active.paneId}`;
+            setSwitchingModel(true);
+            setActionErr("");
+            try {
+              const result = await api.setSessionModel(active.machineId, active.paneId, model, effort);
+              if (result.queued) {
+                if (activeKeyRef.current === reqKey) setPendingModel({ model: result.model, effort: result.effort });
+              } else {
+                if (activeKeyRef.current === reqKey) setPendingModel(null);
+                setPaneModels((previous) => ({ ...previous, [reqKey]: { model: result.model, effort: result.effort } }));
+                setPaneSettings((previous) => ({
+                  ...previous,
+                  [reqKey]: { ...previous[reqKey], model: result.model, effort: result.effort },
+                }));
+              }
+            } catch (e) {
+              if (activeKeyRef.current === reqKey) setActionErr(e instanceof Error ? e.message : String(e));
+            } finally {
+              if (activeKeyRef.current === reqKey) setSwitchingModel(false);
+            }
+          }}
+          onChangePermission={async (mode) => {
+            const reqKey = `${active.machineId}/${active.paneId}`;
+            setSwitchingPermission(true);
+            setActionErr("");
+            try {
+              const res = await api.setPermissionMode(active.machineId, active.paneId, mode);
+              if (res.queued) {
+                if (activeKeyRef.current === reqKey) setPendingPermission(res.permission);
+              } else if (res.applied) {
+                if (activeKeyRef.current === reqKey) setPendingPermission(null);
+                setPaneSettings((previous) => ({ ...previous, [reqKey]: { ...previous[reqKey], permission: res.permission } }));
+              } else if (activeKeyRef.current === reqKey) {
+                setPendingPermission(null);
+                setActionErr(res.note || "当前会话尚无法原位切换审批模式");
+              }
+              void loadFleet(false);
+            } catch (e) {
+              if (activeKeyRef.current === reqKey) setActionErr(e instanceof Error ? e.message : String(e));
+            } finally {
+              if (activeKeyRef.current === reqKey) setSwitchingPermission(false);
+            }
+          }}
+          onCompact={async () => {
+            try {
+              await api.compactSession(active.machineId, active.paneId);
+              void pollChat(active, false);
+            } catch (e) {
+              setActionErr(e instanceof Error ? e.message : String(e));
+            }
+          }}
+        />
+      ) : (
+        <HerdrTools
+          fleet={fleet}
+          catalog={catalog}
+          selection={selection}
+          change={setSelection}
+          addProject={setNewProjectMachine}
+          openMachines={handleOpenMachines}
+          refresh={triggerCatalogRefresh}
+        />
+      ),
+    [
+      active,
+      activeHarness,
+      activeMeta,
+      api,
+      catalog,
+      currentPaneModel,
+      currentSettings,
+      fleet,
+      handleOpenMachines,
+      isRunning,
+      loadFleet,
+      pendingModel,
+      pendingPermission,
+      pollChat,
+      selection,
+      surfaceId,
+      switchingModel,
+      switchingPermission,
+      triggerCatalogRefresh,
+    ],
+  );
+
+  const aboveComposer = useMemo(
+    () =>
+      approval || pendingModel || pendingPermission ? (
+        <div className="herdr-above-composer">
+          {pendingModel ? <PendingModelBanner pending={pendingModel} /> : null}
+          {pendingPermission ? (
+            <PendingPermissionBanner
+              label={permissionLabel(pendingPermission, activeMeta?.session.agent || modelRunner, activeHarness)}
+            />
+          ) : null}
+          {approval ? (
+            <ApprovalCard
+              key={approval.fingerprint}
+              approval={approval}
+              busy={busyAnswer}
+              shortcutsEnabled={!(workbenchLayout.open && (workbenchLayout.maximized || workbenchNarrow))}
+              onAnswer={stableAnswer}
+            />
+          ) : null}
+        </div>
+      ) : undefined,
+    [activeHarness, activeMeta?.session.agent, approval, busyAnswer, modelRunner, pendingModel, pendingPermission, stableAnswer, workbenchLayout.maximized, workbenchLayout.open, workbenchNarrow],
+  );
+
+  const afterMessages = useMemo(
+    () => (
+      <>
+        {active && changedFiles.files.length > 0 ? (
+          <ChangedFilesBar
+            summary={changedFiles}
+            onOpenInWorkbench={(path) => openWorkbenchTab("git", { diffFile: path })}
+          />
+        ) : null}
+      </>
+    ),
+    [active, changedFiles, openWorkbenchTab],
+  );
+
+  const machineOnline = Boolean(machine?.online);
+  const surfaceSubtitle = activeMeta
+    ? `${activeMeta.machine.label} / ${activeMeta.project.label}${activeMeta.project.branch ? ` (${activeMeta.project.branch})` : ""}`
+    : undefined;
+  const surfaceSendProblem = switchingModel
+    ? "正在切换模型，请稍候…"
+    : switchingPermission
+      ? "正在应用审批模式，请稍候…"
+      : machine && !machine.online
+        ? "机器未连接"
+        : active
+          ? paneStatus === "blocked"
+            ? "当前正在等待审批，请先处理上方审批卡片。"
+            : readState === "unavailable"
+              ? "暂无法读取该会话，请刷新或查看终端。"
+              : undefined
+          : catalog && catalog.state !== "ready" && catalog.state !== "unsupported"
+            ? catalogProblem(catalog)
+            : undefined;
+  const surfaceWaiting = active
+    ? readState === "loading"
+      ? "正在读取消息…"
+      : readState === "unavailable"
+        ? "无法读取对话记录"
+        : "正在等待结构化消息…"
+    : undefined;
+  const surfaceCanSend =
+    !switchingModel &&
+    !switchingPermission &&
+    (active ? machineOnline && paneStatus !== "blocked" && readState !== "unavailable" : canStart);
+
+  const surfaceState = useMemo<ConversationSurfaceState>(
+    () => ({
+      id: surfaceId,
+      messages: timeline,
+      busy: isRunning,
+      stopping,
+      canSend: surfaceCanSend,
+      send: stableSend,
+      onSteer: active && isRunning ? handleSteer : undefined,
+      stop: active && paneStatus === "working" ? handleStop : undefined,
+      hasOlder: Boolean(active && hasOlder),
+      loadingOlder,
+      onLoadOlder: active ? handleLoadOlder : undefined,
+      turns: active ? turnAnchors : undefined,
+      findOpen: Boolean(active && findOpen),
+      onCloseFind: handleCloseFind,
+      suggestProviders,
+      waiting: surfaceWaiting,
+      emptyState: emptyHero,
+      sendProblem: surfaceSendProblem,
+      error: actionErr || undefined,
+      attachmentAccept: "image/*",
+      renderAttachment,
+      title: sessionTitle,
+      subtitle: surfaceSubtitle,
+      navigation: navigationButton,
+      headerActions,
+      tools: toolsSlot,
+      aboveComposer,
+      afterMessages,
+    }),
+    [
+      aboveComposer,
+      actionErr,
+      active,
+      afterMessages,
+      emptyHero,
+      findOpen,
+      handleCloseFind,
+      handleLoadOlder,
+      handleSteer,
+      handleStop,
+      hasOlder,
+      headerActions,
+      isRunning,
+      loadingOlder,
+      navigationButton,
+      paneStatus,
+      renderAttachment,
+      sessionTitle,
+      stableSend,
+      stopping,
+      suggestProviders,
+      surfaceCanSend,
+      surfaceId,
+      surfaceSendProblem,
+      surfaceSubtitle,
+      surfaceWaiting,
+      timeline,
+      toolsSlot,
+      turnAnchors,
+    ],
+  );
 
   return (
     <div className="herdr-root">
@@ -1076,230 +1654,29 @@ function HerdrSpaceApp({
         selectedKey={selectedKey}
         prMap={prMap}
         archivedItems={archivedItems}
-        onLoadArchived={() => {
-          void api
-            .listArchived()
-            .then((r) => setArchivedItems(r.items))
-            .catch(() => {});
-        }}
-        onSearchRemote={async (q) => (await api.search(q)).hits}
+        onLoadArchived={handleLoadArchived}
+        onSearchRemote={handleSearchRemote}
         onNewSession={handleStartNew}
         onSelectSession={handleSelectSession}
-        onCloseSession={(m, p) => void handleCloseSession(m, p)}
-        onPinSession={(m, p, pinned) => {
-          void api.setPin(m, p, pinned).then(() => loadFleet(false));
-        }}
-        onMuteSession={(m, p, muted) => {
-          void api.setMute(m, p, muted).then(() => loadFleet(false));
-        }}
-        onRenameSession={(m, p, title) => {
-          void api.renameSession(m, p, title).then(() => loadFleet(false));
-        }}
-        onArchiveSession={(m, p, archived) => void handleArchiveSession(m, p, archived)}
-        onRestartSession={(m, p) => {
-          void api
-            .restartSession(m, p)
-            .then(() => loadFleet(true))
-            .catch((e) => setActionErr(e instanceof Error ? e.message : String(e)));
-        }}
+        onCloseSession={handleCloseSessionProp}
+        onPinSession={handlePinSession}
+        onMuteSession={handleMuteSession}
+        onRenameSession={handleRenameSession}
+        onArchiveSession={handleArchiveSessionProp}
+        onRestartSession={handleRestartSession}
         onPeekScreen={handlePeekScreen}
-        onOpenNewProject={(m) => setNewProjectMachine(m)}
-        onOpenMachines={() => setMachinesModalOpen(true)}
-        onRefresh={() => void loadFleet(true)}
+        onOpenNewProject={handleOpenNewProject}
+        onOpenMachines={handleOpenMachines}
+        onRefresh={handleRefreshFleet}
         mobileOpen={mobileOpen}
-        onCloseMobile={() => setMobileOpen(false)}
+        onCloseMobile={handleCloseMobile}
       />
 
       <div
         ref={workspaceRef}
         className={`herdr-workspace${active && activeMeta && workbenchLayout.open ? " is-tools-open" : ""}${active && activeMeta && workbenchLayout.open && workbenchLayout.maximized ? " is-tools-maximized" : ""}`}
       >
-      <SharedConversation
-        state={{
-          id: surfaceId,
-          messages: timeline,
-          busy: isRunning,
-          stopping,
-          canSend:
-            !switchingModel &&
-            !switchingPermission &&
-            (active ? Boolean(machine?.online) && paneStatus !== "blocked" && readState !== "unavailable" : canStart),
-          send: handleSend,
-          onSteer: active && isRunning ? handleSteer : undefined,
-          stop:
-            active && paneStatus === "working"
-              ? () => {
-                  setStopping(true);
-                  void api.sendKeys(active.machineId, active.paneId, ["ctrl+c"]).catch((e) => {
-                    setStopping(false);
-                    setActionErr(String(e));
-                  });
-                }
-              : undefined,
-          hasOlder: Boolean(active && hasOlder),
-          loadingOlder,
-          onLoadOlder: active ? handleLoadOlder : undefined,
-          turns: active ? turnAnchors : undefined,
-          findOpen: Boolean(active && findOpen),
-          onCloseFind: () => setFindOpen(false),
-          suggestProviders,
-          waiting: active
-            ? readState === "loading"
-              ? "正在读取消息…"
-              : readState === "unavailable"
-                ? "无法读取对话记录"
-                : "正在等待结构化消息…"
-            : undefined,
-          emptyState: emptyHero,
-          sendProblem: switchingModel
-            ? "正在切换模型，请稍候…"
-            : switchingPermission
-              ? "正在应用审批模式，请稍候…"
-              : machine && !machine.online
-              ? "机器未连接"
-              : active
-                ? paneStatus === "blocked"
-                  ? "当前正在等待审批，请先处理上方审批卡片。"
-                  : readState === "unavailable"
-                    ? "暂无法读取该会话，请刷新或查看终端。"
-                    : undefined
-                : catalog && catalog.state !== "ready" && catalog.state !== "unsupported"
-                  ? catalogProblem(catalog)
-                  : undefined,
-          error: actionErr || undefined,
-          attachmentAccept: "image/*",
-          renderAttachment: ({ artifact_id }) =>
-            machine ? <HerdrImage api={api} machineId={machine.id} path={artifact_id} onOpen={(url) => openLightbox(url, false)} /> : null,
-          title: sessionTitle,
-          subtitle: activeMeta
-            ? `${activeMeta.machine.label} / ${activeMeta.project.label}${activeMeta.project.branch ? ` (${activeMeta.project.branch})` : ""}`
-            : undefined,
-          navigation: (
-            <button
-              type="button"
-              className="herdr-header-btn herdr-mobile-menu-btn"
-              aria-label="打开侧栏"
-              onClick={() => setMobileOpen(true)}
-            >
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" aria-hidden="true">
-                <path d="M4 6h16M4 12h16M4 18h16" strokeLinecap="round" />
-              </svg>
-            </button>
-          ),
-          headerActions,
-          tools: active ? (
-            <HerdrPaneModel
-              key={surfaceId}
-              catalog={catalog}
-              harness={activeHarness}
-              runner={activeMeta?.session.agent || ""}
-              model={currentPaneModel?.model || activeMeta?.session.model || ""}
-              effort={currentPaneModel?.effort || activeMeta?.session.effort || ""}
-              settings={currentSettings}
-              permission={activeMeta?.session.permission || currentSettings?.permission}
-              pendingModel={pendingModel ?? activeMeta?.session.pending_model}
-              pendingPermission={pendingPermission ?? activeMeta?.session.pending_permission}
-              running={isRunning}
-              online={Boolean(activeMeta?.machine.online)}
-              switching={switchingModel}
-              switchingPermission={switchingPermission}
-              refresh={triggerCatalogRefresh}
-              apply={async (model, effort) => {
-                const reqKey = `${active.machineId}/${active.paneId}`;
-                setSwitchingModel(true);
-                setActionErr("");
-                try {
-                  const result = await api.setSessionModel(active.machineId, active.paneId, model, effort);
-                  if (result.queued) {
-                    if (activeKeyRef.current === reqKey) setPendingModel({ model: result.model, effort: result.effort });
-                  } else {
-                    if (activeKeyRef.current === reqKey) setPendingModel(null);
-                    setPaneModels((previous) => ({ ...previous, [reqKey]: { model: result.model, effort: result.effort } }));
-                    setPaneSettings((previous) => ({
-                      ...previous,
-                      [reqKey]: { ...previous[reqKey], model: result.model, effort: result.effort },
-                    }));
-                  }
-                } catch (e) {
-                  if (activeKeyRef.current === reqKey) setActionErr(e instanceof Error ? e.message : String(e));
-                } finally {
-                  if (activeKeyRef.current === reqKey) setSwitchingModel(false);
-                }
-              }}
-              onChangePermission={async (mode) => {
-                const reqKey = `${active.machineId}/${active.paneId}`;
-                setSwitchingPermission(true);
-                setActionErr("");
-                try {
-                  const res = await api.setPermissionMode(active.machineId, active.paneId, mode);
-                  if (res.queued) {
-                    if (activeKeyRef.current === reqKey) setPendingPermission(res.permission);
-                  } else if (res.applied) {
-                    if (activeKeyRef.current === reqKey) setPendingPermission(null);
-                    setPaneSettings((previous) => ({ ...previous, [reqKey]: { ...previous[reqKey], permission: res.permission } }));
-                  } else if (activeKeyRef.current === reqKey) {
-                    setPendingPermission(null);
-                    setActionErr(res.note || "当前会话尚无法原位切换审批模式");
-                  }
-                  void loadFleet(false);
-                } catch (e) {
-                  if (activeKeyRef.current === reqKey) setActionErr(e instanceof Error ? e.message : String(e));
-                } finally {
-                  if (activeKeyRef.current === reqKey) setSwitchingPermission(false);
-                }
-              }}
-              onCompact={async () => {
-                try {
-                  await api.compactSession(active.machineId, active.paneId);
-                  void pollChat(active, false);
-                } catch (e) {
-                  setActionErr(e instanceof Error ? e.message : String(e));
-                }
-              }}
-            />
-          ) : (
-            <HerdrTools
-              fleet={fleet}
-              catalog={catalog}
-              selection={selection}
-              change={setSelection}
-              addProject={setNewProjectMachine}
-              openMachines={() => setMachinesModalOpen(true)}
-              refresh={triggerCatalogRefresh}
-            />
-          ),
-          aboveComposer:
-            approval || pendingModel || pendingPermission ? (
-              <div className="herdr-above-composer">
-                {pendingModel ? <PendingModelBanner pending={pendingModel} /> : null}
-                {pendingPermission ? (
-                  <PendingPermissionBanner
-                    label={permissionLabel(pendingPermission, activeMeta?.session.agent || modelRunner, activeHarness)}
-                  />
-                ) : null}
-                {approval ? (
-                  <ApprovalCard
-                    key={approval.fingerprint}
-                    approval={approval}
-                    busy={busyAnswer}
-                    shortcutsEnabled={!(workbenchLayout.open && (workbenchLayout.maximized || workbenchNarrow))}
-                    onAnswer={handleAnswer}
-                  />
-                ) : null}
-              </div>
-            ) : undefined,
-          afterMessages: (
-            <>
-              {active && changedFiles.files.length > 0 ? (
-                <ChangedFilesBar
-                  summary={changedFiles}
-                  onOpenInWorkbench={(path) => openWorkbenchTab("git", { diffFile: path })}
-                />
-              ) : null}
-            </>
-          ),
-        }}
-      />
+      <SharedConversation state={surfaceState} />
 
       {active && activeMeta ? (
         <HerdrWorkbench
@@ -1384,6 +1761,7 @@ export function activate(ctx: WebHostContextV1): WebUiDisposer {
 
   let statusTimer = 0;
   const pollStatus = async () => {
+    if (typeof document !== "undefined" && document.hidden) return;
     try {
       const snap = await api.fleet(false);
       statusBus.publish({
