@@ -445,6 +445,303 @@ def locate_transcript(agent, kind, value, cwd, pane_id="", since_ms=0.0, exclude
                     return str(cand)
     return None
 
+_META_XML_NOISE_RE = re.compile(
+    r"<(?:command-name|command-message|command-args|local-command-[a-z-]+|system-reminder|environment_context|permissions|collaboration_mode|INSTRUCTIONS)[^>]*>.*?</(?:command-name|command-message|command-args|local-command-[a-z-]+|system-reminder|environment_context|permissions|collaboration_mode|INSTRUCTIONS)>",
+    re.DOTALL | re.IGNORECASE,
+)
+_META_IMG_RE = re.compile(r"\[Image #\d+\]", re.IGNORECASE)
+_META_AGY_MODEL_RE = re.compile(r"Model\s+changed\s+to\s+([^\n.]+)", re.IGNORECASE)
+_META_CODEX_SYS_PFX = ("# AGENTS.md", "<environment_context>", "<permissions", "<collaboration_mode>", "<INSTRUCTIONS>", "<turn_aborted>")
+_AGY_DB_TITLE_CACHE = {}
+_AGY_JSON_TITLE_CACHE = {}
+_CODEX_IDX_CACHE = {}
+_REMOTE_FILE_META_CACHE = {}
+
+def _clean_meta_title(raw, max_len=56):
+    if not isinstance(raw, str) or not raw.strip():
+        return ""
+    cmd_args_m = re.search(r"<command-args>\s*(.*?)\s*</command-args>", raw, re.DOTALL | re.IGNORECASE)
+    s = _META_XML_NOISE_RE.sub(" ", raw)
+    s = re.sub(r"<pasted_content[^>]*>.*?</pasted_content>", " ", s, flags=re.DOTALL | re.IGNORECASE)
+    s = re.sub(r"</?(?:USER_REQUEST|ADDITIONAL_METADATA|user_action)[^>]*>", " ", s, flags=re.IGNORECASE)
+    s = _META_IMG_RE.sub(" ", s)
+    s = re.sub(r"<[^>]+>", " ", s)
+    s = re.sub(r"^\s*(?:[•·●▪▸\-*]+)\s+", "", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    if (not s or len(s) <= 1 or s.startswith(("/", "$"))) and cmd_args_m:
+        s = re.sub(r"<[^>]+>", " ", cmd_args_m.group(1))
+        s = re.sub(r"\s+", " ", s).strip()
+    if not s or len(s) <= 1 or s.startswith(("/", "$")) or s.startswith("[Request interrupted by user"):
+        return ""
+    return (s[: max_len - 1].rstrip() + "…") if len(s) > max_len else s
+
+def _agy_db_titles(dbp):
+    try:
+        st = dbp.stat()
+    except OSError:
+        return {}
+    k = str(dbp)
+    c = _AGY_DB_TITLE_CACHE.get(k)
+    if c and c[0] == st.st_mtime_ns and c[1] == st.st_size:
+        return c[2]
+    m = {}
+    con = None
+    try:
+        con = sqlite3.connect(f"file:{dbp}?mode=ro", uri=True, timeout=1.0)
+        for cid, rt, rp, mod_raw in con.execute(
+            "SELECT conversation_id, title, preview, last_modified_time FROM conversation_summaries"
+        ).fetchall():
+            if not isinstance(cid, str) or not cid.strip():
+                continue
+            t = _clean_meta_title(str(rt or "")) or _clean_meta_title(str(rp or ""))
+            mod_ms = int(_parse_agy_iso_ms(mod_raw)) if mod_raw else 0
+            if t or mod_ms:
+                m[cid.strip().lower()] = (t, mod_ms)
+    except Exception:
+        return c[2] if c else {}
+    finally:
+        if con is not None:
+            con.close()
+    _AGY_DB_TITLE_CACHE[k] = (st.st_mtime_ns, st.st_size, m)
+    return m
+
+def _agy_json_titles(mp):
+    try:
+        st = mp.stat()
+    except OSError:
+        return {}
+    k = str(mp)
+    c = _AGY_JSON_TITLE_CACHE.get(k)
+    if c and c[0] == st.st_mtime_ns and c[1] == st.st_size:
+        return c[2]
+    m = {}
+    try:
+        raw = json.loads(mp.read_text(encoding="utf-8", errors="replace"))
+        convs = raw.get("conversations") if isinstance(raw, dict) else None
+        if isinstance(convs, dict):
+            for cid, entry in convs.items():
+                if not isinstance(cid, str) or not isinstance(entry, dict):
+                    continue
+                sm = entry.get("summary")
+                if not isinstance(sm, dict):
+                    continue
+                t = _clean_meta_title(str(sm.get("Title") or "")) or _clean_meta_title(str(sm.get("Preview") or ""))
+                if t:
+                    m[cid.strip().lower()] = t
+    except Exception:
+        return c[2] if c else {}
+    _AGY_JSON_TITLE_CACHE[k] = (st.st_mtime_ns, st.st_size, m)
+    return m
+
+def _lookup_agy_native(conv_id, pref_root=None):
+    cid = (conv_id or "").strip().lower()
+    if not cid or not _SESS_ID_RE.match(cid):
+        return "", 0
+    roots = [pref_root] if pref_root else _agy_roots()
+    best_mod = 0
+    for root in roots:
+        hit = _agy_db_titles(root / "conversation_summaries.db").get(cid)
+        if hit:
+            if hit[1] > best_mod:
+                best_mod = hit[1]
+            if hit[0]:
+                return hit[0], hit[1]
+    for root in roots:
+        t = _agy_json_titles(root / "cache" / "conversation_metadata.json").get(cid, "")
+        if t:
+            return t, best_mod
+    return "", best_mod
+
+def _codex_idx_titles():
+    idx = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex")) / "session_index.jsonl"
+    try:
+        st = idx.stat()
+    except OSError:
+        return {}
+    k = str(idx)
+    c = _CODEX_IDX_CACHE.get(k)
+    if c and c[0] == st.st_mtime_ns and c[1] == st.st_size:
+        return c[2]
+    m = {}
+    try:
+        for ln in idx.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not ln.startswith("{"):
+                continue
+            try:
+                obj = json.loads(ln)
+            except Exception:
+                continue
+            sid = obj.get("id")
+            tn = obj.get("thread_name")
+            if isinstance(sid, str) and isinstance(tn, str) and tn.strip():
+                t = _clean_meta_title(tn)
+                if t:
+                    m[sid.strip()] = t
+    except Exception:
+        return c[2] if c else {}
+    _CODEX_IDX_CACHE[k] = (st.st_mtime_ns, st.st_size, m)
+    return m
+
+def _extract_file_meta(agent, path_str):
+    tp = Path(path_str)
+    try:
+        st = tp.stat()
+    except OSError:
+        return {}
+    ck = (path_str, st.st_mtime_ns, st.st_size)
+    cached = _REMOTE_FILE_META_CACHE.get(ck)
+    if cached is not None:
+        return dict(cached)
+    a = agent.lower()
+    title, model, effort, permission = "", "", "", ""
+    try:
+        with tp.open("rb") as f:
+            head = f.read(128 * 1024)
+            tail = b""
+            if st.st_size > 128 * 1024:
+                f.seek(max(0, st.st_size - 32 * 1024))
+                tail = f.read(32 * 1024)
+    except OSError:
+        return {}
+    head_lines = head.decode("utf-8", errors="replace").splitlines()
+    tail_lines = tail.decode("utf-8", errors="replace").splitlines()[1:] if tail else []
+    if a == "agy":
+        first_user = ""
+        for ln in head_lines + tail_lines:
+            if not ln.startswith("{"):
+                continue
+            try:
+                rec = json.loads(ln)
+            except Exception:
+                continue
+            rt = str(rec.get("type") or "")
+            if rt in {"user", "USER_INPUT"} and not first_user:
+                raw_t = str(rec.get("content") or rec.get("text") or "")
+                m = re.search(r"<USER_REQUEST>\s*(.*?)(?:</USER_REQUEST>|$)", raw_t, re.DOTALL)
+                first_user = _clean_meta_title(m.group(1) if m else raw_t)
+            elif rt == "SYSTEM_MESSAGE":
+                mm = _META_AGY_MODEL_RE.search(str(rec.get("content") or ""))
+                if mm:
+                    model = mm.group(1).strip()
+            elif rt in {"model", "assistant", "response", "turn_end", "meta", "PLANNER_RESPONSE"}:
+                lbl = rec.get("modelLabel") or rec.get("model_label") or rec.get("model")
+                if isinstance(lbl, str) and lbl.strip():
+                    model = lbl.strip()
+        title = first_user
+    elif a == "codex":
+        idx_t = ""
+        m_id = _CODEX_ROLLOUT_ID_RE.search(tp.name)
+        if m_id:
+            idx_t = _codex_idx_titles().get(m_id.group(1), "")
+        first_user = ""
+        for ln in head_lines + tail_lines:
+            if not ln.startswith("{"):
+                continue
+            try:
+                rec = json.loads(ln)
+            except Exception:
+                continue
+            rt = rec.get("type")
+            pl = rec.get("payload")
+            if not isinstance(pl, dict):
+                continue
+            if rt == "turn_context":
+                if isinstance(pl.get("model"), str) and pl["model"].strip():
+                    model = pl["model"].strip()
+                if isinstance(pl.get("effort"), str) and pl["effort"].strip():
+                    effort = pl["effort"].strip()
+            elif rt == "event_msg" and pl.get("type") == "user_message" and not first_user:
+                if isinstance(pl.get("message"), str):
+                    first_user = _clean_meta_title(pl["message"])
+            elif rt == "response_item" and pl.get("type") == "message" and pl.get("role") == "user" and not first_user:
+                parts = pl.get("content")
+                if isinstance(parts, list):
+                    raw_t = " ".join(str(x.get("text") or "") for x in parts if isinstance(x, dict) and x.get("type") in {"input_text", "text"})
+                    if not raw_t.lstrip().startswith(_META_CODEX_SYS_PFX):
+                        first_user = _clean_meta_title(raw_t)
+        title = idx_t or first_user
+    elif a == "claude":
+        custom, summary, first_user = "", "", ""
+        for ln in head_lines + tail_lines:
+            if not ln.startswith("{"):
+                continue
+            try:
+                rec = json.loads(ln)
+            except Exception:
+                continue
+            rt = rec.get("type")
+            if rt == "custom-title" and isinstance(rec.get("customTitle"), str):
+                custom = rec["customTitle"].strip()
+            elif rt == "summary" and isinstance(rec.get("summary"), str) and not summary:
+                summary = rec["summary"].strip()
+            elif rt == "assistant":
+                msg = rec.get("message")
+                if isinstance(msg, dict) and isinstance(msg.get("model"), str) and msg["model"].strip():
+                    model = msg["model"].strip()
+            elif rt == "user" and not rec.get("isMeta") and not rec.get("isSidechain") and not first_user:
+                msg = rec.get("message")
+                cnt = msg.get("content") if isinstance(msg, dict) else None
+                txt = ""
+                if isinstance(cnt, str):
+                    txt = cnt
+                elif isinstance(cnt, list) and not any(isinstance(b, dict) and b.get("type") == "tool_result" for b in cnt):
+                    txt = " ".join(str(b.get("text") or "") for b in cnt if isinstance(b, dict) and b.get("type") == "text")
+                first_user = _clean_meta_title(txt)
+        title = _clean_meta_title(custom) or _clean_meta_title(summary) or first_user
+    res = {k: v for k, v in (("title", title), ("model", model), ("effort", effort), ("permission", permission)) if v}
+    res["last_active_ms"] = int(st.st_mtime * 1000)
+    if len(_REMOTE_FILE_META_CACHE) > 2048:
+        _REMOTE_FILE_META_CACHE.clear()
+    _REMOTE_FILE_META_CACHE[ck] = res
+    return dict(res)
+
+def _extract_agy_id_root(path_str):
+    parts = Path(path_str).parts
+    for i in range(len(parts) - 1, 0, -1):
+        if parts[i - 1] == "brain" and _SESS_ID_RE.match(parts[i]):
+            return parts[i].lower(), (Path(*parts[: i - 1]) if i - 1 > 0 else None)
+    return "", None
+
+def _collect_session_metas(items):
+    out = {}
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        pid = str(item.get("pane_id") or "")
+        ag = str(item.get("agent") or "").lower()
+        if not pid or not ag:
+            continue
+        kind = str(item.get("kind") or "")
+        val = str(item.get("value") or "")
+        cwd = str(item.get("cwd") or "")
+        path_str = locate_transcript(
+            ag,
+            kind,
+            val,
+            cwd,
+            pid,
+            since_ms=float(item.get("since_ms") or 0.0),
+            excluded_ids=item.get("excluded_ids") or [],
+            has_cwd_rival=bool(item.get("has_cwd_rival")),
+        )
+        meta = _extract_file_meta(ag, path_str) if path_str else {}
+        if ag == "agy":
+            conv_id = ""
+            pref_root = None
+            if path_str:
+                conv_id, pref_root = _extract_agy_id_root(path_str)
+            if not conv_id and val and _SESS_ID_RE.match(val.strip()):
+                conv_id = val.strip().lower()
+            if conv_id:
+                native_t, mod_ms = _lookup_agy_native(conv_id, pref_root)
+                if native_t:
+                    meta["title"] = native_t
+                if mod_ms and mod_ms > int(meta.get("last_active_ms") or 0):
+                    meta["last_active_ms"] = mod_ms
+        if meta:
+            out[pid] = meta
+    return out
+
 def handle(req):
     op = req.get("op")
     p = req.get("params") or {}
@@ -454,6 +751,8 @@ def handle(req):
         return rpc_once(p["method"], p.get("params"), float(p.get("timeout", 10.0)))
     if op == "ensure_server":
         return ensure_server()
+    if op == "session_metas":
+        return {"metas": _collect_session_metas(p.get("items") or [])}
     if op == "locate_transcript":
         return {
             "path": locate_transcript(
@@ -1437,6 +1736,15 @@ class RemoteHerdrClient:
         )
         path = res.get("path")
         return str(path) if isinstance(path, str) and path else None
+
+    async def session_metas(self, items: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        if not items:
+            return {}
+        res = await self._request("session_metas", {"items": items}, timeout=12.0)
+        raw = res.get("metas")
+        if not isinstance(raw, dict):
+            return {}
+        return {str(k): dict(v) for k, v in raw.items() if isinstance(v, dict)}
 
     async def read_agy_full_lines(self, path: str, steps: list[int]) -> dict[int, dict[str, Any]]:
         if not steps:

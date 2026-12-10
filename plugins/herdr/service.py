@@ -21,6 +21,7 @@ from .adapters import (
     extract_session_meta,
     is_generic_pane_title,
     locate_local_transcript,
+    lookup_agy_native_title,
     normalize_permission_mode,
     parse_transcript_chunk,
     search_transcript_snippet,
@@ -75,6 +76,9 @@ class HerdrService:
         self._catalog_inflight: dict[tuple[str, str], asyncio.Task[dict[str, object]]] = {}
         self._warmed_machines: set[str] = set()
         self._pane_locks: dict[str, asyncio.Lock] = {}
+        self._remote_meta_cache: dict[str, dict[str, Any]] = {}
+        self._remote_meta_tasks: dict[str, asyncio.Task[None]] = {}
+        self._remote_meta_last_fetch: dict[str, float] = {}
         self._host_streams: tuple[Any, Any] | None = None
         self._closed = False
         self._load_catalog_disk_cache()
@@ -164,10 +168,15 @@ class HerdrService:
             drain.cancel()
         self._pane_settings.pop(q_key, None)
         self._pane_locks.pop(q_key, None)
+        self._remote_meta_cache.pop(q_key, None)
         for key in [k for k in self._pending_tools if k.startswith(q_key + ":")]:
             self._pending_tools.pop(key, None)
 
     def _cleanup_machine_state(self, machine_id: str) -> None:
+        task = self._remote_meta_tasks.pop(machine_id, None)
+        if task and not task.done():
+            task.cancel()
+        self._remote_meta_last_fetch.pop(machine_id, None)
         prefix = f"{machine_id}/"
         keys = (
             {k for k in self._queued_prompts if k.startswith(prefix)}
@@ -176,6 +185,7 @@ class HerdrService:
             | {k for k in self._pending_drain_tasks if k.startswith(prefix)}
             | {k for k in self._pane_settings if k.startswith(prefix)}
             | {k for k in self._pane_locks if k.startswith(prefix)}
+            | {k for k in self._remote_meta_cache if k.startswith(prefix)}
         )
         for q_key in keys:
             self._cleanup_pane_state(q_key)
@@ -185,6 +195,9 @@ class HerdrService:
         for task in list(self._catalog_inflight.values()):
             task.cancel()
         self._catalog_inflight.clear()
+        for task in list(self._remote_meta_tasks.values()):
+            task.cancel()
+        self._remote_meta_tasks.clear()
         for task in list(self._pending_drain_tasks.values()):
             task.cancel()
         self._pending_drain_tasks.clear()
@@ -409,6 +422,61 @@ class HerdrService:
             self._broadcast({"type": "snapshot", "machine_id": machine_id})
         return snap
 
+    @staticmethod
+    def _apply_session_meta(sess: dict[str, Any], meta: dict[str, Any]) -> None:
+        raw_title = str(sess.get("title") or "")
+        meta_title = str(meta.get("title") or "").strip()
+        if meta_title and is_generic_pane_title(raw_title):
+            sess["raw_title"] = raw_title
+            sess["title"] = meta_title
+        if meta.get("model") and not sess.get("model"):
+            sess["model"] = str(meta["model"])
+        if meta.get("effort") and not sess.get("effort"):
+            sess["effort"] = str(meta["effort"])
+        if meta.get("permission") and not sess.get("permission"):
+            sess["permission"] = str(meta["permission"])
+        last_active = meta.get("last_active_ms")
+        if isinstance(last_active, (int, float)) and int(last_active) > int(sess.get("last_active_ms") or 0):
+            sess["last_active_ms"] = int(last_active)
+
+    def _schedule_remote_meta_refresh(self, machine_id: str, items: list[dict[str, Any]]) -> None:
+        if self._closed or not items:
+            return
+        existing = self._remote_meta_tasks.get(machine_id)
+        if existing and not existing.done():
+            return
+        self._remote_meta_last_fetch[machine_id] = time.monotonic()
+
+        async def _run() -> None:
+            try:
+                client = self._client_for(machine_id)
+                if not isinstance(client, RemoteHerdrClient):
+                    return
+                metas = await client.session_metas(items)
+                changed = False
+                for item in items:
+                    pid = str(item.get("pane_id") or "")
+                    if not pid:
+                        continue
+                    q_key = f"{machine_id}/{pid}"
+                    new_meta = metas.get(pid) or {}
+                    prev_meta = self._remote_meta_cache.get(q_key)
+                    if new_meta:
+                        if prev_meta != new_meta:
+                            changed = True
+                        self._remote_meta_cache[q_key] = new_meta
+                    elif prev_meta is None:
+                        self._remote_meta_cache[q_key] = {}
+                if changed and not self._closed:
+                    self._broadcast({"type": "meta_updated", "machine_id": machine_id})
+            except Exception:
+                pass
+            finally:
+                if self._remote_meta_tasks.get(machine_id) is asyncio.current_task():
+                    self._remote_meta_tasks.pop(machine_id, None)
+
+        self._remote_meta_tasks[machine_id] = asyncio.create_task(_run(), name=f"herdr-meta-{machine_id}")
+
     async def fleet_snapshot(self, refresh: bool = False) -> dict[str, Any]:
         machines: list[dict[str, Any]] = []
         blocked_count = 0
@@ -419,6 +487,16 @@ class HerdrService:
             else:
                 snap = self._snapshots[cfg.id]
             machines.append(snap)
+            use_host_local = (
+                cfg.transport == "local"
+                and self._host_streams is not None
+                and os.environ.get("AKASHIC_EXECUTION_MODE") == "host-bridge"
+            )
+            use_local_fs = cfg.transport == "local" and not use_host_local
+            remote_meta_items: list[dict[str, Any]] = []
+            need_remote_refresh = False
+            now_mono = time.monotonic()
+            last_meta_fetch = self._remote_meta_last_fetch.get(cfg.id, 0.0)
             for proj in snap.get("projects", []):
                 proj_cwd = str(proj.get("cwd") or "")
                 for sess in proj.get("sessions", []):
@@ -442,7 +520,7 @@ class HerdrService:
                             sess["effort"] = cached_cfg["effort"]
                         if cached_cfg.get("permission"):
                             sess["permission"] = cached_cfg["permission"]
-                    if cfg.transport == "local" and agent:
+                    if use_local_fs and agent:
                         sess_cwd = str(sess.get("cwd") or proj_cwd)
                         since_ms, excluded_ids, has_cwd_rival = self._pane_discovery_context(
                             cfg.id, pid, agent, sess_cwd
@@ -464,16 +542,37 @@ class HerdrService:
                             except OSError:
                                 pass
                             meta = extract_session_meta(agent, path)
-                            raw_title = str(sess.get("title") or "")
-                            if meta.get("title") and is_generic_pane_title(raw_title):
-                                sess["raw_title"] = raw_title
-                                sess["title"] = meta["title"]
-                            if meta.get("model") and not sess.get("model"):
-                                sess["model"] = meta["model"]
-                            if meta.get("effort") and not sess.get("effort"):
-                                sess["effort"] = meta["effort"]
-                            if meta.get("permission") and not sess.get("permission"):
-                                sess["permission"] = meta["permission"]
+                            self._apply_session_meta(sess, meta)
+                        elif agent.lower() == "agy" and agent_sess and agent_sess.get("value"):
+                            native_t = lookup_agy_native_title(str(agent_sess["value"]))
+                            if native_t:
+                                self._apply_session_meta(sess, {"title": native_t})
+                    elif not use_local_fs and agent:
+                        sess_cwd = str(sess.get("cwd") or proj_cwd)
+                        cached_meta = self._remote_meta_cache.get(q_key)
+                        if cached_meta:
+                            self._apply_session_meta(sess, cached_meta)
+                        since_ms, excluded_ids, has_cwd_rival = self._pane_discovery_context(
+                            cfg.id, pid, agent, sess_cwd
+                        )
+                        remote_meta_items.append(
+                            {
+                                "pane_id": pid,
+                                "agent": agent,
+                                "kind": str(agent_sess.get("kind") or "") if agent_sess else "",
+                                "value": str(agent_sess.get("value") or "") if agent_sess else "",
+                                "cwd": sess_cwd,
+                                "since_ms": since_ms,
+                                "excluded_ids": sorted(excluded_ids),
+                                "has_cwd_rival": has_cwd_rival,
+                            }
+                        )
+                        if cached_meta is None:
+                            need_remote_refresh = True
+                        elif is_generic_pane_title(str(sess.get("title") or "")) and (now_mono - last_meta_fetch) >= 2.5:
+                            need_remote_refresh = True
+                        elif (now_mono - last_meta_fetch) >= 10.0:
+                            need_remote_refresh = True
                     if agent and not sess.get("permission"):
                         sess["permission"] = default_permission_mode(agent)
                     custom_title = self._ui_state["renames"].get(q_key)
@@ -497,6 +596,8 @@ class HerdrService:
                             self._schedule_pending_drain(cfg.id, pid)
                     else:
                         sess["pending_permission"] = None
+            if snap.get("online") and remote_meta_items and (need_remote_refresh or refresh):
+                self._schedule_remote_meta_refresh(cfg.id, remote_meta_items)
             if snap.get("online") and cfg.id not in self._warmed_machines and not self._closed:
                 self._warmed_machines.add(cfg.id)
                 for kind in ("codex", "agy", "claude"):
