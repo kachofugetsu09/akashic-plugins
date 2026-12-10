@@ -634,8 +634,8 @@
   overflow: hidden;
   contain: layout style;
 }
-.shell-view-stack.is-dual-prism-turning .herdr-sidebar,
-.shell-view-stack.is-dual-prism-turning .herdr-stage {
+.is-dual-prism-turning .herdr-sidebar,
+.is-dual-prism-turning .herdr-stage {
   overflow: visible;
   contain: none;
 }
@@ -1186,6 +1186,7 @@
   .herdr-sidebar.is-open { transform: translateX(0); }
   .herdr-sidebar__resizer { display: none; }
   .herdr-drawer-scrim { display: block; position: fixed; inset: 0; z-index: 45; background: var(--ak-scrim-overlay); }
+  .herdr-header-btn { width: 44px; height: 44px; }
   .herdr-header-btn.herdr-mobile-menu-btn { display: grid; }
   .herdr-model-picker-grid { grid-template-columns: 96px minmax(0, 1fr); }
 }

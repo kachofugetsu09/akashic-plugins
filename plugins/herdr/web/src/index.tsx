@@ -72,6 +72,109 @@ const SharedConversation = memo(function SharedConversation({ state }: { state: 
     mounted.current.update(state);
   }, [state]);
 
+  // 对齐 Akashic 主聊天的窄屏阅读态：向下阅读收起浮动顶栏、向上回翻恢复，并把吸顶工具栏的 --heading-cover 同步到顶栏实测高度，消除缝隙。
+  useEffect(() => {
+    const root = host.current;
+    if (!root) return;
+    let disposed = false;
+    let boundScroller: HTMLElement | null = null;
+    let detach: (() => void) | null = null;
+
+    const isNarrow = (el: HTMLElement): boolean => {
+      // boundary-ok: 读取宿主窄屏断点以与主聊天保持一致的顶栏收起与吸顶偏移
+      const frame = el.closest("[data-chat-width]");
+      const tokens = frame?.getAttribute("data-chat-width") ?? "";
+      return tokens.split(/\s+/).includes("36rem");
+    };
+
+    const bind = () => {
+      if (disposed) return;
+      // boundary-ok: ConversationSurface 暂未暴露阅读态钩子，需同步其顶栏与滚动容器
+      const main = root.querySelector<HTMLElement>(".chat-main");
+      // boundary-ok: 读取 ConversationSurface 顶栏实测高度以对齐 --heading-cover
+      const heading = main?.querySelector<HTMLElement>(".conversation-heading") ?? null;
+      // boundary-ok: 订阅 ConversationSurface 滚动容器的手势滚动方向
+      const scroller = main?.querySelector<HTMLElement>(".conversation > div") ?? main?.querySelector<HTMLElement>(".conversation") ?? null;
+      if (!main || !heading || !scroller || scroller === boundScroller) return;
+
+      detach?.();
+      boundScroller = scroller;
+
+      const syncCover = () => {
+        if (!isNarrow(main) || main.classList.contains("is-reading")) {
+          main.style.removeProperty("--heading-cover");
+          return;
+        }
+        const h = Math.round(heading.getBoundingClientRect().height);
+        if (h > 0) main.style.setProperty("--heading-cover", `${h}px`);
+      };
+
+      let last = scroller.scrollTop;
+      let touchedAt = Number.NEGATIVE_INFINITY;
+      const onInput = () => {
+        touchedAt = performance.now();
+      };
+      const onScroll = () => {
+        const top = scroller.scrollTop;
+        const delta = top - last;
+        last = top;
+        if (!isNarrow(main) || top < 64) {
+          if (main.classList.contains("is-reading")) {
+            main.classList.remove("is-reading");
+            syncCover();
+          }
+        } else if (performance.now() - touchedAt > 1200) {
+          return;
+        } else if (delta > 8) {
+          if (!main.classList.contains("is-reading")) {
+            main.classList.add("is-reading");
+            main.style.removeProperty("--heading-cover");
+          }
+        } else if (delta < -8) {
+          if (main.classList.contains("is-reading")) {
+            main.classList.remove("is-reading");
+            syncCover();
+          }
+        }
+      };
+
+      const inputs = ["touchmove", "wheel"] as const;
+      inputs.forEach((type) => scroller.addEventListener(type, onInput, { passive: true }));
+      scroller.addEventListener("scroll", onScroll, { passive: true });
+
+      const ro = typeof ResizeObserver === "function" ? new ResizeObserver(syncCover) : null;
+      ro?.observe(heading);
+      ro?.observe(main);
+      syncCover();
+
+      detach = () => {
+        inputs.forEach((type) => scroller.removeEventListener(type, onInput));
+        scroller.removeEventListener("scroll", onScroll);
+        ro?.disconnect();
+        main.classList.remove("is-reading");
+        main.style.removeProperty("--heading-cover");
+        boundScroller = null;
+      };
+    };
+
+    bind();
+    // ConversationSurface 内部使用独立 React root 异步提交，切会话后下一帧补绑新滚动容器。
+    const raf1 = window.requestAnimationFrame(() => {
+      bind();
+      if (!boundScroller && !disposed) {
+        raf2 = window.requestAnimationFrame(bind);
+      }
+    });
+    let raf2 = 0;
+
+    return () => {
+      disposed = true;
+      window.cancelAnimationFrame(raf1);
+      if (raf2) window.cancelAnimationFrame(raf2);
+      detach?.();
+    };
+  }, [state.id]);
+
   return (
     <div className="herdr-stage" data-space-region="main" ref={host}>
       {typeof chatApp.mountConversationSurface !== "function" ? (
