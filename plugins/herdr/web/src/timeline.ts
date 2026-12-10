@@ -43,25 +43,19 @@ function isTrivialPatchResult(result?: string | null): boolean {
   return /^Script completed[\s\S]*Output:\s*\{\s*\}$/.test(trimmed);
 }
 
-/** 将 Herdr transcript 映射为 Akashic 原生 TimelineMessage，完全复用宿主工具行、连续步骤折叠、Diff 与 TaskCard 样式。 */
+interface CachedTimelineRows {
+  sessionId: string;
+  seq: number;
+  settled: boolean;
+  rows: TimelineMessage[];
+}
+
+const timelineItemCache = new WeakMap<ChatItem, CachedTimelineRows>();
+
+/** 将 Herdr transcript 映射为 Akashic 原生 TimelineMessage，完全复用宿主工具行、连续步骤折叠、Diff 与 TaskCard 样式。
+ * 按 ChatItem 引用做逐项缓存（WeakMap），流式增量追加时历史消息保持引用稳定，避免击穿下游 React.memo。 */
 export function toTimeline(items: readonly ChatItem[], sessionId: string, running: boolean): TimelineMessage[] {
   const rows: TimelineMessage[] = [];
-  const add = (item: ChatItem, body: TimelineMessage["body"], actor: TimelineMessage["actor"], suffix = "") => {
-    const row: TimelineMessage = {
-      id: `${sessionId}:${item.id}${suffix}`,
-      session_id: sessionId,
-      seq: rows.length + 1,
-      timestamp: item.time && Number.isFinite(Date.parse(item.time)) ? item.time : "",
-      author: actor,
-      actor,
-      source: "herdr",
-      attachments: [],
-      metadata: {},
-      body,
-    };
-    rows.push(row);
-    return row;
-  };
   const text = (value: string) => ({ kind: "text" as const, value });
   const settleAt = new Set<number>();
   let lastReply = -1;
@@ -75,6 +69,32 @@ export function toTimeline(items: readonly ChatItem[], sessionId: string, runnin
   if (!running && lastReply !== -1) settleAt.add(lastReply);
 
   items.forEach((item, index) => {
+    const startSeq = rows.length + 1;
+    const settled = settleAt.has(index);
+    const cached = timelineItemCache.get(item);
+    if (cached && cached.sessionId === sessionId && cached.seq === startSeq && cached.settled === settled) {
+      for (const r of cached.rows) rows.push(r);
+      return;
+    }
+
+    const built: TimelineMessage[] = [];
+    const add = (src: ChatItem, body: TimelineMessage["body"], actor: TimelineMessage["actor"], suffix = "") => {
+      const row: TimelineMessage = {
+        id: `${sessionId}:${src.id}${suffix}`,
+        session_id: sessionId,
+        seq: startSeq + built.length,
+        timestamp: src.time && Number.isFinite(Date.parse(src.time)) ? src.time : "",
+        author: actor,
+        actor,
+        source: "herdr",
+        attachments: [],
+        metadata: {},
+        body,
+      };
+      built.push(row);
+      return row;
+    };
+
     if (item.kind === "user") {
       const value = (item.text ?? "")
         .split("\n")
@@ -93,7 +113,7 @@ export function toTimeline(items: readonly ChatItem[], sessionId: string, runnin
     } else if (item.kind === "assistant") {
       add(
         item,
-        { kind: "output", finish: settleAt.has(index) ? "complete" : "continue", parts: [text(item.text ?? "")] },
+        { kind: "output", finish: settled ? "complete" : "continue", parts: [text(item.text ?? "")] },
         "model",
       );
     } else if (item.kind === "thinking") {
@@ -188,6 +208,9 @@ export function toTimeline(items: readonly ChatItem[], sessionId: string, runnin
         );
       }
     }
+
+    timelineItemCache.set(item, { sessionId, seq: startSeq, settled, rows: built });
+    for (const r of built) rows.push(r);
   });
   return rows;
 }

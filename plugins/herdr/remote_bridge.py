@@ -24,9 +24,11 @@ from .protocol import (
 EventCallback = Callable[[dict[str, Any]], Coroutine[Any, Any, None]]
 
 REMOTE_BRIDGE_SCRIPT = PROBE_SOURCE + r'''
-import base64, json, os, secrets, shutil, socket, subprocess, sys, threading, time
+import base64, json, os, re, secrets, shutil, socket, sqlite3, subprocess, sys, threading, time
+from datetime import datetime, timezone
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import unquote, urlparse
 
 _CFG = json.loads(base64.b64decode(sys.argv[2]).decode("utf-8"))
 EVENT_KINDS = _CFG["event_kinds"]
@@ -194,17 +196,33 @@ def start_sub_thread():
     t = threading.Thread(target=loop, daemon=True)
     t.start()
 
-def _scan_proc(agent, pane_id, cwd):
+_SESS_ID_RE = re.compile(r"^[0-9a-fA-F-]{6,80}$")
+_AGY_ISO_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.(\d+))?(.*)$")
+_CODEX_ROLLOUT_ID_RE = re.compile(r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?=\.jsonl$)")
+
+def _pane_matches_env(want, env_raw):
+    for item in env_raw.split(b"\x00"):
+        if item.startswith(b"HERDR_PANE_ID="):
+            if item[14:].decode("utf-8", errors="ignore").strip() == want:
+                return True
+        elif item.startswith(b"HC_TERMINAL_ID="):
+            raw = item[15:].decode("utf-8", errors="ignore").strip()
+            if raw and (raw == want or (raw if raw.startswith("hc:") else f"hc:{raw}") == want):
+                return True
+    return False
+
+def _scan_proc(agent, pane_id, _cwd=""):
     proc_root = Path("/proc")
-    if not proc_root.is_dir():
-        return None
     want = (pane_id or "").strip()
-    resolved_cwd = str(Path(cwd).expanduser().resolve()) if cwd else ""
-    fallback = None
+    if not want or not proc_root.is_dir():
+        return None, False
+    pane_seen = False
+    best_val = None
+    best_mtime = -1.0
     try:
         entries = [d for d in proc_root.iterdir() if d.name.isdigit()]
     except OSError:
-        return None
+        return None, False
     for pdir in entries:
         try:
             cmdline = (pdir / "cmdline").read_bytes().decode("utf-8", errors="ignore").lower()
@@ -214,24 +232,13 @@ def _scan_proc(agent, pane_id, cwd):
             continue
         if agent == "agy" and "agy" not in cmdline and "antigravity" not in cmdline:
             continue
-        pane_match = False
-        if want:
-            try:
-                for item in (pdir / "environ").read_bytes().split(b"\x00"):
-                    if item.startswith((b"HERDR_PANE_ID=", b"HC_TERMINAL_ID=")):
-                        if item.split(b"=", 1)[1].decode("utf-8", errors="ignore") == want:
-                            pane_match = True
-                            break
-            except OSError:
-                pass
-        cwd_match = False
-        if resolved_cwd and not pane_match:
-            try:
-                cwd_match = os.readlink(pdir / "cwd") == resolved_cwd
-            except OSError:
-                pass
-        if not pane_match and not cwd_match:
+        try:
+            env_raw = (pdir / "environ").read_bytes()
+        except OSError:
             continue
+        if not _pane_matches_env(want, env_raw):
+            continue
+        pane_seen = True
         try:
             for fd in (pdir / "fd").iterdir():
                 try:
@@ -239,18 +246,26 @@ def _scan_proc(agent, pane_id, cwd):
                 except OSError:
                     continue
                 if agent == "codex" and "/sessions/" in target and target.endswith(".jsonl") and "rollout-" in target:
-                    if Path(target).is_file():
-                        if pane_match:
-                            return target
-                        fallback = target
+                    tp = Path(target)
+                    if tp.is_file():
+                        try:
+                            mt = tp.stat().st_mtime
+                        except OSError:
+                            mt = 0.0
+                        if best_val is None or mt > best_mtime:
+                            best_val, best_mtime = target, mt
                 elif agent == "agy" and "/presence/" in target and target.endswith(".lock"):
-                    cid = Path(target).stem
-                    if pane_match:
-                        return cid
-                    fallback = cid
+                    cid = Path(target).stem.lower()
+                    if _SESS_ID_RE.match(cid):
+                        try:
+                            mt = Path(target).stat().st_mtime
+                        except OSError:
+                            mt = 0.0
+                        if best_val is None or mt > best_mtime:
+                            best_val, best_mtime = cid, mt
         except OSError:
             continue
-    return fallback
+    return best_val, pane_seen
 
 def _agy_roots():
     roots = []
@@ -265,29 +280,102 @@ def _agy_roots():
         p = gd / rn
         if p.is_dir() and p not in roots:
             roots.append(p)
+    if gd.is_dir():
+        try:
+            for child in gd.iterdir():
+                if child.is_dir() and child not in roots and ((child / "brain").is_dir() or (child / "presence").is_dir()):
+                    roots.append(child)
+        except OSError:
+            pass
     return roots
 
-def locate_transcript(agent, kind, value, cwd, pane_id=""):
+def _parse_agy_iso_ms(raw):
+    if not isinstance(raw, str):
+        return 0.0
+    m = _AGY_ISO_RE.match(raw.strip())
+    if not m:
+        return 0.0
+    dp, tp, fp, tzp = m.groups()
+    frac = f".{fp[:6].ljust(6, '0')}" if fp else ""
+    tz = (tzp or "Z").strip()
+    if tz == "Z":
+        tz = "+00:00"
+    try:
+        dt = datetime.fromisoformat(f"{dp}T{tp}{frac}{tz}")
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp() * 1000.0
+    except ValueError:
+        return 0.0
+
+def _uri_to_path(uri):
+    if not isinstance(uri, str) or not uri.startswith("file:"):
+        return ""
+    try:
+        raw_path = unquote(urlparse(uri).path or "")
+        return str(Path(raw_path).expanduser().resolve()) if raw_path else ""
+    except OSError:
+        return ""
+
+def _locate_agy_by_summaries_db(cwd, since_ms=0.0, excluded_ids=None):
+    if not cwd or since_ms <= 0.0:
+        return None
+    try:
+        resolved_cwd = str(Path(cwd).expanduser().resolve())
+    except OSError:
+        return None
+    excl = {str(x).lower() for x in (excluded_ids or ()) if x}
+    cutoff_ms = since_ms - 5000.0
+    best_id, best_at = None, -1.0
+    for root in _agy_roots():
+        dbp = root / "conversation_summaries.db"
+        if not dbp.is_file():
+            continue
+        con = None
+        try:
+            con = sqlite3.connect(f"file:{dbp}?mode=ro", uri=True, timeout=1.0)
+            rows = con.execute(
+                "SELECT conversation_id, workspace_uris, last_modified_time "
+                "FROM conversation_summaries WHERE step_count > 0"
+            ).fetchall()
+        except Exception:
+            continue
+        finally:
+            if con is not None:
+                con.close()
+        for cid, uris_raw, mod_raw in rows:
+            if not isinstance(cid, str) or not _SESS_ID_RE.match(cid):
+                continue
+            cid_low = cid.lower()
+            if cid_low in excl:
+                continue
+            at_ms = _parse_agy_iso_ms(mod_raw)
+            if at_ms < cutoff_ms:
+                continue
+            try:
+                uris = json.loads(uris_raw) if isinstance(uris_raw, str) else []
+            except Exception:
+                continue
+            if isinstance(uris, list) and any(_uri_to_path(u) == resolved_cwd for u in uris if isinstance(u, str)):
+                if at_ms > best_at:
+                    best_id, best_at = cid_low, at_ms
+    return best_id
+
+def locate_transcript(agent, kind, value, cwd, pane_id="", since_ms=0.0, excluded_ids=None, has_cwd_rival=False):
     home = Path.home()
     if kind == "path" and value:
         p = Path(value).expanduser()
         return str(p) if p.is_file() else None
     if agent == "agy":
-        conv_id = value.strip() if value else ""
+        conv_id = value.strip().lower() if value and _SESS_ID_RE.match(value) else ""
         if not conv_id:
-            conv_id = _scan_proc("agy", pane_id, cwd) or ""
-        if not conv_id and cwd:
-            for root in _agy_roots():
-                cf = root / "cache" / "last_conversations.json"
-                if cf.is_file():
-                    try:
-                        mp = json.loads(cf.read_text(encoding="utf-8"))
-                        if isinstance(mp, dict):
-                            conv_id = str(mp.get(cwd) or mp.get(str(Path(cwd).expanduser().resolve())) or "")
-                            if conv_id:
-                                break
-                    except Exception:
-                        pass
+            proc_hit, pane_seen = _scan_proc("agy", pane_id)
+            if proc_hit:
+                conv_id = proc_hit
+            elif pane_seen:
+                return None
+        if not conv_id and cwd and not has_cwd_rival:
+            conv_id = _locate_agy_by_summaries_db(cwd, since_ms=since_ms, excluded_ids=excluded_ids) or ""
         if not conv_id:
             return None
         for root in _agy_roots():
@@ -297,15 +385,31 @@ def locate_transcript(agent, kind, value, cwd, pane_id=""):
         return None
     if agent == "codex":
         if not value:
-            proc_hit = _scan_proc("codex", pane_id, cwd)
+            proc_hit, pane_seen = _scan_proc("codex", pane_id)
             if proc_hit and Path(proc_hit).is_file():
                 return proc_hit
+            if pane_seen or has_cwd_rival:
+                return None
             if cwd:
                 resolved_cwd = str(Path(cwd).expanduser().resolve())
                 sess_root = Path(os.environ.get("CODEX_HOME") or (home / ".codex")) / "sessions"
+                excl = {str(x).lower() for x in (excluded_ids or ()) if x}
+                cutoff_s = (since_ms - 5000.0) / 1000.0 if since_ms > 0.0 else 0.0
                 if sess_root.is_dir():
-                    cands = sorted(sess_root.rglob("rollout-*.jsonl"), key=lambda x: x.stat().st_mtime, reverse=True)
-                    for p in cands[:40]:
+                    cands = []
+                    for p in sess_root.rglob("rollout-*.jsonl"):
+                        try:
+                            mt = p.stat().st_mtime
+                        except OSError:
+                            continue
+                        if cutoff_s > 0.0 and mt < cutoff_s:
+                            continue
+                        cands.append((mt, p))
+                    cands.sort(key=lambda x: x[0], reverse=True)
+                    for _, p in cands[:40]:
+                        m_id = _CODEX_ROLLOUT_ID_RE.search(p.name)
+                        if m_id and m_id.group(1).lower() in excl:
+                            continue
                         try:
                             with p.open("rb") as fh:
                                 obj = json.loads(fh.readline(32768).decode("utf-8", errors="replace"))
@@ -351,7 +455,19 @@ def handle(req):
     if op == "ensure_server":
         return ensure_server()
     if op == "locate_transcript":
-        return {"path": locate_transcript(p.get("agent",""), p.get("kind",""), p.get("value",""), p.get("cwd",""), p.get("pane_id","")), "home": str(Path.home())}
+        return {
+            "path": locate_transcript(
+                p.get("agent", ""),
+                p.get("kind", ""),
+                p.get("value", ""),
+                p.get("cwd", ""),
+                p.get("pane_id", ""),
+                since_ms=float(p.get("since_ms") or 0.0),
+                excluded_ids=p.get("excluded_ids") or [],
+                has_cwd_rival=bool(p.get("has_cwd_rival")),
+            ),
+            "home": str(Path.home()),
+        }
     if op == "read_agy_full":
         t = Path(p["path"]).with_name("transcript_full.jsonl")
         want_steps = set(int(x) for x in (p.get("steps") or []))
@@ -387,6 +503,45 @@ def handle(req):
         else:
             chunk = b""
         return {"exists": True, "size": sz, "offset": start + len(chunk), "b64": base64.b64encode(chunk).decode("ascii")}
+    if op == "read_tail":
+        t = Path(p["path"])
+        if not t.is_file():
+            return {"exists": False, "size": 0, "start_offset": 0, "end_offset": 0, "has_older": False, "b64": ""}
+        sz = t.stat().st_size
+        if sz == 0:
+            return {"exists": True, "size": 0, "start_offset": 0, "end_offset": 0, "has_older": False, "b64": ""}
+        before_off = int(p.get("before_offset", -1))
+        max_b = max(16 * 1024, int(p.get("max_bytes", 512 * 1024)))
+        end = sz if before_off < 0 or before_off > sz else before_off
+        if end == 0:
+            return {"exists": True, "size": sz, "start_offset": 0, "end_offset": 0, "has_older": False, "b64": ""}
+        read_start = max(0, end - max_b)
+        with t.open("rb") as fh:
+            fh.seek(read_start)
+            raw = fh.read(end - read_start)
+        if before_off < 0:
+            last_nl = raw.rfind(b"\n")
+            if last_nl >= 0:
+                end = read_start + last_nl + 1
+                raw = raw[: last_nl + 1]
+            else:
+                return {"exists": True, "size": sz, "start_offset": 0, "end_offset": 0, "has_older": False, "b64": ""}
+        start = read_start
+        if start > 0:
+            first_nl = raw.find(b"\n")
+            if first_nl >= 0:
+                start = read_start + first_nl + 1
+                raw = raw[first_nl + 1 :]
+            else:
+                return {"exists": True, "size": sz, "start_offset": end, "end_offset": end, "has_older": True, "b64": ""}
+        return {
+            "exists": True,
+            "size": sz,
+            "start_offset": start,
+            "end_offset": end,
+            "has_older": start > 0,
+            "b64": base64.b64encode(raw).decode("ascii"),
+        }
     if op == "list_dirs":
         r = Path(p.get("path") or "~").expanduser().resolve()
         if not r.is_dir():
@@ -761,8 +916,31 @@ class RemoteHerdrClient:
         finally:
             self._callbacks.discard(on_event)
 
-    async def locate_transcript(self, agent: str, kind: str, value: str, cwd: str, pane_id: str = "") -> str | None:
-        res = await self._request("locate_transcript", {"agent": agent, "kind": kind, "value": value, "cwd": cwd, "pane_id": pane_id})
+    async def locate_transcript(
+        self,
+        agent: str,
+        kind: str,
+        value: str,
+        cwd: str,
+        pane_id: str = "",
+        *,
+        since_ms: float = 0.0,
+        excluded_ids: set[str] | frozenset[str] | None = None,
+        has_cwd_rival: bool = False,
+    ) -> str | None:
+        res = await self._request(
+            "locate_transcript",
+            {
+                "agent": agent,
+                "kind": kind,
+                "value": value,
+                "cwd": cwd,
+                "pane_id": pane_id,
+                "since_ms": since_ms,
+                "excluded_ids": sorted(excluded_ids) if excluded_ids else [],
+                "has_cwd_rival": has_cwd_rival,
+            },
+        )
         path = res.get("path")
         return str(path) if isinstance(path, str) and path else None
 
@@ -779,6 +957,18 @@ class RemoteHerdrClient:
         res = await self._request("read_slice", {"path": path, "offset": offset, "limit": limit})
         raw = base64.b64decode(res.get("b64") or "")
         return {"exists": bool(res.get("exists")), "size": int(res.get("size") or 0), "offset": int(res.get("offset") or 0), "data": raw}
+
+    async def read_file_tail(self, path: str, before_offset: int = -1, max_bytes: int = 512 * 1024) -> dict[str, Any]:
+        res = await self._request("read_tail", {"path": path, "before_offset": before_offset, "max_bytes": max_bytes}, timeout=20.0)
+        raw = base64.b64decode(res.get("b64") or "")
+        return {
+            "exists": bool(res.get("exists")),
+            "size": int(res.get("size") or 0),
+            "start_offset": int(res.get("start_offset") or 0),
+            "end_offset": int(res.get("end_offset") or 0),
+            "has_older": bool(res.get("has_older")),
+            "data": raw,
+        }
 
     async def list_dirs(self, base_path: str = "") -> dict[str, Any]:
         return await self._request("list_dirs", {"path": base_path})

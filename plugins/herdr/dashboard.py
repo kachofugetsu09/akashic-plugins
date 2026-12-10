@@ -432,7 +432,9 @@ def register(app: FastAPI, context: DashboardContext) -> None:
                     cur_offset = next_off
                     last_sig = sig
                     await socket.send_text(json.dumps({"type": "delta", **res}, ensure_ascii=False))
-                await asyncio.sleep(0.45)
+                st = str(res.get("status") or "")
+                delay = 0.45 if st == "working" else (1.0 if st == "blocked" else 2.5)
+                await asyncio.sleep(delay)
         except (WebSocketDisconnect, RuntimeError):
             pass
         finally:

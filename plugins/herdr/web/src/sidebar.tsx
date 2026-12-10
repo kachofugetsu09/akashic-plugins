@@ -1,5 +1,5 @@
 /** Herdr 侧栏：像素级对齐 Akashic DesktopSidebar 的拓扑、手感、轴线，内置待确认置顶、双视角、全文搜索、PR 徽标、行内重命名与归档抽屉。 */
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import type {
   ArchivedSessionItem,
@@ -167,7 +167,7 @@ export interface SidebarProps {
   onCloseMobile: () => void;
 }
 
-export function HerdrSidebar(props: SidebarProps) {
+export const HerdrSidebar = memo(function HerdrSidebar(props: SidebarProps) {
   const {
     fleet,
     spaces,
@@ -220,63 +220,122 @@ export function HerdrSidebar(props: SidebarProps) {
     }
   };
 
-  // 与 Akashic 侧栏共享 localStorage["akashic.chat.rail-width"] 与 --ak-space-rail-width，确保双棱柱同宽无跳变。
+  const applyRailWidth = useCallback((rem: number | null) => {
+    const root = asideRef.current?.parentElement;
+    if (!root) return;
+    root.style.gridTemplateColumns = rem === null ? "" : `${rem}rem minmax(0, 1fr)`;
+  }, []);
+
+  // 与 Akashic 侧栏共享 localStorage["akashic.chat.rail-width"]，但宽度直写到侧栏自身而非 documentElement 自定义属性：
+  // 在根元素上写可继承 CSS 变量会导致拖拽每帧触发整页（含常驻主聊天）数万节点全量 Recalculate Style。
   useEffect(() => {
-    try {
-      const saved = localStorage.getItem(RAIL_WIDTH_KEY);
-      if (saved) {
+    document.documentElement.style.removeProperty("--ak-space-rail-width");
+    const syncFromStorage = () => {
+      try {
+        const saved = localStorage.getItem(RAIL_WIDTH_KEY);
+        if (!saved) {
+          applyRailWidth(null);
+          return;
+        }
         const rem = Number.parseFloat(saved);
         if (Number.isFinite(rem) && rem >= RAIL_MIN_REM && rem <= RAIL_MAX_REM) {
-          document.documentElement.style.setProperty("--ak-space-rail-width", `${rem}rem`);
+          applyRailWidth(rem);
         }
+      } catch {
+        // 忽略存储读取受限
       }
-    } catch {
-      // 忽略存储读取受限
-    }
-  }, []);
+    };
+    syncFromStorage();
+    const onStorage = (ev: StorageEvent) => {
+      if (ev.key === RAIL_WIDTH_KEY || ev.key === null) syncFromStorage();
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, [applyRailWidth]);
 
-  const handleResizePointerDown = useCallback((ev: React.PointerEvent<HTMLDivElement>) => {
-    if (ev.button !== 0) return;
-    ev.preventDefault();
-    const el = asideRef.current;
-    if (!el) return;
-    const fontPx = Number.parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
-    const minPx = RAIL_MIN_REM * fontPx;
-    const maxPx = RAIL_MAX_REM * fontPx;
-    const startX = ev.clientX;
-    const startW = el.getBoundingClientRect().width;
-    let lastRem: number | null = null;
-    const onMove = (mEv: PointerEvent) => {
-      const px = Math.min(maxPx, Math.max(minPx, startW + (mEv.clientX - startX)));
-      const rem = Math.round((px / fontPx) * 20) / 20;
-      lastRem = rem;
-      document.documentElement.style.setProperty("--ak-space-rail-width", `${rem}rem`);
-    };
-    const onUp = () => {
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
-      window.removeEventListener("pointercancel", onUp);
-      if (lastRem !== null) {
-        try {
-          localStorage.setItem(RAIL_WIDTH_KEY, String(lastRem));
-        } catch {
-          // 忽略存储受限
-        }
+  const handleResizePointerDown = useCallback(
+    (ev: React.PointerEvent<HTMLDivElement>) => {
+      if (!ev.isPrimary || ev.button !== 0) return;
+      ev.preventDefault();
+      const el = asideRef.current;
+      if (!el) return;
+      const target = ev.currentTarget;
+      const pointerId = ev.pointerId;
+      try {
+        target.setPointerCapture(pointerId);
+      } catch {
+        // 合成事件无活动指针时忽略 capture
       }
-    };
-    window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onUp);
-    window.addEventListener("pointercancel", onUp);
-  }, []);
+      target.setAttribute("data-dragging", "true");
+      const fontPx = Number.parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+      const minPx = RAIL_MIN_REM * fontPx;
+      const maxPx = RAIL_MAX_REM * fontPx;
+      const startX = ev.clientX;
+      const startW = el.getBoundingClientRect().width;
+      const initialRem = Math.round((startW / fontPx) * 20) / 20;
+      let pendingRem: number | null = null;
+      let appliedRem: number | null = initialRem;
+      let rafId = 0;
+
+      const flush = () => {
+        rafId = 0;
+        if (pendingRem === null || pendingRem === appliedRem) return;
+        appliedRem = pendingRem;
+        applyRailWidth(pendingRem);
+      };
+
+      const onMove = (mEv: PointerEvent) => {
+        if (mEv.pointerId !== pointerId) return;
+        const px = Math.min(maxPx, Math.max(minPx, startW + (mEv.clientX - startX)));
+        const rem = Math.round((px / fontPx) * 20) / 20;
+        if (rem === pendingRem) return;
+        pendingRem = rem;
+        if (!rafId) rafId = window.requestAnimationFrame(flush);
+      };
+
+      const onUp = (uEv: PointerEvent) => {
+        if (uEv.pointerId !== pointerId) return;
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+        window.removeEventListener("pointercancel", onUp);
+        if (rafId) {
+          window.cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+        target.removeAttribute("data-dragging");
+        try {
+          if (target.hasPointerCapture(pointerId)) target.releasePointerCapture(pointerId);
+        } catch {
+          // 忽略释放失败
+        }
+        if (pendingRem !== null && pendingRem !== appliedRem) {
+          appliedRem = pendingRem;
+          applyRailWidth(pendingRem);
+        }
+        if (pendingRem !== null && pendingRem !== initialRem) {
+          try {
+            localStorage.setItem(RAIL_WIDTH_KEY, String(pendingRem));
+          } catch {
+            // 忽略存储受限
+          }
+        }
+      };
+
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+      window.addEventListener("pointercancel", onUp);
+    },
+    [applyRailWidth],
+  );
 
   const handleResizeReset = useCallback(() => {
-    document.documentElement.style.removeProperty("--ak-space-rail-width");
+    applyRailWidth(null);
     try {
       localStorage.removeItem(RAIL_WIDTH_KEY);
     } catch {
       // 忽略
     }
-  }, []);
+  }, [applyRailWidth]);
 
   useEffect(() => {
     const el = asideRef.current;
@@ -362,11 +421,16 @@ export function HerdrSidebar(props: SidebarProps) {
     };
   }, [menu]);
 
-  const spaceSnap = useSyncExternalStore(
-    (cb) => (spaces ? spaces.subscribe(cb) : () => {}),
-    () => (spaces ? spaces.snapshot() : EMPTY_SPACES),
-    () => EMPTY_SPACES,
+  const subscribeSpaces = useCallback(
+    (cb: () => void) => (spaces ? spaces.subscribe(cb) : () => {}),
+    [spaces],
   );
+  const getSpacesSnapshot = useCallback(
+    () => (spaces ? spaces.snapshot() : EMPTY_SPACES),
+    [spaces],
+  );
+  const getEmptySpaces = useCallback(() => EMPTY_SPACES, []);
+  const spaceSnap = useSyncExternalStore(subscribeSpaces, getSpacesSnapshot, getEmptySpaces);
   const otherSpaces = useMemo(
     () => spaceSnap.items.filter((item) => item.id !== spaceSnap.activeId),
     [spaceSnap],
@@ -1125,4 +1189,4 @@ export function HerdrSidebar(props: SidebarProps) {
         : null}
     </>
   );
-}
+});
