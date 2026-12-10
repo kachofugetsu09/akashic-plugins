@@ -561,7 +561,7 @@ function HerdrSpaceApp({
         });
       }
       if (res.pending_permission !== undefined) {
-        setPendingPermission((prev) => (prev === (res.pending_permission ?? null) ? prev : (res.pending_permission ?? null)));
+        setPendingPermission((prev) => (prev === res.pending_permission ? prev : res.pending_permission ?? null));
       }
       if (res.settings && Object.keys(res.settings).length > 0) {
         setPaneSettings((prev) => {
@@ -612,6 +612,7 @@ function HerdrSpaceApp({
             approval: res.approval !== undefined ? res.approval : prevEntry.approval,
             settings: res.settings ?? prevEntry.settings,
             pendingModel: res.pending_model !== undefined ? res.pending_model : prevEntry.pendingModel,
+            pendingPermission: res.pending_permission !== undefined ? res.pending_permission : prevEntry.pendingPermission,
           });
         }
       }
@@ -761,12 +762,6 @@ function HerdrSpaceApp({
     };
   }, [api, loadFleet, pollChat]);
 
-  const activeSessionKey = active ? `${active.machineId}/${active.paneId}` : "";
-  const workbenchLayout = useMemo<WorkbenchLayout>(() => {
-    if (!activeSessionKey) return { open: false, activeTab: "files", fileTabs: [], maximized: false };
-    return workbenchLayoutsByKey[activeSessionKey] ?? readWorkbenchLayout(activeSessionKey);
-  }, [activeSessionKey, workbenchLayoutsByKey]);
-
   // 切回 Herdr 空间时静默刷新一次 fleet 快照，补齐隐藏期间的状态变化。
   const wasActiveRef = useRef(isSpaceActive);
   useEffect(() => {
@@ -776,6 +771,12 @@ function HerdrSpaceApp({
       void loadFleet(false);
     }
   }, [isSpaceActive, loadFleet]);
+
+  const activeSessionKey = active ? `${active.machineId}/${active.paneId}` : "";
+  const workbenchLayout = useMemo<WorkbenchLayout>(() => {
+    if (!activeSessionKey) return { open: false, activeTab: "files", fileTabs: [], maximized: false };
+    return workbenchLayoutsByKey[activeSessionKey] ?? readWorkbenchLayout(activeSessionKey);
+  }, [activeSessionKey, workbenchLayoutsByKey]);
 
   // 逐窗格专属增量 WebSocket（替代 1.5s 全量轮询；断线时自动回退温和兜底；离开空间时自动休眠）。
   useEffect(() => {
@@ -1053,7 +1054,14 @@ function HerdrSpaceApp({
       const next: WorkbenchLayout = { ...prev, open: true, activeTab: "terminal", maximized: false };
       saveWorkbenchLayout(key, next);
       setWorkbenchLayoutsByKey((prevMap) => ({ ...prevMap, [key]: next }));
-      setActive({ machineId: machine.id, workspaceId: project.workspace_id, paneId: session.pane_id });
+      setActive((cur) =>
+        cur &&
+        cur.machineId === machine.id &&
+        cur.workspaceId === project.workspace_id &&
+        cur.paneId === session.pane_id
+          ? cur
+          : { machineId: machine.id, workspaceId: project.workspace_id, paneId: session.pane_id },
+      );
     },
     [],
   );
@@ -1320,6 +1328,8 @@ function HerdrSpaceApp({
     [],
   );
 
+  const hideDesktopWorkbenchToggle = workbenchLayout.open && !workbenchNarrow && !workbenchLayout.maximized;
+
   const headerActions = useMemo(
     () =>
       active ? (
@@ -1332,9 +1342,13 @@ function HerdrSpaceApp({
             aria-pressed={findOpen}
             onClick={() => setFindOpen((v) => !v)}
           >
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <circle cx="11" cy="11" r="7" />
-              <path d="m20 20-3.5-3.5" />
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path
+                fillRule="evenodd"
+                clipRule="evenodd"
+                d="M7.328 1.91C10.288 1.91 12.687 4.309 12.687 7.269C12.687 8.574 12.219 9.769 11.444 10.698L14.043 13.298C14.248 13.503 14.248 13.835 14.043 14.04C13.838 14.245 13.506 14.245 13.301 14.04L10.696 11.435C9.775 12.179 8.605 12.627 7.328 12.627C4.369 12.627 1.97 10.228 1.97 7.269C1.97 4.309 4.369 1.91 7.328 1.91ZM7.328 2.961C4.949 2.961 3.021 4.889 3.021 7.269C3.021 9.648 4.949 11.577 7.328 11.577C9.708 11.577 11.637 9.648 11.637 7.269C11.637 4.889 9.708 2.961 7.328 2.961Z"
+                fill="currentColor"
+              />
             </svg>
           </button>
           <button
@@ -1354,21 +1368,24 @@ function HerdrSpaceApp({
               />
             </svg>
           </button>
-          <button
-            type="button"
-            className={`herdr-header-btn${workbenchLayout.open ? " is-active" : ""}`}
-            title={workbenchLayout.open ? "收起右侧工作台" : "打开右侧工作台（文件 / 改动 / 终端）"}
-            aria-label={workbenchLayout.open ? "收起右侧工作台" : "打开右侧工作台"}
-            aria-pressed={workbenchLayout.open}
-            onClick={() =>
-              updateWorkbenchLayout(
-                workbenchLayout.open
-                  ? { ...workbenchLayout, open: false, maximized: false }
-                  : { ...workbenchLayout, open: true },
-              )
-            }
-            dangerouslySetInnerHTML={{ __html: WORKBENCH_TOGGLE_SVG }}
-          />
+          {!hideDesktopWorkbenchToggle ? (
+            <button
+              type="button"
+              className={`herdr-header-btn${workbenchLayout.open ? " is-active" : ""}`}
+              title={workbenchLayout.open ? "收起工作台" : "打开工作台"}
+              aria-label={workbenchLayout.open ? "收起工作台" : "打开工作台"}
+              aria-pressed={workbenchLayout.open}
+              onClick={() =>
+                updateWorkbenchLayout(
+                  workbenchLayout.open
+                    ? { ...workbenchLayout, open: false, maximized: false }
+                    : { ...workbenchLayout, open: true },
+                )
+              }
+            >
+              <span className="herdr-header-btn__icon" aria-hidden="true" dangerouslySetInnerHTML={{ __html: WORKBENCH_TOGGLE_SVG }} />
+            </button>
+          ) : null}
           <button
             type="button"
             className="herdr-header-btn"
@@ -1389,7 +1406,7 @@ function HerdrSpaceApp({
           </button>
         </div>
       ) : null,
-    [active, findOpen, openWorkbenchTab, pollChat, updateWorkbenchLayout, workbenchLayout],
+    [active, findOpen, hideDesktopWorkbenchToggle, openWorkbenchTab, pollChat, updateWorkbenchLayout, workbenchLayout],
   );
 
   const handleSendRef = useRef(handleSend);
@@ -1533,7 +1550,19 @@ function HerdrSpaceApp({
           ) : null}
         </div>
       ) : undefined,
-    [activeHarness, activeMeta?.session.agent, approval, busyAnswer, modelRunner, pendingModel, pendingPermission, stableAnswer, workbenchLayout.maximized, workbenchLayout.open, workbenchNarrow],
+    [
+      activeHarness,
+      activeMeta?.session.agent,
+      approval,
+      busyAnswer,
+      modelRunner,
+      pendingModel,
+      pendingPermission,
+      stableAnswer,
+      workbenchLayout.maximized,
+      workbenchLayout.open,
+      workbenchNarrow,
+    ],
   );
 
   const afterMessages = useMemo(
@@ -1676,7 +1705,7 @@ function HerdrSpaceApp({
         ref={workspaceRef}
         className={`herdr-workspace${active && activeMeta && workbenchLayout.open ? " is-tools-open" : ""}${active && activeMeta && workbenchLayout.open && workbenchLayout.maximized ? " is-tools-maximized" : ""}`}
       >
-      <SharedConversation state={surfaceState} />
+        <SharedConversation state={surfaceState} />
 
       {active && activeMeta ? (
         <HerdrWorkbench
