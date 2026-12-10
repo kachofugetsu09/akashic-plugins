@@ -5,7 +5,13 @@ import type { WebHostContextV1, WebUiDisposer } from "@akashic/web-ui-v1";
 import "./style.css";
 import { HerdrApi } from "./api";
 import * as chatApp from "@akashic/chat-app-v1";
-import type { ConversationSurfaceState, SurfaceSuggestProvider } from "@akashic/chat-app-v1";
+import {
+  SidebarEdgePull,
+  SidebarExpandButton,
+  useSidebarRail,
+  type ConversationSurfaceState,
+  type SurfaceSuggestProvider,
+} from "@akashic/chat-app-v1";
 import { ApprovalCard, ChangedFilesBar, HerdrImage, PendingModelBanner, PendingPermissionBanner } from "./chat-view";
 import { extractChangedFiles, extractTurnAnchors, toTimeline } from "./timeline";
 import {
@@ -283,6 +289,8 @@ function HerdrSpaceApp({
   railActions: readonly RailActionLike[];
   spaces?: SpacesControl;
 }) {
+  const rootRef = useRef<HTMLDivElement>(null);
+  const rail = useSidebarRail(rootRef);
   const [fleet, setFleet] = useState<FleetSnapshot | null>(null);
   const [active, setActive] = useState<ActivePaneRef | null>(null);
   const [items, setItems] = useState<ChatItem[]>([]);
@@ -1319,18 +1327,21 @@ function HerdrSpaceApp({
 
   const navigationButton = useMemo(
     () => (
-      <button
-        type="button"
-        className="herdr-header-btn herdr-mobile-menu-btn"
-        aria-label="打开侧栏"
-        onClick={() => setMobileOpen(true)}
-      >
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" aria-hidden="true">
-          <path d="M4 6h16M4 12h16M4 18h16" strokeLinecap="round" />
-        </svg>
-      </button>
+      <>
+        <SidebarExpandButton rail={rail} />
+        <button
+          type="button"
+          className="herdr-header-btn herdr-mobile-menu-btn"
+          aria-label="打开侧栏"
+          onClick={() => setMobileOpen(true)}
+        >
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" aria-hidden="true">
+            <path d="M4 6h16M4 12h16M4 18h16" strokeLinecap="round" />
+          </svg>
+        </button>
+      </>
     ),
-    [],
+    [rail],
   );
 
   const hideDesktopWorkbenchToggle = workbenchLayout.open && !workbenchNarrow && !workbenchLayout.maximized;
@@ -1352,23 +1363,6 @@ function HerdrSpaceApp({
                 fillRule="evenodd"
                 clipRule="evenodd"
                 d="M7.328 1.91C10.288 1.91 12.687 4.309 12.687 7.269C12.687 8.574 12.219 9.769 11.444 10.698L14.043 13.298C14.248 13.503 14.248 13.835 14.043 14.04C13.838 14.245 13.506 14.245 13.301 14.04L10.696 11.435C9.775 12.179 8.605 12.627 7.328 12.627C4.369 12.627 1.97 10.228 1.97 7.269C1.97 4.309 4.369 1.91 7.328 1.91ZM7.328 2.961C4.949 2.961 3.021 4.889 3.021 7.269C3.021 9.648 4.949 11.577 7.328 11.577C9.708 11.577 11.637 9.648 11.637 7.269C11.637 4.889 9.708 2.961 7.328 2.961Z"
-                fill="currentColor"
-              />
-            </svg>
-          </button>
-          <button
-            type="button"
-            className={`herdr-header-btn${workbenchLayout.open && workbenchLayout.activeTab === "files" ? " is-active" : ""}`}
-            title="工作区文件"
-            aria-label="工作区文件"
-            aria-pressed={workbenchLayout.open && workbenchLayout.activeTab === "files"}
-            onClick={() => openWorkbenchTab("files", { toggle: true })}
-          >
-            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-              <path
-                fillRule="evenodd"
-                clipRule="evenodd"
-                d="M5.559 2.141C6.065 2.141 6.558 2.302 6.967 2.599L7.818 3.219C8.047 3.385 8.324 3.475 8.607 3.475H11.967C13.287 3.475 14.358 4.546 14.358 5.867V11.467C14.358 12.787 13.287 13.858 11.967 13.858H4.033C2.712 13.858 1.641 12.787 1.641 11.467V4.533C1.642 3.212 2.712 2.142 4.033 2.141H5.559ZM2.692 7.859V11.467C2.692 12.207 3.292 12.808 4.033 12.808H11.967C12.708 12.808 13.308 12.208 13.308 11.467V7.859H2.692ZM4.033 3.192C3.292 3.192 2.692 3.792 2.692 4.533V6.808H13.308V5.867C13.308 5.126 12.708 4.525 11.967 4.525H8.607C8.102 4.525 7.609 4.365 7.2 4.068L6.348 3.448C6.119 3.281 5.843 3.192 5.559 3.192H4.033Z"
                 fill="currentColor"
               />
             </svg>
@@ -1411,7 +1405,7 @@ function HerdrSpaceApp({
           </button>
         </div>
       ) : null,
-    [active, findOpen, hideDesktopWorkbenchToggle, openWorkbenchTab, pollChat, updateWorkbenchLayout, workbenchLayout],
+    [active, findOpen, hideDesktopWorkbenchToggle, pollChat, updateWorkbenchLayout, workbenchLayout],
   );
 
   const handleSendRef = useRef(handleSend);
@@ -1680,11 +1674,18 @@ function HerdrSpaceApp({
   );
 
   return (
-    <div className="herdr-root">
+    <div
+      ref={rootRef}
+      className="herdr-root"
+      style={rail.style}
+      data-rail-collapsed={rail.collapsed || undefined}
+    >
+      <SidebarEdgePull rail={rail} />
       <HerdrSidebar
         fleet={fleet}
         spaces={spaces}
         railActions={railActions}
+        rail={rail}
         selectedKey={selectedKey}
         prMap={prMap}
         archivedItems={archivedItems}

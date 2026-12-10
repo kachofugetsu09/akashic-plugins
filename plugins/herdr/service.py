@@ -562,6 +562,7 @@ class HerdrService:
                                 "kind": str(agent_sess.get("kind") or "") if agent_sess else "",
                                 "value": str(agent_sess.get("value") or "") if agent_sess else "",
                                 "cwd": sess_cwd,
+                                "terminal_title": str(sess.get("terminal_title") or ""),
                                 "since_ms": since_ms,
                                 "excluded_ids": sorted(excluded_ids),
                                 "has_cwd_rival": has_cwd_rival,
@@ -1206,7 +1207,9 @@ class HerdrService:
                 if cached and (isinstance(client, RemoteHerdrClient) or Path(cached).is_file()):
                     transcript_path = cached
                 elif isinstance(client, RemoteHerdrClient):
-                    transcript_path = await client.locate_transcript(ag, kind, val, cwd, pane_id=pane_id)
+                    transcript_path = await client.locate_transcript(
+                        ag, kind, val, cwd, pane_id=pane_id, terminal_title=term_title
+                    )
                 else:
                     local_p = locate_local_transcript(ag, kind, val, cwd, pane_id=pane_id, terminal_title=term_title)
                     transcript_path = str(local_p) if local_p else None
@@ -1233,6 +1236,7 @@ class HerdrService:
                             val,
                             cwd,
                             pane_id=pane_id,
+                            terminal_title=term_title,
                             since_ms=since_ms,
                             excluded_ids=excluded_ids,
                             has_cwd_rival=has_cwd_rival,

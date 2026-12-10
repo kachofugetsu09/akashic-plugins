@@ -1,6 +1,7 @@
 /** Herdr 侧栏：像素级对齐 Akashic DesktopSidebar 的拓扑、手感、轴线，内置待确认置顶、双视角、全文搜索、PR 徽标、行内重命名与归档抽屉。 */
 import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
+import { SidebarRailResizer, type SidebarRailControl } from "@akashic/chat-app-v1";
 import type {
   ArchivedSessionItem,
   FleetSnapshot,
@@ -22,10 +23,7 @@ export const HERDR_ICON_SVG =
   '<svg viewBox="0 0 1024 1024" aria-hidden="true"><path d="M2794 3710 c-129 -33 -299 -135 -359 -214 -21 -28 -26 -42 -21 -63 9 -38 154 -178 199 -192 32 -11 41 -9 104 23 171 86 354 70 475 -43 150 -138 150 -379 0 -511 -107 -95 -278 -94 -386 2 l-46 40 -11 -29 c-16 -40 -14 -122 4 -164 60 -144 264 -222 452 -174 360 92 559 494 430 868 -36 103 -81 173 -175 267 -71 72 -100 93 -180 132 -52 26 -127 54 -167 62 -96 21 -230 20 -319 -4z M2183 3695 c-116 -32 -221 -108 -273 -199 -17 -28 -30 -54 -30 -58 0 -4 20 1 45 12 66 28 220 68 294 76 64 7 65 7 137 83 40 41 71 77 69 79 -2 2 -21 8 -42 13 -55 12 -140 10 -200 -6z M2212 3388 c-159 -22 -390 -122 -559 -241 -299 -210 -585 -600 -609 -828 -12 -118 40 -251 125 -318 96 -76 178 -98 426 -116 110 -8 224 -21 254 -29 125 -34 230 -115 272 -211 11 -24 24 -81 30 -127 20 -170 65 -271 166 -374 34 -35 63 -65 63 -67 0 -1 -10 -27 -22 -57 -29 -76 -37 -259 -14 -350 42 -170 158 -318 311 -397 44 -23 98 -46 120 -52 22 -6 45 -14 51 -18 5 -5 15 -48 22 -96 6 -48 14 -92 17 -97 4 -6 415 -10 1131 -10 l1124 0 0 1584 0 1585 -55 -19 c-84 -29 -143 -68 -232 -154 l-83 -78 -54 49 c-111 102 -233 151 -391 160 -113 6 -199 -10 -298 -54 l-60 -27 -26 34 c-37 51 -120 134 -127 128 -3 -4 0 -34 7 -67 17 -89 7 -268 -21 -356 -103 -328 -377 -545 -688 -545 -161 0 -273 41 -373 137 -37 35 -66 75 -85 116 -79 173 -8 407 124 407 44 0 68 -14 117 -66 74 -78 167 -82 238 -9 60 62 72 147 33 231 -42 90 -120 130 -238 122 -50 -4 -85 -14 -131 -37 -89 -45 -122 -52 -176 -40 -92 20 -262 163 -302 253 -11 25 -21 45 -22 45 -1 -1 -30 -6 -65 -11z m-256 -505 c115 -88 129 -102 132 -131 2 -18 -2 -40 -9 -49 -7 -8 -69 -55 -138 -105 -103 -73 -130 -88 -151 -83 -35 8 -51 34 -48 74 3 31 12 42 83 92 44 31 80 61 82 66 1 4 -30 31 -69 58 -39 28 -77 56 -85 63 -18 19 -16 72 4 94 32 35 63 23 199 -79z m528 -88 c23 -24 28 -52 14 -82 l-13 -28 -141 -3 c-130 -2 -142 -1 -158 17 -23 26 -24 66 -1 91 16 18 32 20 151 20 105 0 136 -3 148 -15z" transform="translate(-80 967) scale(.22 -.22)" fill="currentColor" /></svg>';
 
 const EMPTY_SPACES: SpacesSnapshot = { activeId: "", items: [] };
-const RAIL_WIDTH_KEY = "akashic.chat.rail-width";
 const VIEW_MODE_KEY = "akashic.herdr.sidebar-view";
-const RAIL_MIN_REM = 15;
-const RAIL_MAX_REM = 26;
 
 function toRect(el: HTMLElement | null): SpaceRect | undefined {
   if (!el) return undefined;
@@ -163,6 +161,7 @@ export interface SidebarProps {
   onOpenNewProject: (machine: HerdrMachineMeta) => void;
   onOpenMachines: () => void;
   onRefresh: () => void;
+  rail?: SidebarRailControl;
   mobileOpen: boolean;
   onCloseMobile: () => void;
 }
@@ -189,6 +188,7 @@ export const HerdrSidebar = memo(function HerdrSidebar(props: SidebarProps) {
     onOpenNewProject,
     onOpenMachines,
     onRefresh,
+    rail,
     mobileOpen,
     onCloseMobile,
   } = props;
@@ -219,123 +219,6 @@ export const HerdrSidebar = memo(function HerdrSidebar(props: SidebarProps) {
       // 忽略存储受限
     }
   };
-
-  const applyRailWidth = useCallback((rem: number | null) => {
-    const root = asideRef.current?.parentElement;
-    if (!root) return;
-    root.style.gridTemplateColumns = rem === null ? "" : `${rem}rem minmax(0, 1fr)`;
-  }, []);
-
-  // 与 Akashic 侧栏共享 localStorage["akashic.chat.rail-width"]，但宽度直写到侧栏自身而非 documentElement 自定义属性：
-  // 在根元素上写可继承 CSS 变量会导致拖拽每帧触发整页（含常驻主聊天）数万节点全量 Recalculate Style。
-  useEffect(() => {
-    document.documentElement.style.removeProperty("--ak-space-rail-width");
-    const syncFromStorage = () => {
-      try {
-        const saved = localStorage.getItem(RAIL_WIDTH_KEY);
-        if (!saved) {
-          applyRailWidth(null);
-          return;
-        }
-        const rem = Number.parseFloat(saved);
-        if (Number.isFinite(rem) && rem >= RAIL_MIN_REM && rem <= RAIL_MAX_REM) {
-          applyRailWidth(rem);
-        }
-      } catch {
-        // 忽略存储读取受限
-      }
-    };
-    syncFromStorage();
-    const onStorage = (ev: StorageEvent) => {
-      if (ev.key === RAIL_WIDTH_KEY || ev.key === null) syncFromStorage();
-    };
-    window.addEventListener("storage", onStorage);
-    return () => window.removeEventListener("storage", onStorage);
-  }, [applyRailWidth]);
-
-  const handleResizePointerDown = useCallback(
-    (ev: React.PointerEvent<HTMLDivElement>) => {
-      if (!ev.isPrimary || ev.button !== 0) return;
-      ev.preventDefault();
-      const el = asideRef.current;
-      if (!el) return;
-      const target = ev.currentTarget;
-      const pointerId = ev.pointerId;
-      try {
-        target.setPointerCapture(pointerId);
-      } catch {
-        // 合成事件无活动指针时忽略 capture
-      }
-      target.setAttribute("data-dragging", "true");
-      const fontPx = Number.parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
-      const minPx = RAIL_MIN_REM * fontPx;
-      const maxPx = RAIL_MAX_REM * fontPx;
-      const startX = ev.clientX;
-      const startW = el.getBoundingClientRect().width;
-      const initialRem = Math.round((startW / fontPx) * 20) / 20;
-      let pendingRem: number | null = null;
-      let appliedRem: number | null = initialRem;
-      let rafId = 0;
-
-      const flush = () => {
-        rafId = 0;
-        if (pendingRem === null || pendingRem === appliedRem) return;
-        appliedRem = pendingRem;
-        applyRailWidth(pendingRem);
-      };
-
-      const onMove = (mEv: PointerEvent) => {
-        if (mEv.pointerId !== pointerId) return;
-        const px = Math.min(maxPx, Math.max(minPx, startW + (mEv.clientX - startX)));
-        const rem = Math.round((px / fontPx) * 20) / 20;
-        if (rem === pendingRem) return;
-        pendingRem = rem;
-        if (!rafId) rafId = window.requestAnimationFrame(flush);
-      };
-
-      const onUp = (uEv: PointerEvent) => {
-        if (uEv.pointerId !== pointerId) return;
-        window.removeEventListener("pointermove", onMove);
-        window.removeEventListener("pointerup", onUp);
-        window.removeEventListener("pointercancel", onUp);
-        if (rafId) {
-          window.cancelAnimationFrame(rafId);
-          rafId = 0;
-        }
-        target.removeAttribute("data-dragging");
-        try {
-          if (target.hasPointerCapture(pointerId)) target.releasePointerCapture(pointerId);
-        } catch {
-          // 忽略释放失败
-        }
-        if (pendingRem !== null && pendingRem !== appliedRem) {
-          appliedRem = pendingRem;
-          applyRailWidth(pendingRem);
-        }
-        if (pendingRem !== null && pendingRem !== initialRem) {
-          try {
-            localStorage.setItem(RAIL_WIDTH_KEY, String(pendingRem));
-          } catch {
-            // 忽略存储受限
-          }
-        }
-      };
-
-      window.addEventListener("pointermove", onMove);
-      window.addEventListener("pointerup", onUp);
-      window.addEventListener("pointercancel", onUp);
-    },
-    [applyRailWidth],
-  );
-
-  const handleResizeReset = useCallback(() => {
-    applyRailWidth(null);
-    try {
-      localStorage.removeItem(RAIL_WIDTH_KEY);
-    } catch {
-      // 忽略
-    }
-  }, [applyRailWidth]);
 
   useEffect(() => {
     const el = asideRef.current;
@@ -1036,14 +919,7 @@ export const HerdrSidebar = memo(function HerdrSidebar(props: SidebarProps) {
           )}
         </footer>
 
-        <div
-          className="herdr-sidebar__resizer"
-          role="separator"
-          aria-orientation="vertical"
-          aria-label="调整侧栏宽度"
-          onPointerDown={handleResizePointerDown}
-          onDoubleClick={handleResizeReset}
-        />
+        {rail ? <SidebarRailResizer rail={rail} sidebarRef={asideRef} /> : null}
       </aside>
 
       {menu
