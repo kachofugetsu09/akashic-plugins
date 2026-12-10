@@ -1861,7 +1861,7 @@ def lookup_agy_native_title(conv_id: str, roots: list[Path] | None = None) -> st
     cid = (conv_id or "").strip().lower()
     if not cid or not _SESSION_ID_RE.match(cid):
         return ""
-    search_roots = list(roots) if roots else _agy_roots()
+    search_roots = list(roots) if roots else _agy_app_roots()
     for root in search_roots:
         title = _agy_summary_titles_from_db(root / "conversation_summaries.db").get(cid, "")
         if title:
