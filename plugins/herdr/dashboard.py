@@ -28,17 +28,38 @@ def _http_error(exc: Exception) -> HTTPException:
             "pane_not_found": 404,
             "forbidden": 403,
             "unsupported_media_type": 415,
+            "too_large": 413,
+            "busy": 429,
             "bad_request": 400,
             "bad_answer": 400,
+            "conflict": 409,
             "no_prompt": 409,
             "stale_prompt": 409,
             "model_switch_unavailable": 409,
             "invalid_machine": 400,
+            "partial_send": 502,
         }
         return HTTPException(code_map.get(exc.code, 502), str(exc))
     if isinstance(exc, ValueError):
         return HTTPException(400, str(exc))
     return HTTPException(500, str(exc))
+
+
+def _parse_bool(value: Any, *, default: bool = False, field: str = "flag") -> bool:
+    """严格解析 JSON 布尔字段，避免字符串 'false' 被 Python bool() 误判为 True。"""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in {"true", "1", "yes", "on"}:
+            return True
+        if low in {"false", "0", "no", "off"}:
+            return False
+    raise ValueError(f"字段 {field} 必须是布尔值")
 
 
 def register(app: FastAPI, context: DashboardContext) -> None:
@@ -123,7 +144,7 @@ def register(app: FastAPI, context: DashboardContext) -> None:
                 agent_kind=str(payload.get("agent_kind") or "codex"),
                 model=str(payload.get("model") or ""),
                 effort=str(payload.get("effort") or ""),
-                permission=str(payload.get("permission") or "ask"),
+                permission=str(payload.get("permission") or ""),
                 title=str(payload.get("title") or ""),
                 prompt=str(payload.get("prompt") or ""),
                 image_paths=imgs,
@@ -280,7 +301,92 @@ def register(app: FastAPI, context: DashboardContext) -> None:
             return await svc().set_permission_mode(
                 str(payload.get("machine_id") or "local"),
                 str(payload.get("pane_id") or ""),
-                str(payload.get("permission") or "ask"),
+                str(payload.get("permission") or ""),
+                queue_if_busy=_parse_bool(payload.get("queue_if_busy"), default=True, field="queue_if_busy"),
+            )
+        except Exception as exc:
+            raise _http_error(exc) from exc
+
+    @app.get("/api/dashboard/herdr/workspace/tree")
+    async def workspace_tree(
+        machine_id: str = Query(default="local", min_length=1, max_length=64),
+        cwd: str = Query(min_length=1, max_length=1024),
+        dir: str = Query(default="", max_length=1024),
+        hidden: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        try:
+            return await svc().browse_workspace(machine_id, cwd, rel_dir=dir, show_hidden=hidden)
+        except Exception as exc:
+            raise _http_error(exc) from exc
+
+    @app.get("/api/dashboard/herdr/workspace/file")
+    async def workspace_file(
+        machine_id: str = Query(default="local", min_length=1, max_length=64),
+        cwd: str = Query(min_length=1, max_length=1024),
+        path: str = Query(min_length=1, max_length=1024),
+        max_bytes: int = Query(default=262_144, ge=4096, le=1_048_576),
+        commit: str = Query(default="", max_length=64),
+    ) -> dict[str, Any]:
+        try:
+            return await svc().read_workspace_file(machine_id, cwd, path, max_bytes=max_bytes, commit=commit)
+        except Exception as exc:
+            raise _http_error(exc) from exc
+
+    @app.get("/api/dashboard/herdr/workspace/raw")
+    async def workspace_raw(
+        machine_id: str = Query(default="local", min_length=1, max_length=64),
+        cwd: str = Query(min_length=1, max_length=1024),
+        path: str = Query(min_length=1, max_length=1024),
+    ) -> Response:
+        try:
+            raw, media = await svc().read_workspace_binary(machine_id, cwd, path)
+            return Response(content=raw, media_type=media, headers={"Cache-Control": "no-store"})
+        except Exception as exc:
+            raise _http_error(exc) from exc
+
+    @app.get("/api/dashboard/herdr/workspace/git-status")
+    async def workspace_git_status(
+        machine_id: str = Query(default="local", min_length=1, max_length=64),
+        cwd: str = Query(min_length=1, max_length=1024),
+        scope: str = Query(default="wt", max_length=80),
+    ) -> dict[str, Any]:
+        try:
+            return await svc().git_status(machine_id, cwd, scope=scope)
+        except Exception as exc:
+            raise _http_error(exc) from exc
+
+    @app.get("/api/dashboard/herdr/workspace/git-diff")
+    async def workspace_git_diff(
+        machine_id: str = Query(default="local", min_length=1, max_length=64),
+        cwd: str = Query(min_length=1, max_length=1024),
+        path: str = Query(default="", max_length=1024),
+        commit: str = Query(default="", max_length=64),
+    ) -> dict[str, Any]:
+        try:
+            return await svc().git_diff(machine_id, cwd, path=path, commit=commit)
+        except Exception as exc:
+            raise _http_error(exc) from exc
+
+    @app.post("/api/dashboard/herdr/terminal/create")
+    async def create_shell_pane(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        try:
+            return await svc().create_shell_pane(
+                str(payload.get("machine_id") or "local"),
+                workspace_id=str(payload.get("workspace_id") or ""),
+                cwd=str(payload.get("cwd") or ""),
+                label=str(payload.get("label") or ""),
+            )
+        except Exception as exc:
+            raise _http_error(exc) from exc
+
+    @app.post("/api/dashboard/herdr/terminal/input")
+    async def send_terminal_input(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        try:
+            return await svc().send_terminal_input(
+                str(payload.get("machine_id") or "local"),
+                str(payload.get("pane_id") or ""),
+                str(payload.get("text") or ""),
+                enter=_parse_bool(payload.get("enter"), default=True, field="enter"),
             )
         except Exception as exc:
             raise _http_error(exc) from exc
@@ -290,9 +396,13 @@ def register(app: FastAPI, context: DashboardContext) -> None:
         machine_id: str = Query(min_length=1, max_length=64),
         pane_id: str = Query(min_length=1, max_length=128),
         lines: int = Query(default=120, ge=10, le=500),
+        fmt: str = Query(default="text", max_length=8),
     ) -> dict[str, Any]:
         try:
-            return await svc().read_screen(machine_id, pane_id, lines=lines)
+            clean_fmt = fmt.strip().lower()
+            if clean_fmt not in {"text", "ansi"}:
+                raise ValueError("fmt 仅支持 text 或 ansi")
+            return await svc().read_screen(machine_id, pane_id, lines=lines, fmt=clean_fmt)
         except Exception as exc:
             raise _http_error(exc) from exc
 
@@ -302,7 +412,7 @@ def register(app: FastAPI, context: DashboardContext) -> None:
             return await svc().set_session_model(
                 str(payload.get("machine_id") or "local"), str(payload.get("pane_id") or ""),
                 str(payload.get("model") or ""), str(payload.get("effort") or ""),
-                queue_if_busy=bool(payload.get("queue_if_busy", True)),
+                queue_if_busy=_parse_bool(payload.get("queue_if_busy"), default=True, field="queue_if_busy"),
             )
         except Exception as exc:
             raise _http_error(exc) from exc
@@ -423,6 +533,7 @@ def register(app: FastAPI, context: DashboardContext) -> None:
                         "approval": (res.get("approval") or {}).get("fingerprint") if isinstance(res.get("approval"), dict) else None,
                         "settings": res.get("settings"),
                         "pending_model": res.get("pending_model"),
+                        "pending_permission": res.get("pending_permission"),
                         "tp": res.get("transcript_path"),
                     },
                     sort_keys=True,

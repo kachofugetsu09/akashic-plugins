@@ -45,10 +45,12 @@ export function HerdrImage({
 export function ApprovalCard({
   approval,
   busy,
+  shortcutsEnabled = true,
   onAnswer,
 }: {
   approval: BlockedApproval;
   busy: boolean;
+  shortcutsEnabled?: boolean;
   onAnswer: (body: { option?: number; options?: number[]; text?: string; cancel?: boolean; expected_fingerprint?: string }) => Promise<void>;
 }) {
   const [customText, setCustomText] = useState("");
@@ -62,8 +64,9 @@ export function ApprovalCard({
   const fp = approval.fingerprint;
 
   useEffect(() => {
+    if (!shortcutsEnabled) return;
     const onKeyDown = (ev: KeyboardEvent) => {
-      if (busy) return;
+      if (ev.defaultPrevented || busy) return;
       const target = ev.target as HTMLElement | null;
       if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)) {
         return;
@@ -84,7 +87,7 @@ export function ApprovalCard({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [approval.options, busy, fp, isMulti, onAnswer]);
+  }, [approval.options, busy, fp, isMulti, onAnswer, shortcutsEnabled]);
 
   const toggleMulti = (num: number) => {
     setCheckedSet((prev) => {
@@ -201,8 +204,26 @@ export function PendingModelBanner({ pending }: { pending: PendingModelSwitch })
   );
 }
 
-/** 对齐 Akashic workspace_changes 的克制尾注：默认仅一行 12px 轻下划线文字（无卡片无描边），点击就地展开文件与 Diff。 */
-export function ChangedFilesBar({ summary }: { summary: ChangedFilesSummary }) {
+/** 运行中预约权限模式切换提示条（挂载于 aboveComposer）。 */
+export function PendingPermissionBanner({ label }: { label: string }) {
+  return (
+    <div className="herdr-pending-banner" role="status">
+      <span className="herdr-pending-banner__dot" aria-hidden="true" />
+      <span>
+        已预约切换审批模式至 <strong>{label}</strong>，本轮回复结束后自动原位续接生效
+      </span>
+    </div>
+  );
+}
+
+/** 对齐 Akashic workspace_changes 的克制尾注：默认仅一行 12px 轻下划线文字（无卡片无描边），点击就地展开文件与 Diff，并可一键在右侧工作台定位。 */
+export function ChangedFilesBar({
+  summary,
+  onOpenInWorkbench,
+}: {
+  summary: ChangedFilesSummary;
+  onOpenInWorkbench?: (path: string) => void;
+}) {
   const [open, setOpen] = useState(false);
   const [expandedFile, setExpandedFile] = useState<string>("");
   if (!summary.files.length) return null;
@@ -238,18 +259,30 @@ export function ChangedFilesBar({ summary }: { summary: ChangedFilesSummary }) {
             const isExpanded = expandedFile === f.path;
             return (
               <li key={f.path} className="herdr-changed-files__item">
-                <button
-                  type="button"
-                  className="herdr-changed-files__row"
-                  aria-expanded={isExpanded}
-                  onClick={() => setExpandedFile(isExpanded ? "" : f.path)}
-                >
-                  <code className="herdr-changed-files__path">{f.path}</code>
-                  <span className="herdr-changed-files__stats">
-                    {f.added > 0 ? <em className="is-add">+{f.added}</em> : null}
-                    {f.removed > 0 ? <em className="is-del">−{f.removed}</em> : null}
-                  </span>
-                </button>
+                <div className="herdr-changed-files__row-wrap">
+                  <button
+                    type="button"
+                    className="herdr-changed-files__row"
+                    aria-expanded={isExpanded}
+                    onClick={() => setExpandedFile(isExpanded ? "" : f.path)}
+                  >
+                    <code className="herdr-changed-files__path">{f.path}</code>
+                    <span className="herdr-changed-files__stats">
+                      {f.added > 0 ? <em className="is-add">+{f.added}</em> : null}
+                      {f.removed > 0 ? <em className="is-del">−{f.removed}</em> : null}
+                    </span>
+                  </button>
+                  {onOpenInWorkbench ? (
+                    <button
+                      type="button"
+                      className="herdr-changed-files__open"
+                      title="在右侧工作台查看此文件改动"
+                      onClick={() => onOpenInWorkbench(f.path)}
+                    >
+                      工作台
+                    </button>
+                  ) : null}
+                </div>
                 {isExpanded && f.diff ? (
                   <pre className="herdr-changed-files__diff">
                     {f.diff.split("\n").map((line, idx) => {

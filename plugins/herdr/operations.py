@@ -114,7 +114,7 @@ async def register_operations(ctx: Context, service: HerdrService) -> None:
                 m_opt, OptionSpec("workspace_id", "所属 workspace ID", default=""), OptionSpec("cwd", "目录路径", default=""),
                 OptionSpec("worktree_branch", "新建 worktree 分支名", default=""), OptionSpec("agent_kind", "Harness（codex/agy/claude/opencode）", default="codex"),
                 OptionSpec("model", "模型标识", default=""), OptionSpec("effort", "推理强度", default=""),
-                OptionSpec("permission", "权限策略（ask/auto）", default="ask"), OptionSpec("title", "标签标题", default=""),
+                OptionSpec("permission", "运行器原生权限模式（如 agy: default/accept_edits/plan/auto/bypass；codex: on_request/plan/auto_review/never/bypass）", default=""), OptionSpec("title", "标签标题", default=""),
                 OptionSpec("prompt", "首条指令", default=""),
             ),
             mirrors=("http:herdr:POST /api/dashboard/herdr/sessions",),
@@ -124,7 +124,7 @@ async def register_operations(ctx: Context, service: HerdrService) -> None:
                     machine_id=_opt_str(r, "machine_id", "local"), workspace_id=_opt_str(r, "workspace_id"),
                     cwd=_opt_str(r, "cwd"), worktree_branch=_opt_str(r, "worktree_branch"),
                     agent_kind=_opt_str(r, "agent_kind", "codex"), model=_opt_str(r, "model"),
-                    effort=_opt_str(r, "effort"), permission=_opt_str(r, "permission", "ask"),
+                    effort=_opt_str(r, "effort"), permission=_opt_str(r, "permission"),
                     title=_opt_str(r, "title"), prompt=_opt_str(r, "prompt"),
                 ),
             ),
@@ -142,10 +142,23 @@ async def register_operations(ctx: Context, service: HerdrService) -> None:
             handler=_wrap(lambda d: f"{len(d.get('items', []))} 条增量项", lambda r: service.get_chat(_opt_str(r, "machine_id", "local"), _opt_str(r, "pane_id"), from_offset=_opt_int(r, "offset"))),
         ),
         OperationSpec(
-            operation_id="herdr.screen", path=("herdr", "screen"), summary="读取窗格近期原始屏幕文本",
-            options=(m_opt, p_opt, OptionSpec("lines", "行数（10..500）", "int", default=120)),
+            operation_id="herdr.screen", path=("herdr", "screen"), summary="读取窗格近期原始屏幕文本（支持 text / ansi）",
+            options=(
+                m_opt,
+                p_opt,
+                OptionSpec("lines", "行数（10..500）", "int", default=120),
+                OptionSpec("fmt", "输出格式（text 或 ansi）", default="text"),
+            ),
             mirrors=("http:herdr:GET /api/dashboard/herdr/screen",),
-            handler=_wrap(lambda _: "已读取原始屏幕", lambda r: service.read_screen(_opt_str(r, "machine_id", "local"), _opt_str(r, "pane_id"), lines=max(10, min(500, _opt_int(r, "lines", 120))))),
+            handler=_wrap(
+                lambda _: "已读取原始屏幕",
+                lambda r: service.read_screen(
+                    _opt_str(r, "machine_id", "local"),
+                    _opt_str(r, "pane_id"),
+                    lines=max(10, min(500, _opt_int(r, "lines", 120))),
+                    fmt=_opt_str(r, "fmt", "text"),
+                ),
+            ),
         ),
         OperationSpec(
             operation_id="herdr.session.model", path=("herdr", "session", "model"), summary="选择空闲 Codex 会话接下来使用的模型（不修改默认设置）",
@@ -289,12 +302,140 @@ async def register_operations(ctx: Context, service: HerdrService) -> None:
             handler=_wrap(lambda _: "已触发上下文压缩", lambda r: service.compact_session(_opt_str(r, "machine_id", "local"), _opt_str(r, "pane_id"))),
         ),
         OperationSpec(
-            operation_id="herdr.session.permission", path=("herdr", "session", "permission"), summary="切换指定 Agent 会话的审批模式（ask/accept_edits/auto）",
-            options=(m_opt, p_opt, OptionSpec("permission", "权限策略（ask/accept_edits/auto）", default="ask")),
+            operation_id="herdr.session.permission", path=("herdr", "session", "permission"), summary="按运行器原生模式切换指定 Agent 会话的审批策略（空闲时原位续接生效，运行中排队）",
+            options=(
+                m_opt,
+                p_opt,
+                OptionSpec("permission", "目标权限模式 ID（按运行器定义）", required=True),
+                OptionSpec("queue_if_busy", "运行中是否自动排队等待本轮结束", "bool", default=True),
+            ),
             mirrors=("http:herdr:POST /api/dashboard/herdr/permission-mode",),
             handler=_wrap(
-                lambda d: f"已切换审批模式为 {d.get('permission')}",
-                lambda r: service.set_permission_mode(_opt_str(r, "machine_id", "local"), _opt_str(r, "pane_id"), _opt_str(r, "permission", "ask")),
+                lambda d: (
+                    f"已预约切换审批模式为 {d.get('permission')}"
+                    if d.get("queued")
+                    else (
+                        f"已切换审批模式为 {d.get('permission')}"
+                        if d.get("applied")
+                        else str(d.get("note") or f"未切换，仍保持 {d.get('permission')}")
+                    )
+                ),
+                lambda r: service.set_permission_mode(
+                    _opt_str(r, "machine_id", "local"),
+                    _opt_str(r, "pane_id"),
+                    _opt_str(r, "permission"),
+                    queue_if_busy=_opt_bool(r, "queue_if_busy", True),
+                ),
+            ),
+        ),
+        OperationSpec(
+            operation_id="herdr.workspace.tree", path=("herdr", "workspace", "tree"), summary="懒加载浏览本机或 SSH 远端工作区的目录内容",
+            options=(
+                m_opt,
+                OptionSpec("cwd", "工作区根目录", required=True),
+                OptionSpec("dir", "相对子目录路径", default=""),
+                OptionSpec("hidden", "是否显示隐藏文件", "bool", default=False),
+            ),
+            mirrors=("http:herdr:GET /api/dashboard/herdr/workspace/tree",),
+            handler=_wrap(
+                lambda d: f"{len(d.get('entries', []))} 项",
+                lambda r: service.browse_workspace(
+                    _opt_str(r, "machine_id", "local"),
+                    _opt_str(r, "cwd"),
+                    rel_dir=_opt_str(r, "dir"),
+                    show_hidden=_opt_bool(r, "hidden"),
+                ),
+            ),
+        ),
+        OperationSpec(
+            operation_id="herdr.workspace.file", path=("herdr", "workspace", "file"), summary="读取本机或 SSH 远端工作区内的文件内容用于预览（可选按提交哈希读取历史版本）",
+            options=(
+                m_opt,
+                OptionSpec("cwd", "工作区根目录", required=True),
+                OptionSpec("path", "相对文件路径", required=True),
+                OptionSpec("max_bytes", "最大读取字节数", "int", default=262144),
+                OptionSpec("commit", "可选提交哈希（留空读取工作树）", default=""),
+            ),
+            mirrors=("http:herdr:GET /api/dashboard/herdr/workspace/file",),
+            handler=_wrap(
+                lambda d: f"{d.get('path')} ({d.get('size')} B)",
+                lambda r: service.read_workspace_file(
+                    _opt_str(r, "machine_id", "local"),
+                    _opt_str(r, "cwd"),
+                    _opt_str(r, "path"),
+                    max_bytes=max(4096, min(1048576, _opt_int(r, "max_bytes", 262144))),
+                    commit=_opt_str(r, "commit"),
+                ),
+            ),
+        ),
+        OperationSpec(
+            operation_id="herdr.workspace.git_status", path=("herdr", "workspace", "git-status"), summary="查询本机或 SSH 远端工作区的 Git 分支、变更文件与近期提交",
+            options=(
+                m_opt,
+                OptionSpec("cwd", "工作区根目录", required=True),
+                OptionSpec("scope", "范围：wt（未提交）或 commit:<sha>", default="wt"),
+            ),
+            mirrors=("http:herdr:GET /api/dashboard/herdr/workspace/git-status",),
+            handler=_wrap(
+                lambda d: f"{len(d.get('files', []))} 个变更文件",
+                lambda r: service.git_status(_opt_str(r, "machine_id", "local"), _opt_str(r, "cwd"), scope=_opt_str(r, "scope", "wt")),
+            ),
+        ),
+        OperationSpec(
+            operation_id="herdr.workspace.git_diff", path=("herdr", "workspace", "git-diff"), summary="读取本机或 SSH 远端工作区指定文件或提交的 Unified Diff",
+            options=(
+                m_opt,
+                OptionSpec("cwd", "工作区根目录", required=True),
+                OptionSpec("path", "相对文件路径", default=""),
+                OptionSpec("commit", "提交哈希（留空表示未提交改动）", default=""),
+            ),
+            mirrors=("http:herdr:GET /api/dashboard/herdr/workspace/git-diff",),
+            handler=_wrap(
+                lambda d: f"已读取 {d.get('path') or d.get('commit') or '工作区'} Diff",
+                lambda r: service.git_diff(
+                    _opt_str(r, "machine_id", "local"),
+                    _opt_str(r, "cwd"),
+                    path=_opt_str(r, "path"),
+                    commit=_opt_str(r, "commit"),
+                ),
+            ),
+        ),
+        OperationSpec(
+            operation_id="herdr.terminal.create", path=("herdr", "terminal", "create"), summary="在本机或 SSH 远端工作区新建独立 Shell 终端窗格",
+            options=(
+                m_opt,
+                OptionSpec("workspace_id", "所属 workspace ID", default=""),
+                OptionSpec("cwd", "初始目录路径", default=""),
+                OptionSpec("label", "终端标题", default=""),
+            ),
+            mirrors=("http:herdr:POST /api/dashboard/herdr/terminal/create",),
+            handler=_wrap(
+                lambda d: f"已新建终端 {d.get('pane_id')}",
+                lambda r: service.create_shell_pane(
+                    _opt_str(r, "machine_id", "local"),
+                    workspace_id=_opt_str(r, "workspace_id"),
+                    cwd=_opt_str(r, "cwd"),
+                    label=_opt_str(r, "label"),
+                ),
+            ),
+        ),
+        OperationSpec(
+            operation_id="herdr.terminal.input", path=("herdr", "terminal", "input"), summary="向指定终端窗格发送命令行文本与回车",
+            options=(
+                m_opt,
+                p_opt,
+                OptionSpec("text", "发送内容", default=""),
+                OptionSpec("enter", "是否附加回车", "bool", default=True),
+            ),
+            mirrors=("http:herdr:POST /api/dashboard/herdr/terminal/input",),
+            handler=_wrap(
+                lambda _: "已发送终端输入",
+                lambda r: service.send_terminal_input(
+                    _opt_str(r, "machine_id", "local"),
+                    _opt_str(r, "pane_id"),
+                    _opt_str(r, "text"),
+                    enter=_opt_bool(r, "enter", True),
+                ),
             ),
         ),
     ]

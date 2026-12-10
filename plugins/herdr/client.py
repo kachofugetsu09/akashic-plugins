@@ -23,6 +23,13 @@ from .protocol import (
     extract_snapshot_pane_ids,
     resolve_local_socket,
 )
+from .workspace_ops import (
+    browse_workspace_local,
+    git_diff_local,
+    git_status_local,
+    read_workspace_binary_local,
+    read_workspace_file_local,
+)
 
 EventCallback = Callable[[dict[str, Any]], Awaitable[None]]
 
@@ -364,3 +371,18 @@ class LocalHerdrClient:
         dest.write_bytes(data)
         os.chmod(dest, 0o600)
         return str(dest)
+
+    async def browse_workspace(self, cwd: str, rel_dir: str = "", *, show_hidden: bool = False) -> dict[str, Any]:
+        return await browse_workspace_local(cwd, rel_dir, show_hidden=show_hidden)
+
+    async def read_workspace_file(self, cwd: str, rel_path: str, *, max_bytes: int = 262_144, commit: str = "") -> dict[str, Any]:
+        return await read_workspace_file_local(cwd, rel_path, max_bytes=max_bytes, commit=commit)
+
+    async def read_workspace_binary(self, cwd: str, rel_path: str) -> tuple[bytes, str]:
+        return await read_workspace_binary_local(cwd, rel_path)
+
+    async def git_status(self, cwd: str, scope: str = "wt") -> dict[str, Any]:
+        return await git_status_local(cwd, scope=scope)
+
+    async def git_diff(self, cwd: str, path: str = "", commit: str = "", *, max_bytes: int = 262_144) -> dict[str, Any]:
+        return await git_diff_local(cwd, path=path, commit=commit, max_bytes=max_bytes)

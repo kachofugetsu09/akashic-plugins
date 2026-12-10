@@ -7,9 +7,14 @@ import type {
   DirListResponse,
   FileEntry,
   FleetSnapshot,
+  GitDiffResponse,
+  GitStatusResponse,
   ModelCatalog,
   PrInfo,
+  ScreenReadResponse,
   SearchHit,
+  WorkspaceFileResponse,
+  WorkspaceTreeResponse,
 } from "./types";
 
 const BASE = "/api/dashboard/herdr";
@@ -137,9 +142,83 @@ export class HerdrApi {
     return this.json(`/chat?${q.toString()}`);
   }
 
-  screen(machineId: string, paneId: string, lines = 120): Promise<{ text: string }> {
-    const q = new URLSearchParams({ machine_id: machineId, pane_id: paneId, lines: String(lines) });
+  screen(machineId: string, paneId: string, lines = 160, fmt: "text" | "ansi" = "text"): Promise<ScreenReadResponse> {
+    const q = new URLSearchParams({ machine_id: machineId, pane_id: paneId, lines: String(lines), fmt });
     return this.json(`/screen?${q.toString()}`);
+  }
+
+  workspaceTree(machineId: string, cwd: string, dir = "", hidden = false): Promise<WorkspaceTreeResponse> {
+    const q = new URLSearchParams({ machine_id: machineId, cwd, dir, ...(hidden ? { hidden: "1" } : {}) });
+    return this.json(`/workspace/tree?${q.toString()}`);
+  }
+
+  workspaceFile(machineId: string, cwd: string, path: string, maxBytes = 262_144, commit = ""): Promise<WorkspaceFileResponse> {
+    const q = new URLSearchParams({
+      machine_id: machineId,
+      cwd,
+      path,
+      max_bytes: String(maxBytes),
+      ...(commit ? { commit } : {}),
+    });
+    return this.json(`/workspace/file?${q.toString()}`);
+  }
+
+  workspaceRawUrl(machineId: string, cwd: string, path: string): string {
+    const q = new URLSearchParams({ machine_id: machineId, cwd, path });
+    return `${BASE}/workspace/raw?${q.toString()}`;
+  }
+
+  /** 读取工作区光栅图片 Blob（由调用方负责创建与 revoke Object URL，避免跨文件/跨会话内存泄漏与旧图缓存）。 */
+  async fetchWorkspaceImageBlob(machineId: string, cwd: string, path: string, signal?: AbortSignal): Promise<Blob> {
+    const res = await this.ctx.http.request(this.workspaceRawUrl(machineId, cwd, path), {
+      method: "GET",
+      signal,
+    });
+    if (!res.ok) {
+      let msg = `读取图片失败 (${res.status})`;
+      try {
+        const err = (await res.json()) as { detail?: string };
+        if (err.detail) msg = err.detail;
+      } catch {
+        // 忽略非 JSON 错误体
+      }
+      throw new Error(msg);
+    }
+    return await res.blob();
+  }
+
+  gitStatus(machineId: string, cwd: string, scope = "wt"): Promise<GitStatusResponse> {
+    const q = new URLSearchParams({ machine_id: machineId, cwd, scope });
+    return this.json(`/workspace/git-status?${q.toString()}`);
+  }
+
+  gitDiff(machineId: string, cwd: string, path = "", commit = ""): Promise<GitDiffResponse> {
+    const q = new URLSearchParams({
+      machine_id: machineId,
+      cwd,
+      ...(path ? { path } : {}),
+      ...(commit ? { commit } : {}),
+    });
+    return this.json(`/workspace/git-diff?${q.toString()}`);
+  }
+
+  createShellPane(
+    machineId: string,
+    workspaceId: string,
+    cwd: string,
+    label = "",
+  ): Promise<{ machine_id: string; workspace_id: string; pane_id: string; title: string }> {
+    return this.json("/terminal/create", {
+      method: "POST",
+      body: { machine_id: machineId, workspace_id: workspaceId, cwd, label },
+    });
+  }
+
+  sendTerminalInput(machineId: string, paneId: string, text: string, enter = true): Promise<{ ok: boolean }> {
+    return this.json("/terminal/input", {
+      method: "POST",
+      body: { machine_id: machineId, pane_id: paneId, text, enter },
+    });
   }
 
   setSessionModel(
@@ -154,7 +233,11 @@ export class HerdrApi {
     });
   }
 
-  setPermissionMode(machineId: string, paneId: string, permission: string): Promise<{ permission: string }> {
+  setPermissionMode(
+    machineId: string,
+    paneId: string,
+    permission: string,
+  ): Promise<{ permission: string; requested_permission?: string; queued?: boolean; applied?: boolean; effective?: string; note?: string }> {
     return this.json("/permission-mode", {
       method: "POST",
       body: { machine_id: machineId, pane_id: paneId, permission },
