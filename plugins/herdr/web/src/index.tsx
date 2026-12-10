@@ -96,6 +96,10 @@ const SharedConversation = memo(function SharedConversation({ state }: { state: 
       // boundary-ok: 订阅 ConversationSurface 滚动容器的手势滚动方向
       const scroller = main?.querySelector<HTMLElement>(".conversation > div") ?? main?.querySelector<HTMLElement>(".conversation") ?? null;
       if (!main || !heading || !scroller || scroller === boundScroller) return;
+      if (main.dataset.readingChrome === "core") {
+        detach?.();
+        return;
+      }
 
       detach?.();
       boundScroller = scroller;
