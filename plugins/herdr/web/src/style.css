@@ -2,7 +2,7 @@
 
 .herdr-root {
   display: grid;
-  grid-template-columns: clamp(16.5rem, 22vw, 19.5rem) minmax(0, 1fr);
+  grid-template-columns: var(--chat-rail-width, clamp(16.5rem, 22vw, 19.5rem)) minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
   width: 100%;
   height: 100%;
@@ -14,6 +14,12 @@
   font-size: 14px;
   line-height: 1.5;
 }
+.herdr-root[data-rail-collapsed] {
+  grid-template-columns: minmax(0, 1fr);
+}
+.herdr-root[data-rail-collapsed] > .herdr-sidebar {
+  display: none;
+}
 .herdr-root * { box-sizing: border-box; }
 
 /* ---- 侧边栏：与 Akashic .chat-sidebar 同宽、同面、同轴线（20px = 10px rail + 10px inset） ---- */
@@ -24,33 +30,10 @@
   min-height: 0;
   height: 100%;
   flex-direction: column;
+  overflow: visible;
   contain: layout style;
   border-inline-end: 1px solid var(--ak-rule-subtle);
   background: color-mix(in oklab, var(--ak-ink-primary) 2.2%, var(--ak-paper-canvas));
-}
-
-.herdr-sidebar__resizer {
-  position: absolute;
-  inset-block: 0;
-  inset-inline-end: -4px;
-  width: 8px;
-  cursor: col-resize;
-  touch-action: none;
-  z-index: 8;
-}
-.herdr-sidebar__resizer::after {
-  content: "";
-  position: absolute;
-  inset-block: 0;
-  left: 3.5px;
-  width: 1px;
-  background: var(--ak-rule-strong);
-  opacity: 0;
-  transition: opacity 120ms ease;
-}
-.herdr-sidebar__resizer[data-dragging]::after { opacity: 1; }
-@media (hover: hover) {
-  .herdr-sidebar__resizer:hover::after { opacity: 1; }
 }
 
 .herdr-sidebar__toolbar {
@@ -1218,7 +1201,6 @@
     box-shadow: var(--ak-elevation-overlay);
   }
   .herdr-sidebar.is-open { transform: translateX(0); }
-  .herdr-sidebar__resizer { display: none; }
   .herdr-drawer-scrim { display: block; position: fixed; inset: 0; z-index: 45; background: var(--ak-scrim-overlay); }
   .herdr-header-btn { width: 44px; height: 44px; }
   .herdr-header-btn.herdr-mobile-menu-btn { display: grid; }

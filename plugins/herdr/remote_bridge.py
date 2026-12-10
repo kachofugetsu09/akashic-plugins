@@ -361,7 +361,76 @@ def _locate_agy_by_summaries_db(cwd, since_ms=0.0, excluded_ids=None):
                     best_id, best_at = cid_low, at_ms
     return best_id
 
-def locate_transcript(agent, kind, value, cwd, pane_id="", since_ms=0.0, excluded_ids=None, has_cwd_rival=False):
+_TERM_SPINNER_RE = re.compile(r"^[\s\u2800-\u28ff⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏◐◓◑◒●○◉◎•·∙◆◇▸▹▶▷■□▪▫★☆✦✧⚡⚙⏳⌛✓✔✕✖✗✘⚠]+")
+_SHELL_TITLE_RE = re.compile(r"^(?:[a-zA-Z0-9_.-]+@[a-zA-Z0-9_.-]+[: ].*|~/.*|/.*)$")
+_GENERIC_TITLES = frozenset({"bash", "zsh", "sh", "fish", "tmux", "codex", "claude", "agy", "opencode", "node", "python", "python3"})
+
+def _clean_term_title(raw):
+    s = _TERM_SPINNER_RE.sub("", (raw or "").strip()).strip()
+    if not s or _SHELL_TITLE_RE.match(s) or s.lower() in _GENERIC_TITLES:
+        return ""
+    if " | " in s:
+        left = s.split(" | ", 1)[0].strip()
+        if left:
+            s = left
+    if s.lower() in _GENERIC_TITLES or s.isdigit():
+        return ""
+    return s
+
+def _locate_codex_by_title(cleaned_title, cwd="", excluded_ids=None):
+    if not cleaned_title:
+        return None
+    excl = {str(x).lower() for x in (excluded_ids or ()) if x}
+    key = cleaned_title.lower()
+    id_by_name, _ = _codex_idx_maps()
+    matched_id = id_by_name.get(key)
+    if matched_id and matched_id.lower() not in excl:
+        hit = locate_transcript("codex", "id", matched_id, cwd)
+        if hit:
+            return hit
+    codex_home = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
+    resolved_cwd = str(Path(cwd).expanduser().resolve()) if cwd else ""
+    try:
+        dbs = sorted(codex_home.glob("state_*.sqlite"), key=lambda p: p.stat().st_mtime, reverse=True)
+    except OSError:
+        dbs = []
+    for dbp in dbs:
+        con = None
+        try:
+            con = sqlite3.connect(f"file:{dbp}?mode=ro", uri=True, timeout=1.0)
+            rows = con.execute(
+                "SELECT id, rollout_path, cwd FROM threads WHERE lower(name) = ? ORDER BY updated_at DESC LIMIT 8",
+                (key,),
+            ).fetchall()
+        except Exception:
+            continue
+        finally:
+            if con is not None:
+                con.close()
+        fallback_hit = None
+        for tid, rpath, rcwd in rows:
+            if not isinstance(tid, str) or tid.lower() in excl:
+                continue
+            cand = None
+            if isinstance(rpath, str) and rpath and Path(rpath).is_file():
+                cand = rpath
+            else:
+                cand = locate_transcript("codex", "id", tid, cwd)
+            if not cand:
+                continue
+            if resolved_cwd and isinstance(rcwd, str) and rcwd:
+                try:
+                    if str(Path(rcwd).expanduser().resolve()) == resolved_cwd:
+                        return cand
+                except OSError:
+                    pass
+            if fallback_hit is None:
+                fallback_hit = cand
+        if fallback_hit:
+            return fallback_hit
+    return None
+
+def locate_transcript(agent, kind, value, cwd, pane_id="", terminal_title="", since_ms=0.0, excluded_ids=None, has_cwd_rival=False):
     home = Path.home()
     if kind == "path" and value:
         p = Path(value).expanduser()
@@ -385,6 +454,11 @@ def locate_transcript(agent, kind, value, cwd, pane_id="", since_ms=0.0, exclude
         return None
     if agent == "codex":
         if not value:
+            cleaned_tt = _clean_term_title(terminal_title)
+            if cleaned_tt:
+                title_hit = _locate_codex_by_title(cleaned_tt, cwd=cwd, excluded_ids=excluded_ids)
+                if title_hit:
+                    return title_hit
             proc_hit, pane_seen = _scan_proc("codex", pane_id)
             if proc_hit and Path(proc_hit).is_file():
                 return proc_hit
@@ -552,17 +626,18 @@ def _lookup_agy_native(conv_id, pref_root=None):
             return t, best_mod
     return "", best_mod
 
-def _codex_idx_titles():
+def _codex_idx_maps():
     idx = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex")) / "session_index.jsonl"
     try:
         st = idx.stat()
     except OSError:
-        return {}
+        return {}, {}
     k = str(idx)
     c = _CODEX_IDX_CACHE.get(k)
     if c and c[0] == st.st_mtime_ns and c[1] == st.st_size:
-        return c[2]
-    m = {}
+        return c[2], c[3]
+    id_by_name = {}
+    name_by_id = {}
     try:
         for ln in idx.read_text(encoding="utf-8", errors="replace").splitlines():
             if not ln.startswith("{"):
@@ -574,13 +649,19 @@ def _codex_idx_titles():
             sid = obj.get("id")
             tn = obj.get("thread_name")
             if isinstance(sid, str) and isinstance(tn, str) and tn.strip():
-                t = _clean_meta_title(tn)
+                sid_s = sid.strip()
+                tn_raw = tn.strip()
+                id_by_name[tn_raw.lower()] = sid_s
+                t = _clean_meta_title(tn_raw)
                 if t:
-                    m[sid.strip()] = t
+                    name_by_id[sid_s] = t
     except Exception:
-        return c[2] if c else {}
-    _CODEX_IDX_CACHE[k] = (st.st_mtime_ns, st.st_size, m)
-    return m
+        return (c[2], c[3]) if c else ({}, {})
+    _CODEX_IDX_CACHE[k] = (st.st_mtime_ns, st.st_size, id_by_name, name_by_id)
+    return id_by_name, name_by_id
+
+def _codex_idx_titles():
+    return _codex_idx_maps()[1]
 
 def _extract_file_meta(agent, path_str):
     tp = Path(path_str)
@@ -720,6 +801,7 @@ def _collect_session_metas(items):
             val,
             cwd,
             pid,
+            terminal_title=str(item.get("terminal_title") or ""),
             since_ms=float(item.get("since_ms") or 0.0),
             excluded_ids=item.get("excluded_ids") or [],
             has_cwd_rival=bool(item.get("has_cwd_rival")),
@@ -761,6 +843,7 @@ def handle(req):
                 p.get("value", ""),
                 p.get("cwd", ""),
                 p.get("pane_id", ""),
+                terminal_title=p.get("terminal_title", ""),
                 since_ms=float(p.get("since_ms") or 0.0),
                 excluded_ids=p.get("excluded_ids") or [],
                 has_cwd_rival=bool(p.get("has_cwd_rival")),
@@ -1717,6 +1800,7 @@ class RemoteHerdrClient:
         cwd: str,
         pane_id: str = "",
         *,
+        terminal_title: str = "",
         since_ms: float = 0.0,
         excluded_ids: set[str] | frozenset[str] | None = None,
         has_cwd_rival: bool = False,
@@ -1729,6 +1813,7 @@ class RemoteHerdrClient:
                 "value": value,
                 "cwd": cwd,
                 "pane_id": pane_id,
+                "terminal_title": terminal_title,
                 "since_ms": since_ms,
                 "excluded_ids": sorted(excluded_ids) if excluded_ids else [],
                 "has_cwd_rival": has_cwd_rival,

@@ -380,3 +380,51 @@ def test_remote_bridge_session_metas_and_service_enrichment(tmp_path: Path, monk
         await svc.close()
 
     asyncio.run(_run())
+
+
+def test_remote_codex_locate_by_terminal_title_when_proc_has_no_open_fd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """远端 Codex 空闲未持有 rollout FD（pane_seen=True）时，按 terminal_title 命中 session_index / state sqlite。"""
+    codex_home = tmp_path / ".codex"
+    sess_dir = codex_home / "sessions" / "2026" / "11" / "19"
+    sess_dir.mkdir(parents=True)
+    tid = "01a1f46b-1026-74b1-ad25-91f6e0d203df"
+    rollout = sess_dir / f"rollout-2026-11-19T23-26-59-{tid}.jsonl"
+    rollout.write_text(
+        json.dumps({"type": "session_meta", "payload": {"id": tid, "cwd": "/mnt/data/coding/akasic-agent"}}) + "\n",
+        encoding="utf-8",
+    )
+    (codex_home / "session_index.jsonl").write_text(
+        json.dumps({"id": tid, "thread_name": "调研并形式化验证 Akashic", "updated_at": "2026-11-19T15:28:45Z"})
+        + "\n",
+        encoding="utf-8",
+    )
+    import base64
+
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    cfg_b64 = base64.b64encode(
+        json.dumps({"event_kinds": [], "session": "default", "socket_path": "", "herdr_bin": "herdr"}).encode()
+    ).decode("ascii")
+    script_body = REMOTE_BRIDGE_SCRIPT.split('\nemit({"kind": "hello"', 1)[0]
+    monkeypatch.setattr("sys.argv", ["bridge", "-", cfg_b64])
+    ns: dict[str, object] = {}
+    exec(compile(script_body, "<remote_bridge>", "exec"), ns)
+    ns["_scan_proc"] = lambda agent, pane_id: (None, True)
+    handle_fn = ns["handle"]
+    assert callable(handle_fn)
+    res = handle_fn(
+        {
+            "op": "locate_transcript",
+            "params": {
+                "agent": "codex",
+                "kind": "",
+                "value": "",
+                "cwd": "/mnt/data/coding/akasic-agent",
+                "pane_id": "w8:p7Y",
+                "terminal_title": "调研并形式化验证 Akashic | akasic-agent",
+            },
+        }
+    )
+    assert res["path"] == str(rollout)
+
