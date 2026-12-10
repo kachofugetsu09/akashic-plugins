@@ -7,6 +7,7 @@ import type {
   HerdrMachineMeta,
   ModelCatalog,
   PendingModelSwitch,
+  PermissionModeOption,
   SessionSettings,
 } from "./types";
 
@@ -18,7 +19,7 @@ export interface NewSessionSelection {
   agentKind: string;
   model: string;
   effort: string;
-  permission: "ask" | "accept_edits" | "auto";
+  permission: string;
 }
 
 const RUNNER_LABELS: Record<string, string> = {
@@ -28,15 +29,67 @@ const RUNNER_LABELS: Record<string, string> = {
   opencode: "OpenCode",
 };
 
-export const PERMISSION_OPTIONS: readonly { id: "ask" | "accept_edits" | "auto"; label: string; desc: string }[] = [
-  { id: "ask", label: "按需审批", desc: "执行命令与改写前在界面确认" },
-  { id: "accept_edits", label: "仅编辑放行", desc: "自动放行文件修改，命令仍需确认" },
-  { id: "auto", label: "跳过确认", desc: "全自动执行（高危命令仍受前端拦截）" },
-];
+const FALLBACK_PERMISSION_MODES: Record<string, readonly PermissionModeOption[]> = {
+  codex: [
+    { id: "on_request", label: "按需审批", desc: "模型按需请求人工确认（-a on-request）", flag: "-a on-request", tone: "default" },
+    { id: "plan", label: "只读规划", desc: "只读沙箱，禁止写入与改写文件（-s read-only）", flag: "-s read-only", tone: "plan" },
+    { id: "auto_review", label: "自动审查", desc: "工作区可写 + 自动审批审查（--approve-for-me）", flag: "--approve-for-me", tone: "default" },
+    { id: "never", label: "工作区全自动", desc: "不弹窗确认，显式锁定工作区可写沙箱（-s workspace-write -a never）", flag: "-s workspace-write -a never", tone: "warn" },
+    { id: "bypass", label: "跳过审批与沙箱", desc: "绕过审批与沙箱隔离，命令直接执行（高风险）", flag: "--dangerously-bypass-approvals-and-sandbox", tone: "danger" },
+  ],
+  agy: [
+    { id: "default", label: "默认审批", desc: "Antigravity 默认模式，按配置审批编辑与命令", flag: "default", tone: "default" },
+    { id: "accept_edits", label: "自动接受编辑", desc: "自动放行文件编辑，Shell 命令仍需确认（--mode accept-edits）", flag: "--mode accept-edits", tone: "default" },
+    { id: "plan", label: "计划模式", desc: "只读调研与规划方案，不修改代码（--mode plan）", flag: "--mode plan", tone: "plan" },
+    { id: "auto", label: "自动模式", desc: "启用 Antigravity Auto 模式（--mode auto）", flag: "--mode auto", tone: "warn" },
+    { id: "bypass", label: "跳过全部确认", desc: "无条件放行所有工具审批（--dangerously-skip-permissions）", flag: "--dangerously-skip-permissions", tone: "danger" },
+  ],
+  claude: [
+    { id: "default", label: "默认审批", desc: "修改文件与执行命令前确认（--permission-mode default）", flag: "--permission-mode default", tone: "default" },
+    { id: "accept_edits", label: "自动接受编辑", desc: "自动放行文件编辑，命令仍需确认（--permission-mode acceptEdits）", flag: "--permission-mode acceptEdits", tone: "default" },
+    { id: "plan", label: "计划模式", desc: "只读分析与规划（--permission-mode plan）", flag: "--permission-mode plan", tone: "plan" },
+    { id: "dont_ask", label: "静默拒绝审批", desc: "自动拒绝原本需要审批的工具调用（--permission-mode dontAsk）", flag: "--permission-mode dontAsk", tone: "warn" },
+    { id: "auto", label: "自动模式", desc: "由 Claude 分类器放行安全工具调用（--permission-mode auto）", flag: "--permission-mode auto", tone: "warn" },
+    { id: "bypass", label: "跳过全部确认", desc: "绕过全部权限检查，直接执行工具与命令（高风险）", flag: "--dangerously-skip-permissions", tone: "danger" },
+  ],
+  opencode: [
+    { id: "default", label: "默认策略", desc: "遵循 OpenCode 自身权限配置", flag: "default", tone: "default" },
+  ],
+};
 
-export function permissionLabel(mode?: string): string {
-  const found = PERMISSION_OPTIONS.find((item) => item.id === mode);
-  return found ? found.label : "按需审批";
+export function permissionOptionsForRunner(
+  runner: string,
+  harness?: HarnessDescriptor,
+): readonly PermissionModeOption[] {
+  if (harness?.permission_modes?.length) return harness.permission_modes;
+  const key = runner.trim().toLowerCase();
+  return FALLBACK_PERMISSION_MODES[key] ?? FALLBACK_PERMISSION_MODES.agy;
+}
+
+export function resolvePermissionForRunner(
+  runner: string,
+  currentMode: string | undefined,
+  harness?: HarnessDescriptor,
+): string {
+  const options = permissionOptionsForRunner(runner, harness);
+  const raw = (currentMode || "").trim().toLowerCase();
+  if (raw && options.some((opt) => opt.id === raw)) return raw;
+  const key = runner.trim().toLowerCase();
+  if (raw === "ask" || raw === "default" || raw === "on_request") {
+    return harness?.default_permission || options[0]?.id || "default";
+  }
+  if (raw === "auto" && key === "codex") return "never";
+  if (raw === "never" && key !== "codex" && options.some((o) => o.id === "auto")) return "auto";
+  if (raw === "accept_edits" && key === "codex") return "auto_review";
+  if (raw === "auto_review" && key !== "codex" && options.some((o) => o.id === "accept_edits")) return "accept_edits";
+  return harness?.default_permission || options[0]?.id || "default";
+}
+
+export function permissionLabel(mode: string | undefined, runner = "agy", harness?: HarnessDescriptor): string {
+  const options = permissionOptionsForRunner(runner, harness);
+  const resolved = resolvePermissionForRunner(runner, mode, harness);
+  const found = options.find((item) => item.id === resolved);
+  return found ? found.label : options[0]?.label || "默认审批";
 }
 
 const problemLabels: Partial<Record<ModelCatalog["state"], string>> = {
@@ -302,40 +355,68 @@ function AnchoredPopover({
   );
 }
 
-/** 独立权限模式胶囊（新建会话与运行中会话共用）：按需审批 / 仅编辑放行 / 跳过确认。 */
+/** 按当前运行器动态展示真实权限模式胶囊（新建会话与运行中会话共用）。 */
 function PermissionModePill({
+  runner,
+  harness,
   value,
+  pendingValue,
+  running,
   disabled,
   onSelect,
 }: {
-  value: string;
+  runner: string;
+  harness?: HarnessDescriptor;
+  value?: string;
+  pendingValue?: string | null;
+  running?: boolean;
   disabled?: boolean;
-  onSelect: (mode: "ask" | "accept_edits" | "auto") => void;
+  onSelect: (mode: string) => void;
 }) {
   const [open, setOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
-  const current = (value || "ask") as "ask" | "accept_edits" | "auto";
-  const label = permissionLabel(current);
+  const options = useMemo(() => permissionOptionsForRunner(runner, harness), [runner, harness]);
+  const current = resolvePermissionForRunner(runner, pendingValue || value, harness);
+  const currentOpt = options.find((item) => item.id === current) ?? options[0];
+  const label = currentOpt?.label ?? "默认审批";
+  const tone = currentOpt?.tone ?? "default";
+  const runnerName = harness?.label || runnerDisplayName(runner);
+
+  if (options.length <= 1) {
+    return (
+      <span
+        className="herdr-composer-pill herdr-perm-pill is-static"
+        title={`${runnerName}：${currentOpt?.desc || label}`}
+      >
+        <ShieldGlyph />
+        <span className="herdr-pill-text">{label}</span>
+      </span>
+    );
+  }
 
   return (
     <>
       <button
         ref={triggerRef}
         type="button"
-        className={`herdr-composer-pill herdr-perm-pill${open ? " is-open" : ""}${current === "auto" ? " is-auto" : ""}`}
+        className={`herdr-composer-pill herdr-perm-pill${open ? " is-open" : ""}${tone === "warn" ? " is-warn" : ""}${tone === "danger" ? " is-danger" : ""}${tone === "plan" ? " is-plan" : ""}`}
         aria-haspopup="listbox"
         aria-expanded={open}
-        aria-label={`审批模式：${label}`}
-        title={`审批模式：${label}`}
+        aria-label={`${runnerName} 审批模式：${label}`}
+        title={currentOpt?.flag ? `${runnerName} · ${label} (${currentOpt.flag})` : `${runnerName} · ${label}`}
         disabled={disabled}
         onClick={() => setOpen((v) => !v)}
       >
         <ShieldGlyph />
         <span className="herdr-pill-text">{label}</span>
       </button>
-      <AnchoredPopover open={open} anchorRef={triggerRef} onClose={() => setOpen(false)} label="选择审批模式" width={250}>
-        <div className="herdr-pop-list" role="listbox" aria-label="审批模式">
-          {PERMISSION_OPTIONS.map((opt) => {
+      <AnchoredPopover open={open} anchorRef={triggerRef} onClose={() => setOpen(false)} label={`${runnerName} 审批模式`} width={300}>
+        <div className="herdr-pop-section-head herdr-pop-perm-head">
+          <span>{runnerName} 执行与审批模式</span>
+          {running ? <span className="herdr-pop-perm-hint">本轮结束后生效</span> : null}
+        </div>
+        <div className="herdr-pop-list" role="listbox" aria-label={`${runnerName} 审批模式`}>
+          {options.map((opt) => {
             const active = opt.id === current;
             return (
               <button
@@ -343,14 +424,17 @@ function PermissionModePill({
                 type="button"
                 role="option"
                 aria-selected={active}
-                className={`herdr-pop-row${active ? " is-selected" : ""}`}
+                className={`herdr-pop-row${active ? " is-selected" : ""}${opt.tone === "danger" ? " is-danger-row" : ""}`}
                 onClick={() => {
                   onSelect(opt.id);
                   setOpen(false);
                 }}
               >
                 <span className="herdr-pop-row-copy">
-                  <span className="herdr-pop-row-main">{opt.label}</span>
+                  <span className="herdr-pop-row-main">
+                    {opt.label}
+                    {opt.flag ? <code className="herdr-pop-flag">{opt.flag}</code> : null}
+                  </span>
                   <span className="herdr-pop-row-sub">{opt.desc}</span>
                 </span>
                 {active ? <CheckMark /> : null}
@@ -385,6 +469,8 @@ export function HerdrTools({
   const [runnerOpen, setRunnerOpen] = useState(false);
   const scopeBtnRef = useRef<HTMLButtonElement>(null);
   const runnerBtnRef = useRef<HTMLButtonElement>(null);
+  // 按运行器独立记忆各自选择的权限模式，切换运行器时不串写彼此策略
+  const permByRunnerRef = useRef<Record<string, string>>({});
 
   const machines = fleet?.machines ?? [];
   const harnesses = fleet?.harnesses ?? [];
@@ -546,8 +632,13 @@ export function HerdrTools({
         <span className="herdr-chin-sep" aria-hidden="true" />
 
         <PermissionModePill
+          runner={selection.agentKind}
+          harness={harness}
           value={selection.permission}
-          onSelect={(permission) => change({ ...selection, permission })}
+          onSelect={(permission) => {
+            permByRunnerRef.current[selection.agentKind] = permission;
+            change({ ...selection, permission });
+          }}
         />
       </div>
 
@@ -580,7 +671,12 @@ export function HerdrTools({
                   aria-selected={active}
                   className={`herdr-pop-row${active ? " is-selected" : ""}`}
                   onClick={() => {
-                    change({ ...selection, agentKind: h.id, model: "", effort: "" });
+                    permByRunnerRef.current[selection.agentKind] = selection.permission;
+                    const remembered = permByRunnerRef.current[h.id];
+                    const nextPermission = remembered
+                      ? resolvePermissionForRunner(h.id, remembered, h)
+                      : h.default_permission || permissionOptionsForRunner(h.id, h)[0]?.id || "default";
+                    change({ ...selection, agentKind: h.id, model: "", effort: "", permission: nextPermission });
                     setRunnerOpen(false);
                   }}
                 >
@@ -631,9 +727,11 @@ export function HerdrPaneModel({
   settings,
   permission,
   pendingModel,
+  pendingPermission,
   running,
   online,
   switching,
+  switchingPermission,
   refresh,
   apply,
   onChangePermission,
@@ -647,12 +745,14 @@ export function HerdrPaneModel({
   settings?: SessionSettings;
   permission?: string;
   pendingModel?: PendingModelSwitch | null;
+  pendingPermission?: string | null;
   running: boolean;
   online: boolean;
   switching: boolean;
+  switchingPermission?: boolean;
   refresh(): void;
   apply(model: string, effort: string): Promise<void>;
-  onChangePermission?: (mode: "ask" | "accept_edits" | "auto") => Promise<void>;
+  onChangePermission?: (mode: string) => Promise<void>;
   onCompact?: () => Promise<void>;
 }) {
   const normalizedRunner = runner.trim().toLowerCase();
@@ -688,7 +788,19 @@ export function HerdrPaneModel({
   if (!canSwitch || !runtimes.length) {
     return (
       <div className="herdr-composer-tools">
-        <div className="herdr-chin-lead" />
+        <div className="herdr-chin-lead">
+          {onChangePermission ? (
+            <PermissionModePill
+              runner={normalizedRunner}
+              harness={harness}
+              value={permission || settings?.permission}
+              pendingValue={pendingPermission}
+              running={running}
+              disabled={!online || switchingPermission}
+              onSelect={(mode) => void onChangePermission(mode)}
+            />
+          ) : null}
+        </div>
         <div className="herdr-chin-trail">
           <span className="herdr-composer-pill is-static" title="当前运行器">
             <HarnessGlyph agent={normalizedRunner} className="herdr-pill-glyph" />
@@ -704,8 +816,12 @@ export function HerdrPaneModel({
       <div className="herdr-chin-lead">
         {onChangePermission ? (
           <PermissionModePill
-            value={permission || settings?.permission || "ask"}
-            disabled={!online}
+            runner={normalizedRunner}
+            harness={harness}
+            value={permission || settings?.permission}
+            pendingValue={pendingPermission}
+            running={running}
+            disabled={!online || switchingPermission}
             onSelect={(mode) => void onChangePermission(mode)}
           />
         ) : null}

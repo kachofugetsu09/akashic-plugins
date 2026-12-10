@@ -62,6 +62,14 @@ export interface ModelCatalog {
   readonly models: readonly HarnessModelOption[];
 }
 
+export interface PermissionModeOption {
+  readonly id: string;
+  readonly label: string;
+  readonly desc: string;
+  readonly flag?: string;
+  readonly tone?: "default" | "plan" | "warn" | "danger";
+}
+
 export interface HarnessDescriptor {
   readonly id: string;
   readonly label: string;
@@ -69,6 +77,8 @@ export interface HarnessDescriptor {
   readonly models: readonly HarnessModelOption[];
   readonly efforts: readonly string[];
   readonly supports_worktree: boolean;
+  readonly default_permission?: string;
+  readonly permission_modes?: readonly PermissionModeOption[];
 }
 
 export interface PendingModelSwitch {
@@ -96,6 +106,7 @@ export interface HerdrSessionMeta {
   readonly last_active_ms?: number;
   readonly permission?: string;
   readonly pending_model?: PendingModelSwitch | null;
+  readonly pending_permission?: string | null;
 }
 
 export interface HerdrProjectMeta {
@@ -217,6 +228,7 @@ export interface ChatResponse {
   readonly approval: BlockedApproval | null;
   readonly settings?: SessionSettings;
   readonly pending_model?: PendingModelSwitch | null;
+  readonly pending_permission?: string | null;
 }
 
 export interface DirEntry {
@@ -284,4 +296,78 @@ export interface UploadedImage {
   readonly machine_id: string;
   readonly name: string;
   readonly previewUrl: string;
+}
+
+export interface WorkspaceEntry {
+  readonly name: string;
+  readonly path: string;
+  readonly kind: "directory" | "file";
+  readonly size: number;
+  readonly mtime_ms: number;
+}
+
+export interface WorkspaceTreeResponse {
+  readonly root: string;
+  readonly dir: string;
+  readonly parent: string | null;
+  readonly truncated?: boolean;
+  readonly total?: number;
+  readonly entries: readonly WorkspaceEntry[];
+}
+
+export interface WorkspaceFileResponse {
+  readonly path: string;
+  readonly name: string;
+  readonly size: number;
+  readonly mtime_ms: number;
+  readonly mime: string;
+  readonly is_binary: boolean;
+  readonly is_image: boolean;
+  readonly is_markdown: boolean;
+  readonly truncated: boolean;
+  readonly text: string;
+}
+
+export interface GitChangedFile {
+  readonly path: string;
+  readonly status: string;
+  readonly untracked?: boolean;
+  readonly added: number | null;
+  readonly removed: number | null;
+}
+
+export interface GitCommitSummary {
+  readonly sha: string;
+  readonly short: string;
+  readonly subject: string;
+  readonly time: string;
+  readonly author: string;
+}
+
+export interface GitStatusResponse {
+  readonly is_git_repo: boolean;
+  readonly toplevel: string;
+  readonly branch: string;
+  readonly scope: string;
+  readonly files: readonly GitChangedFile[];
+  readonly commits: readonly GitCommitSummary[];
+  readonly total_added: number;
+  readonly total_removed: number;
+  readonly total_files?: number;
+  readonly truncated?: boolean;
+}
+
+export interface GitDiffResponse {
+  readonly path: string;
+  readonly commit: string;
+  readonly patch: string;
+  readonly is_binary?: boolean;
+  readonly truncated: boolean;
+}
+
+export interface ScreenReadResponse {
+  readonly text: string;
+  readonly format?: "text" | "ansi";
+  readonly revision?: number;
+  readonly truncated?: boolean;
 }

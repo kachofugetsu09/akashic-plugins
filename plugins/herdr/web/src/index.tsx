@@ -6,17 +6,27 @@ import "./style.css";
 import { HerdrApi } from "./api";
 import * as chatApp from "@akashic/chat-app-v1";
 import type { ConversationSurfaceState, SurfaceSuggestProvider } from "@akashic/chat-app-v1";
-import { ApprovalCard, ChangedFilesBar, HerdrImage, PendingModelBanner } from "./chat-view";
+import { ApprovalCard, ChangedFilesBar, HerdrImage, PendingModelBanner, PendingPermissionBanner } from "./chat-view";
 import { extractChangedFiles, extractTurnAnchors, toTimeline } from "./timeline";
 import {
   catalogProblem,
   HerdrPaneModel,
   HerdrTools,
+  permissionLabel,
+  resolvePermissionForRunner,
   runnerDisplayName,
   type NewSessionSelection,
 } from "./composer";
 import { MachineManagerDialog, NewProjectDialog } from "./machine-dialog";
 import { HERDR_ICON_SVG, HerdrSidebar } from "./sidebar";
+import {
+  HerdrWorkbench,
+  readWorkbenchLayout,
+  saveWorkbenchLayout,
+  WORKBENCH_TOGGLE_SVG,
+  type WorkbenchLayout,
+  type WorkbenchTabId,
+} from "./workbench";
 import type {
   ArchivedSessionItem,
   BlockedApproval,
@@ -232,6 +242,7 @@ interface PaneCacheEntry {
   approval: BlockedApproval | null;
   settings?: SessionSettings;
   pendingModel?: PendingModelSwitch | null;
+  pendingPermission?: string | null;
 }
 
 function mergeChatItems(prev: ChatItem[], incoming: readonly ChatItem[], prepend = false): ChatItem[] {
@@ -279,6 +290,8 @@ function HerdrSpaceApp({
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [approval, setApproval] = useState<BlockedApproval | null>(null);
   const [pendingModel, setPendingModel] = useState<PendingModelSwitch | null>(null);
+  const [pendingPermission, setPendingPermission] = useState<string | null>(null);
+  const [switchingPermission, setSwitchingPermission] = useState(false);
   const [catalogMap, setCatalogMap] = useState<Record<string, ModelCatalog>>({});
   const [catalogGeneration, setCatalogGeneration] = useState(0);
   const forceCatalogRefreshRef = useRef(false);
@@ -292,13 +305,36 @@ function HerdrSpaceApp({
   const [newProjectMachine, setNewProjectMachine] = useState<HerdrMachineMeta | null>(null);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [actionErr, setActionErr] = useState("");
-  const [previewImage, setPreviewImage] = useState("");
+  const [previewLightbox, setPreviewLightbox] = useState<{ url: string; revokeOnClose: boolean } | null>(null);
+  const openLightbox = useCallback((url: string, revokeOnClose = false) => {
+    setPreviewLightbox((prev) => {
+      if (prev?.revokeOnClose && prev.url !== url) URL.revokeObjectURL(prev.url);
+      return url ? { url, revokeOnClose } : null;
+    });
+  }, []);
+  const closeLightbox = useCallback(() => {
+    setPreviewLightbox((prev) => {
+      if (prev?.revokeOnClose) URL.revokeObjectURL(prev.url);
+      return null;
+    });
+  }, []);
+  useEffect(() => {
+    return () => {
+      setPreviewLightbox((prev) => {
+        if (prev?.revokeOnClose) URL.revokeObjectURL(prev.url);
+        return null;
+      });
+    };
+  }, []);
   const [paneModels, setPaneModels] = useState<Record<string, { model: string; effort: string }>>({});
   const [paneSettings, setPaneSettings] = useState<Record<string, SessionSettings>>({});
   const [switchingModel, setSwitchingModel] = useState(false);
-  const [screenOpen, setScreenOpen] = useState(false);
-  const [screenText, setScreenText] = useState("");
+  const [workbenchLayoutsByKey, setWorkbenchLayoutsByKey] = useState<Record<string, WorkbenchLayout>>({});
+  const [workbenchNarrow, setWorkbenchNarrow] = useState(false);
+  const [focusFile, setFocusFile] = useState<string | null>(null);
+  const [focusDiffFile, setFocusDiffFile] = useState<string | null>(null);
   const [findOpen, setFindOpen] = useState(false);
+  const workspaceRef = useRef<HTMLDivElement>(null);
   const [prMap, setPrMap] = useState<Record<string, readonly PrInfo[]>>({});
   const [archivedItems, setArchivedItems] = useState<readonly ArchivedSessionItem[]>([]);
   const [undoToast, setUndoToast] = useState<{ machineId: string; paneId: string; label: string } | null>(null);
@@ -311,7 +347,7 @@ function HerdrSpaceApp({
     agentKind: "codex",
     model: "",
     effort: "",
-    permission: "ask",
+    permission: "on_request",
   });
 
   const paneCacheRef = useRef(new Map<string, PaneCacheEntry>());
@@ -478,6 +514,7 @@ function HerdrSpaceApp({
       approval?: BlockedApproval | null;
       settings?: SessionSettings;
       pending_model?: PendingModelSwitch | null;
+      pending_permission?: string | null;
       reset?: boolean;
     }, mode: "tail" | "since" | "older") => {
       const pathSwitched = Boolean(
@@ -523,6 +560,9 @@ function HerdrSpaceApp({
           return res.pending_model ?? null;
         });
       }
+      if (res.pending_permission !== undefined) {
+        setPendingPermission((prev) => (prev === res.pending_permission ? prev : res.pending_permission ?? null));
+      }
       if (res.settings && Object.keys(res.settings).length > 0) {
         setPaneSettings((prev) => {
           const cur = prev[key];
@@ -557,6 +597,7 @@ function HerdrSpaceApp({
             approval: res.approval !== undefined ? res.approval : paneCacheRef.current.get(key)?.approval ?? null,
             settings: res.settings ?? paneCacheRef.current.get(key)?.settings,
             pendingModel: res.pending_model !== undefined ? res.pending_model : paneCacheRef.current.get(key)?.pendingModel ?? null,
+            pendingPermission: res.pending_permission !== undefined ? res.pending_permission : paneCacheRef.current.get(key)?.pendingPermission ?? null,
           });
           return next;
         });
@@ -571,6 +612,7 @@ function HerdrSpaceApp({
             approval: res.approval !== undefined ? res.approval : prevEntry.approval,
             settings: res.settings ?? prevEntry.settings,
             pendingModel: res.pending_model !== undefined ? res.pending_model : prevEntry.pendingModel,
+            pendingPermission: res.pending_permission !== undefined ? res.pending_permission : prevEntry.pendingPermission,
           });
         }
       }
@@ -600,6 +642,7 @@ function HerdrSpaceApp({
           setPaneStatus(cached.status);
           setApproval(cached.approval);
           setPendingModel(cached.pendingModel ?? null);
+          setPendingPermission(cached.pendingPermission ?? null);
           setReadState("ready");
         } else {
           startOffsetRef.current = 0;
@@ -609,6 +652,7 @@ function HerdrSpaceApp({
           setHasOlder(false);
           setApproval(null);
           setPendingModel(null);
+          setPendingPermission(null);
           setReadState("loading");
           setPaneStatus("idle");
         }
@@ -728,13 +772,17 @@ function HerdrSpaceApp({
     }
   }, [isSpaceActive, loadFleet]);
 
+  const activeSessionKey = active ? `${active.machineId}/${active.paneId}` : "";
+  const workbenchLayout = useMemo<WorkbenchLayout>(() => {
+    if (!activeSessionKey) return { open: false, activeTab: "files", fileTabs: [], maximized: false };
+    return workbenchLayoutsByKey[activeSessionKey] ?? readWorkbenchLayout(activeSessionKey);
+  }, [activeSessionKey, workbenchLayoutsByKey]);
+
   // 逐窗格专属增量 WebSocket（替代 1.5s 全量轮询；断线时自动回退温和兜底；离开空间时自动休眠）。
   useEffect(() => {
     if (!active) {
       activeKeyRef.current = "";
       wsConnectedRef.current = false;
-      setScreenOpen(false);
-      setScreenText("");
       setFindOpen(false);
       return;
     }
@@ -768,6 +816,7 @@ function HerdrSpaceApp({
               approval?: BlockedApproval | null;
               settings?: SessionSettings;
               pending_model?: PendingModelSwitch | null;
+              pending_permission?: string | null;
               transcript_path?: string | null;
               reset?: boolean;
             };
@@ -814,24 +863,51 @@ function HerdrSpaceApp({
     };
   }, [active, api, applyChatDelta, isSpaceActive, pollChat]);
 
-  useEffect(() => {
-    if (!screenOpen || !active || !isSpaceActive) return;
-    let dead = false;
-    const pull = () => {
-      void api
-        .screen(active.machineId, active.paneId, 120)
-        .then((res) => {
-          if (!dead) setScreenText(res.text || "");
-        })
-        .catch(() => {});
-    };
-    pull();
-    const id = window.setInterval(pull, 1500);
-    return () => {
-      dead = true;
-      window.clearInterval(id);
-    };
-  }, [api, screenOpen, active]);
+  const updateWorkbenchLayout = useCallback((next: WorkbenchLayout) => {
+    const key = activeKeyRef.current;
+    if (!key) return;
+    saveWorkbenchLayout(key, next);
+    setWorkbenchLayoutsByKey((prev) => ({ ...prev, [key]: next }));
+  }, []);
+
+  const openWorkbenchTab = useCallback(
+    (tab: WorkbenchTabId, opts?: { toggle?: boolean; diffFile?: string; file?: string }) => {
+      const key = activeKeyRef.current;
+      if (!key) return;
+      setWorkbenchLayoutsByKey((prevMap) => {
+        const prev = prevMap[key] ?? readWorkbenchLayout(key);
+        const shouldClose = Boolean(opts?.toggle && prev.open && prev.activeTab === tab);
+        const next: WorkbenchLayout = shouldClose
+          ? { ...prev, open: false, maximized: false }
+          : { ...prev, open: true, activeTab: tab };
+        saveWorkbenchLayout(key, next);
+        return { ...prevMap, [key]: next };
+      });
+      if (opts?.diffFile) setFocusDiffFile(opts.diffFile);
+      if (opts?.file) setFocusFile(opts.file);
+    },
+    [],
+  );
+
+  // 将工作台文件/行号引用直接追加到当前对话输入框（遵循 design.md 3.6 原生撤销栈约定）
+  const handleInsertRefToComposer = useCallback((snippet: string) => {
+    const stage = workspaceRef.current?.querySelector(".herdr-stage");
+    const textarea = stage?.querySelector("textarea") as HTMLTextAreaElement | null;
+    if (!textarea) {
+      void navigator.clipboard?.writeText?.(snippet).catch(() => {});
+      return;
+    }
+    textarea.focus();
+    const prefix = textarea.value && !textarea.value.endsWith("\n") ? "\n\n" : "";
+    textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+    const ok = document.execCommand?.("insertText", false, `${prefix}${snippet}\n`);
+    if (!ok) {
+      const nextVal = `${textarea.value}${prefix}${snippet}\n`;
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+      setter?.call(textarea, nextVal);
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+  }, []);
 
   // 预热当前运行器的 $/\/ 补全命令目录（含 Codex $skills 与 Agy /workflows + $skills）。
   useEffect(() => {
@@ -936,12 +1012,12 @@ function HerdrSpaceApp({
     setHasOlder(false);
     setApproval(null);
     setPendingModel(null);
+    setPendingPermission(null);
     setOptimistic(null);
     setActionErr("");
     setPaneStatus("idle");
     setStopping(false);
     setReadState("ready");
-    setScreenOpen(false);
     setFindOpen(false);
     if (machineId) {
       setSelection((prev) => ({
@@ -958,7 +1034,6 @@ function HerdrSpaceApp({
   const handleSelectSession = useCallback(
     (machine: HerdrMachineMeta, project: HerdrProjectMeta, session: HerdrSessionMeta) => {
       setOptimistic(null);
-      setScreenOpen(false);
       setFindOpen(false);
       setActive((prev) =>
         prev &&
@@ -974,8 +1049,19 @@ function HerdrSpaceApp({
 
   const handlePeekScreen = useCallback(
     (machine: HerdrMachineMeta, project: HerdrProjectMeta, session: HerdrSessionMeta) => {
-      setActive({ machineId: machine.id, workspaceId: project.workspace_id, paneId: session.pane_id });
-      setScreenOpen(true);
+      const key = `${machine.id}/${session.pane_id}`;
+      const prev = readWorkbenchLayout(key);
+      const next: WorkbenchLayout = { ...prev, open: true, activeTab: "terminal", maximized: false };
+      saveWorkbenchLayout(key, next);
+      setWorkbenchLayoutsByKey((prevMap) => ({ ...prevMap, [key]: next }));
+      setActive((cur) =>
+        cur &&
+        cur.machineId === machine.id &&
+        cur.workspaceId === project.workspace_id &&
+        cur.paneId === session.pane_id
+          ? cur
+          : { machineId: machine.id, workspaceId: project.workspace_id, paneId: session.pane_id },
+      );
     },
     [],
   );
@@ -1096,7 +1182,7 @@ function HerdrSpaceApp({
           agent_kind: selection.agentKind,
           model: chosenModel,
           effort: selection.effort,
-          permission: selection.permission,
+          permission: resolvePermissionForRunner(selection.agentKind, selection.permission, activeHarness),
           prompt: text,
           image_paths: imagePaths,
         });
@@ -1205,9 +1291,9 @@ function HerdrSpaceApp({
   const renderAttachment = useCallback<NonNullable<ConversationSurfaceState["renderAttachment"]>>(
     ({ artifact_id }) =>
       machineIdForAttachment ? (
-        <HerdrImage api={api} machineId={machineIdForAttachment} path={artifact_id} onOpen={setPreviewImage} />
+        <HerdrImage api={api} machineId={machineIdForAttachment} path={artifact_id} onOpen={(url) => openLightbox(url, false)} />
       ) : null,
-    [api, machineIdForAttachment],
+    [api, machineIdForAttachment, openLightbox],
   );
 
   const emptyHero = useMemo(
@@ -1242,6 +1328,8 @@ function HerdrSpaceApp({
     [],
   );
 
+  const hideDesktopWorkbenchToggle = workbenchLayout.open && !workbenchNarrow && !workbenchLayout.maximized;
+
   const headerActions = useMemo(
     () =>
       active ? (
@@ -1254,24 +1342,50 @@ function HerdrSpaceApp({
             aria-pressed={findOpen}
             onClick={() => setFindOpen((v) => !v)}
           >
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <circle cx="11" cy="11" r="7" />
-              <path d="m20 20-3.5-3.5" />
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path
+                fillRule="evenodd"
+                clipRule="evenodd"
+                d="M7.328 1.91C10.288 1.91 12.687 4.309 12.687 7.269C12.687 8.574 12.219 9.769 11.444 10.698L14.043 13.298C14.248 13.503 14.248 13.835 14.043 14.04C13.838 14.245 13.506 14.245 13.301 14.04L10.696 11.435C9.775 12.179 8.605 12.627 7.328 12.627C4.369 12.627 1.97 10.228 1.97 7.269C1.97 4.309 4.369 1.91 7.328 1.91ZM7.328 2.961C4.949 2.961 3.021 4.889 3.021 7.269C3.021 9.648 4.949 11.577 7.328 11.577C9.708 11.577 11.637 9.648 11.637 7.269C11.637 4.889 9.708 2.961 7.328 2.961Z"
+                fill="currentColor"
+              />
             </svg>
           </button>
           <button
             type="button"
-            className={`herdr-header-btn${screenOpen ? " is-active" : ""}`}
-            title={screenOpen ? "收起原始终端" : "查看原始终端"}
-            aria-label={screenOpen ? "收起原始终端" : "查看原始终端"}
-            aria-pressed={screenOpen}
-            onClick={() => setScreenOpen((v) => !v)}
+            className={`herdr-header-btn${workbenchLayout.open && workbenchLayout.activeTab === "files" ? " is-active" : ""}`}
+            title="工作区文件"
+            aria-label="工作区文件"
+            aria-pressed={workbenchLayout.open && workbenchLayout.activeTab === "files"}
+            onClick={() => openWorkbenchTab("files", { toggle: true })}
           >
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <polyline points="4 17 10 11 4 5" />
-              <line x1="12" x2="20" y1="19" y2="19" />
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path
+                fillRule="evenodd"
+                clipRule="evenodd"
+                d="M5.559 2.141C6.065 2.141 6.558 2.302 6.967 2.599L7.818 3.219C8.047 3.385 8.324 3.475 8.607 3.475H11.967C13.287 3.475 14.358 4.546 14.358 5.867V11.467C14.358 12.787 13.287 13.858 11.967 13.858H4.033C2.712 13.858 1.641 12.787 1.641 11.467V4.533C1.642 3.212 2.712 2.142 4.033 2.141H5.559ZM2.692 7.859V11.467C2.692 12.207 3.292 12.808 4.033 12.808H11.967C12.708 12.808 13.308 12.208 13.308 11.467V7.859H2.692ZM4.033 3.192C3.292 3.192 2.692 3.792 2.692 4.533V6.808H13.308V5.867C13.308 5.126 12.708 4.525 11.967 4.525H8.607C8.102 4.525 7.609 4.365 7.2 4.068L6.348 3.448C6.119 3.281 5.843 3.192 5.559 3.192H4.033Z"
+                fill="currentColor"
+              />
             </svg>
           </button>
+          {!hideDesktopWorkbenchToggle ? (
+            <button
+              type="button"
+              className={`herdr-header-btn${workbenchLayout.open ? " is-active" : ""}`}
+              title={workbenchLayout.open ? "收起工作台" : "打开工作台"}
+              aria-label={workbenchLayout.open ? "收起工作台" : "打开工作台"}
+              aria-pressed={workbenchLayout.open}
+              onClick={() =>
+                updateWorkbenchLayout(
+                  workbenchLayout.open
+                    ? { ...workbenchLayout, open: false, maximized: false }
+                    : { ...workbenchLayout, open: true },
+                )
+              }
+            >
+              <span className="herdr-header-btn__icon" aria-hidden="true" dangerouslySetInnerHTML={{ __html: WORKBENCH_TOGGLE_SVG }} />
+            </button>
+          ) : null}
           <button
             type="button"
             className="herdr-header-btn"
@@ -1292,7 +1406,7 @@ function HerdrSpaceApp({
           </button>
         </div>
       ) : null,
-    [active, findOpen, pollChat, screenOpen],
+    [active, findOpen, hideDesktopWorkbenchToggle, openWorkbenchTab, pollChat, updateWorkbenchLayout, workbenchLayout],
   );
 
   const handleSendRef = useRef(handleSend);
@@ -1322,40 +1436,54 @@ function HerdrSpaceApp({
           settings={currentSettings}
           permission={activeMeta?.session.permission || currentSettings?.permission}
           pendingModel={pendingModel ?? activeMeta?.session.pending_model}
+          pendingPermission={pendingPermission ?? activeMeta?.session.pending_permission}
           running={isRunning}
           online={Boolean(activeMeta?.machine.online)}
           switching={switchingModel}
+          switchingPermission={switchingPermission}
           refresh={triggerCatalogRefresh}
           apply={async (model, effort) => {
+            const reqKey = `${active.machineId}/${active.paneId}`;
             setSwitchingModel(true);
             setActionErr("");
             try {
               const result = await api.setSessionModel(active.machineId, active.paneId, model, effort);
-              const key = `${active.machineId}/${active.paneId}`;
               if (result.queued) {
-                setPendingModel({ model: result.model, effort: result.effort });
+                if (activeKeyRef.current === reqKey) setPendingModel({ model: result.model, effort: result.effort });
               } else {
-                setPendingModel(null);
-                setPaneModels((previous) => ({ ...previous, [key]: { model: result.model, effort: result.effort } }));
+                if (activeKeyRef.current === reqKey) setPendingModel(null);
+                setPaneModels((previous) => ({ ...previous, [reqKey]: { model: result.model, effort: result.effort } }));
                 setPaneSettings((previous) => ({
                   ...previous,
-                  [key]: { ...previous[key], model: result.model, effort: result.effort },
+                  [reqKey]: { ...previous[reqKey], model: result.model, effort: result.effort },
                 }));
               }
             } catch (e) {
-              setActionErr(e instanceof Error ? e.message : String(e));
+              if (activeKeyRef.current === reqKey) setActionErr(e instanceof Error ? e.message : String(e));
             } finally {
-              setSwitchingModel(false);
+              if (activeKeyRef.current === reqKey) setSwitchingModel(false);
             }
           }}
           onChangePermission={async (mode) => {
+            const reqKey = `${active.machineId}/${active.paneId}`;
+            setSwitchingPermission(true);
+            setActionErr("");
             try {
-              await api.setPermissionMode(active.machineId, active.paneId, mode);
-              const key = `${active.machineId}/${active.paneId}`;
-              setPaneSettings((previous) => ({ ...previous, [key]: { ...previous[key], permission: mode } }));
+              const res = await api.setPermissionMode(active.machineId, active.paneId, mode);
+              if (res.queued) {
+                if (activeKeyRef.current === reqKey) setPendingPermission(res.permission);
+              } else if (res.applied) {
+                if (activeKeyRef.current === reqKey) setPendingPermission(null);
+                setPaneSettings((previous) => ({ ...previous, [reqKey]: { ...previous[reqKey], permission: res.permission } }));
+              } else if (activeKeyRef.current === reqKey) {
+                setPendingPermission(null);
+                setActionErr(res.note || "当前会话尚无法原位切换审批模式");
+              }
               void loadFleet(false);
             } catch (e) {
-              setActionErr(e instanceof Error ? e.message : String(e));
+              if (activeKeyRef.current === reqKey) setActionErr(e instanceof Error ? e.message : String(e));
+            } finally {
+              if (activeKeyRef.current === reqKey) setSwitchingPermission(false);
             }
           }}
           onCompact={async () => {
@@ -1391,50 +1519,64 @@ function HerdrSpaceApp({
       isRunning,
       loadFleet,
       pendingModel,
+      pendingPermission,
       pollChat,
       selection,
       surfaceId,
       switchingModel,
+      switchingPermission,
       triggerCatalogRefresh,
     ],
   );
 
   const aboveComposer = useMemo(
     () =>
-      approval || pendingModel ? (
+      approval || pendingModel || pendingPermission ? (
         <div className="herdr-above-composer">
           {pendingModel ? <PendingModelBanner pending={pendingModel} /> : null}
+          {pendingPermission ? (
+            <PendingPermissionBanner
+              label={permissionLabel(pendingPermission, activeMeta?.session.agent || modelRunner, activeHarness)}
+            />
+          ) : null}
           {approval ? (
             <ApprovalCard
               key={approval.fingerprint}
               approval={approval}
               busy={busyAnswer}
+              shortcutsEnabled={!(workbenchLayout.open && (workbenchLayout.maximized || workbenchNarrow))}
               onAnswer={stableAnswer}
             />
           ) : null}
         </div>
       ) : undefined,
-    [approval, busyAnswer, pendingModel, stableAnswer],
+    [
+      activeHarness,
+      activeMeta?.session.agent,
+      approval,
+      busyAnswer,
+      modelRunner,
+      pendingModel,
+      pendingPermission,
+      stableAnswer,
+      workbenchLayout.maximized,
+      workbenchLayout.open,
+      workbenchNarrow,
+    ],
   );
 
   const afterMessages = useMemo(
     () => (
       <>
-        {active && changedFiles.files.length > 0 ? <ChangedFilesBar summary={changedFiles} /> : null}
-        {screenOpen && active ? (
-          <section className="herdr-screen-peek" aria-label="原始终端预览">
-            <header className="herdr-screen-peek-head">
-              <span>原始终端输出</span>
-              <button type="button" className="herdr-text-btn" onClick={() => setScreenOpen(false)}>
-                收起
-              </button>
-            </header>
-            <pre className="herdr-screen-peek-body">{screenText || "（终端暂无输出）"}</pre>
-          </section>
+        {active && changedFiles.files.length > 0 ? (
+          <ChangedFilesBar
+            summary={changedFiles}
+            onOpenInWorkbench={(path) => openWorkbenchTab("git", { diffFile: path })}
+          />
         ) : null}
       </>
     ),
-    [active, changedFiles, screenOpen, screenText],
+    [active, changedFiles, openWorkbenchTab],
   );
 
   const machineOnline = Boolean(machine?.online);
@@ -1443,17 +1585,19 @@ function HerdrSpaceApp({
     : undefined;
   const surfaceSendProblem = switchingModel
     ? "正在切换模型，请稍候…"
-    : machine && !machine.online
-      ? "机器未连接"
-      : active
-        ? paneStatus === "blocked"
-          ? "当前正在等待审批，请先处理上方审批卡片。"
-          : readState === "unavailable"
-            ? "暂无法读取该会话，请刷新或查看终端。"
-            : undefined
-        : catalog && catalog.state !== "ready" && catalog.state !== "unsupported"
-          ? catalogProblem(catalog)
-          : undefined;
+    : switchingPermission
+      ? "正在应用审批模式，请稍候…"
+      : machine && !machine.online
+        ? "机器未连接"
+        : active
+          ? paneStatus === "blocked"
+            ? "当前正在等待审批，请先处理上方审批卡片。"
+            : readState === "unavailable"
+              ? "暂无法读取该会话，请刷新或查看终端。"
+              : undefined
+          : catalog && catalog.state !== "ready" && catalog.state !== "unsupported"
+            ? catalogProblem(catalog)
+            : undefined;
   const surfaceWaiting = active
     ? readState === "loading"
       ? "正在读取消息…"
@@ -1462,7 +1606,9 @@ function HerdrSpaceApp({
         : "正在等待结构化消息…"
     : undefined;
   const surfaceCanSend =
-    !switchingModel && (active ? machineOnline && paneStatus !== "blocked" && readState !== "unavailable" : canStart);
+    !switchingModel &&
+    !switchingPermission &&
+    (active ? machineOnline && paneStatus !== "blocked" && readState !== "unavailable" : canStart);
 
   const surfaceState = useMemo<ConversationSurfaceState>(
     () => ({
@@ -1555,7 +1701,33 @@ function HerdrSpaceApp({
         onCloseMobile={handleCloseMobile}
       />
 
-      <SharedConversation state={surfaceState} />
+      <div
+        ref={workspaceRef}
+        className={`herdr-workspace${active && activeMeta && workbenchLayout.open ? " is-tools-open" : ""}${active && activeMeta && workbenchLayout.open && workbenchLayout.maximized ? " is-tools-maximized" : ""}`}
+      >
+        <SharedConversation state={surfaceState} />
+
+      {active && activeMeta ? (
+        <HerdrWorkbench
+          key={`${activeMeta.machine.id}:${activeMeta.session.pane_id}:${activeMeta.project.cwd || activeMeta.session.cwd}`}
+          api={api}
+          workspaceRef={workspaceRef}
+          machine={activeMeta.machine}
+          project={activeMeta.project}
+          session={activeMeta.session}
+          layout={workbenchLayout}
+          onChangeLayout={updateWorkbenchLayout}
+          focusFile={focusFile}
+          focusDiffFile={focusDiffFile}
+          onClearFocusFile={() => setFocusFile(null)}
+          onClearFocusDiffFile={() => setFocusDiffFile(null)}
+          onOpenImage={openLightbox}
+          onFleetChanged={() => void loadFleet(true)}
+          onSendRef={handleInsertRefToComposer}
+          onNarrowChange={setWorkbenchNarrow}
+        />
+      ) : null}
+      </div>
 
       {undoToast ? (
         <div className="herdr-undo-toast" role="status">
@@ -1572,9 +1744,9 @@ function HerdrSpaceApp({
         </div>
       ) : null}
 
-      {previewImage ? (
-        <div className="herdr-modal-scrim" role="dialog" aria-modal="true" aria-label="图片预览" onClick={() => setPreviewImage("")}>
-          <img className="herdr-lightbox-img" src={previewImage} alt="放大预览" />
+      {previewLightbox ? (
+        <div className="herdr-modal-scrim" role="dialog" aria-modal="true" aria-label="图片预览" onClick={closeLightbox}>
+          <img className="herdr-lightbox-img" src={previewLightbox.url} alt="放大预览" />
         </div>
       ) : null}
 

@@ -24,7 +24,7 @@ from .protocol import (
 EventCallback = Callable[[dict[str, Any]], Coroutine[Any, Any, None]]
 
 REMOTE_BRIDGE_SCRIPT = PROBE_SOURCE + r'''
-import base64, json, os, re, secrets, shutil, socket, sqlite3, subprocess, sys, threading, time
+import base64, json, mimetypes, os, re, secrets, shutil, socket, sqlite3, stat, subprocess, sys, threading, time
 from datetime import datetime, timezone
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
@@ -593,6 +593,488 @@ def handle(req):
         if not ok_magic:
             raise RuntimeError("forbidden:not a valid image file")
         return {"b64": base64.b64encode(raw_bytes).decode("ascii")}
+    if op == "list_files":
+        root = Path(p.get("cwd") or "~").expanduser().resolve()
+        if not root.is_dir():
+            return {"files": []}
+        needle = str(p.get("query") or "").strip().lower()
+        lim = max(1, min(200, int(p.get("limit", 50))))
+        skip_dirs = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", ".next", ".mypy_cache", ".pytest_cache", "target"}
+        results = []
+        visited = 0
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs and not d.startswith("."))
+            rel_dir = Path(dirpath).relative_to(root)
+            for fname in sorted(filenames):
+                if fname.startswith("."):
+                    continue
+                visited += 1
+                if visited > 4000:
+                    return {"files": results}
+                rel = str(rel_dir / fname) if str(rel_dir) != "." else fname
+                if needle and needle not in rel.lower():
+                    continue
+                results.append({"path": rel, "name": fname})
+                if len(results) >= lim:
+                    return {"files": results}
+        return {"files": results}
+    if op in {"browse_workspace", "read_workspace_file", "read_workspace_binary", "git_status", "git_diff"}:
+        _SAFE_IMG_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".ico", ".avif"}
+        _MD_EXTS = {".md", ".markdown", ".mdx"}
+        _STRIP_GIT_ENV = (
+            "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_PREFIX",
+            "GIT_SUPER_PREFIX", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
+        )
+        def _git_env():
+            e = {k: v for k, v in os.environ.items() if k not in _STRIP_GIT_ENV}
+            e["GIT_TERMINAL_PROMPT"] = "0"
+            e["GIT_OPTIONAL_LOCKS"] = "0"
+            e["GIT_CONFIG_NOSYSTEM"] = "1"
+            e["LC_ALL"] = "C"
+            return e
+        def _sniff_img(ext, head):
+            if ext == ".png" and head.startswith(b"\x89PNG\r\n\x1a\n"):
+                return "image/png"
+            if ext in {".jpg", ".jpeg"} and head.startswith(b"\xff\xd8\xff"):
+                return "image/jpeg"
+            if ext == ".gif" and head.startswith((b"GIF87a", b"GIF89a")):
+                return "image/gif"
+            if ext == ".webp" and len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+                return "image/webp"
+            if ext == ".bmp" and head.startswith(b"BM"):
+                return "image/bmp"
+            if ext == ".ico" and head.startswith((b"\x00\x00\x01\x00", b"\x00\x00\x02\x00")):
+                return "image/x-icon"
+            if ext == ".avif" and len(head) >= 12 and head[4:8] == b"ftyp":
+                return "image/avif"
+            return None
+        def _val_parts(rp):
+            if "\x00" in rp:
+                raise RuntimeError("bad_request:invalid NUL byte in path")
+            if rp.startswith("/"):
+                raise RuntimeError("forbidden:path outside workspace")
+            ps = [seg for seg in rp.split("/") if seg and seg != "."]
+            if any(seg == ".." for seg in ps):
+                raise RuntimeError("forbidden:path outside workspace")
+            return ps
+        def _resolve_under(rt, rp):
+            ps = _val_parts(rp)
+            if not ps:
+                return rt
+            cand = rt.joinpath(*ps).resolve()
+            if cand != rt and rt not in cand.parents:
+                raise RuntimeError("forbidden:path outside workspace")
+            return cand
+        def _open_reg(rt, rp):
+            ps = _val_parts(rp)
+            if not ps:
+                raise RuntimeError("bad_request:missing rel_path")
+            dfl = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+            ffl = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            cfd = os.open(str(rt), dfl)
+            try:
+                for seg in ps[:-1]:
+                    try:
+                        nfd = os.open(seg, dfl, dir_fd=cfd)
+                    except OSError as exc:
+                        raise RuntimeError(("forbidden:" if exc.errno == 40 else "not_found:") + seg) from exc
+                    os.close(cfd)
+                    cfd = nfd
+                try:
+                    fd = os.open(ps[-1], ffl, dir_fd=cfd)
+                except OSError as exc:
+                    if exc.errno == 40:
+                        res_p = _resolve_under(rt, "/".join(ps))
+                        if not res_p.is_file():
+                            raise RuntimeError(f"not_found:{rp}") from exc
+                        fd = os.open(str(res_p), os.O_RDONLY)
+                    else:
+                        raise RuntimeError(f"not_found:{rp}") from exc
+                st_r = os.fstat(fd)
+                if not stat.S_ISREG(st_r.st_mode):
+                    os.close(fd)
+                    raise RuntimeError(f"bad_request:not a regular file {rp}")
+                return fd, st_r, "/".join(ps)
+            finally:
+                os.close(cfd)
+        def _git_bytes(args, cwd_p, timeout=10.0, max_out=2 * 1024 * 1024):
+            cmd = [
+                "git", "--no-optional-locks", "-c", "core.fsmonitor=false",
+                "-c", "core.quotePath=false", "-c", "diff.external=", "-c", "diff.mnemonicPrefix=false",
+                *args,
+            ]
+            proc = subprocess.Popen(cmd, cwd=str(cwd_p), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_git_env())
+            chunks = []
+            err_holder = [b""]
+            tot = 0
+            trunc = False
+            timed_out = [False]
+            def _kill_on_timeout():
+                timed_out[0] = True
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            def _drain_err():
+                try:
+                    err_holder[0] = proc.stderr.read(65536)
+                except Exception:
+                    pass
+            timer = threading.Timer(timeout, _kill_on_timeout)
+            err_t = threading.Thread(target=_drain_err, daemon=True)
+            timer.start()
+            err_t.start()
+            try:
+                while True:
+                    chunk = proc.stdout.read(65536)
+                    if not chunk:
+                        break
+                    if tot + len(chunk) > max_out:
+                        rem = max(0, max_out - tot)
+                        if rem:
+                            chunks.append(chunk[:rem])
+                            tot += rem
+                        trunc = True
+                        proc.kill()
+                        break
+                    chunks.append(chunk)
+                    tot += len(chunk)
+                rc = proc.wait(timeout=2.0)
+                err_t.join(timeout=1.0)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+                return 124, b"".join(chunks), b"git error", True
+            finally:
+                timer.cancel()
+            if timed_out[0]:
+                return 124, b"".join(chunks), b"git timeout", True
+            return rc, b"".join(chunks), err_holder[0], trunc
+        def _git_scope(rt):
+            rc, out, _, _ = _git_bytes(["rev-parse", "--show-toplevel"], rt, timeout=5.0, max_out=16384)
+            if rc != 0 or not out.strip():
+                return None
+            tl = Path(out.decode("utf-8", errors="replace").strip()).resolve()
+            try:
+                rpfx = rt.relative_to(tl).as_posix()
+                if rpfx == ".":
+                    rpfx = ""
+            except ValueError:
+                return None
+            return tl, rpfx
+        def _strip_pfx(rp, pfx):
+            if not pfx:
+                return rp
+            return rp[len(pfx) + 1:] if rp.startswith(pfx + "/") else None
+        def _parse_ns_z(raw_b, pfx):
+            res = {}
+            toks = raw_b.split(b"\x00")
+            i, n = 0, len(toks)
+            while i < n:
+                t = toks[i]
+                i += 1
+                if not t:
+                    continue
+                ps = t.decode("utf-8", errors="replace").split("\t", 2)
+                if len(ps) < 3:
+                    continue
+                av = None if ps[0] == "-" else (int(ps[0]) if ps[0].isdigit() else None)
+                dv = None if ps[1] == "-" else (int(ps[1]) if ps[1].isdigit() else None)
+                if ps[2] == "":
+                    if i + 1 < n:
+                        new_p = toks[i + 1].decode("utf-8", errors="replace")
+                        i += 2
+                        mp = _strip_pfx(new_p, pfx)
+                        if mp is not None:
+                            res[mp] = (av, dv)
+                else:
+                    mp = _strip_pfx(ps[2], pfx)
+                    if mp is not None:
+                        res[mp] = (av, dv)
+            return res
+        def _parse_porc_z(raw_b, pfx):
+            toks = raw_b.split(b"\x00")
+            out = []
+            i, n = 0, len(toks)
+            while i < n:
+                t = toks[i]
+                i += 1
+                if len(t) < 4:
+                    continue
+                xy = t[:2].decode("ascii", errors="replace")
+                rp = t[3:].decode("utf-8", errors="replace")
+                if xy[0] in ("R", "C") or xy[1] in ("R", "C"):
+                    if i < n:
+                        i += 1
+                mp = _strip_pfx(rp, pfx)
+                if mp is None:
+                    continue
+                if xy == "??":
+                    stt, unt = "A", True
+                elif "U" in xy or xy in {"AA", "DD"}:
+                    stt, unt = "U", False
+                elif xy[0] == "D" or xy[1] == "D":
+                    stt, unt = "D", False
+                elif xy[0] == "A" or xy[1] == "A":
+                    stt, unt = "A", False
+                elif xy[0] == "R" or xy[1] == "R":
+                    stt, unt = "R", False
+                else:
+                    stt, unt = "M", False
+                out.append({"path": mp, "status": stt, "untracked": unt})
+            return out
+
+        root = Path(p.get("cwd") or "").expanduser().resolve()
+        if not root.is_dir():
+            raise RuntimeError(f"not_found:dir missing {root}")
+
+        if op == "browse_workspace":
+            rel_dir = str(p.get("rel_dir") or "")
+            target = _resolve_under(root, rel_dir)
+            if not target.is_dir():
+                raise RuntimeError(f"not_found:dir missing {rel_dir}")
+            show_hidden = bool(p.get("show_hidden", False))
+            scanned = []
+            with os.scandir(target) as it:
+                for de in it:
+                    name = de.name
+                    if name == ".git" or (not show_hidden and name.startswith(".")):
+                        continue
+                    try:
+                        lst = de.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if stat.S_ISLNK(lst.st_mode):
+                        try:
+                            res_p = Path(de.path).resolve()
+                        except OSError:
+                            continue
+                        if res_p != root and root not in res_p.parents:
+                            continue
+                        try:
+                            st_r = res_p.stat()
+                        except OSError:
+                            continue
+                    else:
+                        st_r = lst
+                    is_dir = stat.S_ISDIR(st_r.st_mode)
+                    if not is_dir and not stat.S_ISREG(st_r.st_mode):
+                        continue
+                    scanned.append((not is_dir, name.lower(), {
+                        "name": name,
+                        "path": Path(de.path).relative_to(root).as_posix(),
+                        "kind": "directory" if is_dir else "file",
+                        "size": 0 if is_dir else int(st_r.st_size),
+                        "mtime_ms": int(st_r.st_mtime * 1000),
+                    }))
+            scanned.sort(key=lambda x: (x[0], x[1]))
+            total_e = len(scanned)
+            trunc = total_e > 400
+            entries = [x[2] for x in scanned[:400]]
+            cur_rel = "" if target == root else target.relative_to(root).as_posix()
+            parent_rel = None if not cur_rel else ("" if "/" not in cur_rel else cur_rel.rsplit("/", 1)[0])
+            return {"root": str(root), "dir": cur_rel, "parent": parent_rel, "truncated": trunc, "total": total_e, "entries": entries}
+
+        if op == "read_workspace_file":
+            rel_path = str(p.get("rel_path") or "")
+            cap = max(4096, min(1024 * 1024, int(p.get("max_bytes", 262144))))
+            commit = str(p.get("commit") or "").strip()
+            if commit:
+                if any(c not in "0123456789abcdefABCDEF" for c in commit):
+                    raise RuntimeError("bad_request:invalid commit sha")
+                ps = _val_parts(rel_path)
+                if not ps:
+                    raise RuntimeError("bad_request:missing rel_path")
+                clean_rel = "/".join(ps)
+                sc = _git_scope(root)
+                if not sc:
+                    raise RuntimeError("not_found:not a git repo")
+                tl, rpfx = sc
+                repo_rel = f"{rpfx}/{clean_rel}" if rpfx else clean_rel
+                rc_s, raw_b, _, trunc = _git_bytes(["show", f"{commit}:{repo_rel}"], tl, timeout=10.0, max_out=cap + 1)
+                if rc_s != 0 and not trunc:
+                    raise RuntimeError(f"not_found:{clean_rel} at {commit[:8]}")
+                if len(raw_b) > cap:
+                    raw_b = raw_b[:cap]
+                    trunc = True
+                nm = Path(clean_rel).name
+                ext = Path(clean_rel).suffix.lower()
+                mime = mimetypes.guess_type(nm)[0] or "text/plain"
+                is_bin = b"\x00" in raw_b[:8192]
+                return {"path": clean_rel, "name": nm, "size": len(raw_b), "mtime_ms": 0, "mime": mime, "is_binary": is_bin, "is_image": False, "is_markdown": (not is_bin) and (ext in _MD_EXTS), "truncated": trunc, "text": "" if is_bin else raw_b.decode("utf-8", errors="replace")}
+            fd, st_r, clean_rel = _open_reg(root, rel_path)
+            with os.fdopen(fd, "rb") as fh:
+                raw_b = fh.read(cap + 1)
+            nm = Path(clean_rel).name
+            ext = Path(clean_rel).suffix.lower()
+            mime = mimetypes.guess_type(nm)[0] or "text/plain"
+            if ext in _SAFE_IMG_EXTS:
+                sniffed = _sniff_img(ext, raw_b[:32])
+                if sniffed:
+                    return {"path": clean_rel, "name": nm, "size": int(st_r.st_size), "mtime_ms": int(st_r.st_mtime * 1000), "mime": sniffed, "is_binary": True, "is_image": True, "is_markdown": False, "truncated": False, "text": ""}
+            trunc = len(raw_b) > cap
+            if trunc:
+                raw_b = raw_b[:cap]
+            if b"\x00" in raw_b[:8192]:
+                return {"path": clean_rel, "name": nm, "size": int(st_r.st_size), "mtime_ms": int(st_r.st_mtime * 1000), "mime": mime, "is_binary": True, "is_image": False, "is_markdown": False, "truncated": False, "text": ""}
+            return {"path": clean_rel, "name": nm, "size": int(st_r.st_size), "mtime_ms": int(st_r.st_mtime * 1000), "mime": mime, "is_binary": False, "is_image": False, "is_markdown": ext in _MD_EXTS, "truncated": trunc, "text": raw_b.decode("utf-8", errors="replace")}
+
+        if op == "read_workspace_binary":
+            rel_path = str(p.get("rel_path") or "")
+            fd, st_r, clean_rel = _open_reg(root, rel_path)
+            ext = Path(clean_rel).suffix.lower()
+            if ext not in _SAFE_IMG_EXTS:
+                os.close(fd)
+                raise RuntimeError("forbidden:only raster image preview supported")
+            if st_r.st_size > 12 * 1024 * 1024:
+                os.close(fd)
+                raise RuntimeError("too_large:image exceeds 12MB")
+            with os.fdopen(fd, "rb") as fh:
+                raw_b = fh.read(12 * 1024 * 1024 + 1)
+            if len(raw_b) > 12 * 1024 * 1024:
+                raise RuntimeError("too_large:image exceeds 12MB")
+            media = _sniff_img(ext, raw_b[:32])
+            if not media:
+                raise RuntimeError("bad_request:invalid image header")
+            return {"b64": base64.b64encode(raw_b).decode("ascii"), "media": media}
+
+        if op == "git_status":
+            sc = _git_scope(root)
+            scope = str(p.get("scope") or "wt").strip()
+            if not sc:
+                return {"is_git_repo": False, "toplevel": "", "branch": "", "scope": scope or "wt", "files": [], "commits": [], "total_added": 0, "total_removed": 0, "total_files": 0, "truncated": False}
+            tl, rpfx = sc
+            sp_args = ["--", f":(literal){rpfx}"] if rpfx else []
+            rc_b, br_b, _, _ = _git_bytes(["rev-parse", "--abbrev-ref", "HEAD"], tl, timeout=5.0, max_out=4096)
+            branch = br_b.decode("utf-8", errors="replace").strip() if rc_b == 0 else ""
+            rc_l, log_b, _, _ = _git_bytes(["log", "-n", "20", "--format=%H%x1f%h%x1f%s%x1f%cr%x1f%an", *sp_args], tl, timeout=6.0, max_out=65536)
+            commits = []
+            if rc_l == 0:
+                for ln in log_b.decode("utf-8", errors="replace").splitlines():
+                    ps = ln.split("\x1f")
+                    if len(ps) >= 5:
+                        commits.append({"sha": ps[0], "short": ps[1], "subject": ps[2], "time": ps[3], "author": ps[4]})
+            files = []
+            total_f = 0
+            trunc = False
+            if scope.startswith("commit:"):
+                sha = scope[7:].strip()
+                if not sha or any(c not in "0123456789abcdefABCDEF" for c in sha):
+                    raise RuntimeError("bad_request:invalid commit sha")
+                rc1, ns_b, _, _ = _git_bytes(["show", "--numstat", "-z", "--no-textconv", "--format=", sha, *sp_args], tl)
+                rc2, st_b, _, _ = _git_bytes(["show", "--name-status", "-z", "--no-textconv", "--format=", sha, *sp_args], tl)
+                if rc1 != 0 or rc2 != 0:
+                    raise RuntimeError(f"not_found:commit {sha}")
+                ns = _parse_ns_z(ns_b, rpfx)
+                toks = st_b.split(b"\x00")
+                idx = 0
+                while idx < len(toks):
+                    cb = toks[idx]
+                    idx += 1
+                    if not cb:
+                        continue
+                    code = cb.decode("ascii", errors="replace").strip()
+                    if not code:
+                        continue
+                    if code[0] in ("R", "C") and idx + 1 < len(toks):
+                        fp = toks[idx + 1].decode("utf-8", errors="replace")
+                        idx += 2
+                    elif idx < len(toks):
+                        fp = toks[idx].decode("utf-8", errors="replace")
+                        idx += 1
+                    else:
+                        break
+                    mp = _strip_pfx(fp, rpfx)
+                    if mp is None:
+                        continue
+                    a, r_cnt = ns.get(mp, (None, None))
+                    files.append({"path": mp, "status": code[:1] if code[:1] in {"A", "D", "R", "C", "M", "T"} else "M", "untracked": False, "added": a, "removed": r_cnt})
+                total_f = len(files)
+                if total_f > 500:
+                    trunc = True
+                    files = files[:500]
+            else:
+                scope = "wt"
+                rc_st, st_b, _, st_trunc = _git_bytes(["status", "--porcelain=v1", "-z", "-uall", *sp_args], tl)
+                rc_hd, _, _, _ = _git_bytes(["rev-parse", "--verify", "HEAD"], tl, timeout=4.0, max_out=256)
+                if rc_hd == 0:
+                    rc_ns, ns_b, _, _ = _git_bytes(["diff", "--numstat", "-z", "--no-textconv", "HEAD", *sp_args], tl)
+                else:
+                    rc_ns, ns_b, _, _ = _git_bytes(["diff", "--cached", "--numstat", "-z", "--no-textconv", *sp_args], tl)
+                ns = _parse_ns_z(ns_b, rpfx) if rc_ns == 0 else {}
+                parsed = _parse_porc_z(st_b, rpfx) if (rc_st == 0 or st_trunc) else []
+                total_f = len(parsed)
+                if total_f > 500 or st_trunc:
+                    trunc = True
+                    parsed = parsed[:500]
+                for row in parsed:
+                    rp = row["path"]
+                    a, r_cnt = ns.get(rp, (None, None))
+                    if row["untracked"] and a is None:
+                        try:
+                            fd, st_u, _ = _open_reg(root, rp)
+                            if st_u.st_size <= 2 * 1024 * 1024:
+                                with os.fdopen(fd, "rb") as fh:
+                                    rb = fh.read(2 * 1024 * 1024 + 1)
+                                if len(rb) <= 2 * 1024 * 1024 and b"\x00" not in rb[:8192]:
+                                    a, r_cnt = rb.count(b"\n") + (1 if rb and not rb.endswith(b"\n") else 0), 0
+                            else:
+                                os.close(fd)
+                        except Exception:
+                            pass
+                    files.append({"path": rp, "status": row["status"], "untracked": row["untracked"], "added": a, "removed": r_cnt})
+            ta = sum(int(f["added"]) for f in files if isinstance(f.get("added"), int))
+            tr = sum(int(f["removed"]) for f in files if isinstance(f.get("removed"), int))
+            return {"is_git_repo": True, "toplevel": str(tl), "branch": branch, "scope": scope, "files": files, "commits": commits, "total_added": ta, "total_removed": tr, "total_files": total_f, "truncated": trunc}
+
+        if op == "git_diff":
+            sc = _git_scope(root)
+            if not sc:
+                raise RuntimeError("not_found:not a git repo")
+            tl, rpfx = sc
+            raw_p = str(p.get("path") or "")
+            clean_p = "/".join(_val_parts(raw_p)) if raw_p.strip() else ""
+            repo_target = f"{rpfx}/{clean_p}" if (rpfx and clean_p) else (clean_p or rpfx)
+            p_args = ["--", f":(literal){repo_target}"] if repo_target else []
+            commit = str(p.get("commit") or "").strip()
+            cap = max(8192, min(1024 * 1024, int(p.get("max_bytes", 262144))))
+            if commit:
+                if any(c not in "0123456789abcdefABCDEF" for c in commit):
+                    raise RuntimeError("bad_request:invalid commit sha")
+                rc_d, raw_patch, _, trunc = _git_bytes(["show", "--no-ext-diff", "--no-textconv", "--format=", commit, *p_args], tl, timeout=12.0, max_out=cap + 1)
+                if rc_d != 0 and not trunc:
+                    raise RuntimeError(f"not_found:diff for {commit}")
+                patch = raw_patch[:cap].decode("utf-8", errors="replace")
+                is_bin = "Binary files " in patch or "GIT binary patch" in patch
+                return {"path": clean_p, "commit": commit, "patch": patch, "is_binary": is_bin, "truncated": trunc or len(raw_patch) > cap}
+            rc_hd, _, _, _ = _git_bytes(["rev-parse", "--verify", "HEAD"], tl, timeout=4.0, max_out=256)
+            cmd = (["diff", "--no-ext-diff", "--no-textconv", "HEAD"] if rc_hd == 0 else ["diff", "--cached", "--no-ext-diff", "--no-textconv"]) + p_args
+            rc_d, raw_patch, _, trunc = _git_bytes(cmd, tl, timeout=12.0, max_out=cap + 1)
+            if rc_d != 0 and not trunc:
+                raise RuntimeError("io_error:git diff failed")
+            patch = raw_patch[:cap].decode("utf-8", errors="replace")
+            is_trunc = trunc or len(raw_patch) > cap
+            if not patch.strip() and clean_p:
+                rc_st, st_b, _, _ = _git_bytes(["status", "--porcelain=v1", "-z", "-uall", "--", f":(literal){repo_target}"], tl, timeout=6.0, max_out=16384)
+                entries = _parse_porc_z(st_b, rpfx) if rc_st == 0 else []
+                if any(e["path"] == clean_p and e.get("untracked") for e in entries):
+                    fd, _, c_rel = _open_reg(root, clean_p)
+                    with os.fdopen(fd, "rb") as fh:
+                        rb = fh.read(cap + 1)
+                    if b"\x00" in rb[:8192]:
+                        return {"path": clean_p, "commit": "", "patch": "", "is_binary": True, "truncated": False}
+                    u_trunc = len(rb) > cap
+                    if u_trunc:
+                        rb = rb[:cap]
+                    lns = rb.decode("utf-8", errors="replace").splitlines()
+                    patch = "\n".join([f"diff --git a/{c_rel} b/{c_rel}", "new file mode 100644", "--- /dev/null", f"+++ b/{c_rel}", f"@@ -0,0 +1,{len(lns)} @@", *[f"+{x}" for x in lns]])
+                    return {"path": clean_p, "commit": "", "patch": patch, "is_binary": False, "truncated": u_trunc}
+            is_bin = "Binary files " in patch or "GIT binary patch" in patch
+            return {"path": clean_p, "commit": "", "patch": patch, "is_binary": is_bin, "truncated": is_trunc}
     raise RuntimeError(f"bad_request:unknown op {op}")
 
 def respond(req):
@@ -606,13 +1088,25 @@ def respond(req):
 
 start_sub_thread()
 emit({"kind": "hello", "home": str(Path.home())})
-with ThreadPoolExecutor(max_workers=2) as catalog_pool:
+_ASYNC_OPS = {"model_catalog", "list_files", "browse_workspace", "read_workspace_file", "read_workspace_binary", "git_status", "git_diff"}
+_ASYNC_SEM = threading.BoundedSemaphore(16)
+
+def _run_async_req(req):
+    try:
+        respond(req)
+    finally:
+        _ASYNC_SEM.release()
+
+with ThreadPoolExecutor(max_workers=4) as worker_pool:
     for raw in sys.stdin:
         if not raw.strip():
             continue
         req = json.loads(raw)
-        if req.get("op") == "model_catalog":
-            catalog_pool.submit(respond, req)
+        if req.get("op") in _ASYNC_OPS:
+            if not _ASYNC_SEM.acquire(blocking=False):
+                emit({"kind": "res", "id": req.get("id"), "error": {"code": "busy", "message": "远端工作区并发请求过多，请稍后重试"}})
+            else:
+                worker_pool.submit(_run_async_req, req)
         else:
             respond(req)
 '''
@@ -983,6 +1477,31 @@ class RemoteHerdrClient:
     async def read_image(self, path: str) -> bytes:
         res = await self._request("read_image", {"path": path}, timeout=20.0)
         return base64.b64decode(res.get("b64") or "")
+
+    async def list_files(self, cwd: str, query: str = "", limit: int = 50) -> list[dict[str, str]]:
+        res = await self._request("list_files", {"cwd": cwd, "query": query, "limit": limit}, timeout=15.0)
+        raw_files = res.get("files")
+        return [dict(item) for item in raw_files if isinstance(item, dict)] if isinstance(raw_files, list) else []
+
+    async def browse_workspace(self, cwd: str, rel_dir: str = "", *, show_hidden: bool = False) -> dict[str, Any]:
+        return await self._request("browse_workspace", {"cwd": cwd, "rel_dir": rel_dir, "show_hidden": show_hidden}, timeout=15.0)
+
+    async def read_workspace_file(self, cwd: str, rel_path: str, *, max_bytes: int = 262_144, commit: str = "") -> dict[str, Any]:
+        return await self._request(
+            "read_workspace_file",
+            {"cwd": cwd, "rel_path": rel_path, "max_bytes": max_bytes, "commit": commit},
+            timeout=20.0,
+        )
+
+    async def read_workspace_binary(self, cwd: str, rel_path: str) -> tuple[bytes, str]:
+        res = await self._request("read_workspace_binary", {"cwd": cwd, "rel_path": rel_path}, timeout=25.0)
+        return base64.b64decode(res.get("b64") or ""), str(res.get("media") or "application/octet-stream")
+
+    async def git_status(self, cwd: str, scope: str = "wt") -> dict[str, Any]:
+        return await self._request("git_status", {"cwd": cwd, "scope": scope}, timeout=20.0)
+
+    async def git_diff(self, cwd: str, path: str = "", commit: str = "", *, max_bytes: int = 262_144) -> dict[str, Any]:
+        return await self._request("git_diff", {"cwd": cwd, "path": path, "commit": commit, "max_bytes": max_bytes}, timeout=20.0)
 
     async def close(self) -> None:
         self._disconnected.set()

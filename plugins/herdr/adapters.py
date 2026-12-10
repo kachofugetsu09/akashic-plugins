@@ -85,22 +85,143 @@ HARNESS_CATALOG: tuple[dict[str, Any], ...] = (
         "supports_worktree": True,
         "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"],
         "models": [],
+        "default_permission": "on_request",
+        "permission_modes": [
+            {
+                "id": "on_request",
+                "label": "按需审批",
+                "desc": "模型按需请求人工确认（-a on-request）",
+                "flag": "-a on-request",
+                "tone": "default",
+            },
+            {
+                "id": "plan",
+                "label": "只读规划",
+                "desc": "只读沙箱，禁止写入与改写文件（-s read-only）",
+                "flag": "-s read-only",
+                "tone": "plan",
+            },
+            {
+                "id": "auto_review",
+                "label": "自动审查",
+                "desc": "工作区可写 + 自动审批审查（--approve-for-me）",
+                "flag": "--approve-for-me",
+                "tone": "default",
+            },
+            {
+                "id": "never",
+                "label": "工作区全自动",
+                "desc": "不弹窗确认，显式锁定工作区可写沙箱（-s workspace-write -a never）",
+                "flag": "-s workspace-write -a never",
+                "tone": "warn",
+            },
+            {
+                "id": "bypass",
+                "label": "跳过审批与沙箱",
+                "desc": "绕过审批与沙箱隔离，命令直接执行（高风险）",
+                "flag": "--dangerously-bypass-approvals-and-sandbox",
+                "tone": "danger",
+            },
+        ],
     },
     {
         "id": "agy",
         "label": "Antigravity",
         "short": "Google agy CLI",
         "supports_worktree": True,
-        "efforts": [],
+        "efforts": ["low", "medium", "high", "xhigh", "max"],
         "models": [],
+        "default_permission": "default",
+        "permission_modes": [
+            {
+                "id": "default",
+                "label": "默认审批",
+                "desc": "Antigravity 默认模式，按配置审批编辑与命令",
+                "flag": "default",
+                "tone": "default",
+            },
+            {
+                "id": "accept_edits",
+                "label": "自动接受编辑",
+                "desc": "自动放行文件编辑，Shell 命令仍需确认（--mode accept-edits）",
+                "flag": "--mode accept-edits",
+                "tone": "default",
+            },
+            {
+                "id": "plan",
+                "label": "计划模式",
+                "desc": "只读调研与规划方案，不修改代码（--mode plan）",
+                "flag": "--mode plan",
+                "tone": "plan",
+            },
+            {
+                "id": "auto",
+                "label": "自动模式",
+                "desc": "启用 Antigravity Auto 模式（--mode auto）",
+                "flag": "--mode auto",
+                "tone": "warn",
+            },
+            {
+                "id": "bypass",
+                "label": "跳过全部确认",
+                "desc": "无条件放行所有工具审批（--dangerously-skip-permissions）",
+                "flag": "--dangerously-skip-permissions",
+                "tone": "danger",
+            },
+        ],
     },
     {
         "id": "claude",
         "label": "Claude Code",
         "short": "Anthropic CLI",
         "supports_worktree": True,
-        "efforts": [],
+        "efforts": ["low", "medium", "high", "max"],
         "models": [],
+        "default_permission": "default",
+        "permission_modes": [
+            {
+                "id": "default",
+                "label": "默认审批",
+                "desc": "修改文件与执行命令前确认（--permission-mode default）",
+                "flag": "--permission-mode default",
+                "tone": "default",
+            },
+            {
+                "id": "accept_edits",
+                "label": "自动接受编辑",
+                "desc": "自动放行文件编辑，命令仍需确认（--permission-mode acceptEdits）",
+                "flag": "--permission-mode acceptEdits",
+                "tone": "default",
+            },
+            {
+                "id": "plan",
+                "label": "计划模式",
+                "desc": "只读分析与规划（--permission-mode plan）",
+                "flag": "--permission-mode plan",
+                "tone": "plan",
+            },
+            {
+                "id": "dont_ask",
+                "label": "静默拒绝审批",
+                "desc": "自动拒绝原本需要审批的工具调用（--permission-mode dontAsk）",
+                "flag": "--permission-mode dontAsk",
+                "tone": "warn",
+            },
+            {
+                "id": "auto",
+                "label": "自动模式",
+                "desc": "由 Claude 分类器放行安全工具调用（--permission-mode auto）",
+                "flag": "--permission-mode auto",
+                "tone": "warn",
+            },
+            {
+                "id": "bypass",
+                "label": "跳过全部确认",
+                "desc": "绕过全部权限检查，直接执行工具与命令（高风险）",
+                "flag": "--dangerously-skip-permissions",
+                "tone": "danger",
+            },
+        ],
     },
     {
         "id": "opencode",
@@ -109,8 +230,104 @@ HARNESS_CATALOG: tuple[dict[str, Any], ...] = (
         "supports_worktree": True,
         "efforts": [],
         "models": [],
+        "default_permission": "default",
+        "permission_modes": [
+            {
+                "id": "default",
+                "label": "默认策略",
+                "desc": "遵循 OpenCode 自身权限配置",
+                "flag": "default",
+                "tone": "default",
+            },
+        ],
     },
 )
+
+_HARNESS_BY_ID: dict[str, dict[str, Any]] = {str(item["id"]): item for item in HARNESS_CATALOG}
+
+_PERMISSION_ALIASES: dict[str, dict[str, str]] = {
+    "codex": {
+        "ask": "on_request",
+        "default": "on_request",
+        "on-request": "on_request",
+        "on_request": "on_request",
+        "accept_edits": "auto_review",
+        "accept-edits": "auto_review",
+        "auto_review": "auto_review",
+        "approve-for-me": "auto_review",
+        "plan": "plan",
+        "read-only": "plan",
+        "read_only": "plan",
+        "auto": "never",
+        "never": "never",
+        "bypass": "bypass",
+        "yolo": "bypass",
+        "dangerously-bypass-approvals-and-sandbox": "bypass",
+    },
+    "agy": {
+        "ask": "default",
+        "default": "default",
+        "request-review": "default",
+        "accept_edits": "accept_edits",
+        "accept-edits": "accept_edits",
+        "acceptedits": "accept_edits",
+        "plan": "plan",
+        "auto": "auto",
+        "bypass": "bypass",
+        "bypasspermissions": "bypass",
+        "bypass_permissions": "bypass",
+        "always-proceed": "bypass",
+        "dangerously-skip-permissions": "bypass",
+    },
+    "claude": {
+        "ask": "default",
+        "default": "default",
+        "accept_edits": "accept_edits",
+        "accept-edits": "accept_edits",
+        "acceptedits": "accept_edits",
+        "plan": "plan",
+        "auto": "auto",
+        "dontask": "dont_ask",
+        "dont_ask": "dont_ask",
+        "dont-ask": "dont_ask",
+        "bypass": "bypass",
+        "bypasspermissions": "bypass",
+        "bypass_permissions": "bypass",
+        "dangerously-skip-permissions": "bypass",
+    },
+    "opencode": {
+        "ask": "default",
+        "default": "default",
+    },
+}
+
+
+def default_permission_mode(kind: str) -> str:
+    h = _HARNESS_BY_ID.get(kind.strip().lower())
+    return str(h.get("default_permission") or "default") if h else "default"
+
+
+def valid_permission_modes(kind: str) -> tuple[str, ...]:
+    h = _HARNESS_BY_ID.get(kind.strip().lower())
+    if not h:
+        return ("default",)
+    return tuple(str(m["id"]) for m in h.get("permission_modes", []) if isinstance(m, dict) and m.get("id"))
+
+
+def normalize_permission_mode(kind: str, permission: str, *, strict: bool = False) -> str:
+    """将权限模式按具体运行器归一为规范 ID；strict=True 时拒绝不支持的值。"""
+    k = kind.strip().lower()
+    raw = (permission or "").strip().lower()
+    if not raw:
+        return default_permission_mode(k)
+    valid = valid_permission_modes(k)
+    aliases = _PERMISSION_ALIASES.get(k, {})
+    mapped = aliases.get(raw, raw)
+    if mapped in valid:
+        return mapped
+    if strict:
+        raise ValueError(f"运行器 {k or '未知'} 不支持权限模式 {permission!r}（支持：{', '.join(valid)}）")
+    return default_permission_mode(k)
 
 
 def clip_text(text: str, limit: int) -> str:
@@ -209,23 +426,27 @@ def summarize_tool(name: str, args: dict[str, Any]) -> str | None:
     return clip_text(compact, 140)
 
 
-def build_launch_args(kind: str, model: str = "", effort: str = "", permission: str = "ask") -> list[str]:
+def build_launch_args(kind: str, model: str = "", effort: str = "", permission: str = "") -> list[str]:
     """按 Harness 原生 CLI 语义构造透传在 `herdr agent start ... --` 之后的参数。"""
     args: list[str] = []
     k = kind.strip().lower()
     m = model.strip()
     eff = effort.strip().lower()
-    perm = permission.strip().lower()
+    perm = normalize_permission_mode(k, permission, strict=False)
 
     if k == "codex":
         if m:
             args.extend(["-m", m])
         if eff in {"low", "medium", "high", "xhigh", "max", "ultra"}:
             args.extend(["-c", f'model_reasoning_effort="{eff}"'])
-        if perm == "auto":
-            args.extend(["-a", "never"])
+        if perm == "bypass":
+            args.append("--dangerously-bypass-approvals-and-sandbox")
+        elif perm == "never":
+            args.extend(["-s", "workspace-write", "-a", "never"])
+        elif perm == "auto_review":
+            args.append("--approve-for-me")
         elif perm == "plan":
-            args.extend(["-s", "read-only"])
+            args.extend(["-s", "read-only", "-a", "on-request"])
         else:
             args.extend(["-a", "on-request"])
     elif k == "agy":
@@ -233,17 +454,31 @@ def build_launch_args(kind: str, model: str = "", effort: str = "", permission: 
             args.extend(["--model", m])
         if eff in {"low", "medium", "high", "xhigh", "max"}:
             args.extend(["--effort", eff])
-        if perm == "auto":
+        if perm == "bypass":
             args.append("--dangerously-skip-permissions")
+        elif perm == "accept_edits":
+            args.extend(["--mode", "accept-edits"])
         elif perm == "plan":
             args.extend(["--mode", "plan"])
+        elif perm == "auto":
+            args.extend(["--mode", "auto"])
     elif k == "claude":
         if m:
             args.extend(["--model", m])
-        if perm == "auto":
+        if eff in {"low", "medium", "high", "max"}:
+            args.extend(["--effort", eff])
+        if perm == "bypass":
             args.append("--dangerously-skip-permissions")
+        elif perm == "accept_edits":
+            args.extend(["--permission-mode", "acceptEdits"])
         elif perm == "plan":
             args.extend(["--permission-mode", "plan"])
+        elif perm == "dont_ask":
+            args.extend(["--permission-mode", "dontAsk"])
+        elif perm == "auto":
+            args.extend(["--permission-mode", "auto"])
+        elif perm == "default":
+            args.extend(["--permission-mode", "default"])
     elif m:
         args.extend(["--model", m])
     return args
@@ -1591,6 +1826,7 @@ def extract_session_meta(agent: str, path: Path) -> dict[str, str]:
     title = ""
     model = ""
     effort = ""
+    permission = ""
 
     if a == "claude":
         custom = ""
@@ -1609,6 +1845,7 @@ def extract_session_meta(agent: str, path: Path) -> dict[str, str]:
                         and b'"type": "user"' not in raw_line
                         and b'"custom-title"' not in raw_line
                         and b'"summary"' not in raw_line
+                        and b'"permissionMode"' not in raw_line
                         and b'"type":"assistant"' not in raw_line
                         and b'"type": "assistant"' not in raw_line
                     ):
@@ -1618,6 +1855,8 @@ def extract_session_meta(agent: str, path: Path) -> dict[str, str]:
                     except json.JSONDecodeError:
                         continue
                     rtype = rec.get("type")
+                    if isinstance(rec.get("permissionMode"), str) and rec["permissionMode"].strip():
+                        permission = normalize_permission_mode("claude", rec["permissionMode"], strict=False)
                     if rtype == "custom-title" and isinstance(rec.get("customTitle"), str):
                         custom = rec["customTitle"].strip()
                     elif rtype == "summary" and isinstance(rec.get("summary"), str) and not summary:
@@ -1641,16 +1880,18 @@ def extract_session_meta(agent: str, path: Path) -> dict[str, str]:
                             first_user = cleaned
                     if first_user and model and scanned > 128 * 1024:
                         break
-                # 读尾段 32KB 捕获最新 custom-title 或模型切换
+                # 读尾段 32KB 捕获最新 custom-title、权限模式或模型切换
                 if st.st_size > scanned:
                     f.seek(max(0, st.st_size - 32 * 1024))
                     for raw_line in f.read(32 * 1024).splitlines()[1:]:
-                        if b'"custom-title"' not in raw_line and b'"model"' not in raw_line:
+                        if b'"custom-title"' not in raw_line and b'"model"' not in raw_line and b'"permissionMode"' not in raw_line:
                             continue
                         try:
                             rec = json.loads(raw_line.decode("utf-8", errors="replace"))
                         except json.JSONDecodeError:
                             continue
+                        if isinstance(rec.get("permissionMode"), str) and rec["permissionMode"].strip():
+                            permission = normalize_permission_mode("claude", rec["permissionMode"], strict=False)
                         if rec.get("type") == "custom-title" and isinstance(rec.get("customTitle"), str):
                             custom = rec["customTitle"].strip()
                         elif rec.get("type") == "assistant":
@@ -1705,6 +1946,26 @@ def extract_session_meta(agent: str, path: Path) -> dict[str, str]:
                         model = payload["model"].strip()
                     if isinstance(payload.get("effort"), str) and payload["effort"].strip():
                         effort = payload["effort"].strip()
+                    ap = payload.get("approval_policy")
+                    sp = payload.get("sandbox_policy")
+                    reviewer = payload.get("approval_reviewer")
+                    # Codex 新版落盘把沙箱类型写在 sandbox_policy.type（旧版为 mode）；必须优先读取 type 避免把 danger-full-access 误判为沙箱内
+                    sp_val = (sp.get("type") or sp.get("mode")) if isinstance(sp, dict) else (sp if isinstance(sp, str) else "")
+                    sp_low = str(sp_val or "").strip().lower()
+                    ap_low = ap.strip().lower() if isinstance(ap, str) and ap.strip() else ""
+                    if sp_low in {"read-only", "read_only"}:
+                        permission = "plan"
+                    elif ap_low == "never" and sp_low in {"danger-full-access", "danger_full_access"}:
+                        permission = "bypass"
+                    elif ap_low == "never" and sp_low in {"workspace-write", "workspace_write"}:
+                        permission = "never"
+                    elif ap_low == "never":
+                        # 沙箱类型未知或缺失时保守按按需审批处理，绝不推断为 bypass 避免重启时关闭沙箱
+                        permission = "on_request"
+                    elif reviewer or ap_low in {"auto-review", "auto_review", "approve-for-me"}:
+                        permission = "auto_review"
+                    elif ap_low:
+                        permission = normalize_permission_mode("codex", ap_low, strict=False)
                 elif rtype == "event_msg" and payload.get("type") == "user_message" and not first_user:
                     msg = payload.get("message")
                     if isinstance(msg, str):
@@ -1746,7 +2007,7 @@ def extract_session_meta(agent: str, path: Path) -> dict[str, str]:
                         model = lbl.strip()
             title = first_user
 
-    result = {k: v for k, v in (("title", title), ("model", model), ("effort", effort)) if v}
+    result = {k: v for k, v in (("title", title), ("model", model), ("effort", effort), ("permission", permission)) if v}
     if len(_SESSION_META_CACHE) > 2048:
         _SESSION_META_CACHE.clear()
     _SESSION_META_CACHE[key] = result
