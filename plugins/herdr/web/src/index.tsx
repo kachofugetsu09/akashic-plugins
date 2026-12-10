@@ -1272,9 +1272,14 @@ function HerdrSpaceApp({
   const currentSettings = selectedKey ? paneSettings[selectedKey] : undefined;
   const currentPaneModel = selectedKey ? paneModels[selectedKey] : undefined;
   const sessionTitle = activeMeta
-    ? activeMeta.session.title && activeMeta.session.title !== activeMeta.session.agent
-      ? activeMeta.session.title
-      : runnerDisplayName(activeMeta.session.agent)
+    ? (() => {
+        const raw = (activeMeta.session.title || "").trim();
+        const isNumericPlaceholder = /^\d+$/.test(raw);
+        if (raw && raw !== activeMeta.session.agent && !(isNumericPlaceholder && activeMeta.session.agent)) {
+          return raw;
+        }
+        return activeMeta.session.agent ? `${runnerDisplayName(activeMeta.session.agent)} · 新会话` : "终端窗格";
+      })()
     : "";
 
   const handleStop = useCallback(() => {

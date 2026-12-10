@@ -230,3 +230,153 @@ def test_pane_discovery_context_excludes_sibling_sessions_and_flags_rival(tmp_pa
     assert "77bd3913-4da8-4676-adef-066543c3a6ee" in excluded
     assert "e0dc0ec6-3cf5-4e15-877f-3d2a57974171" in excluded
     assert has_rival is True
+
+
+def test_agy_native_title_from_summaries_db_and_metadata_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / ".gemini" / "antigravity-cli"
+    cid = "77bd3913-4da8-4676-adef-066543c3a6ee"
+    transcript = root / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
+    transcript.parent.mkdir(parents=True)
+    transcript.write_text(
+        json.dumps({"type": "USER_INPUT", "content": "<USER_REQUEST>很长很长的第一条原始用户输入</USER_REQUEST>"}) + "\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("ANTIGRAVITY_APP_DATA_DIR", str(root))
+    adapters._SESSION_META_CACHE.clear()
+    adapters._AGY_SUMMARY_DB_CACHE.clear()
+    adapters._AGY_META_JSON_CACHE.clear()
+
+    # 初始无 db 时回退首条用户输入
+    meta1 = adapters.extract_session_meta("agy", transcript)
+    assert meta1["title"] == "很长很长的第一条原始用户输入"
+
+    # agy 异步写入 conversation_summaries.db 后，即便 transcript.jsonl 未变，也应立即优先返回原生标题
+    db_path = root / "conversation_summaries.db"
+    con = sqlite3.connect(db_path)
+    con.execute(
+        "CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, preview TEXT, step_count INTEGER, last_modified_time TEXT, workspace_uris TEXT)"
+    )
+    con.execute(
+        "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)",
+        (cid, "Akashic 审批选项与侧边栏调整", "fallback preview", 12, "2026-12-10 03:39:01+00:00", "[]"),
+    )
+    con.commit()
+    con.close()
+
+    meta2 = adapters.extract_session_meta("agy", transcript)
+    assert meta2["title"] == "Akashic 审批选项与侧边栏调整"
+
+
+def test_remote_bridge_session_metas_and_service_enrichment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / ".gemini" / "antigravity-cli"
+    cid = "e0dc0ec6-3cf5-4e15-877f-3d2a57974171"
+    transcript = root / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
+    transcript.parent.mkdir(parents=True)
+    transcript.write_text(
+        json.dumps({"type": "USER_INPUT", "content": "raw fallback"}) + "\n"
+        + json.dumps({"type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high"}) + "\n",
+        encoding="utf-8",
+    )
+    db_path = root / "conversation_summaries.db"
+    con = sqlite3.connect(db_path)
+    con.execute(
+        "CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, preview TEXT, step_count INTEGER, last_modified_time TEXT, workspace_uris TEXT)"
+    )
+    con.execute(
+        "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)",
+        (cid, "Alma UI Rendering Analysis", "Alma UI Rendering Analysis", 81, "2026-12-09 17:57:37+00:00", "[]"),
+    )
+    con.commit()
+    con.close()
+
+    # 在隔离命名空间中直接验证 REMOTE_BRIDGE_SCRIPT 的 session_metas 操作
+    monkeypatch.setenv("ANTIGRAVITY_APP_DATA_DIR", str(root))
+    ns: dict[str, object] = {}
+    import base64
+    cfg_b64 = base64.b64encode(
+        json.dumps({"event_kinds": [], "session": "default", "socket_path": "", "herdr_bin": "herdr"}).encode()
+    ).decode("ascii")
+    # 截取主循环之前，直接测试 handle()
+    script_body = REMOTE_BRIDGE_SCRIPT.split('\nemit({"kind": "hello"', 1)[0]
+    monkeypatch.setattr("sys.argv", ["bridge", "-", cfg_b64])
+    exec(compile(script_body, "<remote_bridge>", "exec"), ns)
+    handle_fn = ns["handle"]
+    assert callable(handle_fn)
+    res = handle_fn(
+        {
+            "op": "session_metas",
+            "params": {
+                "items": [
+                    {
+                        "pane_id": "w8:p7Z",
+                        "agent": "agy",
+                        "kind": "id",
+                        "value": cid,
+                        "cwd": str(tmp_path),
+                    }
+                ]
+            },
+        }
+    )
+    assert res["metas"]["w8:p7Z"]["title"] == "Alma UI Rendering Analysis"
+    assert res["metas"]["w8:p7Z"]["model"] == "gemini-4-neon-high"
+
+    # 验证 HerdrService.fleet_snapshot 异步拉取远端 session_metas 并更新标题与广播
+    async def _run() -> None:
+        svc = HerdrService(tmp_path / "data")
+        cfg = svc.registry.upsert({"id": "arch-dev", "label": "arch-dev", "transport": "ssh", "ssh_target": "arch-dev"})
+
+        class _FakeRemote(RemoteHerdrClient):
+            def __init__(self) -> None:
+                self.machine = cfg
+
+            async def session_metas(self, items: list[dict[str, object]]) -> dict[str, dict[str, object]]:
+                return {"w8:p7Z": {"title": "Alma UI Rendering Analysis", "model": "gemini-4-neon-high", "last_active_ms": 1700000000000}}
+
+            async def close(self) -> None:
+                pass
+
+        svc._clients["arch-dev"] = _FakeRemote()
+        svc._warmed_machines.add("arch-dev")
+        svc._snapshots["arch-dev"] = {
+            "id": "arch-dev",
+            "label": "arch-dev",
+            "transport": "ssh",
+            "online": True,
+            "projects": [
+                {
+                    "workspace_id": "w8",
+                    "cwd": "/mnt/data/coding/akasic-agent",
+                    "sessions": [
+                        {
+                            "pane_id": "w8:p7Z",
+                            "title": "2",
+                            "agent": "agy",
+                            "agent_status": "done",
+                            "agent_session": {"agent": "agy", "kind": "id", "value": cid},
+                            "cwd": "/mnt/data/coding/akasic-agent",
+                        }
+                    ],
+                }
+            ],
+        }
+        svc._snapshots["local"] = {"id": "local", "label": "本机", "transport": "local", "online": False, "projects": []}
+        q = svc.subscribe_updates()
+        await svc.fleet_snapshot(refresh=False)
+        task = svc._remote_meta_tasks.get("arch-dev")
+        assert task is not None
+        await task
+        events = []
+        while not q.empty():
+            events.append(q.get_nowait())
+        assert any(e.get("type") == "meta_updated" and e.get("machine_id") == "arch-dev" for e in events)
+        fleet2 = await svc.fleet_snapshot(refresh=False)
+        arch = next(m for m in fleet2["machines"] if m["id"] == "arch-dev")
+        sess = arch["projects"][0]["sessions"][0]
+        assert sess["title"] == "Alma UI Rendering Analysis"
+        assert sess["model"] == "gemini-4-neon-high"
+        svc.unsubscribe_updates(q)
+        await svc.close()
+
+    asyncio.run(_run())

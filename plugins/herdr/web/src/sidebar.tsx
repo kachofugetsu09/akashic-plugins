@@ -544,11 +544,13 @@ export const HerdrSidebar = memo(function HerdrSidebar(props: SidebarProps) {
     const sKey = `${machine.id}/${sess.pane_id}`;
     const active = selectedKey === sKey;
     const isRenaming = renamingKey === sKey;
+    const rawTitle = (sess.title || "").trim();
+    const isNumericPlaceholder = /^\d+$/.test(rawTitle);
     const displayTitle =
-      sess.title && sess.title !== sess.agent
-        ? sess.title
+      rawTitle && rawTitle !== sess.agent && !(isNumericPlaceholder && sess.agent)
+        ? rawTitle
         : sess.agent
-          ? runnerDisplayName(sess.agent)
+          ? `${runnerDisplayName(sess.agent)} · 新会话`
           : "终端窗格";
     const tooltip = [
       displayTitle,

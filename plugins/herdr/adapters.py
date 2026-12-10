@@ -1782,6 +1782,95 @@ _XML_BLOCK_NOISE_RE = re.compile(
 )
 _IMAGE_REF_RE = re.compile(r"\[Image #\d+\]", re.IGNORECASE)
 _SESSION_META_CACHE: dict[tuple[str, int, int], dict[str, str]] = {}
+_AGY_SUMMARY_DB_CACHE: dict[str, tuple[int, int, dict[str, str]]] = {}
+_AGY_META_JSON_CACHE: dict[str, tuple[int, int, dict[str, str]]] = {}
+
+
+def _agy_summary_titles_from_db(db_path: Path) -> dict[str, str]:
+    try:
+        st = db_path.stat()
+    except OSError:
+        return {}
+    key = str(db_path)
+    cached = _AGY_SUMMARY_DB_CACHE.get(key)
+    if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return cached[2]
+    mapping: dict[str, str] = {}
+    con: sqlite3.Connection | None = None
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)
+        rows = con.execute("SELECT conversation_id, title, preview FROM conversation_summaries").fetchall()
+        for cid, raw_title, raw_preview in rows:
+            if not isinstance(cid, str) or not cid.strip():
+                continue
+            cleaned = _clean_derived_title(str(raw_title or "")) or _clean_derived_title(str(raw_preview or ""))
+            if cleaned:
+                mapping[cid.strip().lower()] = cleaned
+    except Exception:
+        return cached[2] if cached else {}
+    finally:
+        if con is not None:
+            con.close()
+    _AGY_SUMMARY_DB_CACHE[key] = (st.st_mtime_ns, st.st_size, mapping)
+    return mapping
+
+
+def _agy_titles_from_metadata_json(meta_path: Path) -> dict[str, str]:
+    try:
+        st = meta_path.stat()
+    except OSError:
+        return {}
+    key = str(meta_path)
+    cached = _AGY_META_JSON_CACHE.get(key)
+    if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return cached[2]
+    mapping: dict[str, str] = {}
+    try:
+        raw = json.loads(meta_path.read_text(encoding="utf-8", errors="replace"))
+        convs = raw.get("conversations") if isinstance(raw, dict) else None
+        if isinstance(convs, dict):
+            for cid, entry in convs.items():
+                if not isinstance(cid, str) or not isinstance(entry, dict):
+                    continue
+                summary = entry.get("summary")
+                if not isinstance(summary, dict):
+                    continue
+                cleaned = _clean_derived_title(str(summary.get("Title") or "")) or _clean_derived_title(
+                    str(summary.get("Preview") or "")
+                )
+                if cleaned:
+                    mapping[cid.strip().lower()] = cleaned
+    except Exception:
+        return cached[2] if cached else {}
+    _AGY_META_JSON_CACHE[key] = (st.st_mtime_ns, st.st_size, mapping)
+    return mapping
+
+
+def _extract_agy_conv_and_root(path: Path) -> tuple[str, Path | None]:
+    """从 .../brain/<conv_id>/.system_generated/logs/transcript.jsonl 提取 conv_id 与 agy 根目录。"""
+    parts = path.parts
+    for idx in range(len(parts) - 1, 0, -1):
+        if parts[idx - 1] == "brain" and _SESSION_ID_RE.match(parts[idx]):
+            root = Path(*parts[: idx - 1]) if idx - 1 > 0 else None
+            return parts[idx].lower(), root
+    return "", None
+
+
+def lookup_agy_native_title(conv_id: str, roots: list[Path] | None = None) -> str:
+    """从 Antigravity conversation_summaries.db / cache/conversation_metadata.json 读取原生会话标题。"""
+    cid = (conv_id or "").strip().lower()
+    if not cid or not _SESSION_ID_RE.match(cid):
+        return ""
+    search_roots = list(roots) if roots else _agy_roots()
+    for root in search_roots:
+        title = _agy_summary_titles_from_db(root / "conversation_summaries.db").get(cid, "")
+        if title:
+            return title
+    for root in search_roots:
+        title = _agy_titles_from_metadata_json(root / "cache" / "conversation_metadata.json").get(cid, "")
+        if title:
+            return title
+    return ""
 
 
 def is_generic_pane_title(title: str) -> bool:
@@ -1812,17 +1901,25 @@ def _clean_derived_title(raw: str, max_len: int = 56) -> str:
 
 
 def extract_session_meta(agent: str, path: Path) -> dict[str, str]:
-    """参考 Alma Rla/dYr：轻量提取会话标题（custom-title / summary / 首条用户消息）与当前模型。"""
+    """参考 Alma Rla/dYr：轻量提取会话标题（原生摘要 / custom-title / summary / 首条用户消息）与当前模型。"""
     try:
         st = path.stat()
     except OSError:
         return {}
+    a = agent.lower()
+    agy_native_title = ""
+    if a == "agy":
+        conv_id, agy_root = _extract_agy_conv_and_root(path)
+        if conv_id:
+            agy_native_title = lookup_agy_native_title(conv_id, [agy_root] if agy_root else None)
+
     key = (str(path), st.st_mtime_ns, st.st_size)
     cached = _SESSION_META_CACHE.get(key)
     if cached is not None:
+        if agy_native_title and cached.get("title") != agy_native_title:
+            return {**cached, "title": agy_native_title}
         return cached
 
-    a = agent.lower()
     title = ""
     model = ""
     effort = ""
@@ -2005,7 +2102,7 @@ def extract_session_meta(agent: str, path: Path) -> dict[str, str]:
                     lbl = rec.get("modelLabel") or rec.get("model_label") or rec.get("model")
                     if isinstance(lbl, str) and lbl.strip():
                         model = lbl.strip()
-            title = first_user
+            title = agy_native_title or first_user
 
     result = {k: v for k, v in (("title", title), ("model", model), ("effort", effort), ("permission", permission)) if v}
     if len(_SESSION_META_CACHE) > 2048:
