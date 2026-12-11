@@ -288,11 +288,15 @@ export function ApprovalCard({
   busy,
   shortcutsEnabled = true,
   onAnswer,
+  onRefresh,
+  onOpenTerminal,
 }: {
   approval: BlockedApproval;
   busy: boolean;
   shortcutsEnabled?: boolean;
   onAnswer: (body: { option?: number; options?: number[]; text?: string; cancel?: boolean; expected_fingerprint?: string }) => Promise<void>;
+  onRefresh?: () => void;
+  onOpenTerminal?: () => void;
 }) {
   const [customText, setCustomText] = useState("");
   const [checkedSet, setCheckedSet] = useState<Set<number>>(
@@ -419,14 +423,36 @@ export function ApprovalCard({
             </button>
           </>
         )}
-        <button
-          type="button"
-          className="herdr-text-btn"
-          disabled={busy}
-          onClick={() => void onAnswer({ cancel: true, expected_fingerprint: fp })}
-        >
-          取消 (Esc)
-        </button>
+        {!approval.options.some((o) => /取消|cancel|\besc\b/i.test(o.label)) ? (
+          <button
+            type="button"
+            className="herdr-text-btn"
+            disabled={busy}
+            onClick={() => void onAnswer({ cancel: true, expected_fingerprint: fp })}
+          >
+            取消 (Esc)
+          </button>
+        ) : null}
+        {approval.kind === "raw" && onRefresh ? (
+          <button
+            type="button"
+            className="herdr-text-btn"
+            disabled={busy}
+            onClick={onRefresh}
+          >
+            刷新状态
+          </button>
+        ) : null}
+        {approval.kind === "raw" && onOpenTerminal ? (
+          <button
+            type="button"
+            className="herdr-text-btn"
+            disabled={busy}
+            onClick={onOpenTerminal}
+          >
+            打开终端处理
+          </button>
+        ) : null}
       </div>
     </section>
   );

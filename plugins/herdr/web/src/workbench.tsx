@@ -6,10 +6,10 @@ import {
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
-  type PointerEvent as ReactPointerEvent,
   type ReactNode,
   type RefObject,
 } from "react";
+import { useWorkbenchSplitter } from "@akashic/chat-app-v1";
 import { currentTheme, subscribeTheme } from "@akashic/web-ui-v1";
 import type { HerdrApi } from "./api";
 import { parseAnsiLines } from "./ansi";
@@ -46,101 +46,15 @@ export interface WorkbenchLayout {
   maximized: boolean;
 }
 
-const WIDTH_KEY = "akashic.herdr.tools.width";
-const SAMPLES_KEY = "akashic.herdr.tools.samples";
 const LAYOUTS_KEY = "akashic.herdr.tools.layouts.v1";
 const MAX_STORED_SESSIONS = 64;
 const MIN_PANEL_WIDTH = 360;
 const MIN_CHAT_WIDTH = 420;
 const DEFAULT_WIDTH_RATIO = 0.42;
-const SNAP = { spread: 8, halfLife: 5, minWeight: 2.5, snap: 10, correctionMs: 2000, keep: 40, dwellMs: 320 };
 
 // Codex 20×20 右栏图标：与 Akashic conversation_ui 顶栏工作台开关逐像素一致。
 export const WORKBENCH_TOGGLE_SVG =
   '<svg viewBox="0 0 20 20" fill="none" data-icon="fill" aria-hidden="true"><path fill-rule="evenodd" clip-rule="evenodd" d="M5.5 2.877C3.476 2.877 1.835 4.518 1.835 6.542V13.459C1.835 15.483 3.476 17.124 5.5 17.124H14.5C16.524 17.124 18.165 15.483 18.165 13.459V6.542C18.165 4.518 16.524 2.877 14.5 2.877H5.5ZM11.835 15.794H5.5C4.21 15.794 3.165 14.748 3.165 13.459V6.542C3.165 5.252 4.21 4.207 5.5 4.207H11.835V15.794ZM14.5 4.207C15.79 4.207 16.835 5.252 16.835 6.542V13.459C16.835 14.748 15.79 15.794 14.5 15.794H13.165V4.207H14.5Z" fill="currentColor"/></svg>';
-
-type WidthSample = { width: number; at: number };
-
-function loadSamples(): WidthSample[] {
-  try {
-    const raw = JSON.parse(window.localStorage.getItem(SAMPLES_KEY) ?? "[]");
-    if (!Array.isArray(raw)) return [];
-    return raw
-      .filter((x): x is WidthSample => Boolean(x && typeof x === "object" && Number.isFinite(x.width) && x.width > 0 && Number.isFinite(x.at)))
-      .slice(-SNAP.keep);
-  } catch {
-    return [];
-  }
-}
-
-function saveSamples(samples: WidthSample[]): void {
-  try {
-    window.localStorage.setItem(SAMPLES_KEY, JSON.stringify(samples.slice(-SNAP.keep)));
-  } catch {
-    // 忽略受限存储
-  }
-}
-
-function favouriteWidth(samples: WidthSample[]): { width: number; support: number } | null {
-  if (!samples.length) return null;
-  const weightsOf = (list: WidthSample[]) => list.map((_, i) => 0.5 ** ((list.length - 1 - i) / SNAP.halfLife));
-  const densityAt = (list: WidthSample[], w: number[], x: number) =>
-    list.reduce((sum, s, i) => sum + w[i] * Math.exp(-((x - s.width) ** 2) / (2 * SNAP.spread * SNAP.spread)), 0);
-  const supportAt = (list: WidthSample[], w: number[], x: number) =>
-    list.reduce((sum, s, i) => (Math.abs(s.width - x) <= 2 * SNAP.spread ? sum + w[i] : sum), 0);
-  const peakOf = (list: WidthSample[]) => {
-    const w = weightsOf(list);
-    const from = Math.floor(Math.min(...list.map((s) => s.width)));
-    const to = Math.ceil(Math.max(...list.map((s) => s.width)));
-    let best = from;
-    let top = -1;
-    for (let x = from; x <= to; x += 1) {
-      const d = densityAt(list, w, x);
-      if (d > top) {
-        top = d;
-        best = x;
-      }
-    }
-    return { width: best, support: supportAt(list, w, best) };
-  };
-  let current: { width: number; support: number } | null = null;
-  for (let n = 1; n <= samples.length; n += 1) {
-    const seen = samples.slice(0, n);
-    const p = peakOf(seen);
-    if (p.support < SNAP.minWeight) current = null;
-    else if (current && Math.abs(p.width - current.width) <= SNAP.snap) {
-      current = { width: current.width, support: supportAt(seen, weightsOf(seen), current.width) };
-    } else {
-      current = p;
-    }
-  }
-  return current;
-}
-
-function recordWidthSample(samples: WidthSample[], width: number, at: number): WidthSample[] {
-  const last = samples[samples.length - 1];
-  const corrected = last && at - last.at < SNAP.correctionMs;
-  const next = corrected ? [...samples.slice(0, -1), { width, at }] : [...samples, { width, at }];
-  return next.slice(-SNAP.keep);
-}
-
-export function readStoredWorkbenchWidth(): number | null {
-  try {
-    const v = Number.parseInt(window.localStorage.getItem(WIDTH_KEY) ?? "", 10);
-    return Number.isFinite(v) && v >= MIN_PANEL_WIDTH ? v : null;
-  } catch {
-    return null;
-  }
-}
-
-function saveStoredWorkbenchWidth(width: number | null): void {
-  try {
-    if (width === null) window.localStorage.removeItem(WIDTH_KEY);
-    else window.localStorage.setItem(WIDTH_KEY, String(Math.round(width)));
-  } catch {
-    // 忽略
-  }
-}
 
 interface StoredLayoutEntry extends WorkbenchLayout {
   at: number;
@@ -299,15 +213,18 @@ function FileDocIcon({ name }: { name: string }) {
   const isImg = /\.(png|jpe?g|webp|gif|svg|bmp|ico|avif)$/i.test(name);
   if (isImg) {
     return (
-      <svg className="herdr-wb-entry-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" aria-hidden="true">
+      <svg className="herdr-wb-entry-icon is-image" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" aria-hidden="true">
         <rect x="3" y="4" width="18" height="16" rx="2" />
         <circle cx="8.5" cy="9.5" r="1.5" />
         <path d="m21 16-5-5-6 6-2-2-5 5" strokeLinecap="round" strokeLinejoin="round" />
       </svg>
     );
   }
+  const isMd = /\.(md|mdx|markdown)$/i.test(name);
+  const isCode = /\.(tsx?|jsx?|mjs|cjs|py|go|rs|java|c|cpp|h|hpp|css|scss|html?|json|toml|ya?ml|sh|sql)$/i.test(name);
+  const toneClass = isMd ? " is-md" : isCode ? " is-code" : " is-plain";
   return (
-    <svg className="herdr-wb-entry-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" aria-hidden="true">
+    <svg className={`herdr-wb-entry-icon${toneClass}`} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" aria-hidden="true">
       <path d="M14 2H7a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7z" strokeLinejoin="round" />
       <path d="M14 2v5h5" strokeLinejoin="round" />
     </svg>
@@ -784,6 +701,7 @@ function FilesTabPanel({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [showHidden, setShowHidden] = useState(false);
+  const [filterOpen, setFilterOpen] = useState(false);
   const [filter, setFilter] = useState("");
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
@@ -792,6 +710,7 @@ function FilesTabPanel({
     setCurDir("");
     setSelectedFile(null);
     setFilter("");
+    setFilterOpen(false);
   }, [machine.id, cwd]);
 
   useEffect(() => {
@@ -873,23 +792,25 @@ function FilesTabPanel({
   return (
     <div className={`herdr-wb-files-layout${wide && selectedFile ? " is-split" : ""}`}>
       <div className="herdr-wb-files-browser">
-        <header className="herdr-wb-subbar">
-          <div className="herdr-wb-crumbs" aria-label="当前路径">
+        <header className="herdr-wb-subbar herdr-wb-files-bar">
+          <div className="herdr-wb-location" aria-label="当前路径">
             <span className="herdr-wb-machine-tag" title={machine.ssh_target || "local"}>
               {machine.transport === "ssh" ? `SSH · ${machine.label}` : machine.label}
             </span>
-            {crumbs.map((c, idx) => (
-              <span key={c.dir || "root"} className="herdr-wb-crumb-item">
-                {idx > 0 ? <span className="herdr-wb-crumb-sep">/</span> : null}
-                <button
-                  type="button"
-                  className={`herdr-wb-crumb-btn${idx === crumbs.length - 1 ? " is-current" : ""}`}
-                  onClick={() => setCurDir(c.dir)}
-                >
-                  {c.label}
-                </button>
-              </span>
-            ))}
+            <div className="herdr-wb-crumbs">
+              {crumbs.map((c, idx) => (
+                <span key={c.dir || "root"} className="herdr-wb-crumb-item">
+                  {idx > 0 ? <span className="herdr-wb-crumb-sep">/</span> : null}
+                  <button
+                    type="button"
+                    className={`herdr-wb-crumb-btn${idx === crumbs.length - 1 ? " is-current" : ""}`}
+                    onClick={() => setCurDir(c.dir)}
+                  >
+                    {c.label}
+                  </button>
+                </span>
+              ))}
+            </div>
           </div>
           <div className="herdr-wb-subbar-right">
             {tree?.parent !== null && tree?.parent !== undefined ? (
@@ -905,6 +826,22 @@ function FilesTabPanel({
                 </svg>
               </button>
             ) : null}
+            <button
+              type="button"
+              className={`herdr-wb-icon-btn${filterOpen || filter ? " is-active" : ""}`}
+              title="筛选当前目录"
+              aria-label="筛选当前目录"
+              aria-pressed={filterOpen || Boolean(filter)}
+              onClick={() => {
+                if (filterOpen && !filter) setFilterOpen(false);
+                else setFilterOpen((v) => !v);
+              }}
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">
+                <circle cx="11" cy="11" r="7" />
+                <path d="m20 20-3.5-3.5" />
+              </svg>
+            </button>
             <button
               type="button"
               className={`herdr-wb-icon-btn${showHidden ? " is-active" : ""}`}
@@ -930,15 +867,24 @@ function FilesTabPanel({
           </div>
         </header>
 
-        <div className="herdr-wb-filter-bar">
-          <input
-            type="search"
-            value={filter}
-            placeholder="筛选当前目录文件名…"
-            aria-label="筛选当前目录文件名"
-            onChange={(ev) => setFilter(ev.target.value)}
-          />
-        </div>
+        {filterOpen || filter ? (
+          <div className="herdr-wb-filter-bar">
+            <input
+              type="search"
+              autoFocus
+              value={filter}
+              placeholder="筛选当前目录文件名…"
+              aria-label="筛选当前目录文件名"
+              onChange={(ev) => setFilter(ev.target.value)}
+              onKeyDown={(ev) => {
+                if (ev.key === "Escape") {
+                  if (filter) setFilter("");
+                  else setFilterOpen(false);
+                }
+              }}
+            />
+          </div>
+        ) : null}
         {tree?.truncated ? (
           <p className="herdr-wb-trunc-note">
             当前目录项较多，已展示前 {tree.entries.length} 项{tree.total ? `（共 ${tree.total} 项）` : ""}
@@ -2071,20 +2017,24 @@ export function HerdrWorkbench({
   const panelRef = useRef<HTMLElement>(null);
   const splitterRef = useRef<HTMLDivElement>(null);
   const launcherRef = useRef<HTMLDivElement>(null);
-  const dragCleanupRef = useRef<(() => void) | null>(null);
   const [panelWidthPx, setPanelWidthPx] = useState(520);
   const [launcherOpen, setLauncherOpen] = useState(false);
 
   // 优先使用稳定的项目工作区根，避免前台进程切换目录导致工作台根漂移
   const cwd = project.cwd || session.cwd;
 
-  // 卸载或关闭工作台时强制释放进行中的拖拽监听与状态
-  useEffect(() => {
-    return () => {
-      dragCleanupRef.current?.();
-      dragCleanupRef.current = null;
-    };
-  }, []);
+  // 复用 Core @akashic/chat-app-v1 人体工学分隔条：磁吸势阱 + Apple 橡皮筋 + 甩手弹簧收起，共享工作台宽度偏好
+  const splitter = useWorkbenchSplitter({
+    workspaceRef,
+    panelRef,
+    splitterRef,
+    cssVarName: "--herdr-tools-width",
+    minPanelPx: MIN_PANEL_WIDTH,
+    minChatPx: MIN_CHAT_WIDTH,
+    defaultRatio: DEFAULT_WIDTH_RATIO,
+    disabled: layout.maximized,
+    onCollapse: () => onChangeLayout({ ...layout, open: false, maximized: false }),
+  });
 
   // 按实际宿主宽度与 ≤68rem 视口断点同步计算覆层态，确保 CSS 覆层与审批快捷键禁用条件完全一致
   useEffect(() => {
@@ -2098,11 +2048,7 @@ export function HerdrWorkbench({
       host.classList.toggle("is-tools-narrow", narrow);
       onNarrowChange?.(narrow);
       if (!narrow) {
-        const maxWidth = Math.max(MIN_PANEL_WIDTH, Math.floor(hostW - MIN_CHAT_WIDTH - 1));
-        const saved = readStoredWorkbenchWidth();
-        const target = saved ?? Math.round(hostW * DEFAULT_WIDTH_RATIO);
-        const clamped = Math.max(MIN_PANEL_WIDTH, Math.min(maxWidth, target));
-        host.style.setProperty("--herdr-tools-width", `${clamped}px`);
+        splitter.applyInitialWidth(host);
       }
     };
     syncHostWidth();
@@ -2114,7 +2060,7 @@ export function HerdrWorkbench({
       mql.removeEventListener("change", syncHostWidth);
       host.classList.remove("is-tools-narrow");
     };
-  }, [workspaceRef, onNarrowChange]);
+  }, [workspaceRef, onNarrowChange, splitter.applyInitialWidth]);
 
   // 观测面板实际宽度决定文件视图双栏/单栏
   useEffect(() => {
@@ -2157,118 +2103,6 @@ export function HerdrWorkbench({
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [launcherOpen, layout, onChangeLayout]);
-
-  // Akashic 风格两阶段拖拽分隔条（移动中直写 gridTemplateColumns，松手提交偏好 + 高斯核磁吸）
-  const handleSplitterDown = useCallback(
-    (ev: ReactPointerEvent<HTMLDivElement>) => {
-      if (ev.button !== 0 || layout.maximized) return;
-      const host = workspaceRef.current;
-      const splitter = splitterRef.current;
-      const panel = panelRef.current;
-      if (!host || !splitter || !panel) return;
-      ev.preventDefault();
-      splitter.setPointerCapture(ev.pointerId);
-
-      const hostRect = host.getBoundingClientRect();
-      const maxWidth = Math.max(MIN_PANEL_WIDTH, hostRect.width - MIN_CHAT_WIDTH - 1);
-      const startX = ev.clientX;
-      const startWidth = panel.getBoundingClientRect().width;
-      let currentWidth = startWidth;
-      let moved = false;
-
-      const samples = loadSamples();
-      const fav = favouriteWidth(samples);
-      let snapped = false;
-      let dwellTimer = 0;
-      let unlocked = false;
-
-      host.classList.add("is-resizing");
-
-      const applyInline = (w: number) => {
-        currentWidth = Math.max(MIN_PANEL_WIDTH, Math.min(maxWidth, Math.round(w)));
-        host.style.gridTemplateColumns = `minmax(26rem, 1fr) 1px ${currentWidth}px`;
-      };
-
-      const onMove = (mEv: PointerEvent) => {
-        const dx = startX - mEv.clientX;
-        if (!moved && Math.abs(dx) < 2) return;
-        moved = true;
-        let next = Math.max(MIN_PANEL_WIDTH, Math.min(maxWidth, startWidth + dx));
-        if (fav && !unlocked && Math.abs(next - fav.width) <= SNAP.snap) {
-          next = fav.width;
-          if (!snapped) {
-            snapped = true;
-            splitter.setAttribute("data-snapped", "");
-            window.clearTimeout(dwellTimer);
-            dwellTimer = window.setTimeout(() => {
-              unlocked = true;
-              snapped = false;
-              splitter.removeAttribute("data-snapped");
-            }, SNAP.dwellMs);
-          }
-        } else {
-          if (snapped) {
-            snapped = false;
-            splitter.removeAttribute("data-snapped");
-          }
-          window.clearTimeout(dwellTimer);
-        }
-        applyInline(next);
-      };
-
-      let finished = false;
-      const finish = (commit: boolean) => {
-        if (finished) return;
-        finished = true;
-        window.clearTimeout(dwellTimer);
-        splitter.removeAttribute("data-snapped");
-        host.classList.remove("is-resizing");
-        host.style.removeProperty("grid-template-columns");
-        window.removeEventListener("pointermove", onMove);
-        window.removeEventListener("pointerup", onUp);
-        window.removeEventListener("pointercancel", onCancel);
-        splitter.removeEventListener("lostpointercapture", onCancel);
-        dragCleanupRef.current = null;
-        if (commit && moved && Math.abs(currentWidth - startWidth) >= 2) {
-          host.style.setProperty("--herdr-tools-width", `${currentWidth}px`);
-          saveStoredWorkbenchWidth(currentWidth);
-          saveSamples(recordWidthSample(samples, currentWidth, Date.now()));
-        }
-      };
-      const onUp = () => finish(true);
-      const onCancel = () => finish(false);
-      dragCleanupRef.current = () => finish(false);
-
-      window.addEventListener("pointermove", onMove);
-      window.addEventListener("pointerup", onUp);
-      window.addEventListener("pointercancel", onCancel);
-      splitter.addEventListener("lostpointercapture", onCancel);
-    },
-    [layout.maximized, workspaceRef],
-  );
-
-  const handleSplitterDoubleClick = useCallback(() => {
-    const host = workspaceRef.current;
-    if (!host) return;
-    host.style.removeProperty("--herdr-tools-width");
-    saveStoredWorkbenchWidth(null);
-  }, [workspaceRef]);
-
-  const handleSplitterKeyDown = useCallback(
-    (ev: ReactKeyboardEvent<HTMLDivElement>) => {
-      if (ev.key !== "ArrowLeft" && ev.key !== "ArrowRight") return;
-      const host = workspaceRef.current;
-      const panel = panelRef.current;
-      if (!host || !panel) return;
-      ev.preventDefault();
-      const maxWidth = Math.max(MIN_PANEL_WIDTH, host.getBoundingClientRect().width - MIN_CHAT_WIDTH - 1);
-      const cur = panel.getBoundingClientRect().width || Math.round(host.getBoundingClientRect().width * DEFAULT_WIDTH_RATIO);
-      const next = Math.max(MIN_PANEL_WIDTH, Math.min(maxWidth, cur + (ev.key === "ArrowLeft" ? 16 : -16)));
-      host.style.setProperty("--herdr-tools-width", `${next}px`);
-      saveStoredWorkbenchWidth(next);
-    },
-    [workspaceRef],
-  );
 
   const pinFileTab = useCallback(
     (relPath: string) => {
@@ -2402,9 +2236,9 @@ export function HerdrWorkbench({
         aria-orientation="vertical"
         aria-label="调整工作台宽度"
         tabIndex={0}
-        onPointerDown={handleSplitterDown}
-        onDoubleClick={handleSplitterDoubleClick}
-        onKeyDown={handleSplitterKeyDown}
+        onPointerDown={splitter.onPointerDown}
+        onDoubleClick={splitter.onDoubleClick}
+        onKeyDown={splitter.onKeyDown}
       />
 
       <aside ref={panelRef} className="herdr-tools" aria-label="多机器工作台">

@@ -12,7 +12,7 @@ from plugins.herdr.adapters import (
     enrich_items_for_ui,
     search_transcript_snippet,
 )
-from plugins.herdr.blocked import _annotate_prompt_safety
+from plugins.herdr.blocked import _annotate_prompt_safety, classify_visible_screen, parse_blocked_screen, raw_fallback_prompt
 from plugins.herdr.client import LocalHerdrClient, MachineConfig
 
 
@@ -128,3 +128,32 @@ def test_search_transcript_snippet(tmp_path: Path) -> None:
     snippet = search_transcript_snippet(transcript, "zero-jump")
     assert snippet is not None
     assert "zero-jump" in snippet
+
+
+def test_classify_visible_screen_prevents_false_blocked_approval() -> None:
+    codex_working_screen = (
+        "• 北京市气象台今早 6 点的预报显示，白天最高也低于冰点，夜里还会更冷。\n"
+        "  ‣ Called akashic.render_visual\n\n"
+        "• Working (43s • esc to interrupt)\n"
+        "  └ Tip: Press ^t to open the full transcript.\n\n"
+        "› Ask Codex to do anything\n\n"
+        "  GPT-6.2-Sol low · ~ · 给我可视化 今天的北京天气\n"
+        "  ← for agents                 ⚠ 1 warning · f2 to view\n"
+    )
+    assert parse_blocked_screen(codex_working_screen) is None
+    assert classify_visible_screen(codex_working_screen) == "working"
+
+    codex_idle_screen = (
+        "• 已渲染北京天气交互卡片。\n\n"
+        "› Ask Codex to do anything\n\n"
+        "  GPT-6.2-Sol low · ~ · 给我可视化 今天的北京天气\n"
+        "  ← for agents                 ⚠ 1 warning · f2 to view\n"
+    )
+    assert parse_blocked_screen(codex_idle_screen) is None
+    assert classify_visible_screen(codex_idle_screen) == "idle"
+
+    unknown_modal = "Unexpected interactive prompt\nPress Enter to continue"
+    assert parse_blocked_screen(unknown_modal) is None
+    assert classify_visible_screen(unknown_modal) == "unknown"
+    raw = raw_fallback_prompt(unknown_modal)
+    assert raw["kind"] == "raw" and len(raw["fingerprint"]) == 16

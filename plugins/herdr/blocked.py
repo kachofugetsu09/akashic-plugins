@@ -3,9 +3,18 @@ from __future__ import annotations
 
 import hashlib
 import re
-from typing import Any
+from typing import Any, Literal
+
+from .codex_model import _is_idle_prompt_ready
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_WORKING_RE = re.compile(
+    r"(?:esc\s+to\s+interrupt|ctrl\+c\s+to\s+(?:interrupt|cancel)"
+    r"|(?:^|\s)[•●⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s*(?:Working|Thinking|Running|Searching|Reading|Editing|Executing|Planning)\b"
+    r"|\b(?:Working|Thinking|Running)\s*\(\s*\d+(?:m\s*\d+)?s\b)",
+    re.IGNORECASE | re.MULTILINE,
+)
+_GENERIC_IDLE_RE = re.compile(r"(?m)^\s*(?:[>❯›]\s*$|>\s*Try\s+\")")
 _OPT_RE = re.compile(r"^\s*(?:([❯›>▸])\s*)?(\d+)[.)]\s+(.+?)\s*$")
 _CURSOR_OPT_RE = re.compile(r"^(\s*)([❯›>▸])\s+(.+?)\s*$")
 _CHECK_RE = re.compile(r"^\[([ xX✓])\]\s*(.*)$")
@@ -62,6 +71,40 @@ def _pick_question(before: list[str]) -> tuple[str, str]:
 
 def strip_ansi(text: str) -> str:
     return _ANSI_RE.sub("", text).replace("\r\n", "\n").replace("\r", "\n")
+
+
+def classify_visible_screen(visible_text: str) -> Literal["working", "idle", "unknown"]:
+    """当未解析出明确审批菜单时，识别屏幕是否实际处于运行中（Working / esc to interrupt）或空闲提示符。"""
+    clean = strip_ansi(visible_text)
+    if not clean.strip():
+        return "unknown"
+    tail = "\n".join(clean.splitlines()[-24:])
+    if _WORKING_RE.search(tail):
+        return "working"
+    if _is_idle_prompt_ready(tail) or _GENERIC_IDLE_RE.search(tail):
+        return "idle"
+    return "unknown"
+
+
+def raw_fallback_prompt(visible_text: str) -> dict[str, Any]:
+    """为确实无法归类但需要用户手动处理的未知终端阻塞屏构造带指纹的兜底确认卡。"""
+    clean_lines = [ln for ln in strip_ansi(visible_text).strip().splitlines() if ln.strip()][-12:]
+    ctx_text = "\n".join(clean_lines)
+    raw_opts = [
+        {"number": 1, "label": "确认 (Enter)", "selected": True, "checked": None},
+        {"number": 2, "label": "取消 (Esc)", "selected": False, "checked": None},
+    ]
+    return {
+        "kind": "raw",
+        "question": "远端 Agent 正在等待交互确认",
+        "context": ctx_text,
+        "options": raw_opts,
+        "hints": "",
+        "cursor": 0,
+        "fingerprint": prompt_fingerprint(ctx_text[-240:], raw_opts),
+        "dangerous": False,
+        "danger_reason": "",
+    }
 
 
 def parse_blocked_screen(visible_text: str) -> dict[str, Any] | None:

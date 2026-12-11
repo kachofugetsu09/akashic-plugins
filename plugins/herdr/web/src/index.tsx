@@ -1,14 +1,12 @@
 /** Herdr 空间页面入口：尾优先零跳变会话缓存、逐窗格 WS 增量流、原生 $/\/@ 补全、共享全装模型胶囊与 ⌘F 查找。 */
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import type { WebHostContextV1, WebUiDisposer } from "@akashic/web-ui-v1";
 import "./style.css";
 import { HerdrApi } from "./api";
 import * as chatApp from "@akashic/chat-app-v1";
 import {
-  SidebarEdgePull,
-  SidebarExpandButton,
-  useSidebarRail,
+  ChatSpaceShell,
   type ConversationSurfaceState,
   type SurfaceSuggestProvider,
 } from "@akashic/chat-app-v1";
@@ -77,11 +75,21 @@ function timeOfDayGreeting(): string {
   return "晚上好";
 }
 
-const SharedConversation = memo(function SharedConversation({ state }: { state: ConversationSurfaceState }) {
+const SharedConversation = memo(function SharedConversation({
+  state,
+  navigation,
+}: {
+  state: ConversationSurfaceState;
+  navigation?: ReactNode;
+}) {
   const host = useRef<HTMLDivElement>(null);
   const mounted = useRef<ReturnType<typeof chatApp.mountConversationSurface> | null>(null);
-  const latestStateRef = useRef(state);
-  latestStateRef.current = state;
+  const mergedState = useMemo(
+    () => (navigation !== undefined ? { ...state, navigation } : state),
+    [state, navigation],
+  );
+  const latestStateRef = useRef(mergedState);
+  latestStateRef.current = mergedState;
   const lastAppliedRef = useRef<ConversationSurfaceState | null>(null);
 
   useLayoutEffect(() => {
@@ -100,10 +108,10 @@ const SharedConversation = memo(function SharedConversation({ state }: { state: 
 
   // 后续更新放在 commit 后异步调度，避免在 useLayoutEffect 里同步阻塞主线程帧绘制。
   useEffect(() => {
-    if (!mounted.current || lastAppliedRef.current === state) return;
-    lastAppliedRef.current = state;
-    mounted.current.update(state);
-  }, [state]);
+    if (!mounted.current || lastAppliedRef.current === mergedState) return;
+    lastAppliedRef.current = mergedState;
+    mounted.current.update(mergedState);
+  }, [mergedState]);
 
   // 对齐 Akashic 主聊天的窄屏阅读态：向下阅读收起浮动顶栏、向上回翻恢复，并把吸顶工具栏的 --heading-cover 同步到顶栏实测高度，消除缝隙。
   useEffect(() => {
@@ -306,8 +314,6 @@ function HerdrSpaceApp({
   railActions: readonly RailActionLike[];
   spaces?: SpacesControl;
 }) {
-  const rootRef = useRef<HTMLDivElement>(null);
-  const rail = useSidebarRail(rootRef);
   const [fleet, setFleet] = useState<FleetSnapshot | null>(null);
   const [active, setActive] = useState<ActivePaneRef | null>(null);
   const [items, setItems] = useState<ChatItem[]>([]);
@@ -328,7 +334,6 @@ function HerdrSpaceApp({
   const [busyAnswer, setBusyAnswer] = useState(false);
   const [machinesModalOpen, setMachinesModalOpen] = useState(false);
   const [newProjectMachine, setNewProjectMachine] = useState<HerdrMachineMeta | null>(null);
-  const [mobileOpen, setMobileOpen] = useState(false);
   const [actionErr, setActionErr] = useState("");
   const [previewLightbox, setPreviewLightbox] = useState<{ url: string; revokeOnClose: boolean } | null>(null);
   const openLightbox = useCallback((url: string, revokeOnClose = false) => {
@@ -1173,7 +1178,6 @@ function HerdrSpaceApp({
   const handleOpenNewProject = useCallback((m: HerdrMachineMeta) => setNewProjectMachine(m), []);
   const handleOpenMachines = useCallback(() => setMachinesModalOpen(true), []);
   const handleRefreshFleet = useCallback(() => void loadFleet(true), [loadFleet]);
-  const handleCloseMobile = useCallback(() => setMobileOpen(false), []);
   const handleCloseFind = useCallback(() => setFindOpen(false), []);
 
   const selectedKey = active ? `${active.machineId}/${active.paneId}` : null;
@@ -1398,25 +1402,6 @@ function HerdrSpaceApp({
     [],
   );
 
-  const navigationButton = useMemo(
-    () => (
-      <>
-        <SidebarExpandButton rail={rail} />
-        <button
-          type="button"
-          className="herdr-header-btn herdr-mobile-menu-btn"
-          aria-label="打开侧栏"
-          onClick={() => setMobileOpen(true)}
-        >
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" aria-hidden="true">
-            <path d="M4 6h16M4 12h16M4 18h16" strokeLinecap="round" />
-          </svg>
-        </button>
-      </>
-    ),
-    [rail],
-  );
-
   const hideDesktopWorkbenchToggle = workbenchLayout.open && !workbenchNarrow && !workbenchLayout.maximized;
 
   const headerActions = useMemo(
@@ -1618,18 +1603,23 @@ function HerdrSpaceApp({
               busy={busyAnswer}
               shortcutsEnabled={!(workbenchLayout.open && (workbenchLayout.maximized || workbenchNarrow))}
               onAnswer={stableAnswer}
+              onRefresh={active ? () => void pollChat(active, true) : undefined}
+              onOpenTerminal={active ? () => openWorkbenchTab("terminal") : undefined}
             />
           ) : null}
         </div>
       ) : undefined,
     [
+      active,
       activeHarness,
       activeMeta?.session.agent,
       approval,
       busyAnswer,
       modelRunner,
+      openWorkbenchTab,
       pendingModel,
       pendingPermission,
+      pollChat,
       stableAnswer,
       workbenchLayout.maximized,
       workbenchLayout.open,
@@ -1662,7 +1652,7 @@ function HerdrSpaceApp({
       : machine && !machine.online
         ? "机器未连接"
         : active
-          ? paneStatus === "blocked"
+          ? paneStatus === "blocked" && Boolean(approval)
             ? "当前正在等待审批，请先处理上方审批卡片。"
             : readState === "unavailable"
               ? "暂无法读取该会话，请刷新或查看终端。"
@@ -1680,7 +1670,7 @@ function HerdrSpaceApp({
   const surfaceCanSend =
     !switchingModel &&
     !switchingPermission &&
-    (active ? machineOnline && paneStatus !== "blocked" && readState !== "unavailable" : canStart);
+    (active ? machineOnline && !(paneStatus === "blocked" && Boolean(approval)) && readState !== "unavailable" : canStart);
 
   const surfaceState = useMemo<ConversationSurfaceState>(
     () => ({
@@ -1707,7 +1697,6 @@ function HerdrSpaceApp({
       renderAttachment,
       title: sessionTitle,
       subtitle: surfaceSubtitle,
-      navigation: navigationButton,
       headerActions,
       tools: toolsSlot,
       aboveComposer,
@@ -1728,7 +1717,6 @@ function HerdrSpaceApp({
       headerActions,
       isRunning,
       loadingOlder,
-      navigationButton,
       paneStatus,
       renderAttachment,
       sessionTitle,
@@ -1747,122 +1735,122 @@ function HerdrSpaceApp({
   );
 
   return (
-    <div
-      ref={rootRef}
+    <ChatSpaceShell
       className="herdr-root"
-      style={rail.style}
-      data-rail-collapsed={rail.collapsed || undefined}
+      sidebarLabel="Herdr 多机器会话"
+      renderSidebar={({ closeDrawer }) => (
+        <HerdrSidebar
+          fleet={fleet}
+          spaces={spaces}
+          railActions={railActions}
+          selectedKey={selectedKey}
+          prMap={prMap}
+          archivedItems={archivedItems}
+          onLoadArchived={handleLoadArchived}
+          onSearchRemote={handleSearchRemote}
+          onNewSession={handleStartNew}
+          onSelectSession={handleSelectSession}
+          onCloseSession={handleCloseSessionProp}
+          onPinSession={handlePinSession}
+          onMuteSession={handleMuteSession}
+          onRenameSession={handleRenameSession}
+          onArchiveSession={handleArchiveSessionProp}
+          onRestartSession={handleRestartSession}
+          onPeekScreen={handlePeekScreen}
+          onOpenNewProject={handleOpenNewProject}
+          onOpenMachines={handleOpenMachines}
+          onRefresh={handleRefreshFleet}
+          onCloseDrawer={closeDrawer}
+        />
+      )}
     >
-      <SidebarEdgePull rail={rail} />
-      <HerdrSidebar
-        fleet={fleet}
-        spaces={spaces}
-        railActions={railActions}
-        rail={rail}
-        selectedKey={selectedKey}
-        prMap={prMap}
-        archivedItems={archivedItems}
-        onLoadArchived={handleLoadArchived}
-        onSearchRemote={handleSearchRemote}
-        onNewSession={handleStartNew}
-        onSelectSession={handleSelectSession}
-        onCloseSession={handleCloseSessionProp}
-        onPinSession={handlePinSession}
-        onMuteSession={handleMuteSession}
-        onRenameSession={handleRenameSession}
-        onArchiveSession={handleArchiveSessionProp}
-        onRestartSession={handleRestartSession}
-        onPeekScreen={handlePeekScreen}
-        onOpenNewProject={handleOpenNewProject}
-        onOpenMachines={handleOpenMachines}
-        onRefresh={handleRefreshFleet}
-        mobileOpen={mobileOpen}
-        onCloseMobile={handleCloseMobile}
-      />
-
-      <div
-        ref={workspaceRef}
-        className={`herdr-workspace${active && activeMeta && workbenchLayout.open ? " is-tools-open" : ""}${active && activeMeta && workbenchLayout.open && workbenchLayout.maximized ? " is-tools-maximized" : ""}`}
-      >
-        <SharedConversation state={surfaceState} />
-
-      {active && activeMeta ? (
-        <HerdrWorkbench
-          key={`${activeMeta.machine.id}:${activeMeta.session.pane_id}:${activeMeta.project.cwd || activeMeta.session.cwd}`}
-          api={api}
-          workspaceRef={workspaceRef}
-          machine={activeMeta.machine}
-          project={activeMeta.project}
-          session={activeMeta.session}
-          layout={workbenchLayout}
-          onChangeLayout={updateWorkbenchLayout}
-          visualsEnabled={caps.visuals}
-          designEnabled={caps.design}
-          onRevealDesign={handleRevealDesign}
-          focusFile={focusFile}
-          focusDiffFile={focusDiffFile}
-          onClearFocusFile={() => setFocusFile(null)}
-          onClearFocusDiffFile={() => setFocusDiffFile(null)}
-          onOpenImage={openLightbox}
-          onFleetChanged={() => void loadFleet(true)}
-          onSendRef={handleInsertRefToComposer}
-          onNarrowChange={setWorkbenchNarrow}
-        />
-      ) : null}
-      </div>
-
-      {undoToast ? (
-        <div className="herdr-undo-toast" role="status">
-          <span>{undoToast.label}</span>
-          <button
-            type="button"
-            onClick={() => {
-              window.clearTimeout(undoTimerRef.current);
-              void handleArchiveSession(undoToast.machineId, undoToast.paneId, false);
-            }}
+      {({ navigationTrigger }) => (
+        <>
+          <div
+            ref={workspaceRef}
+            className={`herdr-workspace${active && activeMeta && workbenchLayout.open ? " is-tools-open" : ""}${active && activeMeta && workbenchLayout.open && workbenchLayout.maximized ? " is-tools-maximized" : ""}`}
           >
-            撤销
-          </button>
-        </div>
-      ) : null}
+            <SharedConversation state={surfaceState} navigation={navigationTrigger} />
 
-      {previewLightbox ? (
-        <div className="herdr-modal-scrim" role="dialog" aria-modal="true" aria-label="图片预览" onClick={closeLightbox}>
-          <img className="herdr-lightbox-img" src={previewLightbox.url} alt="放大预览" />
-        </div>
-      ) : null}
+            {active && activeMeta ? (
+              <HerdrWorkbench
+                key={`${activeMeta.machine.id}:${activeMeta.session.pane_id}:${activeMeta.project.cwd || activeMeta.session.cwd}`}
+                api={api}
+                workspaceRef={workspaceRef}
+                machine={activeMeta.machine}
+                project={activeMeta.project}
+                session={activeMeta.session}
+                layout={workbenchLayout}
+                onChangeLayout={updateWorkbenchLayout}
+                visualsEnabled={caps.visuals}
+                designEnabled={caps.design}
+                onRevealDesign={handleRevealDesign}
+                focusFile={focusFile}
+                focusDiffFile={focusDiffFile}
+                onClearFocusFile={() => setFocusFile(null)}
+                onClearFocusDiffFile={() => setFocusDiffFile(null)}
+                onOpenImage={openLightbox}
+                onFleetChanged={() => void loadFleet(true)}
+                onSendRef={handleInsertRefToComposer}
+                onNarrowChange={setWorkbenchNarrow}
+              />
+            ) : null}
+          </div>
 
-      {machinesModalOpen && (
-        <MachineManagerDialog
-          api={api}
-          machines={fleet?.machines ?? []}
-          onClose={() => setMachinesModalOpen(false)}
-          onChanged={() => void loadFleet(true)}
-        />
+          {undoToast ? (
+            <div className="herdr-undo-toast" role="status">
+              <span>{undoToast.label}</span>
+              <button
+                type="button"
+                onClick={() => {
+                  window.clearTimeout(undoTimerRef.current);
+                  void handleArchiveSession(undoToast.machineId, undoToast.paneId, false);
+                }}
+              >
+                撤销
+              </button>
+            </div>
+          ) : null}
+
+          {previewLightbox ? (
+            <div className="herdr-modal-scrim" role="dialog" aria-modal="true" aria-label="图片预览" onClick={closeLightbox}>
+              <img className="herdr-lightbox-img" src={previewLightbox.url} alt="放大预览" />
+            </div>
+          ) : null}
+
+          {machinesModalOpen && (
+            <MachineManagerDialog
+              api={api}
+              machines={fleet?.machines ?? []}
+              onClose={() => setMachinesModalOpen(false)}
+              onChanged={() => void loadFleet(true)}
+            />
+          )}
+
+          {newProjectMachine && (
+            <NewProjectDialog
+              api={api}
+              machine={newProjectMachine}
+              machines={fleet?.machines}
+              recentDirsByMachine={fleet?.recent_dirs}
+              worktreePrefs={fleet?.worktree_prefs}
+              onClose={() => setNewProjectMachine(null)}
+              onCreated={(picked) => {
+                if (picked) {
+                  setSelection((prev) => ({
+                    ...prev,
+                    machineId: picked.machineId,
+                    cwd: picked.cwd,
+                    worktreeBranch: picked.worktreeBranch,
+                  }));
+                }
+                void loadFleet(true);
+              }}
+            />
+          )}
+        </>
       )}
-
-      {newProjectMachine && (
-        <NewProjectDialog
-          api={api}
-          machine={newProjectMachine}
-          machines={fleet?.machines}
-          recentDirsByMachine={fleet?.recent_dirs}
-          worktreePrefs={fleet?.worktree_prefs}
-          onClose={() => setNewProjectMachine(null)}
-          onCreated={(picked) => {
-            if (picked) {
-              setSelection((prev) => ({
-                ...prev,
-                machineId: picked.machineId,
-                cwd: picked.cwd,
-                worktreeBranch: picked.worktreeBranch,
-              }));
-            }
-            void loadFleet(true);
-          }}
-        />
-      )}
-    </div>
+    </ChatSpaceShell>
   );
 }
 

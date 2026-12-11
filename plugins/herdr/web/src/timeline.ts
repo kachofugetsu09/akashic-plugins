@@ -136,7 +136,7 @@ export function toTimeline(items: readonly ChatItem[], sessionId: string, runnin
     } else if (item.tool) {
       const tool = item.tool;
       const pres = toolPresentation(tool.name);
-      const rawArgs: Record<string, unknown> = { ...(tool.input ?? {}) };
+      const rawArgs: Record<string, unknown> = { ...tool.input };
       if (tool.name.toLowerCase() === "apply_patch" && tool.diff && typeof rawArgs.patch === "string") {
         delete rawArgs.patch;
       }

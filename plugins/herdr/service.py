@@ -31,7 +31,7 @@ from .adapters import (
     parse_transcript_chunk,
     search_transcript_snippet,
 )
-from .blocked import build_answer_steps, parse_blocked_screen
+from .blocked import build_answer_steps, classify_visible_screen, parse_blocked_screen, raw_fallback_prompt
 from .client import LocalHerdrClient
 from .codex_model import _EFFORT, switch_model
 from .machines import MachineRegistry, default_local_machine
@@ -382,6 +382,16 @@ class HerdrService:
                 if sess.get("agent_status") in ("working", "blocked"):
                     return True
         return False
+
+    def _patch_snapshot_pane_status(self, machine_id: str, pane_id: str, status: str) -> None:
+        snap = self._snapshots.get(machine_id)
+        if not isinstance(snap, dict):
+            return
+        for proj in snap.get("projects") or []:
+            for sess in proj.get("sessions") or []:
+                if str(sess.get("pane_id") or "") == pane_id:
+                    sess["agent_status"] = status
+                    return
 
     async def _watch_machine(self, machine_id: str, stop: asyncio.Event) -> None:
         backoff = 1.0
@@ -1457,10 +1467,14 @@ class HerdrService:
                 vis_text = str((vis.get("read") or {}).get("text") or "")
                 approval = parse_blocked_screen(vis_text)
                 if not approval and status == "blocked" and vis_text.strip():
-                    # 若屏幕已回到空闲输入提示符（例如刚通过信任弹窗），不要伪造 raw 确认卡，顺手补发排队中的首条消息
-                    at_idle_prompt = bool(re.search(r"(?m)^\s*[>›]\s*$", vis_text))
-                    if at_idle_prompt:
+                    # 防止 herdr 守护进程因 Codex 底部 warning/运行状态误报 blocked 而伪造无法解除的假确认卡
+                    screen_state = classify_visible_screen(vis_text)
+                    if screen_state == "working":
+                        status = "working"
+                        self._patch_snapshot_pane_status(machine_id, pane_id, "working")
+                    elif screen_state == "idle":
                         status = "idle"
+                        self._patch_snapshot_pane_status(machine_id, pane_id, "idle")
                         queued = self._queued_prompts.pop(q_key, None)
                         if queued:
                             q_text, q_imgs, q_agent = queued
@@ -1468,19 +1482,7 @@ class HerdrService:
                                 self.send_prompt(machine_id, pane_id, q_text, image_paths=q_imgs, agent_name=q_agent)
                             )
                     else:
-                        approval = {
-                            "kind": "raw",
-                            "question": "远端 Agent 正在等待交互确认",
-                            "context": "\n".join(vis_text.strip().splitlines()[-12:]),
-                            "options": [
-                                {"number": 1, "label": "确认 (Enter)", "selected": True, "checked": None},
-                                {"number": 2, "label": "取消 (Esc)", "selected": False, "checked": None},
-                            ],
-                            "hints": "",
-                            "cursor": 0,
-                            "dangerous": False,
-                            "danger_reason": "",
-                        }
+                        approval = raw_fallback_prompt(vis_text)
             except HerdrError:
                 approval = None
 
@@ -1521,10 +1523,16 @@ class HerdrService:
             vis = await client.call("pane.read", {"pane_id": pane_id, "source": "visible", "format": "text"}, timeout=4.0)
             vis_text = str((vis.get("read") or {}).get("text") or "")
             prompt = parse_blocked_screen(vis_text)
-            if expected_fingerprint:
-                if not prompt or prompt.get("fingerprint") != expected_fingerprint:
-                    raise HerdrError("stale_prompt", "屏幕上的确认内容已变化，请刷新后再确认")
             if not prompt:
+                screen_state = classify_visible_screen(vis_text)
+                if screen_state in ("working", "idle"):
+                    self._patch_snapshot_pane_status(machine_id, pane_id, screen_state)
+                    await self.refresh_machine(machine_id)
+                    return {"ok": True, "resolved": screen_state}
+                if expected_fingerprint:
+                    raw_fp = raw_fallback_prompt(vis_text).get("fingerprint") if vis_text.strip() else ""
+                    if raw_fp != expected_fingerprint:
+                        raise HerdrError("stale_prompt", "屏幕上的确认内容已变化，请刷新后再确认")
                 if cancel or option == 2:
                     steps: list[dict[str, Any]] = [{"keys": ["esc"]}]
                 elif option == 1:
@@ -1532,6 +1540,8 @@ class HerdrService:
                 else:
                     raise HerdrError("no_prompt", "当前屏幕未检测到等待确认的选项")
             else:
+                if expected_fingerprint and prompt.get("fingerprint") != expected_fingerprint:
+                    raise HerdrError("stale_prompt", "屏幕上的确认内容已变化，请刷新后再确认")
                 try:
                     steps = build_answer_steps(prompt, option=option, text=text, cancel=cancel)
                 except ValueError as exc:
