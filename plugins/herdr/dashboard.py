@@ -73,6 +73,144 @@ def register(app: FastAPI, context: DashboardContext) -> None:
         except Exception as exc:
             raise _http_error(exc) from exc
 
+    @app.get("/api/dashboard/herdr/capabilities")
+    async def get_capabilities() -> dict[str, bool]:
+        return svc().capabilities()
+
+    @app.get("/api/dashboard/herdr/visuals/{visual_id}")
+    async def get_visual(visual_id: str) -> Response:
+        try:
+            payload = svc().read_visual(visual_id)
+        except Exception as exc:
+            raise _http_error(exc) from exc
+        return Response(
+            content=json.dumps(payload, ensure_ascii=False),
+            media_type="application/json; charset=utf-8",
+            headers={
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    @app.post("/api/dashboard/herdr/design/publish-html")
+    async def publish_workspace_html(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        try:
+            return await svc().publish_workspace_html_to_design(
+                str(payload.get("machine_id") or "local"),
+                str(payload.get("pane_id") or ""),
+                str(payload.get("cwd") or ""),
+                str(payload.get("path") or ""),
+                title=str(payload.get("title") or ""),
+                import_layers=_parse_bool(payload.get("import_layers"), default=False, field="import_layers"),
+            )
+        except Exception as exc:
+            raise _http_error(exc) from exc
+
+    # Herdr 专属 Design 代理路由：归属 herdr 模块，严格限定 session 前缀为 herdr:，满足 Core dashboard_host owner 校验。
+    def _checked_herdr_design_session(session: str) -> str:
+        cleaned = session.strip()
+        if not cleaned.startswith("herdr:") or len(cleaned) > 512:
+            raise HTTPException(403, "仅允许访问 Herdr 作用域内的设计文档")
+        return cleaned
+
+    def _design_bridge():
+        bridge = svc().design_bridge()
+        if bridge is None:
+            raise HTTPException(503, "Design 插件未启用")
+        return bridge
+
+    @app.get("/api/dashboard/herdr/design/documents")
+    async def herdr_design_list(session: str = Query(min_length=7, max_length=512)) -> dict[str, object]:
+        sid = _checked_herdr_design_session(session)
+        return {"documents": await _design_bridge().list_documents(sid)}
+
+    @app.post("/api/dashboard/herdr/design/documents")
+    async def herdr_design_create(
+        session: str = Query(min_length=7, max_length=512),
+        name: str = Body("", embed=True, max_length=200),
+    ) -> dict[str, object]:
+        sid = _checked_herdr_design_session(session)
+        try:
+            return await _design_bridge().create_document(sid, name)
+        except Exception as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.patch("/api/dashboard/herdr/design/documents/{document}")
+    async def herdr_design_rename(
+        document: str,
+        session: str = Query(min_length=7, max_length=512),
+        name: str = Body(embed=True, max_length=200),
+    ) -> dict[str, object]:
+        sid = _checked_herdr_design_session(session)
+        try:
+            return await _design_bridge().rename_document(sid, document, name)
+        except Exception as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    @app.get("/api/dashboard/herdr/design/documents/{document}")
+    async def herdr_design_read(
+        document: str,
+        session: str = Query(min_length=7, max_length=512),
+    ) -> Response:
+        sid = _checked_herdr_design_session(session)
+        try:
+            rev, data = await _design_bridge().read_document(sid, document)
+        except Exception as exc:
+            raise HTTPException(404, str(exc)) from exc
+        return Response(
+            data,
+            media_type="application/octet-stream",
+            headers={"Cache-Control": "no-store", "ETag": f'"{rev}"'},
+        )
+
+    @app.get("/api/dashboard/herdr/design/documents/{document}/preview")
+    async def herdr_design_preview(
+        document: str,
+        session: str = Query(min_length=7, max_length=512),
+    ) -> Response:
+        sid = _checked_herdr_design_session(session)
+        try:
+            page = await _design_bridge().preview_document(sid, document)
+        except Exception as exc:
+            raise HTTPException(404, str(exc)) from exc
+        return Response(page, media_type="text/plain; charset=utf-8", headers={"Cache-Control": "no-store"})
+
+    @app.put("/api/dashboard/herdr/design/documents/{document}")
+    async def herdr_design_write(
+        document: str,
+        request: Request,
+        session: str = Query(min_length=7, max_length=512),
+        base: int = Query(ge=0),
+    ) -> dict[str, object]:
+        sid = _checked_herdr_design_session(session)
+        data = await request.body()
+        if len(data) > 64 * 1024 * 1024:
+            raise HTTPException(413, "设计文档超过 64 MB")
+        try:
+            res = await _design_bridge().write_document(sid, document, data, base=base)
+        except Exception as exc:
+            raise HTTPException(404, str(exc)) from exc
+        if res.get("conflict"):
+            raise HTTPException(409, {"message": res.get("message"), "revision": res.get("revision")})
+        doc = res.get("document")
+        if not isinstance(doc, dict):
+            raise HTTPException(500, "保存设计文档返回异常")
+        return doc
+
+    @app.get("/api/dashboard/herdr/design/fonts")
+    async def herdr_design_font(url: str = Query(min_length=8, max_length=2048)) -> Response:
+        status_code, media, data, cache_ctrl = await _design_bridge().fetch_font(url)
+        return Response(data, status_code=status_code, media_type=media, headers={"Cache-Control": cache_ctrl})
+
+    @app.websocket("/api/dashboard/herdr/design/live")
+    async def herdr_design_live(socket: WebSocket, session: str = Query(min_length=7, max_length=512)) -> None:
+        cleaned = session.strip()
+        bridge = svc().design_bridge()
+        if not cleaned.startswith("herdr:") or bridge is None:
+            await socket.close(code=1008, reason="herdr design unavailable")
+            return
+        await bridge.serve_live(socket, cleaned)
+
     @app.get("/api/dashboard/herdr/models")
     async def get_models(
         machine_id: str = Query(min_length=1, max_length=64),

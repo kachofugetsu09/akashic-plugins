@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import mimetypes
 import os
@@ -9,8 +10,12 @@ import posixpath
 import re
 import secrets
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from plugins.design.contract import DesignBridge
+from plugins.visuals.contract import VisualRenderer
 
 from .adapters import (
     HARNESS_CATALOG,
@@ -30,11 +35,22 @@ from .blocked import build_answer_steps, parse_blocked_screen
 from .client import LocalHerdrClient
 from .codex_model import _EFFORT, switch_model
 from .machines import MachineRegistry, default_local_machine
+from .mcp_bridge import (
+    MANAGED_SKILL_MARKER,
+    MCP_SERVER_SCRIPT,
+    LocalMcpSocketServer,
+    build_managed_skills,
+    default_mcp_script,
+    herdr_design_session_id,
+    sync_local_agent_assets,
+)
 from .protocol import HerdrError, is_valid_image_bytes, normalize_snapshot
 from .remote_bridge import RemoteHerdrClient
 
 ALLOWED_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
+_VISUAL_ID_RE = re.compile(r"^[0-9a-f]{16}$")
+_MAX_DESIGN_RESULT_CHARS = 48 * 1024
 
 
 def _make_agent_name(kind: str) -> str:
@@ -48,8 +64,14 @@ class HerdrService:
     def __init__(self, data_root: Path, local_session: str = "default", local_socket: str = "") -> None:
         self.data_root = data_root
         self.upload_root = data_root / "uploads"
+        self.visuals_root = data_root / "visuals"
         self.registry = MachineRegistry(data_root, default_local_machine(local_session, local_socket))
         self._clients: dict[str, LocalHerdrClient | RemoteHerdrClient] = {}
+        self._visual_renderer: VisualRenderer | None = None
+        self._design_bridge: DesignBridge | None = None
+        self._local_mcp_server: LocalMcpSocketServer | None = None
+        self._mcp_script_by_machine: dict[str, str] = {}
+        self._mcp_sync_tasks: dict[str, asyncio.Task[None]] = {}
         self._snapshots: dict[str, dict[str, Any]] = {}
         self._watchers: dict[str, tuple[asyncio.Event, asyncio.Task[None]]] = {}
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
@@ -130,6 +152,29 @@ class HerdrService:
                 await client.close()
         self._host_streams = None
 
+    def attach_visual_renderer(self, renderer: VisualRenderer) -> None:
+        """可选挂载 Visuals 插件提供的预检与自包含 HTML 渲染能力。"""
+        self._visual_renderer = renderer
+
+    def detach_visual_renderer(self) -> None:
+        self._visual_renderer = None
+
+    def attach_design_bridge(self, bridge: DesignBridge) -> None:
+        """可选挂载 Design 插件提供的画布工具与 HTML 快照发布能力。"""
+        self._design_bridge = bridge
+
+    def detach_design_bridge(self) -> None:
+        self._design_bridge = None
+
+    def design_bridge(self) -> DesignBridge | None:
+        return self._design_bridge
+
+    def capabilities(self) -> dict[str, bool]:
+        return {
+            "visuals": self._visual_renderer is not None,
+            "design": self._design_bridge is not None,
+        }
+
     def _client_for(self, machine_id: str) -> LocalHerdrClient | RemoteHerdrClient:
         cfg = self.registry.get(machine_id)
         if not cfg:
@@ -147,15 +192,26 @@ class HerdrService:
         if cfg.transport == "local" and not use_host_local:
             new_client: LocalHerdrClient | RemoteHerdrClient = LocalHerdrClient(cfg)
         else:
+            mid = cfg.id
             new_client = RemoteHerdrClient(
                 cfg,
                 host_streams=self._host_streams,
                 local_on_host=use_host_local,
+                reverse_handler=lambda op, params, _mid=mid: self.handle_mcp_rpc(_mid, op, params),
             )
         self._clients[machine_id] = new_client
         return new_client
 
     async def start(self) -> None:
+        if os.environ.get("AKASHIC_EXECUTION_MODE") != "host-bridge":
+            if self._local_mcp_server is None:
+                self._local_mcp_server = LocalMcpSocketServer(
+                    lambda op, params: self.handle_mcp_rpc("local", op, params),
+                )
+            try:
+                await self._local_mcp_server.start()
+            except OSError:
+                pass
         for cfg in self.registry.list():
             self._ensure_watcher(cfg.id)
 
@@ -192,6 +248,9 @@ class HerdrService:
 
     async def close(self) -> None:
         self._closed = True
+        for task in list(self._mcp_sync_tasks.values()):
+            task.cancel()
+        self._mcp_sync_tasks.clear()
         for task in list(self._catalog_inflight.values()):
             task.cancel()
         self._catalog_inflight.clear()
@@ -209,6 +268,9 @@ class HerdrService:
             if isinstance(client, RemoteHerdrClient):
                 await client.close()
         self._clients.clear()
+        if self._local_mcp_server is not None:
+            await self._local_mcp_server.close()
+            self._local_mcp_server = None
 
     def _ensure_watcher(self, machine_id: str) -> None:
         if self._closed or machine_id in self._watchers:
@@ -398,6 +460,16 @@ class HerdrService:
         prev = self._snapshots.get(machine_id)
         # 刷新快照时保留已确认设置，并对落定窗格调度非破坏性排队切换排空
         if snap.get("online"):
+            if (
+                (self._visual_renderer is not None or self._design_bridge is not None)
+                and machine_id not in self._mcp_script_by_machine
+                and machine_id not in self._mcp_sync_tasks
+                and not self._closed
+            ):
+                self._mcp_sync_tasks[machine_id] = asyncio.create_task(
+                    self._background_sync_mcp_assets(machine_id),
+                    name=f"herdr-mcp-sync-{machine_id}",
+                )
             for proj in snap.get("projects") or []:
                 for sess in proj.get("sessions") or []:
                     pid = str(sess.get("pane_id") or "")
@@ -694,12 +766,14 @@ class HerdrService:
 
     async def upsert_machine(self, row: dict[str, Any]) -> dict[str, Any]:
         cfg = self.registry.upsert(row)
+        self._mcp_script_by_machine.pop(cfg.id, None)
         await self._stop_watcher(cfg.id)
         self._ensure_watcher(cfg.id)
         return await self.refresh_machine(cfg.id)
 
     async def remove_machine(self, machine_id: str) -> None:
         self.registry.remove(machine_id)
+        self._mcp_script_by_machine.pop(machine_id, None)
         await self._stop_watcher(machine_id)
         prefix = f"{machine_id}/"
         for key in [k for k in self._pending_tools if k.startswith(prefix)]:
@@ -784,7 +858,14 @@ class HerdrService:
 
         agent_name = _make_agent_name(agent_kind)
         norm_permission = normalize_permission_mode(agent_kind, permission, strict=False)
-        launch_args = build_launch_args(agent_kind, model=model, effort=effort, permission=norm_permission)
+        mcp_script = await self.ensure_machine_mcp_assets(machine_id)
+        launch_args = build_launch_args(
+            agent_kind,
+            model=model,
+            effort=effort,
+            permission=norm_permission,
+            mcp_script_path=mcp_script,
+        )
         start_params: dict[str, Any] = {
             "name": agent_name,
             "kind": agent_kind,
@@ -931,8 +1012,23 @@ class HerdrService:
                 return True
         return False
 
-    def _build_resume_args(self, runner: str, sess_val: str, *, model: str, effort: str, permission: str) -> list[str]:
-        base = build_launch_args(runner, model=model, effort=effort, permission=permission)
+    def _build_resume_args(
+        self,
+        runner: str,
+        sess_val: str,
+        *,
+        model: str,
+        effort: str,
+        permission: str,
+        mcp_script_path: str = "",
+    ) -> list[str]:
+        base = build_launch_args(
+            runner,
+            model=model,
+            effort=effort,
+            permission=permission,
+            mcp_script_path=mcp_script_path,
+        )
         if not sess_val:
             return base
         if runner == "agy":
@@ -989,7 +1085,15 @@ class HerdrService:
                     if not exited:
                         self._broadcast({"type": "switch_failed", "machine_id": machine_id, "pane_id": pane_id, "error": "旧进程未在限定时间内退出"})
                         return
-                    args = self._build_resume_args(runner, sess_val, model=target_model, effort=target_effort, permission=target_perm)
+                    mcp_script = await self.ensure_machine_mcp_assets(machine_id) if (self._visual_renderer or self._design_bridge) else ""
+                    args = self._build_resume_args(
+                        runner,
+                        sess_val,
+                        model=target_model,
+                        effort=target_effort,
+                        permission=target_perm,
+                        mcp_script_path=mcp_script,
+                    )
                     agent_name = str(pane.get("name") or pane.get("agent_name") or _make_agent_name(runner))
                     await client.call(
                         "agent.start",
@@ -1717,12 +1821,14 @@ class HerdrService:
             if not exited:
                 raise HerdrError("conflict", "旧 Agent 进程未在限定时间内退出，已取消原位重启")
 
+            mcp_script = await self.ensure_machine_mcp_assets(machine_id) if (self._visual_renderer or self._design_bridge) else ""
             args = self._build_resume_args(
                 runner,
                 sess_val,
                 model=cur["model"],
                 effort=cur["effort"],
                 permission=cur["permission"],
+                mcp_script_path=mcp_script,
             )
             agent_name = str(pane.get("name") or pane.get("agent_name") or _make_agent_name(runner))
             await client.call(
@@ -1782,12 +1888,14 @@ class HerdrService:
             if not exited:
                 raise HerdrError("conflict", "旧 Agent 进程未在限定时间内退出，审批模式未切换")
 
+            mcp_script = await self.ensure_machine_mcp_assets(machine_id) if (self._visual_renderer or self._design_bridge) else ""
             args = self._build_resume_args(
                 runner,
                 sess_val,
                 model=cur["model"],
                 effort=cur["effort"],
                 permission=clean,
+                mcp_script_path=mcp_script,
             )
             agent_name = str(pane.get("name") or pane.get("agent_name") or _make_agent_name(runner))
             await client.call(
@@ -1941,3 +2049,279 @@ class HerdrService:
         if not is_valid_image_bytes(raw):
             raise HerdrError("forbidden", "文件内容不是有效图片")
         return raw, media
+
+    async def _background_sync_mcp_assets(self, machine_id: str) -> None:
+        try:
+            await self.ensure_machine_mcp_assets(machine_id)
+        except Exception:
+            pass
+        finally:
+            self._mcp_sync_tasks.pop(machine_id, None)
+
+    async def ensure_machine_mcp_assets(self, machine_id: str, *, register_mcp: bool = True) -> str:
+        """幂等向本机或 SSH 远端同步 mcp-server.py、受管 Skill 及 Agy/Codex MCP 配置。"""
+        cached = self._mcp_script_by_machine.get(machine_id)
+        if cached:
+            return cached
+        skill_dir = self._visual_renderer.skill_dir() if self._visual_renderer is not None else None
+        skills = build_managed_skills(skill_dir)
+        try:
+            client = self._client_for(machine_id)
+            if isinstance(client, RemoteHerdrClient):
+                res = await asyncio.wait_for(
+                    client.sync_agent_assets(
+                        MCP_SERVER_SCRIPT,
+                        skills,
+                        register_mcp=register_mcp,
+                        marker=MANAGED_SKILL_MARKER,
+                    ),
+                    timeout=15.0,
+                )
+            else:
+                res = await asyncio.to_thread(sync_local_agent_assets, skills, register_mcp=register_mcp)
+            script_path = str(res.get("script_path") or "")
+            if script_path:
+                self._mcp_script_by_machine[machine_id] = script_path
+            return script_path
+        except Exception:
+            if machine_id == "local":
+                return str(default_mcp_script())
+            return ""
+
+    def _save_visual(self, *, machine_id: str, pane_id: str, title: str, summary: str, document: str) -> dict[str, Any]:
+        """将通过预检的自包含 HTML 原子落盘为不可变记录（仅追加，不原位覆盖）。"""
+        vid = secrets.token_hex(8)
+        self.visuals_root.mkdir(parents=True, exist_ok=True)
+        html_path = self.visuals_root / f"{vid}.html"
+        meta_path = self.visuals_root / f"{vid}.json"
+        meta = {
+            "id": vid,
+            "title": title,
+            "summary": summary,
+            "machine_id": machine_id,
+            "pane_id": pane_id,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "size_bytes": len(document.encode("utf-8")),
+        }
+        tmp_html = html_path.with_suffix(".html.tmp")
+        tmp_html.write_text(document, encoding="utf-8")
+        tmp_html.replace(html_path)
+        tmp_meta = meta_path.with_suffix(".json.tmp")
+        tmp_meta.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp_meta.replace(meta_path)
+        return meta
+
+    def read_visual(self, visual_id: str) -> dict[str, Any]:
+        vid = visual_id.strip().lower()
+        if not _VISUAL_ID_RE.match(vid):
+            raise HerdrError("bad_request", "无效的可视化 ID")
+        html_path = self.visuals_root / f"{vid}.html"
+        meta_path = self.visuals_root / f"{vid}.json"
+        if not html_path.is_file():
+            raise HerdrError("not_found", f"可视化文档不存在: {vid}")
+        meta: dict[str, Any] = {"id": vid, "title": "交互图", "summary": ""}
+        if meta_path.is_file():
+            try:
+                loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    meta.update(loaded)
+            except (OSError, json.JSONDecodeError):
+                pass
+        meta["html"] = html_path.read_text(encoding="utf-8", errors="replace")
+        return meta
+
+    async def publish_workspace_html_to_design(
+        self,
+        machine_id: str,
+        pane_id: str,
+        cwd: str,
+        rel_path: str,
+        *,
+        title: str = "",
+        import_layers: bool = False,
+    ) -> dict[str, Any]:
+        """将工作区（本机或 SSH 远端）的 HTML 文件发布到该窗格对应的 Design 画布。"""
+        bridge = self._design_bridge
+        if bridge is None:
+            raise HerdrError("bad_request", "Design 插件未启用，无法发布到设计工作台")
+        file_res = await self.read_workspace_file(machine_id, cwd, rel_path, max_bytes=2 * 1024 * 1024)
+        if file_res.get("is_binary"):
+            raise HerdrError("bad_request", "目标文件不是文本 HTML")
+        if file_res.get("truncated"):
+            raise HerdrError("too_large", "HTML 文件超出读取上限且已被截断，请缩小体积或由 Agent 调用 design_show_html 发布")
+        html = str(file_res.get("text") or "")
+        if not html.strip():
+            raise HerdrError("bad_request", "HTML 文件为空")
+        design_session = herdr_design_session_id(machine_id, pane_id)
+        turn_id = f"herdr:{secrets.token_hex(6)}"
+        res = await bridge.publish_html(
+            design_session,
+            turn_id,
+            source=str(file_res.get("path") or rel_path),
+            title=title.strip() or Path(rel_path).stem,
+            html=html,
+            import_layers=import_layers,
+        )
+        if not res.get("ok"):
+            raise HerdrError("bad_request", str(res.get("error") or "发布网页预览失败"))
+        return {"session": design_session, **res}
+
+    async def handle_mcp_rpc(self, machine_id: str, op: str, params: dict[str, Any]) -> dict[str, Any]:
+        """处理来自本机或 SSH 远端 mcp-server.py 的工具清单与工具调用。"""
+        if op == "mcp_list":
+            tools: list[dict[str, Any]] = []
+            if self._visual_renderer is not None:
+                tools.append(
+                    {
+                        "name": "render_visual",
+                        "description": (
+                            "在当前 Akashic Herdr 会话中直接渲染可交互图表、架构图、流程图或参数模拟。"
+                            "支持内联 style/script、SVG、Canvas、window.ak 图表库与纸张主题 token；"
+                            "交互按钮可调用 window.sendPrompt('...') 向当前会话继续提问。"
+                        ),
+                        "inputSchema": self._visual_renderer.schema(),
+                    }
+                )
+            if self._design_bridge is not None:
+                for spec in self._design_bridge.tool_specs():
+                    tools.append(
+                        {
+                            "name": spec.name,
+                            "description": spec.description,
+                            "inputSchema": dict(spec.parameters),
+                        }
+                    )
+            return {"tools": tools}
+
+        if op != "mcp_call":
+            raise HerdrError("bad_request", f"未知 MCP 操作: {op}")
+
+        name = str(params.get("name") or "").strip()
+        raw_args = params.get("arguments")
+        args: dict[str, Any] = dict(raw_args) if isinstance(raw_args, dict) else {}
+        pane_id = str(params.get("pane_id") or "").strip()
+        # 始终由服务端基于已认证的 machine_id 与 pane_id 派生 Design 会话，不接受调用方任意指定跨会话 ID。
+        design_session = herdr_design_session_id(machine_id, pane_id)
+        turn_id = f"herdr:{secrets.token_hex(6)}"
+
+        if name == "render_visual":
+            renderer = self._visual_renderer
+            if renderer is None:
+                return {"content": [{"type": "text", "text": "Visuals 插件未启用"}], "isError": True}
+            rendered = await renderer.render(
+                title=str(args.get("title") or ""),
+                summary=str(args.get("summary") or ""),
+                html=str(args.get("html") or ""),
+                draft=bool(args.get("draft", False)),
+            )
+            if not rendered.ok:
+                return {"content": [{"type": "text", "text": rendered.error or "可视化渲染失败"}], "isError": True}
+            content: list[dict[str, Any]] = []
+            if rendered.draft:
+                content.append(
+                    {
+                        "type": "text",
+                        "text": (
+                            f"### 草稿：{rendered.title}\n\n草稿没有展示给用户。附图是 720px 宽的渲染截图；"
+                            "检查后改好省略 draft 即可正式发布到会话流中。"
+                        ),
+                    }
+                )
+            else:
+                meta = await asyncio.to_thread(
+                    self._save_visual,
+                    machine_id=machine_id,
+                    pane_id=pane_id,
+                    title=rendered.title,
+                    summary=rendered.summary,
+                    document=rendered.document,
+                )
+                vid = str(meta["id"])
+                self._broadcast(
+                    {
+                        "type": "visual_published",
+                        "machine_id": machine_id,
+                        "pane_id": pane_id,
+                        "visual": meta,
+                    }
+                )
+                content.append(
+                    {
+                        "type": "text",
+                        "text": (
+                            f"### {rendered.title}\n\n{rendered.summary}\n\n"
+                            f"[akashic-visual:{vid}]\n\n"
+                            "交互图已显示在当前 Herdr 会话中，正文不要复述图里已有的数字和标签，只补充图外的含义。"
+                            "不要为改善外观再次发布，否则用户会看到两张图。"
+                        ),
+                    }
+                )
+            if rendered.screenshot:
+                content.append(
+                    {
+                        "type": "image",
+                        "data": base64.b64encode(rendered.screenshot).decode("ascii"),
+                        "mimeType": "image/png",
+                    }
+                )
+            return {"content": content, "isError": False}
+
+        if name == "design_show_html":
+            bridge = self._design_bridge
+            if bridge is None:
+                return {"content": [{"type": "text", "text": "Design 插件未启用"}], "isError": True}
+            html_content = str(args.get("_html_content") or "")
+            source_path = str(args.get("_source_path") or args.get("path") or "preview.html")
+            title = str(args.get("_resolved_title") or args.get("title") or Path(source_path).stem)
+            import_layers = bool(args.get("import_layers", False))
+            if not html_content:
+                raw_path = str(args.get("path") or "").strip()
+                if not raw_path:
+                    return {"content": [{"type": "text", "text": "缺少 path 或 HTML 内容"}], "isError": True}
+                cwd = str(params.get("cwd") or "")
+                try:
+                    file_res = await self.read_workspace_file(machine_id, cwd, raw_path, max_bytes=2 * 1024 * 1024)
+                    html_content = str(file_res.get("text") or "")
+                except Exception as exc:
+                    return {"content": [{"type": "text", "text": f"读取 HTML 失败：{exc}"}], "isError": True}
+            res = await bridge.publish_html(
+                design_session,
+                turn_id,
+                source=source_path,
+                title=title,
+                html=html_content,
+                import_layers=import_layers,
+            )
+            if not res.get("ok"):
+                return {"content": [{"type": "text", "text": str(res.get("error") or "发布网页预览失败")}], "isError": True}
+            doc = res.get("document") if isinstance(res.get("document"), dict) else {}
+            doc_id = str(doc.get("id") or "")
+            doc_name = str(doc.get("name") or title)
+            view = str(res.get("view") or "preview")
+            created = bool(res.get("created"))
+            lines = [
+                f"已{'发布' if created else '更新'}“{doc_name}”（{source_path}，文档 {doc_id}）。",
+                str(res.get("note") or "用户的右侧“设计”标签里可以查看预览。"),
+                f"[akashic-design:{design_session}:{doc_id}:{view}]",
+            ]
+            inlined = args.get("_inlined")
+            missing = args.get("_missing")
+            if isinstance(inlined, list) and inlined:
+                lines.append("已内联：" + "、".join(dict.fromkeys(str(x) for x in inlined)))
+            if isinstance(missing, list) and missing:
+                lines.append("没找到、保留原引用：" + "、".join(dict.fromkeys(str(x) for x in missing)))
+            return {"content": [{"type": "text", "text": "\n".join(lines)}], "isError": False}
+
+        if name.startswith("design_"):
+            bridge = self._design_bridge
+            if bridge is None:
+                return {"content": [{"type": "text", "text": "Design 插件未启用"}], "isError": True}
+            res = await bridge.call_tool(design_session, turn_id, name, args)
+            if res.get("ok") is not True:
+                return {"content": [{"type": "text", "text": str(res.get("error") or "设计工具执行失败")}], "isError": True}
+            text = json.dumps(res.get("result"), ensure_ascii=False)
+            if len(text) > _MAX_DESIGN_RESULT_CHARS:
+                text = text[:_MAX_DESIGN_RESULT_CHARS] + f"…（结果共 {len(text)} 字符，已截断；请缩小查询范围）"
+            return {"content": [{"type": "text", "text": text}], "isError": False}
+
+        return {"content": [{"type": "text", "text": f"未知工具：{name}"}], "isError": True}

@@ -33,6 +33,15 @@ function toolPresentation(name: string): { label?: string; icon?: { kind: "lucid
   if (/^(ask_user_question|ask_question)$/.test(low)) {
     return { label: "向用户确认", icon: { kind: "lucide", name: "help-circle" } };
   }
+  if (/(?:^|[:_\s])render_visual$/.test(low)) {
+    return { label: "绘制图表", icon: { kind: "lucide", name: "bar-chart-2" } };
+  }
+  if (/(?:^|[:_\s])design_show_html$/.test(low)) {
+    return { label: "发布网页预览", icon: { kind: "lucide", name: "layout-template" } };
+  }
+  if (/(?:^|[:_\s])design_[a-z0-9_]+$/.test(low)) {
+    return { label: "设计画布", icon: { kind: "lucide", name: "pen-tool" } };
+  }
   return {};
 }
 
@@ -188,24 +197,49 @@ export function toTimeline(items: readonly ChatItem[], sessionId: string, runnin
         "model",
       );
       if (tool.done) {
-        // Diff 优先于空洞的 `Script completed / {}`，使宿主原生 DiffViewer 直接渲染红绿行级对比。
-        const preferDiff = Boolean(tool.diff) && isTrivialPatchResult(tool.result);
-        const resultText = preferDiff
-          ? tool.diff ?? ""
-          : tool.result && tool.diff && !tool.result.includes(tool.diff.slice(0, 40))
-            ? `${tool.diff}\n\n${tool.result}`
-            : tool.result || tool.diff || "";
-        add(
-          item,
-          {
-            kind: "tool_result",
-            parts: resultText ? [text(resultText)] : [],
-            call_ref: { message_id: call.id, part_index: 0 },
-            outcome: tool.is_error ? "error" : "success",
-          },
-          "tool",
-          ":result",
-        );
+        if (!tool.is_error && tool.visual?.id) {
+          const refId = `herdr-visual:${tool.visual.id}`;
+          const visualRow = add(
+            item,
+            {
+              kind: "tool_result",
+              parts: [{ kind: "artifact_ref", value: refId }],
+              call_ref: { message_id: call.id, part_index: 0 },
+              outcome: "success",
+            },
+            "tool",
+            ":result",
+          );
+          visualRow.attachments = [
+            {
+              artifact_id: refId,
+              kind: "file",
+              filename: `${tool.visual.title || "交互图"}.html`,
+              media_type: "text/html",
+              size_bytes: 0,
+              sha256: "",
+            },
+          ];
+        } else {
+          // Diff 优先于空洞的 `Script completed / {}`，使宿主原生 DiffViewer 直接渲染红绿行级对比。
+          const preferDiff = Boolean(tool.diff) && isTrivialPatchResult(tool.result);
+          const resultText = preferDiff
+            ? tool.diff ?? ""
+            : tool.result && tool.diff && !tool.result.includes(tool.diff.slice(0, 40))
+              ? `${tool.diff}\n\n${tool.result}`
+              : tool.result || tool.diff || "";
+          add(
+            item,
+            {
+              kind: "tool_result",
+              parts: resultText ? [text(resultText)] : [],
+              call_ref: { message_id: call.id, part_index: 0 },
+              outcome: tool.is_error ? "error" : "success",
+            },
+            "tool",
+            ":result",
+          );
+        }
       }
     }
 

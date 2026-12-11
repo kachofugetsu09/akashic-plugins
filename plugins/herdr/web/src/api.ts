@@ -9,6 +9,8 @@ import type {
   FleetSnapshot,
   GitDiffResponse,
   GitStatusResponse,
+  HerdrCapabilities,
+  HerdrVisualDocument,
   ModelCatalog,
   PrInfo,
   ScreenReadResponse,
@@ -80,6 +82,56 @@ export class HerdrApi {
 
   fleet(refresh = false): Promise<FleetSnapshot> {
     return this.json(`/fleet${refresh ? "?refresh=1" : ""}`);
+  }
+
+  capabilities(): Promise<HerdrCapabilities> {
+    return this.json("/capabilities");
+  }
+
+  readVisual(visualId: string): Promise<HerdrVisualDocument> {
+    return this.json(`/visuals/${encodeURIComponent(visualId)}`);
+  }
+
+  publishHtmlToDesign(
+    machineId: string,
+    paneId: string,
+    cwd: string,
+    path: string,
+    title = "",
+    importLayers = false,
+  ): Promise<{ ok: boolean; session: string; document?: { id: string; name: string }; view?: string }> {
+    return this.json("/design/publish-html", {
+      method: "POST",
+      body: { machine_id: machineId, pane_id: paneId, cwd, path, title, import_layers: importLayers },
+    });
+  }
+
+  /** 仅放行 /api/dashboard/design/ 路径，重写到归属 herdr 模块的 /api/dashboard/herdr/design/ 代理路由（通过 Core owner 校验）。 */
+  async designRequest(
+    path: string,
+    init: { method: string; headers?: [string, string][]; body?: ArrayBuffer | null },
+  ): Promise<{ status: number; headers: [string, string][]; body: ArrayBuffer }> {
+    const designPrefix = "/api/dashboard/design/";
+    if (!path.startsWith(designPrefix)) {
+      throw new Error("设计编辑器只能请求 /api/dashboard/design/ 接口");
+    }
+    const herdrPath = `${BASE}/design/${path.slice(designPrefix.length)}`;
+    const headers: Record<string, string> = {};
+    for (const [k, v] of init.headers ?? []) headers[k] = v;
+    const res = await this.ctx.http.request(herdrPath, {
+      method: init.method,
+      headers,
+      body: init.body ?? undefined,
+    });
+    return {
+      status: res.status,
+      headers: [...res.headers.entries()],
+      body: await res.arrayBuffer(),
+    };
+  }
+
+  designLiveWsUrl(session: string): string {
+    return this.ctx.http.webSocketUrl(`${BASE}/design/live?${new URLSearchParams({ session }).toString()}`);
   }
 
   models(machineId: string, kind: string, refresh = false): Promise<ModelCatalog> {

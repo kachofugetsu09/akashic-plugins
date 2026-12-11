@@ -20,6 +20,7 @@ from plugins.tools.contract import TOOLS, CallSource, Result
 from plugins.ui.contract import SETTINGS_SLOT, UI, UI_SLOTS, ModelSettings, PluginUiDefinition, PluginUiRpcInvalidRequest
 
 from . import dashboard
+from .contract import VISUAL_RENDERER, VisualRenderResult
 from .preview import Preview, PreviewFailed, PreviewUnavailable
 
 api_version = 3
@@ -47,6 +48,64 @@ class Visual(BaseModel):
     draft: bool = Field(default=False, description=(
         "true 时只渲染并回传截图，不发布给用户；看过截图、改好后再省略本参数正式发布。正式发布后用户就会看到这张图，再调用会多出一张。"
     ))
+
+
+class VisualRendererService:
+    """向其他插件提供的受控可视化预检与自包含文档装配服务。"""
+
+    def __init__(self, preview: Preview, plugin_dir: Path) -> None:
+        self._preview = preview
+        self._plugin_dir = plugin_dir
+        self._template = (plugin_dir / "frame.html").read_text(encoding="utf-8").replace(
+            "/*visual-theme*/",
+            "@layer ak-default{" + (plugin_dir / "preview-theme.css").read_text(encoding="utf-8") + "}",
+        )
+
+    def schema(self) -> dict[str, object]:
+        return Visual.model_json_schema()
+
+    def skill_dir(self) -> Path:
+        return self._plugin_dir / "skills" / "visualize"
+
+    def build_document(self, title: str, html: str) -> str:
+        return self._template.replace("<title></title>", f"<title>{escape(title)}</title>", 1).replace(
+            "<!--visual-content-->", html, 1,
+        )
+
+    async def render(
+        self,
+        *,
+        title: str,
+        summary: str,
+        html: str,
+        draft: bool = False,
+        skip_preflight: bool = False,
+    ) -> VisualRenderResult:
+        try:
+            visual = Visual.model_validate({"title": title, "summary": summary, "html": html, "draft": draft})
+        except ValidationError as error:
+            return VisualRenderResult(ok=False, title=title, summary=summary, error=str(error), draft=draft)
+        document = self.build_document(visual.title, visual.html)
+        screenshot = b""
+        if not skip_preflight:
+            try:
+                screenshot = await self._preview.check(document)
+            except (PreviewFailed, PreviewUnavailable) as error:
+                return VisualRenderResult(
+                    ok=False,
+                    title=visual.title,
+                    summary=visual.summary,
+                    error=str(error),
+                    draft=visual.draft,
+                )
+        return VisualRenderResult(
+            ok=True,
+            title=visual.title,
+            summary=visual.summary,
+            document=document,
+            screenshot=screenshot,
+            draft=visual.draft,
+        )
 
 
 class VisualTool:
@@ -126,6 +185,8 @@ async def apply(ctx: Context) -> None:
     await ctx.effect(lambda: preview.close, label="visual-preview")
     root = ctx.workspace_root("visuals")
     await asyncio.to_thread(root.mkdir, parents=True, exist_ok=True)
+    renderer = VisualRendererService(preview, Path(__file__).parent)
+    await ctx.provide(VISUAL_RENDERER, renderer)
     tool = VisualTool(preview, ctx.require(ARTIFACT_IMPORT), root)
 
     @asynccontextmanager

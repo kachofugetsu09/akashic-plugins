@@ -1,8 +1,249 @@
 /** Herdr 专属附件预览、风控审批卡片、改动文件聚合条与运行中模型切换横幅。 */
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { HerdrApi } from "./api";
 import type { ChangedFilesSummary } from "./timeline";
-import type { BlockedApproval, PendingModelSwitch } from "./types";
+import type { BlockedApproval, HerdrVisualDocument, PendingModelSwitch } from "./types";
+
+const VISUAL_CHANNEL = "akashic.visual.v1";
+const VISUAL_FRAME_URL = "/visuals/frame.html";
+const VISUAL_TOKENS = [
+  "type-reading",
+  "color-action-primary",
+  "color-text-muted",
+  "color-text-primary",
+  "color-text-secondary",
+  "color-bg-canvas",
+  "color-bg-surface",
+  "color-border-default",
+  "color-border-strong",
+  ...[1, 2, 3, 4, 5, 6].map((i) => `chart-${i}`),
+];
+
+const VISUAL_BRIDGE = `<script>(() => {
+  const send = (type, value) => parent.postMessage({channel: '${VISUAL_CHANNEL}', type, value}, '*');
+  let queued = false, last = 0;
+  const measure = () => {
+    queued = false;
+    const height = Math.ceil(document.body.getBoundingClientRect().height);
+    if (height !== last) { last = height; send('height', height); }
+  };
+  const resize = () => { if (!queued) { queued = true; requestAnimationFrame(measure); } };
+  window.sendPrompt = (text) => {
+    const cleaned = String(text ?? '').trim();
+    if (cleaned) send('prompt', cleaned);
+  };
+  addEventListener('error', event => send('error', event.message));
+  addEventListener('unhandledrejection', event => send('error', String(event.reason)));
+  addEventListener('message', event => {
+    if (event.source !== parent || event.data?.channel !== '${VISUAL_CHANNEL}' || event.data.type !== 'theme') return;
+    const el = document.getElementById('ak-host-theme');
+    if (el) el.textContent = event.data.value;
+    // boundary-ok: 向沙箱 iframe 内的 visuals/frame.html 图表工具包通知主题变更，不跨宿主窗口通信
+    dispatchEvent(new CustomEvent('akashic:theme'));
+    resize();
+  });
+  addEventListener('DOMContentLoaded', () => {
+    if (typeof ResizeObserver === 'function') new ResizeObserver(resize).observe(document.body);
+    measure();
+    send('ready', true);
+  });
+})();</` + `script>`;
+
+function buildVisualThemeCss(host: HTMLElement): string {
+  const style = getComputedStyle(host);
+  return `:root{${VISUAL_TOKENS.map((t) => `--ak-${t}:${style.getPropertyValue(`--ak-${t}`)};`).join("")}color-scheme:${style.colorScheme};}`;
+}
+
+function injectVisualBridge(html: string, theme: string): string {
+  const style = `<style id="ak-host-theme">${theme}</style>`;
+  const end = html.search(/<\/head\s*>/i);
+  const themed = end < 0 ? html : html.slice(0, end) + style + html.slice(end);
+  const inject = end < 0 ? VISUAL_BRIDGE + style : VISUAL_BRIDGE;
+  const head = /<head\b[^>]*>/i.exec(themed) ?? /<html\b[^>]*>/i.exec(themed) ?? /<!doctype[^>]*>/i.exec(themed);
+  if (!head) return inject + themed;
+  const at = head.index + head[0].length;
+  return themed.slice(0, at) + inject + themed.slice(at);
+}
+
+/** 复用 Akashic Visuals 沙箱入口（/visuals/frame.html）：不透明源隔离、主题实时同步、高度自适应与 sendPrompt 回传。 */
+export function HerdrVisualFrame({
+  html,
+  title,
+  fillHeight = false,
+  onSendPrompt,
+}: {
+  html: string;
+  title: string;
+  fillHeight?: boolean;
+  onSendPrompt?: (prompt: string) => void;
+}) {
+  const hostRef = useRef<HTMLDivElement>(null);
+  const sendPromptRef = useRef(onSendPrompt);
+  sendPromptRef.current = onSendPrompt;
+  const [status, setStatus] = useState<string>("正在打开交互图…");
+  const [error, setError] = useState<string>("");
+
+  useEffect(() => {
+    const host = hostRef.current;
+    if (!host || !html) return;
+    setError("");
+    setStatus("正在打开交互图…");
+
+    const frame = document.createElement("iframe");
+    frame.className = fillHeight ? "herdr-visual-frame is-fill" : "herdr-visual-frame";
+    frame.title = title || "交互图";
+    frame.sandbox.add("allow-scripts");
+    frame.referrerPolicy = "no-referrer";
+    frame.style.visibility = "hidden";
+    if (!fillHeight) frame.style.height = "320px";
+
+    let ready = false;
+    let loads = 0;
+    let documentHtml = injectVisualBridge(html, buildVisualThemeCss(host));
+    let timeout = window.setTimeout(() => {
+      if (!ready) {
+        frame.remove();
+        setStatus("");
+        setError("交互图加载超时（请确认 Visuals 插件已启用）");
+      }
+    }, 10_000);
+
+    const fail = (message: string) => {
+      window.clearTimeout(timeout);
+      themeObs.disconnect();
+      window.removeEventListener("message", receive);
+      frame.remove();
+      setStatus("");
+      setError(message);
+    };
+
+    const receive = (event: MessageEvent) => {
+      if (event.source !== frame.contentWindow || event.origin !== "null" || event.data?.channel !== VISUAL_CHANNEL) return;
+      if (event.data.type === "ready") {
+        ready = true;
+        window.clearTimeout(timeout);
+        frame.style.visibility = "visible";
+        setStatus("");
+      } else if (event.data.type === "height" && !fillHeight && Number.isFinite(event.data.value)) {
+        frame.style.height = `${Math.max(80, Math.min(1600, Number(event.data.value)))}px`;
+      } else if (event.data.type === "prompt" && typeof event.data.value === "string") {
+        const text = event.data.value.trim().slice(0, 4000);
+        if (text) sendPromptRef.current?.(text);
+      } else if (event.data.type === "error" && typeof event.data.value === "string") {
+        const msg = event.data.value.slice(0, 300);
+        if (ready) setStatus(`本次交互计算遇到问题：${msg}`);
+        else fail(msg);
+      }
+    };
+    window.addEventListener("message", receive);
+
+    frame.addEventListener("load", () => {
+      loads += 1;
+      if (loads === 1) {
+        frame.contentWindow?.postMessage({ channel: VISUAL_CHANNEL, type: "init", document: documentHtml }, "*");
+        documentHtml = "";
+      } else if (loads > 2) {
+        fail("文档发生了不允许的导航");
+      }
+    });
+
+    const themeObs = new MutationObserver(() => {
+      frame.contentWindow?.postMessage({ channel: VISUAL_CHANNEL, type: "theme", value: buildVisualThemeCss(host) }, "*");
+    });
+    themeObs.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme", "style", "class"] });
+
+    frame.src = VISUAL_FRAME_URL;
+    host.replaceChildren(frame);
+
+    return () => {
+      window.clearTimeout(timeout);
+      themeObs.disconnect();
+      window.removeEventListener("message", receive);
+      frame.remove();
+    };
+  }, [fillHeight, html, title]);
+
+  return (
+    <div className={fillHeight ? "herdr-visual-card is-fill" : "herdr-visual-card"}>
+      <div ref={hostRef} className={fillHeight ? "herdr-visual-stage is-fill" : "herdr-visual-stage"} />
+      {status ? (
+        <p className="herdr-visual-status" role="status">
+          {status}
+        </p>
+      ) : null}
+      {error ? (
+        <p className="herdr-visual-error" role="alert">
+          {error}
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+/** Herdr 会话内联可视化卡片：按不可变 visualId 读取自包含 HTML 并在沙箱 iframe 中渲染。 */
+export function HerdrVisualCard({
+  api,
+  visualId,
+  fallbackTitle,
+  visualsEnabled = true,
+  onSendPrompt,
+}: {
+  api: HerdrApi;
+  visualId: string;
+  fallbackTitle?: string;
+  visualsEnabled?: boolean;
+  onSendPrompt?: (prompt: string) => void;
+}) {
+  const [doc, setDoc] = useState<HerdrVisualDocument | null>(null);
+  const [error, setError] = useState<string>("");
+
+  useEffect(() => {
+    let alive = true;
+    setError("");
+    setDoc(null);
+    void api
+      .readVisual(visualId)
+      .then((res) => {
+        if (alive) setDoc(res);
+      })
+      .catch((err) => {
+        if (alive) setError(err instanceof Error ? err.message : String(err));
+      });
+    return () => {
+      alive = false;
+    };
+  }, [api, visualId]);
+
+  if (error) {
+    return (
+      <div className="herdr-visual-card">
+        <p className="herdr-visual-error" role="alert">
+          无法加载交互图：{error}
+        </p>
+      </div>
+    );
+  }
+  if (!doc) {
+    return (
+      <div className="herdr-visual-card">
+        <p className="herdr-visual-status" role="status">
+          正在载入交互图…
+        </p>
+      </div>
+    );
+  }
+  if (!visualsEnabled) {
+    return (
+      <div className="herdr-visual-card">
+        <p className="herdr-visual-status" role="status">
+          {doc.title || fallbackTitle || "交互图"}
+          {doc.summary ? ` · ${doc.summary}` : ""}（Visuals 插件未启用）
+        </p>
+      </div>
+    );
+  }
+  return <HerdrVisualFrame html={doc.html} title={doc.title || fallbackTitle || "交互图"} onSendPrompt={onSendPrompt} />;
+}
 
 export function HerdrImage({
   api,

@@ -10,8 +10,10 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
+import { currentTheme, subscribeTheme } from "@akashic/web-ui-v1";
 import type { HerdrApi } from "./api";
 import { parseAnsiLines } from "./ansi";
+import { HerdrVisualFrame } from "./chat-view";
 import type {
   GitChangedFile,
   GitDiffResponse,
@@ -24,8 +26,18 @@ import type {
   WorkspaceTreeResponse,
 } from "./types";
 
-export type CoreWorkbenchTabId = "files" | "git" | "terminal";
+export type CoreWorkbenchTabId = "files" | "git" | "terminal" | "design";
 export type WorkbenchTabId = CoreWorkbenchTabId | `file:${string}`;
+
+const DESIGN_CHANNEL = "akashic.design.v1";
+const DESIGN_FRAME_URL = "/design/assets/editor.html";
+const DESIGN_RETRY_MS = 3000;
+
+export function herdrDesignSessionId(machineId: string, paneId: string): string {
+  const mid = (machineId || "local").trim() || "local";
+  const pid = (paneId || "default").trim() || "default";
+  return `herdr:${mid}:${pid}`;
+}
 
 export interface WorkbenchLayout {
   open: boolean;
@@ -156,7 +168,7 @@ function loadLayouts(): Record<string, StoredLayoutEntry> {
             ? rec.fileTabs.filter((x): x is string => typeof x === "string" && x.length > 0).slice(0, 8)
             : [];
           const activeTab: WorkbenchTabId =
-            rec.activeTab === "files" || rec.activeTab === "git" || rec.activeTab === "terminal"
+            rec.activeTab === "files" || rec.activeTab === "git" || rec.activeTab === "terminal" || rec.activeTab === "design"
               ? rec.activeTab
               : typeof rec.activeTab === "string" && rec.activeTab.startsWith("file:") && fileTabs.includes(rec.activeTab.slice(5))
                 ? (rec.activeTab as WorkbenchTabId)
@@ -425,6 +437,9 @@ function WorkspaceFileView({
   cwd,
   relPath,
   commit = "",
+  visualsEnabled = true,
+  designEnabled = false,
+  onPublishToDesign,
   onBack,
   onPinTab,
   onOpenImage,
@@ -435,6 +450,9 @@ function WorkspaceFileView({
   cwd: string;
   relPath: string;
   commit?: string;
+  visualsEnabled?: boolean;
+  designEnabled?: boolean;
+  onPublishToDesign?: (relPath: string, title?: string) => Promise<void>;
   onBack?: () => void;
   onPinTab?: (path: string) => void;
   onOpenImage: (url: string, revokeOnClose?: boolean) => void;
@@ -447,6 +465,8 @@ function WorkspaceFileView({
   const [imgError, setImgError] = useState("");
   const imgBlobRef = useRef<Blob | null>(null);
   const [rawMode, setRawMode] = useState(false);
+  const [publishingDesign, setPublishingDesign] = useState(false);
+  const [publishError, setPublishError] = useState("");
   const [selRange, setSelRange] = useState<{ start: number; end: number } | null>(null);
   const [visibleLineLimit, setVisibleLineLimit] = useState(CODE_LINE_WINDOW);
   const [copied, setCopied] = useState(false);
@@ -557,6 +577,36 @@ function WorkspaceFileView({
           {file?.truncated ? <span className="herdr-wb-meta-pill is-warn">已截断前 256 KB</span> : null}
         </div>
         <div className="herdr-wb-subbar-right">
+          {file && !file.is_binary && /\.html?$/i.test(file.name) ? (
+            <>
+              {visualsEnabled ? (
+                <button
+                  type="button"
+                  className={`herdr-wb-text-btn${rawMode ? " is-active" : ""}`}
+                  onClick={() => setRawMode((v) => !v)}
+                >
+                  {rawMode ? "预览" : "源码"}
+                </button>
+              ) : null}
+              {designEnabled && onPublishToDesign && !commit ? (
+                <button
+                  type="button"
+                  className="herdr-wb-text-btn"
+                  disabled={publishingDesign}
+                  title="将此 HTML 发布到右侧「设计」工作台预览"
+                  onClick={() => {
+                    setPublishError("");
+                    setPublishingDesign(true);
+                    void onPublishToDesign(relPath, file.name.replace(/\.html?$/i, ""))
+                      .catch((err) => setPublishError(err instanceof Error ? err.message : String(err)))
+                      .finally(() => setPublishingDesign(false));
+                  }}
+                >
+                  {publishingDesign ? "发布中…" : "发到设计"}
+                </button>
+              ) : null}
+            </>
+          ) : null}
           {file?.is_markdown ? (
             <button
               type="button"
@@ -621,6 +671,12 @@ function WorkspaceFileView({
         </div>
       </header>
 
+      {publishError ? (
+        <p className="herdr-visual-error" role="alert">
+          发布到设计工作台失败：{publishError}
+        </p>
+      ) : null}
+
       <div className="herdr-wb-file-body">
         {loading ? (
           <p className="herdr-wb-state">正在读取文件…</p>
@@ -654,6 +710,10 @@ function WorkspaceFileView({
           </div>
         ) : file.is_markdown && !rawMode ? (
           <SafeMarkdownView text={file.text} />
+        ) : visualsEnabled && /\.html?$/i.test(file.name) && !rawMode ? (
+          <div className="herdr-wb-html-preview">
+            <HerdrVisualFrame html={file.text} title={file.name} fillHeight />
+          </div>
         ) : (
           <div className="herdr-wb-code-table" role="region" aria-label={`${file.name} 代码内容`}>
             {shownLines.map((line, i) => {
@@ -697,6 +757,9 @@ function FilesTabPanel({
   machine,
   cwd,
   wide,
+  visualsEnabled,
+  designEnabled,
+  onPublishToDesign,
   initialFile,
   onClearInitialFile,
   onPinFileTab,
@@ -707,6 +770,9 @@ function FilesTabPanel({
   machine: HerdrMachineMeta;
   cwd: string;
   wide: boolean;
+  visualsEnabled?: boolean;
+  designEnabled?: boolean;
+  onPublishToDesign?: (relPath: string, title?: string) => Promise<void>;
   initialFile?: string | null;
   onClearInitialFile?: () => void;
   onPinFileTab: (path: string) => void;
@@ -793,6 +859,9 @@ function FilesTabPanel({
         machineId={machine.id}
         cwd={cwd}
         relPath={selectedFile}
+        visualsEnabled={visualsEnabled}
+        designEnabled={designEnabled}
+        onPublishToDesign={onPublishToDesign}
         onBack={() => setSelectedFile(null)}
         onPinTab={onPinFileTab}
         onOpenImage={onOpenImage}
@@ -929,6 +998,9 @@ function FilesTabPanel({
             machineId={machine.id}
             cwd={cwd}
             relPath={selectedFile}
+            visualsEnabled={visualsEnabled}
+            designEnabled={designEnabled}
+            onPublishToDesign={onPublishToDesign}
             onPinTab={onPinFileTab}
             onOpenImage={onOpenImage}
             onSendRef={onSendRef}
@@ -1786,6 +1858,175 @@ function TerminalTabPanel({
   );
 }
 
+function DesignTabIcon() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M15.707 21.293a1 1 0 0 1-1.414 0l-1.586-1.586a1 1 0 0 1 0-1.414l5.586-5.586a1 1 0 0 1 1.414 0l1.586 1.586a1 1 0 0 1 0 1.414z" />
+      <path d="m18 13-1.375-6.874a1 1 0 0 0-.746-.776L3.235 2.028a1 1 0 0 0-1.207 1.207L5.35 15.879a1 1 0 0 0 .776.746L13 18" />
+      <path d="m2.3 2.3 7.286 7.286" />
+      <circle cx="11" cy="11" r="2" />
+    </svg>
+  );
+}
+
+type DesignLiveEvent =
+  | { type: "agent"; turn: string; document: string; view: "canvas" | "preview" }
+  | { type: "changed"; document: string; revision: number }
+  | { type: "resync" };
+
+interface QueuedDesignEvent {
+  readonly seq: number;
+  readonly event: DesignLiveEvent;
+}
+
+/** 复用 Akashic Design 插件的同源画布 iframe（/design/assets/editor.html）与实时协同协议。 */
+function DesignTabPanel({
+  api,
+  designSession,
+  active,
+  enabled,
+  liveEvents,
+}: {
+  api: HerdrApi;
+  designSession: string;
+  active: boolean;
+  enabled: boolean;
+  liveEvents: readonly QueuedDesignEvent[];
+}) {
+  const hostRef = useRef<HTMLDivElement>(null);
+  const frameRef = useRef<HTMLIFrameElement | null>(null);
+  const readyRef = useRef(false);
+  const queuedRef = useRef<Record<string, unknown>[]>([]);
+  const lastSeqRef = useRef(0);
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const sessionRef = useRef(designSession);
+  sessionRef.current = designSession;
+  const [started, setStarted] = useState(false);
+
+  const postToFrame = useCallback((message: Record<string, unknown>, transfer: Transferable[] = [], targetFrame?: HTMLIFrameElement) => {
+    const frame = targetFrame ?? frameRef.current;
+    if (targetFrame && frameRef.current !== targetFrame) return;
+    if (!readyRef.current) {
+      if (frame && (message.type === "agent" || message.type === "changed")) {
+        queuedRef.current.push(message);
+      }
+      return;
+    }
+    frame?.contentWindow?.postMessage({ channel: DESIGN_CHANNEL, ...message }, location.origin, transfer);
+  }, []);
+
+  useEffect(() => {
+    if (enabled && active && !started) setStarted(true);
+  }, [active, enabled, started]);
+
+  // 首次可见才挂载编辑器 iframe，卸载时彻底释放；异步请求回包严格绑定到发起请求的 iframe 实例。
+  useEffect(() => {
+    const host = hostRef.current;
+    if (!enabled || !started || !host) return;
+    readyRef.current = false;
+
+    const frame = document.createElement("iframe");
+    frame.className = "herdr-design-frame";
+    frame.title = "设计编辑器";
+    frame.src = DESIGN_FRAME_URL;
+    frameRef.current = frame;
+    host.replaceChildren(frame);
+
+    const onFrameMessage = (event: MessageEvent<Record<string, unknown>>) => {
+      if (frameRef.current !== frame || event.source !== frame.contentWindow || event.origin !== location.origin) return;
+      const data = event.data;
+      if (!data || data.channel !== DESIGN_CHANNEL) return;
+      if (data.type === "ready") {
+        readyRef.current = true;
+        postToFrame({
+          type: "init",
+          session: sessionRef.current,
+          dark: currentTheme().colorScheme === "dark",
+          active: activeRef.current,
+        }, [], frame);
+        const pending = queuedRef.current;
+        queuedRef.current = [];
+        for (const msg of pending) postToFrame(msg, [], frame);
+      } else if (data.type === "request" && typeof data.id === "number" && typeof data.path === "string" && typeof data.method === "string") {
+        const reqId = data.id;
+        const headers = Array.isArray(data.headers) ? (data.headers as [string, string][]) : [];
+        const body = data.body instanceof ArrayBuffer ? data.body : null;
+        void api
+          .designRequest(data.path, { method: data.method, headers, body })
+          .then((reply) => postToFrame({ type: "response", id: reqId, ...reply }, [reply.body], frame))
+          .catch((err) =>
+            postToFrame({
+              type: "response",
+              id: reqId,
+              error: err instanceof Error ? err.message : String(err),
+            }, [], frame),
+          );
+      }
+    };
+
+    window.addEventListener("message", onFrameMessage);
+    const stopTheme = subscribeTheme(() => {
+      postToFrame({ type: "theme", dark: currentTheme().colorScheme === "dark" }, [], frame);
+    });
+
+    return () => {
+      stopTheme();
+      window.removeEventListener("message", onFrameMessage);
+      readyRef.current = false;
+      queuedRef.current = [];
+      if (frameRef.current === frame) frameRef.current = null;
+      host.replaceChildren();
+    };
+  }, [api, enabled, postToFrame, started]);
+
+  useEffect(() => {
+    if (!started) return;
+    postToFrame({ type: "active", active });
+  }, [active, postToFrame, started]);
+
+  const lastAppliedSessionRef = useRef(designSession);
+  useEffect(() => {
+    if (!started) {
+      lastAppliedSessionRef.current = designSession;
+      return;
+    }
+    if (lastAppliedSessionRef.current === designSession) return;
+    lastAppliedSessionRef.current = designSession;
+    queuedRef.current = [];
+    postToFrame({ type: "session", session: designSession });
+  }, [designSession, postToFrame, started]);
+
+  useEffect(() => {
+    const fresh = liveEvents.filter((item) => item.seq > lastSeqRef.current);
+    if (!fresh.length) return;
+    lastSeqRef.current = fresh[fresh.length - 1].seq;
+    for (const item of fresh) {
+      const msg = item.event;
+      if (msg.type === "agent") {
+        if (!started) {
+          queuedRef.current.push({ type: "agent", document: msg.document, view: msg.view });
+          setStarted(true);
+        } else {
+          postToFrame({ type: "agent", document: msg.document, view: msg.view });
+        }
+      } else if (started) {
+        postToFrame(msg as unknown as Record<string, unknown>);
+      }
+    }
+  }, [liveEvents, postToFrame, started]);
+
+  if (!enabled) {
+    return (
+      <div className="herdr-design-empty">
+        <p className="herdr-wb-state">Design 插件未启用，启用后可在此与本机/远端 Agent 协同编辑设计画布与网页原型。</p>
+      </div>
+    );
+  }
+
+  return <div ref={hostRef} className="herdr-design-panel" />;
+}
+
 export interface HerdrWorkbenchProps {
   api: HerdrApi;
   workspaceRef: RefObject<HTMLDivElement | null>;
@@ -1794,6 +2035,9 @@ export interface HerdrWorkbenchProps {
   session: HerdrSessionMeta;
   layout: WorkbenchLayout;
   onChangeLayout: (next: WorkbenchLayout) => void;
+  visualsEnabled?: boolean;
+  designEnabled?: boolean;
+  onRevealDesign?: (turnKey: string) => void;
   focusFile?: string | null;
   focusDiffFile?: string | null;
   onClearFocusFile?: () => void;
@@ -1812,6 +2056,9 @@ export function HerdrWorkbench({
   session,
   layout,
   onChangeLayout,
+  visualsEnabled = true,
+  designEnabled = true,
+  onRevealDesign,
   focusFile,
   focusDiffFile,
   onClearFocusFile,
@@ -2054,13 +2301,85 @@ export function HerdrWorkbench({
     [pinFileTab],
   );
 
+  const designSession = useMemo(
+    () => herdrDesignSessionId(machine.id, session.pane_id),
+    [machine.id, session.pane_id],
+  );
+  const [designLiveEvents, setDesignLiveEvents] = useState<QueuedDesignEvent[]>([]);
+  const designSeqRef = useRef(0);
+  const revealDesignRef = useRef(onRevealDesign);
+  revealDesignRef.current = onRevealDesign;
+
+  // 工作台收起时同样保持轻量 Design live WS 连接：有序排队事件，Agent 一调用 design_* 立即展开右侧「设计」标签。
+  useEffect(() => {
+    if (!designEnabled || !designSession) return;
+    let disposed = false;
+    let ws: WebSocket | null = null;
+    let retryTimer = 0;
+
+    const pushEvent = (event: DesignLiveEvent) => {
+      designSeqRef.current += 1;
+      const entry: QueuedDesignEvent = { seq: designSeqRef.current, event };
+      setDesignLiveEvents((prev) => [...prev.slice(-31), entry]);
+    };
+
+    const connect = () => {
+      if (disposed) return;
+      try {
+        ws = new WebSocket(api.designLiveWsUrl(designSession));
+      } catch {
+        return;
+      }
+      const cur = ws;
+      cur.addEventListener("open", () => {
+        if (disposed || ws !== cur) return;
+        pushEvent({ type: "resync" });
+      });
+      cur.addEventListener("message", (event) => {
+        if (disposed || ws !== cur) return;
+        try {
+          const msg = JSON.parse(String(event.data)) as DesignLiveEvent;
+          if (msg.type === "agent") {
+            revealDesignRef.current?.(`design:${msg.turn}`);
+          }
+          pushEvent(msg);
+        } catch {
+          // 忽略坏消息
+        }
+      });
+      cur.addEventListener("close", () => {
+        if (disposed || ws !== cur) return;
+        ws = null;
+        retryTimer = window.setTimeout(connect, DESIGN_RETRY_MS);
+      });
+    };
+
+    connect();
+    return () => {
+      disposed = true;
+      window.clearTimeout(retryTimer);
+      ws?.close();
+      ws = null;
+    };
+  }, [api, designEnabled, designSession]);
+
+  const handlePublishToDesign = useCallback(
+    async (relPath: string, title?: string) => {
+      await api.publishHtmlToDesign(machine.id, session.pane_id, cwd, relPath, title);
+      onChangeLayout({ ...layout, open: true, activeTab: "design" });
+    },
+    [api, cwd, layout, machine.id, onChangeLayout, session.pane_id],
+  );
+
   if (!layout.open) return null;
 
   const wide = panelWidthPx >= 640;
+
   const tabs: { id: WorkbenchTabId; label: string; closable: boolean; fileSpec?: string; fileTitle?: string }[] = [
     { id: "files", label: "文件", closable: false },
     { id: "git", label: "改动", closable: false },
     { id: "terminal", label: "终端", closable: false },
+    { id: "design", label: "设计", closable: false },
     ...layout.fileTabs.map((spec) => {
       const parsed = parseFileTabSpec(spec);
       const base = basename(parsed.relPath);
@@ -2118,6 +2437,8 @@ export function HerdrWorkbench({
                       <GitTabIcon />
                     ) : tab.id === "terminal" ? (
                       <TerminalTabIcon />
+                    ) : tab.id === "design" ? (
+                      <DesignTabIcon />
                     ) : (
                       <FileDocIcon name={tab.label} />
                     )}
@@ -2189,6 +2510,16 @@ export function HerdrWorkbench({
                 >
                   交互式终端 / 新建 Shell
                 </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setLauncherOpen(false);
+                    onChangeLayout({ ...layout, activeTab: "design" });
+                  }}
+                >
+                  设计画布（open-pencil）
+                </button>
               </div>
             ) : null}
           </div>
@@ -2233,6 +2564,9 @@ export function HerdrWorkbench({
               machine={machine}
               cwd={cwd}
               wide={wide}
+              visualsEnabled={visualsEnabled}
+              designEnabled={designEnabled}
+              onPublishToDesign={handlePublishToDesign}
               initialFile={focusFile}
               onClearInitialFile={onClearFocusFile}
               onPinFileTab={pinFileTab}
@@ -2264,6 +2598,16 @@ export function HerdrWorkbench({
             />
           </div>
 
+          <div className="herdr-tool-panel" hidden={layout.activeTab !== "design"}>
+            <DesignTabPanel
+              api={api}
+              designSession={designSession}
+              active={layout.open && layout.activeTab === "design"}
+              enabled={designEnabled}
+              liveEvents={designLiveEvents}
+            />
+          </div>
+
           {layout.fileTabs.map((fileSpec) => {
             const tabId: WorkbenchTabId = `file:${fileSpec}`;
             const parsed = parseFileTabSpec(fileSpec);
@@ -2275,6 +2619,9 @@ export function HerdrWorkbench({
                   cwd={cwd}
                   relPath={parsed.relPath}
                   commit={parsed.commit}
+                  visualsEnabled={visualsEnabled}
+                  designEnabled={designEnabled}
+                  onPublishToDesign={handlePublishToDesign}
                   onOpenImage={onOpenImage}
                   onSendRef={onSendRef}
                 />

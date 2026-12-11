@@ -12,7 +12,7 @@ import {
   type ConversationSurfaceState,
   type SurfaceSuggestProvider,
 } from "@akashic/chat-app-v1";
-import { ApprovalCard, ChangedFilesBar, HerdrImage, PendingModelBanner, PendingPermissionBanner } from "./chat-view";
+import { ApprovalCard, ChangedFilesBar, HerdrImage, HerdrVisualCard, PendingModelBanner, PendingPermissionBanner } from "./chat-view";
 import { extractChangedFiles, extractTurnAnchors, toTimeline } from "./timeline";
 import {
   catalogProblem,
@@ -39,6 +39,7 @@ import type {
   ChatItem,
   CommandItem,
   FleetSnapshot,
+  HerdrCapabilities,
   HerdrMachineMeta,
   HerdrProjectMeta,
   HerdrSessionMeta,
@@ -355,6 +356,8 @@ function HerdrSpaceApp({
   const [switchingModel, setSwitchingModel] = useState(false);
   const [workbenchLayoutsByKey, setWorkbenchLayoutsByKey] = useState<Record<string, WorkbenchLayout>>({});
   const [workbenchNarrow, setWorkbenchNarrow] = useState(false);
+  const [caps, setCaps] = useState<HerdrCapabilities>({ visuals: false, design: false });
+  const revealedDesignTurnsRef = useRef(new Set<string>());
   const [focusFile, setFocusFile] = useState<string | null>(null);
   const [focusDiffFile, setFocusDiffFile] = useState<string | null>(null);
   const [findOpen, setFindOpen] = useState(false);
@@ -1199,6 +1202,7 @@ function HerdrSpaceApp({
         );
       }
       if (!active) {
+        const effectiveEffort = chosenModel ? selection.effort : "";
         const res = await api.createSession({
           machine_id: selection.machineId,
           workspace_id: selection.workspaceId,
@@ -1206,7 +1210,7 @@ function HerdrSpaceApp({
           worktree_branch: selection.worktreeBranch,
           agent_kind: selection.agentKind,
           model: chosenModel,
-          effort: selection.effort,
+          effort: effectiveEffort,
           permission: resolvePermissionForRunner(selection.agentKind, selection.permission, activeHarness),
           prompt: text,
           image_paths: imagePaths,
@@ -1214,7 +1218,7 @@ function HerdrSpaceApp({
         const key = `${res.machine_id}/${res.pane_id}`;
         const id = `herdr:${key}`;
         if (chosenModel) {
-          setPaneModels((previous) => ({ ...previous, [key]: { model: chosenModel, effort: selection.effort } }));
+          setPaneModels((previous) => ({ ...previous, [key]: { model: chosenModel, effort: effectiveEffort } }));
         }
         if (!activeRef.current) {
           setOptimistic((prev) => (prev?.target === surfaceId ? { ...prev, target: id } : prev));
@@ -1317,13 +1321,65 @@ function HerdrSpaceApp({
     });
   }, [api]);
 
+  useEffect(() => {
+    let alive = true;
+    void api
+      .capabilities()
+      .then((res) => {
+        if (alive) setCaps(res);
+      })
+      .catch(() => {
+        // 保持默认能力探测回退
+      });
+    return () => {
+      alive = false;
+    };
+  }, [api]);
+
+  // P0 安全边界：交互图调用 window.sendPrompt 时只填充绑定原窗格的输入框草稿，由用户审阅后确认发送，不自动代发。
+  const handleVisualPrompt = useCallback(
+    (expectedPaneKey: string, promptText: string) => {
+      const trimmed = promptText.trim().slice(0, 4000);
+      if (!trimmed) return;
+      const cur = activeRef.current;
+      const curKey = cur ? `${cur.machineId}/${cur.paneId}` : "";
+      if (!expectedPaneKey || curKey !== expectedPaneKey) return;
+      handleInsertRefToComposer(trimmed);
+    },
+    [handleInsertRefToComposer],
+  );
+
+  const handleRevealDesign = useCallback(
+    (turnKey: string) => {
+      if (turnKey && revealedDesignTurnsRef.current.has(turnKey)) return;
+      if (turnKey) revealedDesignTurnsRef.current.add(turnKey);
+      openWorkbenchTab("design", { toggle: false });
+    },
+    [openWorkbenchTab],
+  );
+
   const machineIdForAttachment = machine?.id ?? "";
+  const activePaneKeyForAttachment = active ? `${active.machineId}/${active.paneId}` : "";
   const renderAttachment = useCallback<NonNullable<ConversationSurfaceState["renderAttachment"]>>(
-    ({ artifact_id }) =>
-      machineIdForAttachment ? (
+    ({ artifact_id, filename }) => {
+      if (artifact_id.startsWith("herdr-visual:")) {
+        const visualId = artifact_id.slice("herdr-visual:".length);
+        const boundKey = activePaneKeyForAttachment;
+        return (
+          <HerdrVisualCard
+            api={api}
+            visualId={visualId}
+            fallbackTitle={filename ?? undefined}
+            visualsEnabled={caps.visuals}
+            onSendPrompt={(promptText) => handleVisualPrompt(boundKey, promptText)}
+          />
+        );
+      }
+      return machineIdForAttachment ? (
         <HerdrImage api={api} machineId={machineIdForAttachment} path={artifact_id} onOpen={(url) => openLightbox(url, false)} />
-      ) : null,
-    [api, machineIdForAttachment, openLightbox],
+      ) : null;
+    },
+    [activePaneKeyForAttachment, api, caps.visuals, handleVisualPrompt, machineIdForAttachment, openLightbox],
   );
 
   const emptyHero = useMemo(
@@ -1388,7 +1444,7 @@ function HerdrSpaceApp({
             <button
               type="button"
               className={`herdr-header-btn${workbenchLayout.open ? " is-active" : ""}`}
-              title={workbenchLayout.open ? "收起工作台" : "打开工作台"}
+              title={workbenchLayout.open ? "收起工作台" : "打开工作台（文件 / 改动 / 终端 / 设计）"}
               aria-label={workbenchLayout.open ? "收起工作台" : "打开工作台"}
               aria-pressed={workbenchLayout.open}
               onClick={() =>
@@ -1740,6 +1796,9 @@ function HerdrSpaceApp({
           session={activeMeta.session}
           layout={workbenchLayout}
           onChangeLayout={updateWorkbenchLayout}
+          visualsEnabled={caps.visuals}
+          designEnabled={caps.design}
+          onRevealDesign={handleRevealDesign}
           focusFile={focusFile}
           focusDiffFile={focusDiffFile}
           onClearFocusFile={() => setFocusFile(null)}

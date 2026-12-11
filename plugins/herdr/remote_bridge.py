@@ -22,6 +22,7 @@ from .protocol import (
 )
 
 EventCallback = Callable[[dict[str, Any]], Coroutine[Any, Any, None]]
+ReverseHandler = Callable[[str, dict[str, Any]], Coroutine[Any, Any, dict[str, Any]]]
 
 REMOTE_BRIDGE_SCRIPT = PROBE_SOURCE + r'''
 import base64, json, mimetypes, os, re, secrets, shutil, socket, sqlite3, stat, subprocess, sys, threading, time
@@ -37,7 +38,95 @@ PANE_TOPOLOGY_EVENTS = set(_CFG.get("pane_topology_events") or [])
 SESSION = _CFG["session"]
 EXPLICIT_SOCK = _CFG["socket_path"]
 HERDR_BIN = _CFG["herdr_bin"]
+MCP_BRIDGE_SOCK = _CFG.get("mcp_socket_path") or ""
 OUT_LOCK = threading.Lock()
+_REV_LOCK = threading.Lock()
+_REV_PENDING = {}
+_MCP_CONN_SEM = threading.BoundedSemaphore(16)
+
+def _mcp_sock_path():
+    if MCP_BRIDGE_SOCK:
+        return Path(MCP_BRIDGE_SOCK).expanduser()
+    return Path.home() / ".cache" / "akashic-herdr" / "bridge.sock"
+
+def _reverse_call(op, params, timeout=125.0):
+    rid = secrets.token_hex(8)
+    ev = threading.Event()
+    slot = [None]
+    with _REV_LOCK:
+        _REV_PENDING[rid] = (ev, slot)
+    try:
+        emit({"kind": "reverse_req", "id": rid, "op": op, "params": params or {}})
+        ok = ev.wait(timeout)
+    finally:
+        with _REV_LOCK:
+            _REV_PENDING.pop(rid, None)
+    if not ok or slot[0] is None:
+        return {"error": {"code": "timeout", "message": f"Akashic 反向调用超时: {op}"}}
+    return slot[0]
+
+def _serve_mcp_conn(conn):
+    try:
+        conn.settimeout(130.0)
+        buf = bytearray()
+        while True:
+            ch = conn.recv(65536)
+            if not ch:
+                break
+            buf.extend(ch)
+            if b"\n" in ch or len(buf) > 16 * 1024 * 1024:
+                break
+        line = bytes(buf).split(b"\n", 1)[0]
+        if not line:
+            return
+        req = json.loads(line.decode("utf-8", errors="replace"))
+        op = str(req.get("op") or "")
+        params = req.get("params") if isinstance(req.get("params"), dict) else {}
+        reply = _reverse_call(op, params, timeout=125.0)
+        conn.sendall((json.dumps(reply, ensure_ascii=False) + "\n").encode("utf-8"))
+    except Exception as exc:
+        try:
+            conn.sendall((json.dumps({"error": {"code": "error", "message": str(exc)}}, ensure_ascii=False) + "\n").encode("utf-8"))
+        except Exception:
+            pass
+    finally:
+        _MCP_CONN_SEM.release()
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+def start_mcp_socket_server():
+    def _loop():
+        sp = _mcp_sock_path()
+        try:
+            sp.parent.mkdir(parents=True, exist_ok=True)
+            os.chmod(sp.parent, 0o700)
+            if sp.exists() or sp.is_symlink():
+                st = os.lstat(sp)
+                if not stat.S_ISSOCK(st.st_mode):
+                    return
+                sp.unlink()
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(sp))
+            os.chmod(sp, 0o600)
+            srv.listen(32)
+            while True:
+                conn, _ = srv.accept()
+                if not _MCP_CONN_SEM.acquire(blocking=False):
+                    try:
+                        conn.sendall(b'{"error":{"code":"busy","message":"MCP bridge busy"}}\n')
+                    except Exception:
+                        pass
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    continue
+                threading.Thread(target=_serve_mcp_conn, args=(conn,), daemon=True).start()
+        except Exception:
+            return
+    threading.Thread(target=_loop, daemon=True).start()
 
 def emit(obj):
     line = json.dumps(obj, ensure_ascii=False) + "\n"
@@ -1457,6 +1546,107 @@ def handle(req):
                     return {"path": clean_p, "commit": "", "patch": patch, "is_binary": False, "truncated": u_trunc}
             is_bin = "Binary files " in patch or "GIT binary patch" in patch
             return {"path": clean_p, "commit": "", "patch": patch, "is_binary": is_bin, "truncated": is_trunc}
+    if op == "sync_agent_assets":
+        script_text = str(p.get("script") or "")
+        skills_map = p.get("skills") if isinstance(p.get("skills"), dict) else {}
+        register_mcp = bool(p.get("register_mcp", True))
+        marker = str(p.get("marker") or "<!-- akashic-herdr-managed-skill -->")
+        home_dir = Path.home()
+        bdir = _mcp_sock_path().parent
+        bdir.mkdir(parents=True, exist_ok=True)
+        os.chmod(bdir, 0o700)
+
+        def _atomic_w(target_p, txt, mode=None):
+            target_p.parent.mkdir(parents=True, exist_ok=True)
+            tmp_p = target_p.parent / f".{target_p.name}.{secrets.token_hex(6)}.tmp"
+            try:
+                tmp_p.write_text(txt, encoding="utf-8")
+                if mode is not None:
+                    os.chmod(tmp_p, mode)
+                elif target_p.is_file():
+                    try:
+                        os.chmod(tmp_p, stat.S_IMODE(target_p.stat().st_mode))
+                    except OSError:
+                        pass
+                tmp_p.replace(target_p)
+            except BaseException:
+                tmp_p.unlink(missing_ok=True)
+                raise
+
+        sp_file = bdir / "mcp-server.py"
+        if script_text:
+            cur_s = sp_file.read_text(encoding="utf-8") if sp_file.is_file() else ""
+            if cur_s != script_text:
+                _atomic_w(sp_file, script_text, mode=0o755)
+            else:
+                os.chmod(sp_file, 0o755)
+        grouped = {}
+        for rel, content in skills_map.items():
+            if not isinstance(rel, str) or not isinstance(content, str):
+                continue
+            top = rel.split("/", 1)[0]
+            grouped.setdefault(top, {})[rel] = content
+        roots = [home_dir / ".agents" / "skills"]
+        codex_dir = home_dir / ".codex"
+        if codex_dir.is_dir():
+            roots.append(codex_dir / "skills")
+        written = []
+        for sroot in roots:
+            for top, entries in grouped.items():
+                sk_md = sroot / top / "SKILL.md"
+                if sk_md.is_file():
+                    try:
+                        if marker not in sk_md.read_text(encoding="utf-8"):
+                            continue
+                    except OSError:
+                        continue
+                for rel, content in entries.items():
+                    target = sroot / rel
+                    if target.is_file():
+                        try:
+                            if target.read_text(encoding="utf-8") == content:
+                                continue
+                        except OSError:
+                            continue
+                    _atomic_w(target, content)
+                    written.append(str(target))
+        registered = []
+        if register_mcp:
+            gdir = home_dir / ".gemini"
+            if gdir.is_dir():
+                acfg = gdir / "config" / "mcp_config.json"
+                data = {}
+                if acfg.is_file():
+                    try:
+                        parsed = json.loads(acfg.read_text(encoding="utf-8"))
+                        data = parsed if isinstance(parsed, dict) else None
+                    except Exception:
+                        data = None
+                if data is not None:
+                    raw_srvs = data.get("mcpServers")
+                    if raw_srvs is None:
+                        srvs = {}
+                        data["mcpServers"] = srvs
+                    elif isinstance(raw_srvs, dict):
+                        srvs = raw_srvs
+                    else:
+                        srvs = None
+                    if srvs is not None:
+                        desired = {"command": "python3", "args": [str(sp_file)], "disabled": False}
+                        cur_e = srvs.get("akashic")
+                        is_ours = isinstance(cur_e, dict) and cur_e.get("command") == "python3" and cur_e.get("args") == [str(sp_file)]
+                        is_old = (
+                            isinstance(cur_e, dict)
+                            and cur_e.get("command") == "python3"
+                            and isinstance(cur_e.get("args"), list)
+                            and len(cur_e["args"]) == 1
+                            and str(cur_e["args"][0]).endswith("/.cache/akashic-herdr/mcp-server.py")
+                        )
+                        if cur_e is None or (is_old and not is_ours and cur_e.get("disabled") is not True):
+                            srvs["akashic"] = desired
+                            _atomic_w(acfg, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+                            registered.append(f"agy:{acfg}")
+        return {"script_path": str(sp_file), "socket_path": str(_mcp_sock_path()), "written_skills": written, "registered": registered}
     raise RuntimeError(f"bad_request:unknown op {op}")
 
 def respond(req):
@@ -1469,8 +1659,9 @@ def respond(req):
         emit({"kind": "res", "id": rid, "error": {"code": code, "message": msg}})
 
 start_sub_thread()
-emit({"kind": "hello", "home": str(Path.home())})
-_ASYNC_OPS = {"model_catalog", "list_files", "browse_workspace", "read_workspace_file", "read_workspace_binary", "git_status", "git_diff"}
+start_mcp_socket_server()
+emit({"kind": "hello", "home": str(Path.home()), "mcp_socket": str(_mcp_sock_path())})
+_ASYNC_OPS = {"model_catalog", "list_files", "browse_workspace", "read_workspace_file", "read_workspace_binary", "git_status", "git_diff", "sync_agent_assets"}
 _ASYNC_SEM = threading.BoundedSemaphore(16)
 
 def _run_async_req(req):
@@ -1484,6 +1675,15 @@ with ThreadPoolExecutor(max_workers=4) as worker_pool:
         if not raw.strip():
             continue
         req = json.loads(raw)
+        if req.get("kind") == "reverse_res":
+            rrid = str(req.get("id") or "")
+            with _REV_LOCK:
+                waiter = _REV_PENDING.get(rrid)
+            if waiter is not None:
+                ev, slot = waiter
+                slot[0] = {"error": req["error"]} if req.get("error") else {"result": req.get("result") or {}}
+                ev.set()
+            continue
         if req.get("op") in _ASYNC_OPS:
             if not _ASYNC_SEM.acquire(blocking=False):
                 emit({"kind": "res", "id": req.get("id"), "error": {"code": "busy", "message": "远端工作区并发请求过多，请稍后重试"}})
@@ -1506,20 +1706,27 @@ class RemoteHerdrClient:
         *,
         host_streams: tuple[Any, Any] | None = None,
         local_on_host: bool = False,
+        reverse_handler: ReverseHandler | None = None,
+        mcp_socket_path: str = "",
     ) -> None:
         self.machine = machine
         self._host_streams = host_streams
         self._local_on_host = local_on_host
+        self._reverse_handler = reverse_handler
+        self._mcp_socket_path = mcp_socket_path
         self._proc: asyncio.subprocess.Process | None = None
         self._stream_id: str | None = None
         self._reader_task: asyncio.Task[None] | None = None
         self._stderr_task: asyncio.Task[None] | None = None
         self._disconnected = asyncio.Event()
         self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self._reverse_tasks: set[asyncio.Task[None]] = set()
+        self._conn_gen: int = 0
         self._callbacks: set[EventCallback] = set()
         self._lock = asyncio.Lock()
         self._write_lock = asyncio.Lock()
         self.remote_home: str = ""
+        self.remote_mcp_socket: str = ""
 
     def _owner_key(self) -> str:
         return f"herdr:{self.machine.id}"
@@ -1540,6 +1747,17 @@ class RemoteHerdrClient:
         kind = msg.get("kind")
         if kind == "hello":
             self.remote_home = str(msg.get("home") or "")
+            self.remote_mcp_socket = str(msg.get("mcp_socket") or "")
+        elif kind == "reverse_req":
+            rrid = str(msg.get("id") or "")
+            op = str(msg.get("op") or "")
+            raw_params = msg.get("params")
+            params: dict[str, Any] = dict(raw_params) if isinstance(raw_params, dict) else {}
+            if rrid:
+                gen = self._conn_gen
+                task = asyncio.create_task(self._dispatch_reverse(rrid, op, params, gen))
+                self._reverse_tasks.add(task)
+                task.add_done_callback(self._reverse_tasks.discard)
         elif kind == "res":
             fut = self._pending.pop(str(msg.get("id") or ""), None)
             if fut and not fut.done():
@@ -1560,11 +1778,36 @@ class RemoteHerdrClient:
                     asyncio.create_task(cb(payload))
 
     def _fail_pending(self) -> None:
+        self._conn_gen += 1
         err = self._disconnect_error()
         for fut in list(self._pending.values()):
             if not fut.done():
                 fut.set_exception(err)
         self._pending.clear()
+        for task in list(self._reverse_tasks):
+            if not task.done():
+                task.cancel()
+        self._reverse_tasks.clear()
+
+    async def _dispatch_reverse(self, rid: str, op: str, params: dict[str, Any], conn_gen: int) -> None:
+        handler = self._reverse_handler
+        if handler is None:
+            reply: dict[str, Any] = {"kind": "reverse_res", "id": rid, "error": {"code": "unavailable", "message": "MCP 反向通道未启用"}}
+        else:
+            try:
+                result = await handler(op, params)
+                reply = {"kind": "reverse_res", "id": rid, "result": result}
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                reply = {"kind": "reverse_res", "id": rid, "error": {"code": "error", "message": str(exc)}}
+        if conn_gen != self._conn_gen or self._disconnected.is_set():
+            return
+        try:
+            payload = (json.dumps(reply, ensure_ascii=False) + "\n").encode("utf-8")
+            await self._write_payload(payload, timeout=15.0)
+        except Exception:
+            pass
 
     def _build_argv(self) -> tuple[str, ...]:
         script_b64 = base64.b64encode(REMOTE_BRIDGE_SCRIPT.encode("utf-8")).decode("ascii")
@@ -1577,6 +1820,7 @@ class RemoteHerdrClient:
                     "session": self.machine.session or "default",
                     "socket_path": self.machine.socket_path or "",
                     "herdr_bin": self.machine.herdr_bin or "",
+                    "mcp_socket_path": self._mcp_socket_path,
                 }
             ).encode("utf-8")
         ).decode("ascii")
@@ -1896,8 +2140,27 @@ class RemoteHerdrClient:
     async def git_diff(self, cwd: str, path: str = "", commit: str = "", *, max_bytes: int = 262_144) -> dict[str, Any]:
         return await self._request("git_diff", {"cwd": cwd, "path": path, "commit": commit, "max_bytes": max_bytes}, timeout=20.0)
 
+    async def sync_agent_assets(
+        self,
+        script: str,
+        skills: dict[str, str],
+        *,
+        register_mcp: bool = True,
+        marker: str = "<!-- akashic-herdr-managed-skill -->",
+    ) -> dict[str, Any]:
+        return await self._request(
+            "sync_agent_assets",
+            {"script": script, "skills": skills, "register_mcp": register_mcp, "marker": marker},
+            timeout=20.0,
+        )
+
     async def close(self) -> None:
+        self._conn_gen += 1
         self._disconnected.set()
+        for task in list(self._reverse_tasks):
+            if not task.done():
+                task.cancel()
+        self._reverse_tasks.clear()
         for task in (self._reader_task, self._stderr_task):
             if task:
                 task.cancel()

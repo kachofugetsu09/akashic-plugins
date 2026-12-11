@@ -426,7 +426,14 @@ def summarize_tool(name: str, args: dict[str, Any]) -> str | None:
     return clip_text(compact, 140)
 
 
-def build_launch_args(kind: str, model: str = "", effort: str = "", permission: str = "") -> list[str]:
+def build_launch_args(
+    kind: str,
+    model: str = "",
+    effort: str = "",
+    permission: str = "",
+    *,
+    mcp_script_path: str = "",
+) -> list[str]:
     """按 Harness 原生 CLI 语义构造透传在 `herdr agent start ... --` 之后的参数。"""
     args: list[str] = []
     k = kind.strip().lower()
@@ -439,6 +446,11 @@ def build_launch_args(kind: str, model: str = "", effort: str = "", permission: 
             args.extend(["-m", m])
         if eff in {"low", "medium", "high", "xhigh", "max", "ultra"}:
             args.extend(["-c", f'model_reasoning_effort="{eff}"'])
+        if mcp_script_path.strip():
+            args.extend([
+                "-c", 'mcp_servers.akashic.command="python3"',
+                "-c", f"mcp_servers.akashic.args=[{json.dumps(mcp_script_path.strip())}]",
+            ])
         if perm == "bypass":
             args.append("--dangerously-bypass-approvals-and-sandbox")
         elif perm == "never":
@@ -1455,7 +1467,10 @@ def parse_codex_chunk(
                 failed = script_failed or bool(payload.get("is_error")) or bool(ent.get("error")) or (isinstance(ec, int) and ec != 0)
             else:
                 text = plain
-                failed = script_failed or bool(payload.get("is_error"))
+                failed = script_failed or bool(payload.get("is_error")) or _extract_mcp_is_error(out)
+            tool_item["tool"]["is_error"] = failed
+            if not failed and text:
+                _attach_visual_design_markers(tool_item["tool"], text)
             if tool_item["tool"].get("name") == "apply_patch" and not text and not failed:
                 diff_txt = tool_item["tool"].get("diff") or ""
                 tool_item["tool"]["result"] = clip_text(diff_txt, 6000) if diff_txt else "已应用修改"
@@ -1505,7 +1520,15 @@ def _normalize_agy_call(raw_name: str, raw_args: Any) -> tuple[str, dict[str, An
             action_summary = sv.strip()
 
     low = raw_name.strip().lower()
-    norm_name = _AGY_TOOL_ALIASES.get(low, raw_name or "tool")
+    if low == "call_mcp_tool" and isinstance(decoded.get("ToolName"), str) and decoded["ToolName"].strip():
+        server = str(decoded.get("ServerName") or "").strip()
+        tool_name = decoded["ToolName"].strip()
+        norm_name = f"{server}: {tool_name}" if server else tool_name
+        inner_args = decoded.get("Arguments")
+        if isinstance(inner_args, dict):
+            decoded = dict(inner_args)
+    else:
+        norm_name = _AGY_TOOL_ALIASES.get(low, raw_name or "tool")
     if norm_name == "Bash":
         cmd = decoded.get("CommandLine") or decoded.get("command") or decoded.get("cmd") or ""
         if isinstance(cmd, str) and cmd:
@@ -1650,12 +1673,15 @@ def parse_agy_chunk(
         elif rtype in _AGY_RESULT_RECORD_TYPES:
             if not fifo:
                 continue
-            tool_item = fifo.pop(0)
+            is_running_step = rec.get("status") == "RUNNING"
+            tool_item = fifo[0] if is_running_step else fifo.pop(0)
             raw_res = str(rec.get("content") or rec.get("error") or "")
             cleaned = _AGY_TS_HEADER_RE.sub("", _ANSI_RE.sub("", raw_res)).strip()
-            tool_item["tool"]["result"] = clip_text(cleaned, 6000) if cleaned else None
             tool_item["tool"]["is_error"] = rec.get("status") == "ERROR"
-            tool_item["tool"]["done"] = rec.get("status") != "RUNNING"
+            tool_item["tool"]["done"] = not is_running_step
+            if not is_running_step and not tool_item["tool"]["is_error"] and cleaned:
+                _attach_visual_design_markers(tool_item["tool"], cleaned)
+            tool_item["tool"]["result"] = clip_text(cleaned, 6000) if cleaned else None
             if tool_item["id"] not in emitted:
                 emitted.add(tool_item["id"])
                 items.append(tool_item)
@@ -2285,8 +2311,68 @@ def compute_diff_stats(diff_text: str) -> tuple[int, int]:
     return added, removed
 
 
+_VISUAL_MARKER_RE = re.compile(r"\[akashic-visual:([0-9a-f]{16})\]")
+_DESIGN_MARKER_RE = re.compile(r"\[akashic-design:([^\]\s]+):([0-9a-f]{16}):(canvas|preview)\]")
+
+
+def _is_akashic_visual_tool(name: str) -> bool:
+    low = name.strip().lower()
+    return low == "render_visual" or low.endswith(": render_visual") or low.endswith("__render_visual")
+
+
+def _is_akashic_design_tool(name: str) -> bool:
+    low = name.strip().lower()
+    return (
+        low.startswith("design_")
+        or ": design_" in low
+        or "__design_" in low
+    )
+
+
+def _extract_mcp_is_error(raw_out: Any) -> bool:
+    if isinstance(raw_out, dict):
+        return bool(raw_out.get("isError") or raw_out.get("is_error"))
+    if isinstance(raw_out, str):
+        s = raw_out.strip()
+        if s.startswith("{") and ("isError" in s or "is_error" in s):
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, dict):
+                    return bool(parsed.get("isError") or parsed.get("is_error"))
+            except json.JSONDecodeError:
+                pass
+    return False
+
+
+def _attach_visual_design_markers(tool: dict[str, Any], raw_result: str) -> None:
+    """在截断前仅从可信 render_visual / design_* 工具的成功输出提取渲染凭据，防止长输出丢图或普通命令误触发。"""
+    if not raw_result or tool.get("is_error"):
+        return
+    tname = str(tool.get("name") or "")
+    inp = tool.get("input") if isinstance(tool.get("input"), dict) else {}
+    if _is_akashic_visual_tool(tname) and not tool.get("visual"):
+        vm = _VISUAL_MARKER_RE.search(raw_result)
+        if vm:
+            vid = vm.group(1)
+            vtitle = str(inp.get("title") or "").strip()
+            if not vtitle:
+                tm = re.search(r"^###\s+(.+)$", raw_result, re.MULTILINE)
+                if tm:
+                    vtitle = tm.group(1).strip()
+            vsummary = str(inp.get("summary") or "").strip()
+            tool["visual"] = {"id": vid, "title": vtitle or "交互图", "summary": vsummary}
+    if _is_akashic_design_tool(tname) and not tool.get("design"):
+        dm = _DESIGN_MARKER_RE.search(raw_result)
+        if dm:
+            tool["design"] = {
+                "session": dm.group(1),
+                "document_id": dm.group(2),
+                "view": dm.group(3),
+            }
+
+
 def enrich_items_for_ui(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """为解析出的 ChatItem 补充 changed_files 统计与 Subagent 任务卡元信息。"""
+    """为解析出的 ChatItem 补充 changed_files 统计、Subagent 任务卡与 Akashic Visuals/Design 渲染元信息。"""
     for item in items:
         tool = item.get("tool")
         if not isinstance(tool, dict):
@@ -2302,6 +2388,9 @@ def enrich_items_for_ui(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 if ln.startswith("+++ b/"):
                     files.append(ln[6:].strip())
             tool["diff_stats"] = {"added": a, "removed": r, "files": files}
+        result_text = str(tool.get("result") or "")
+        if tool.get("done") and not tool.get("is_error") and result_text:
+            _attach_visual_design_markers(tool, result_text)
         # 识别 Subagent / 委派任务调用，供 Akashic 原生 ToolTaskSummary 渲染
         if low in {"agent", "task", "invoke_subagent", "subagent", "spawn_agent"} and not tool.get("task_summary"):
             role = str(inp.get("Role") or inp.get("subagent_type") or inp.get("role") or inp.get("description") or tname).strip()

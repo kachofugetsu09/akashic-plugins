@@ -159,6 +159,34 @@ export interface ToolTaskSummaryPayload {
   readonly tools?: readonly { readonly name: string; readonly count: number }[];
 }
 
+export interface ToolVisualPayload {
+  readonly id: string;
+  readonly title: string;
+  readonly summary?: string;
+}
+
+export interface ToolDesignPayload {
+  readonly session: string;
+  readonly document_id: string;
+  readonly view: "canvas" | "preview";
+}
+
+export interface HerdrCapabilities {
+  readonly visuals: boolean;
+  readonly design: boolean;
+}
+
+export interface HerdrVisualDocument {
+  readonly id: string;
+  readonly title: string;
+  readonly summary: string;
+  readonly html: string;
+  readonly machine_id?: string;
+  readonly pane_id?: string;
+  readonly created_at?: string;
+  readonly size_bytes?: number;
+}
+
 export interface ChatToolPayload {
   readonly id: string;
   readonly name: string;
@@ -167,6 +195,8 @@ export interface ChatToolPayload {
   readonly diff?: string;
   readonly diff_stats?: ToolDiffStats;
   readonly task_summary?: ToolTaskSummaryPayload;
+  readonly visual?: ToolVisualPayload;
+  readonly design?: ToolDesignPayload;
   readonly result?: string | null;
   readonly is_error?: boolean;
   readonly done?: boolean;

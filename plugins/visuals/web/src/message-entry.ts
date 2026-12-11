@@ -20,6 +20,7 @@ const BRIDGE = `<script>(() => {
   addEventListener('message', event => {
     if (event.source !== parent || event.data?.channel !== '${CHANNEL}' || event.data.type !== 'theme') return;
     document.getElementById('ak-host-theme').textContent = event.data.value;
+    // boundary-ok: 向沙箱 iframe 内的 visuals/frame.html 图表工具包通知主题变更，不跨宿主窗口通信
     dispatchEvent(new CustomEvent('akashic:theme'));
     resize();
   });

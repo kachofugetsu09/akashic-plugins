@@ -4,9 +4,11 @@ from __future__ import annotations
 from pydantic import BaseModel, Field
 
 from agent.plugin_composition import RUNTIME_STARTED, RUNTIME_STOPPING, Context
+from plugins.design.contract import DESIGN_BRIDGE
 from plugins.host_execution.contract import PROCESS_STREAMS
 from plugins.operations.contract import OPERATIONS_V1
 from plugins.ui.contract import UI
+from plugins.visuals.contract import VISUAL_RENDERER
 
 from . import dashboard
 from .contract import HERDR_SERVICE
@@ -47,6 +49,16 @@ async def apply(ctx: Context) -> None:
         service.attach_process_streams(child, child.require(PROCESS_STREAMS))
         _ = await child.effect(lambda: service.detach_process_streams, label="herdr-host-streams-cleanup")
 
+    async def attach_visuals(child: Context) -> None:
+        service.attach_visual_renderer(child.require(VISUAL_RENDERER))
+        _ = await child.effect(lambda: service.detach_visual_renderer, label="herdr-visuals-cleanup")
+
+    async def attach_design(child: Context) -> None:
+        service.attach_design_bridge(child.require(DESIGN_BRIDGE))
+        _ = await child.effect(lambda: service.detach_design_bridge, label="herdr-design-cleanup")
+
     _ = await ctx.inject((PROCESS_STREAMS,), attach_streams, name="herdr-host-streams")
+    _ = await ctx.inject((VISUAL_RENDERER,), attach_visuals, name="herdr-visuals")
+    _ = await ctx.inject((DESIGN_BRIDGE,), attach_design, name="herdr-design")
     _ = await ctx.inject((UI, HERDR_SERVICE), register_ui, name="herdr-ui")
     _ = await ctx.inject((OPERATIONS_V1, HERDR_SERVICE), lambda child: register_operations(child, service), name="herdr-operations")

@@ -5,9 +5,9 @@ import asyncio
 import json
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Literal, cast
+from typing import Any, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -16,10 +16,12 @@ from plugins.ledger.contract import ContentPart, Input, json_value
 from plugins.tools.contract import TOOLS, CallSource, Result
 from plugins.working_directory.contract import WORKING_DIRECTORY, WorkingDirectories
 
+from . import dashboard as design_dashboard
+from .contract import DESIGN_BRIDGE, DesignToolSpec
 from .headless import HeadlessPages, HeadlessUnavailable
-from .live import DESIGN_LIVE
+from .live import DESIGN_LIVE, DesignLive, save_document
 from .snapshot import MAX_BYTES, SnapshotError, build
-from .store import DESIGN_STORE, DesignDocument, DesignStore, DesignStoreError
+from .store import DESIGN_STORE, DOCUMENT_ID, DesignDocument, DesignStore, DesignStoreError, RevisionConflict
 from .worker import DesignWorker, DesignWorkerError
 
 MANIFEST = "static/tools.json"
@@ -185,9 +187,139 @@ def _declared_browser(ctx: Context) -> str | None:
         return None
 
 
+class DesignBridgeService:
+    """向其他插件暴露的设计画布工具、文档读写与 HTML 快照发布桥，复用同一无头 worker、存储与实时通道。"""
+
+    def __init__(
+        self,
+        worker: DesignWorker,
+        store: DesignStore,
+        live: DesignLive,
+        fonts_dir: Path,
+        specs: tuple[ToolSpec, ...],
+    ) -> None:
+        self._worker = worker
+        self._store = store
+        self._live = live
+        self._fonts_dir = fonts_dir
+        self._specs = tuple(
+            DesignToolSpec(f"design_{spec.name}", spec.description, spec.parameters) for spec in specs
+        ) + (
+            DesignToolSpec("design_show_html", HTML_DESCRIPTION, ShowHtml.model_json_schema()),
+        )
+
+    @staticmethod
+    def _checked_doc(document: str) -> str:
+        if not DOCUMENT_ID.fullmatch(document):
+            raise DesignStoreError(f"无效的文档 ID：{document}")
+        return document
+
+    @staticmethod
+    def _doc_view(item: DesignDocument) -> dict[str, object]:
+        return dict(asdict(item))
+
+    def tool_specs(self) -> tuple[DesignToolSpec, ...]:
+        return self._specs
+
+    async def call_tool(
+        self,
+        session: str,
+        turn: str,
+        name: str,
+        arguments: Mapping[str, object],
+    ) -> dict[str, object]:
+        tool_name = name[len("design_"):] if name.startswith("design_") else name
+        values = cast(dict[str, object], json_value(arguments))
+        try:
+            if tool_name == "document":
+                request = DocumentAction.model_validate(values)
+                result = await self._worker.document(session, turn, request.action, request.name, request.document)
+                return {"ok": True, "result": result}
+            reply = await self._worker.call(session, turn, tool_name, values)
+            return dict(reply)
+        except (DesignWorkerError, HeadlessUnavailable, DesignStoreError, ValueError) as error:
+            return {"ok": False, "error": str(error)}
+
+    async def publish_html(
+        self,
+        session: str,
+        turn: str,
+        *,
+        source: str,
+        title: str,
+        html: str,
+        import_layers: bool = False,
+    ) -> dict[str, object]:
+        try:
+            document, created = await self._store.publish(session, source, title or "网页预览", html)
+        except (DesignStoreError, OSError) as error:
+            return {"ok": False, "error": str(error)}
+        note = ""
+        view = "preview"
+        if not import_layers:
+            await self._worker.preview(session, turn, document.id)
+            note = "用户的“设计”标签里可以看网页预览；开着画布的话已经切过去。"
+        else:
+            try:
+                count = await self._worker.import_html(session, turn, document)
+                view = "canvas"
+                note = f"已把网页导入成 {count} 个设计图层（整页是一个顶层框架）；用户可以在“预览”里看原网页。"
+            except (DesignWorkerError, HeadlessUnavailable, DesignStoreError) as error:
+                note = f"网页导入成图层没有完成：{error}"
+        return {
+            "ok": True,
+            "created": created,
+            "document": {
+                "id": document.id,
+                "name": document.name,
+                "revision": document.revision,
+                "source": document.source,
+            },
+            "view": view,
+            "note": note,
+        }
+
+    async def list_documents(self, session: str) -> list[dict[str, object]]:
+        return [self._doc_view(item) for item in await self._store.list(session)]
+
+    async def create_document(self, session: str, name: str) -> dict[str, object]:
+        return self._doc_view(await self._store.create(session, name))
+
+    async def rename_document(self, session: str, document: str, name: str) -> dict[str, object]:
+        return self._doc_view(await self._store.rename(session, self._checked_doc(document), name))
+
+    async def read_document(self, session: str, document: str) -> tuple[int, bytes]:
+        meta, data = await self._store.read(session, self._checked_doc(document))
+        return meta.revision, data
+
+    async def preview_document(self, session: str, document: str) -> str:
+        return await self._store.preview(session, self._checked_doc(document))
+
+    async def write_document(self, session: str, document: str, data: bytes, *, base: int) -> dict[str, object]:
+        try:
+            saved = await save_document(self._store, self._live, session, self._checked_doc(document), data, base=base)
+            return {"ok": True, "document": self._doc_view(saved)}
+        except RevisionConflict as error:
+            return {"ok": False, "conflict": True, "revision": error.current, "message": str(error)}
+
+    async def fetch_font(self, url: str) -> tuple[int, str, bytes, str]:
+        resp = await design_dashboard.fetch_font(self._fonts_dir, url)
+        body = resp.body if isinstance(resp.body, (bytes, bytearray)) else bytes(resp.body)
+        return (
+            int(resp.status_code),
+            str(resp.media_type or "application/octet-stream"),
+            bytes(body),
+            str(resp.headers.get("Cache-Control") or "no-store"),
+        )
+
+    async def serve_live(self, socket: Any, session: str) -> None:
+        await self._live.serve(socket, session)
+
+
 async def register_tools(ctx: Context) -> None:
     store = ctx.require(DESIGN_STORE)
-    worker = DesignWorker(store, ctx.require(DESIGN_LIVE), HeadlessPages(declared=lambda: _declared_browser(ctx)), ctx.runtime.plugin_dir, ctx.runtime.data_dir)
+    live = ctx.require(DESIGN_LIVE)
+    worker = DesignWorker(store, live, HeadlessPages(declared=lambda: _declared_browser(ctx)), ctx.runtime.plugin_dir, ctx.runtime.data_dir)
     _ = await ctx.effect(lambda: worker.aclose, label="design-worker")
     catalog = ctx.require(TOOLS)
     _ = await catalog.declare_group(ctx, description=GROUP, icon="pen-tool")
@@ -195,6 +327,7 @@ async def register_tools(ctx: Context) -> None:
                       "Every other design tool works on the document you last opened or created here (by default the most recently edited one; "
                       "the first call creates one when the conversation has none).",
                       DocumentAction.model_json_schema()), *manifest(ctx.runtime.plugin_dir))
+    _ = await ctx.provide(DESIGN_BRIDGE, DesignBridgeService(worker, store, live, ctx.runtime.data_dir / "fonts", specs))
     for spec in specs:
         tool = DesignTool(worker, spec.name)
 
