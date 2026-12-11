@@ -438,6 +438,47 @@ async def register_operations(ctx: Context, service: HerdrService) -> None:
                 ),
             ),
         ),
+        OperationSpec(
+            operation_id="herdr.capabilities", path=("herdr", "capabilities"), summary="查询当前 Herdr 是否已挂载 visuals 与 design 插件能力",
+            options=(),
+            mirrors=("http:herdr:GET /api/dashboard/herdr/capabilities",),
+            handler=_wrap(
+                lambda d: f"visuals={d.get('visuals')}, design={d.get('design')}",
+                lambda _: _sync_call(lambda: dict(service.capabilities())),
+            ),
+        ),
+        OperationSpec(
+            operation_id="herdr.visual.get", path=("herdr", "visual", "get"), summary="读取 Herdr 会话中渲染保存的可视化文档与元数据",
+            options=(OptionSpec("visual_id", "可视化文档 ID（16 位十六进制）", required=True),),
+            mirrors=("http:herdr:GET /api/dashboard/herdr/visuals/{visual_id}",),
+            handler=_wrap(
+                lambda d: f"已读取可视化《{d.get('title') or d.get('id')}》",
+                lambda r: _sync_call(lambda: service.read_visual(_opt_str(r, "visual_id"))),
+            ),
+        ),
+        OperationSpec(
+            operation_id="herdr.design.publish_html", path=("herdr", "design", "publish-html"), summary="将本机或远端工作区 HTML 原型发布到当前 Herdr 会话的设计画布",
+            options=(
+                m_opt,
+                p_opt,
+                OptionSpec("cwd", "工作区根目录", required=True),
+                OptionSpec("path", "工作区内相对 HTML 路径", required=True),
+                OptionSpec("title", "设计文档标题（可选）", default=""),
+                OptionSpec("import_layers", "是否同时导入可编辑矢量图层", "bool", default=False),
+            ),
+            mirrors=("http:herdr:POST /api/dashboard/herdr/design/publish-html",),
+            handler=_wrap(
+                lambda d: f"已发布到设计画布（{d.get('design_session')}）",
+                lambda r: service.publish_workspace_html_to_design(
+                    _opt_str(r, "machine_id", "local"),
+                    _opt_str(r, "pane_id"),
+                    _opt_str(r, "cwd"),
+                    _opt_str(r, "path"),
+                    title=_opt_str(r, "title"),
+                    import_layers=_opt_bool(r, "import_layers", False),
+                ),
+            ),
+        ),
     ]
     for spec in specs:
         _ = await ops.register(ctx, spec)
