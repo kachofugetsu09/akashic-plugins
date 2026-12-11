@@ -489,7 +489,6 @@ export function HerdrTools({
     () => toChatRuntimes(selection.agentKind, catalog, harness),
     [selection.agentKind, catalog, harness],
   );
-  const defaultRuntimeId = runtimes[0]?.id ?? "";
 
   return (
     <div className="herdr-composer-tools">
@@ -543,8 +542,6 @@ export function HerdrTools({
                       workspaceId: firstProj?.workspace_id ?? "",
                       cwd: firstProj?.cwd ?? "",
                       worktreeBranch: "",
-                      model: "",
-                      effort: "",
                     });
                   }}
                 >
@@ -695,14 +692,14 @@ export function HerdrTools({
 
         {runtimes.length > 0 ? (
           <ModelCapsulePicker
-            defaultRuntime={defaultRuntimeId}
+            defaultRuntime=""
             runtimes={runtimes}
             selectedRuntimeId={selection.model}
             selectedEffort={selection.effort}
             disabled={false}
             follow={{
               label: "跟随运行器默认",
-              detail: `${runtimes[0].model} · ${runtimes[0].sourceName}`,
+              detail: `不传 --model，由 ${harness?.label || runnerDisplayName(selection.agentKind)} 自行决定`,
             }}
             footerAction={{ label: "刷新可用模型目录", onClick: refresh }}
             onChange={(runtimeId, effort) => change({ ...selection, model: runtimeId, effort })}
@@ -776,7 +773,7 @@ export function HerdrPaneModel({
       const target = settings.model_label.toLowerCase();
       return runtimes.find((r) => r.model.toLowerCase() === target);
     }
-    return runtimes[0];
+    return undefined;
   }, [runtimes, activeModelId, settings?.model_label]);
 
   const statusHint = pendingModel
@@ -829,7 +826,7 @@ export function HerdrPaneModel({
 
       <div className="herdr-chin-trail">
         <ModelCapsulePicker
-          defaultRuntime={matchedRuntime?.id ?? runtimes[0].id}
+          defaultRuntime={matchedRuntime?.id ?? ""}
           runtimes={runtimes}
           selectedRuntimeId={matchedRuntime?.id ?? ""}
           selectedEffort={activeEffort}

@@ -51,6 +51,22 @@ import type {
   SpaceStatus,
 } from "./types";
 
+// 非安全上下文（如局域网裸 HTTP）没有 crypto.randomUUID，回落 getRandomValues 生成本地唯一 ID。
+function createLocalId(): string {
+  const source = globalThis.crypto;
+  if (typeof source?.randomUUID === "function") return source.randomUUID();
+  const bytes = new Uint8Array(16);
+  if (typeof source?.getRandomValues === "function") {
+    source.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0"));
+  return `${hex.slice(0, 4).join("")}-${hex.slice(4, 6).join("")}-${hex.slice(6, 8).join("")}-${hex.slice(8, 10).join("")}-${hex.slice(10).join("")}`;
+}
+
 function timeOfDayGreeting(): string {
   const hour = new Date().getHours();
   if (hour < 5) return "夜深了";
@@ -1033,8 +1049,6 @@ function HerdrSpaceApp({
         machineId,
         workspaceId: project?.workspace_id ?? (prev.machineId === machineId ? prev.workspaceId : ""),
         cwd: project?.cwd ?? (prev.machineId === machineId ? prev.cwd : ""),
-        model: prev.machineId === machineId ? prev.model : "",
-        effort: prev.machineId === machineId ? prev.effort : "",
       }));
     }
   }, []);
@@ -1161,7 +1175,10 @@ function HerdrSpaceApp({
 
   const selectedKey = active ? `${active.machineId}/${active.paneId}` : null;
   const surfaceId = selectedKey ? `herdr:${selectedKey}` : `new:herdr:${selection.machineId}/${selection.workspaceId}`;
-  const chosenModel = catalog?.models.some(({ id }) => id === selection.model) ? selection.model : "";
+  const chosenModel =
+    selection.model && (!catalog || catalog.state !== "ready" || catalog.models.some(({ id }) => id === selection.model))
+      ? selection.model
+      : "";
 
   const handleSend: ConversationSurfaceState["send"] = async (text, files) => {
     setBusySend(true);
@@ -1169,7 +1186,7 @@ function HerdrSpaceApp({
     setOptimistic({
       target: surfaceId,
       knownIds: new Set(items.map(({ id }) => id)),
-      item: { id: crypto.randomUUID(), kind: "user", text, time: new Date().toISOString() },
+      item: { id: createLocalId(), kind: "user", text, time: new Date().toISOString() },
     });
     try {
       const machineId = active?.machineId ?? selection.machineId;

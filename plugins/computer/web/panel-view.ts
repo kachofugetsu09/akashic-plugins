@@ -214,7 +214,17 @@ export class PanelSurface {
 
   // 窄宽度时收起的工具都在这里；菜单只做打开、关闭和方向键移动，动作仍交给 onTool。
   private buildMenu(): HTMLElement {
-    this.menu.id = `computer-menu-${crypto.randomUUID().slice(0, 8)}`;
+    const source = globalThis.crypto;
+    const suffix =
+      typeof source?.randomUUID === "function"
+        ? source.randomUUID().slice(0, 8)
+        : Array.from(
+            typeof source?.getRandomValues === "function"
+              ? source.getRandomValues(new Uint8Array(4))
+              : Uint8Array.from({ length: 4 }, () => Math.floor(Math.random() * 256)),
+            (b) => b.toString(16).padStart(2, "0"),
+          ).join("");
+    this.menu.id = `computer-menu-${suffix}`;
     this.menu.setAttribute("role", "menu");
     this.menu.hidden = true;
     for (const item of MENU) {

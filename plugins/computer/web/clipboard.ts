@@ -1,5 +1,17 @@
 // 剪贴板浮层：只拥有自己的开合、焦点和回执。粘贴由面板通过 ClipboardPort 提供。
 
+function randomShortId(): string {
+  const source = globalThis.crypto;
+  if (typeof source?.randomUUID === "function") return source.randomUUID().slice(0, 8);
+  const bytes = new Uint8Array(4);
+  if (typeof source?.getRandomValues === "function") {
+    source.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 export interface ClipboardPort {
   paste(text: string): Promise<void>;
 }
@@ -21,7 +33,7 @@ export class ClipboardPopover {
   constructor(private readonly toggle: HTMLButtonElement, private readonly port: ClipboardPort) {
     this.element.className = "computer-clipboard";
     this.element.hidden = true;
-    this.element.id = `computer-clipboard-${crypto.randomUUID().slice(0, 8)}`;
+    this.element.id = `computer-clipboard-${randomShortId()}`;
     this.element.setAttribute("role", "dialog");
     this.element.setAttribute("aria-label", "剪贴板");
     toggle.setAttribute("aria-controls", this.element.id);
