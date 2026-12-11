@@ -7,7 +7,9 @@ import { HerdrApi } from "./api";
 import * as chatApp from "@akashic/chat-app-v1";
 import {
   ChatSpaceShell,
+  SpaceHeaderActions,
   type ConversationSurfaceState,
+  type SpaceHeaderActionItem,
   type SurfaceSuggestProvider,
 } from "@akashic/chat-app-v1";
 import { ApprovalCard, ChangedFilesBar, HerdrImage, HerdrVisualCard, PendingModelBanner, PendingPermissionBanner } from "./chat-view";
@@ -24,12 +26,15 @@ import {
 import { MachineManagerDialog, NewProjectDialog } from "./machine-dialog";
 import { HERDR_ICON_SVG, HerdrSidebar } from "./sidebar";
 import {
+  defaultWorkbenchLayout,
   HerdrWorkbench,
+  isWorkbenchToolVisible,
+  openWorkbenchTool,
   readWorkbenchLayout,
   saveWorkbenchLayout,
   WORKBENCH_TOGGLE_SVG,
+  type CoreWorkbenchTabId,
   type WorkbenchLayout,
-  type WorkbenchTabId,
 } from "./workbench";
 import type {
   ArchivedSessionItem,
@@ -78,15 +83,21 @@ function timeOfDayGreeting(): string {
 const SharedConversation = memo(function SharedConversation({
   state,
   navigation,
+  headerActions,
 }: {
   state: ConversationSurfaceState;
   navigation?: ReactNode;
+  headerActions?: ReactNode;
 }) {
   const host = useRef<HTMLDivElement>(null);
   const mounted = useRef<ReturnType<typeof chatApp.mountConversationSurface> | null>(null);
   const mergedState = useMemo(
-    () => (navigation !== undefined ? { ...state, navigation } : state),
-    [state, navigation],
+    () => ({
+      ...state,
+      ...(navigation !== undefined ? { navigation } : {}),
+      ...(headerActions !== undefined ? { headerActions } : {}),
+    }),
+    [state, navigation, headerActions],
   );
   const latestStateRef = useRef(mergedState);
   latestStateRef.current = mergedState;
@@ -361,6 +372,7 @@ function HerdrSpaceApp({
   const [switchingModel, setSwitchingModel] = useState(false);
   const [workbenchLayoutsByKey, setWorkbenchLayoutsByKey] = useState<Record<string, WorkbenchLayout>>({});
   const [workbenchNarrow, setWorkbenchNarrow] = useState(false);
+  const [designAttention, setDesignAttention] = useState(false);
   const [caps, setCaps] = useState<HerdrCapabilities>({ visuals: false, design: false });
   const revealedDesignTurnsRef = useRef(new Set<string>());
   const [focusFile, setFocusFile] = useState<string | null>(null);
@@ -806,7 +818,7 @@ function HerdrSpaceApp({
 
   const activeSessionKey = active ? `${active.machineId}/${active.paneId}` : "";
   const workbenchLayout = useMemo<WorkbenchLayout>(() => {
-    if (!activeSessionKey) return { open: false, activeTab: "files", fileTabs: [], maximized: false };
+    if (!activeSessionKey) return defaultWorkbenchLayout();
     return workbenchLayoutsByKey[activeSessionKey] ?? readWorkbenchLayout(activeSessionKey);
   }, [activeSessionKey, workbenchLayoutsByKey]);
 
@@ -900,21 +912,23 @@ function HerdrSpaceApp({
     if (!key) return;
     saveWorkbenchLayout(key, next);
     setWorkbenchLayoutsByKey((prev) => ({ ...prev, [key]: next }));
+    if (isWorkbenchToolVisible(next, "design")) setDesignAttention(false);
   }, []);
 
   const openWorkbenchTab = useCallback(
-    (tab: WorkbenchTabId, opts?: { toggle?: boolean; diffFile?: string; file?: string }) => {
+    (tab: CoreWorkbenchTabId, opts?: { toggle?: boolean; diffFile?: string; file?: string; newInstance?: boolean }) => {
       const key = activeKeyRef.current;
       if (!key) return;
       setWorkbenchLayoutsByKey((prevMap) => {
         const prev = prevMap[key] ?? readWorkbenchLayout(key);
-        const shouldClose = Boolean(opts?.toggle && prev.open && prev.activeTab === tab);
+        const shouldClose = Boolean(opts?.toggle && isWorkbenchToolVisible(prev, tab));
         const next: WorkbenchLayout = shouldClose
           ? { ...prev, open: false, maximized: false }
-          : { ...prev, open: true, activeTab: tab };
+          : openWorkbenchTool(prev, tab, { newInstance: opts?.newInstance ?? false });
         saveWorkbenchLayout(key, next);
         return { ...prevMap, [key]: next };
       });
+      if (tab === "design") setDesignAttention(false);
       if (opts?.diffFile) setFocusDiffFile(opts.diffFile);
       if (opts?.file) setFocusFile(opts.file);
     },
@@ -1081,7 +1095,7 @@ function HerdrSpaceApp({
     (machine: HerdrMachineMeta, project: HerdrProjectMeta, session: HerdrSessionMeta) => {
       const key = `${machine.id}/${session.pane_id}`;
       const prev = readWorkbenchLayout(key);
-      const next: WorkbenchLayout = { ...prev, open: true, activeTab: "terminal", maximized: false };
+      const next: WorkbenchLayout = { ...openWorkbenchTool(prev, "terminal", { newInstance: false }), maximized: false };
       saveWorkbenchLayout(key, next);
       setWorkbenchLayoutsByKey((prevMap) => ({ ...prevMap, [key]: next }));
       setActive((cur) =>
@@ -1353,13 +1367,18 @@ function HerdrSpaceApp({
     [handleInsertRefToComposer],
   );
 
+  // 遵循 ADR 0132：Agent 调 design_* 时，桌面端若收起则自动展开一次并聚焦「设计」标签，窄屏只亮提醒点不强行拽走用户。
   const handleRevealDesign = useCallback(
     (turnKey: string) => {
       if (turnKey && revealedDesignTurnsRef.current.has(turnKey)) return;
       if (turnKey) revealedDesignTurnsRef.current.add(turnKey);
+      if (workbenchNarrow || (workbenchLayout.open && !isWorkbenchToolVisible(workbenchLayout, "design"))) {
+        setDesignAttention(true);
+        return;
+      }
       openWorkbenchTab("design", { toggle: false });
     },
-    [openWorkbenchTab],
+    [openWorkbenchTab, workbenchLayout, workbenchNarrow],
   );
 
   const machineIdForAttachment = machine?.id ?? "";
@@ -1404,66 +1423,103 @@ function HerdrSpaceApp({
 
   const hideDesktopWorkbenchToggle = workbenchLayout.open && !workbenchNarrow && !workbenchLayout.maximized;
 
-  const headerActions = useMemo(
-    () =>
-      active ? (
-        <div className="herdr-header-actions">
-          <button
-            type="button"
-            className={`herdr-header-btn${findOpen ? " is-active" : ""}`}
-            title="在当前对话中查找 (⌘F)"
-            aria-label="在当前对话中查找"
-            aria-pressed={findOpen}
-            onClick={() => setFindOpen((v) => !v)}
-          >
-            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-              <path
-                fillRule="evenodd"
-                clipRule="evenodd"
-                d="M7.328 1.91C10.288 1.91 12.687 4.309 12.687 7.269C12.687 8.574 12.219 9.769 11.444 10.698L14.043 13.298C14.248 13.503 14.248 13.835 14.043 14.04C13.838 14.245 13.506 14.245 13.301 14.04L10.696 11.435C9.775 12.179 8.605 12.627 7.328 12.627C4.369 12.627 1.97 10.228 1.97 7.269C1.97 4.309 4.369 1.91 7.328 1.91ZM7.328 2.961C4.949 2.961 3.021 4.889 3.021 7.269C3.021 9.648 4.949 11.577 7.328 11.577C9.708 11.577 11.637 9.648 11.637 7.269C11.637 4.889 9.708 2.961 7.328 2.961Z"
-                fill="currentColor"
-              />
-            </svg>
-          </button>
-          {!hideDesktopWorkbenchToggle ? (
-            <button
-              type="button"
-              className={`herdr-header-btn${workbenchLayout.open ? " is-active" : ""}`}
-              title={workbenchLayout.open ? "收起工作台" : "打开工作台（文件 / 改动 / 终端 / 设计）"}
-              aria-label={workbenchLayout.open ? "收起工作台" : "打开工作台"}
-              aria-pressed={workbenchLayout.open}
-              onClick={() =>
-                updateWorkbenchLayout(
-                  workbenchLayout.open
-                    ? { ...workbenchLayout, open: false, maximized: false }
-                    : { ...workbenchLayout, open: true },
-                )
-              }
-            >
-              <span className="herdr-header-btn__icon" aria-hidden="true" dangerouslySetInnerHTML={{ __html: WORKBENCH_TOGGLE_SVG }} />
-            </button>
-          ) : null}
-          <button
-            type="button"
-            className="herdr-header-btn"
-            title="刷新当前会话"
-            aria-label="刷新当前会话"
-            onClick={() => {
-              const cur = activeRef.current;
-              if (cur) {
-                paneCacheRef.current.delete(`${cur.machineId}/${cur.paneId}`);
-                void pollChat(cur, true);
-              }
-            }}
-          >
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <path d="M21 12a9 9 0 1 1-2.6-6.4L21 8" />
-              <path d="M21 3v5h-5" />
-            </svg>
-          </button>
-        </div>
-      ) : null,
-    [active, findOpen, hideDesktopWorkbenchToggle, pollChat, updateWorkbenchLayout, workbenchLayout],
+  const buildHeaderActions = useCallback(
+    (compact: boolean, railCollapsed: boolean): ReactNode => {
+      const items: SpaceHeaderActionItem[] = active
+        ? [
+            {
+              id: "find",
+              label: "在对话中查找",
+              hint: "在对话中查找 (Ctrl/⌘F)",
+              keys: "Control+F Meta+F",
+              active: findOpen,
+              icon: (
+                <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path
+                    fillRule="evenodd"
+                    clipRule="evenodd"
+                    d="M7.328 1.91C10.288 1.91 12.687 4.309 12.687 7.269C12.687 8.574 12.219 9.769 11.444 10.698L14.043 13.298C14.248 13.503 14.248 13.835 14.043 14.04C13.838 14.245 13.506 14.245 13.301 14.04L10.696 11.435C9.775 12.179 8.605 12.627 7.328 12.627C4.369 12.627 1.97 10.228 1.97 7.269C1.97 4.309 4.369 1.91 7.328 1.91ZM7.328 2.961C4.949 2.961 3.021 4.889 3.021 7.269C3.021 9.648 4.949 11.577 7.328 11.577C9.708 11.577 11.637 9.648 11.637 7.269C11.637 4.889 9.708 2.961 7.328 2.961Z"
+                    fill="currentColor"
+                  />
+                </svg>
+              ),
+              onSelect: () => setFindOpen((v) => !v),
+            },
+            ...(!hideDesktopWorkbenchToggle
+              ? [
+                  {
+                    id: "workbench",
+                    label: workbenchLayout.open ? "收起工作台" : "工作台",
+                    hint: workbenchLayout.open
+                      ? "收起工作台"
+                      : designAttention
+                        ? "打开工作台 · 设计画布有新活动"
+                        : "打开工作台",
+                    active: workbenchLayout.open,
+                    attention: !workbenchLayout.open && designAttention,
+                    icon: (
+                      <span
+                        className="herdr-header-btn__icon"
+                        aria-hidden="true"
+                        dangerouslySetInnerHTML={{ __html: WORKBENCH_TOGGLE_SVG }}
+                      />
+                    ),
+                    onSelect: () => {
+                      if (workbenchLayout.open) {
+                        updateWorkbenchLayout({ ...workbenchLayout, open: false, maximized: false });
+                      } else if (designAttention) {
+                        openWorkbenchTab("design", { toggle: false });
+                      } else {
+                        updateWorkbenchLayout({ ...workbenchLayout, open: true });
+                      }
+                    },
+                  } satisfies SpaceHeaderActionItem,
+                ]
+              : []),
+            {
+              id: "refresh",
+              label: "刷新当前会话",
+              hint: "刷新当前会话",
+              icon: (
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M21 12a9 9 0 1 1-2.6-6.4L21 8" />
+                  <path d="M21 3v5h-5" />
+                </svg>
+              ),
+              onSelect: () => {
+                const cur = activeRef.current;
+                if (cur) {
+                  paneCacheRef.current.delete(`${cur.machineId}/${cur.paneId}`);
+                  void pollChat(cur, true);
+                }
+              },
+            },
+          ]
+        : [];
+      if (!active && !compact && !railCollapsed) return null;
+      return (
+        <SpaceHeaderActions
+          compact={compact}
+          actions={items}
+          showNewButton={railCollapsed && Boolean(active)}
+          newLabel="新会话"
+          onNew={active ? () => handleStartNew(activeMeta?.machine.id, activeMeta?.project) : undefined}
+        />
+      );
+    },
+    [
+      active,
+      activeMeta?.machine.id,
+      activeMeta?.project,
+      designAttention,
+      findOpen,
+      handleStartNew,
+      hideDesktopWorkbenchToggle,
+      openWorkbenchTab,
+      pollChat,
+      updateWorkbenchLayout,
+      workbenchLayout,
+    ],
   );
 
   const handleSendRef = useRef(handleSend);
@@ -1697,7 +1753,6 @@ function HerdrSpaceApp({
       renderAttachment,
       title: sessionTitle,
       subtitle: surfaceSubtitle,
-      headerActions,
       tools: toolsSlot,
       aboveComposer,
       afterMessages,
@@ -1714,7 +1769,6 @@ function HerdrSpaceApp({
       handleSteer,
       handleStop,
       hasOlder,
-      headerActions,
       isRunning,
       loadingOlder,
       paneStatus,
@@ -1738,7 +1792,7 @@ function HerdrSpaceApp({
     <ChatSpaceShell
       className="herdr-root"
       sidebarLabel="Herdr 多机器会话"
-      renderSidebar={({ closeDrawer }) => (
+      renderSidebar={({ closeDrawer, afterClose }) => (
         <HerdrSidebar
           fleet={fleet}
           spaces={spaces}
@@ -1761,16 +1815,21 @@ function HerdrSpaceApp({
           onOpenMachines={handleOpenMachines}
           onRefresh={handleRefreshFleet}
           onCloseDrawer={closeDrawer}
+          onAfterCloseDrawer={afterClose}
         />
       )}
     >
-      {({ navigationTrigger }) => (
+      {({ navigationTrigger, compact, rail }) => (
         <>
           <div
             ref={workspaceRef}
             className={`herdr-workspace${active && activeMeta && workbenchLayout.open ? " is-tools-open" : ""}${active && activeMeta && workbenchLayout.open && workbenchLayout.maximized ? " is-tools-maximized" : ""}`}
           >
-            <SharedConversation state={surfaceState} navigation={navigationTrigger} />
+            <SharedConversation
+              state={surfaceState}
+              navigation={navigationTrigger}
+              headerActions={buildHeaderActions(compact, rail.collapsed)}
+            />
 
             {active && activeMeta ? (
               <HerdrWorkbench

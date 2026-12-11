@@ -5,7 +5,9 @@ import {
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type KeyboardEvent as ReactKeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
   type ReactNode,
   type RefObject,
 } from "react";
@@ -27,7 +29,7 @@ import type {
 } from "./types";
 
 export type CoreWorkbenchTabId = "files" | "git" | "terminal" | "design";
-export type WorkbenchTabId = CoreWorkbenchTabId | `file:${string}`;
+export type WorkbenchTabId = "launch" | CoreWorkbenchTabId | `terminal:${string}` | `file:${string}`;
 
 const DESIGN_CHANNEL = "akashic.design.v1";
 const DESIGN_FRAME_URL = "/design/assets/editor.html";
@@ -39,18 +41,290 @@ export function herdrDesignSessionId(machineId: string, paneId: string): string 
   return `herdr:${mid}:${pid}`;
 }
 
-export interface WorkbenchLayout {
-  open: boolean;
+export interface WorkbenchTabGroup {
+  tabs: WorkbenchTabId[];
   activeTab: WorkbenchTabId;
-  fileTabs: string[];
-  maximized: boolean;
 }
 
-const LAYOUTS_KEY = "akashic.herdr.tools.layouts.v1";
+export interface WorkbenchLayout {
+  open: boolean;
+  maximized: boolean;
+  focus: 0 | 1;
+  groups: WorkbenchTabGroup[];
+}
+
+const LAYOUTS_KEY = "akashic.herdr.tools.layouts.v2";
+const LEGACY_LAYOUTS_KEY = "akashic.herdr.tools.layouts.v1";
 const MAX_STORED_SESSIONS = 64;
 const MIN_PANEL_WIDTH = 360;
 const MIN_CHAT_WIDTH = 420;
 const DEFAULT_WIDTH_RATIO = 0.42;
+
+export function isTerminalTabId(id: WorkbenchTabId): boolean {
+  return id === "terminal" || id.startsWith("terminal:");
+}
+
+function isValidTabId(raw: unknown): raw is WorkbenchTabId {
+  if (typeof raw !== "string" || !raw) return false;
+  if (raw === "launch" || raw === "files" || raw === "git" || raw === "terminal" || raw === "design") return true;
+  if (raw.startsWith("terminal:") && raw.length > 9) return true;
+  if (raw.startsWith("file:") && raw.length > 5) return true;
+  return false;
+}
+
+export function defaultWorkbenchLayout(): WorkbenchLayout {
+  return {
+    open: false,
+    maximized: false,
+    focus: 0,
+    groups: [{ tabs: ["launch"], activeTab: "launch" }],
+  };
+}
+
+function normalizeGroups(rawGroups: unknown): WorkbenchTabGroup[] {
+  if (!Array.isArray(rawGroups)) return [{ tabs: ["launch"], activeTab: "launch" }];
+  const seen = new Set<string>();
+  const out: WorkbenchTabGroup[] = [];
+  for (const g of rawGroups.slice(0, 2)) {
+    if (!g || typeof g !== "object") continue;
+    const rec = g as { tabs?: unknown; activeTab?: unknown };
+    const tabs: WorkbenchTabId[] = [];
+    if (Array.isArray(rec.tabs)) {
+      for (const item of rec.tabs) {
+        if (!isValidTabId(item)) continue;
+        // 非 launch 标签跨组去重；launch 每组最多保留一个
+        const dedupeKey = item === "launch" ? `launch:${out.length}` : item;
+        if (seen.has(dedupeKey)) continue;
+        seen.add(dedupeKey);
+        tabs.push(item);
+      }
+    }
+    if (tabs.length === 0) continue;
+    const activeTab = isValidTabId(rec.activeTab) && tabs.includes(rec.activeTab) ? rec.activeTab : tabs[0];
+    out.push({ tabs, activeTab });
+  }
+  return out.length > 0 ? out : [{ tabs: ["launch"], activeTab: "launch" }];
+}
+
+function cloneLayout(layout: WorkbenchLayout): WorkbenchLayout {
+  return {
+    open: layout.open,
+    maximized: layout.maximized,
+    focus: layout.focus === 1 && layout.groups.length > 1 ? 1 : 0,
+    groups: layout.groups.map((g) => ({ tabs: [...g.tabs], activeTab: g.activeTab })),
+  };
+}
+
+function nextTerminalTabId(layout: WorkbenchLayout): WorkbenchTabId {
+  const existing = new Set<string>();
+  for (const g of layout.groups) {
+    for (const t of g.tabs) {
+      if (isTerminalTabId(t)) existing.add(t);
+    }
+  }
+  if (!existing.has("terminal")) return "terminal";
+  let n = 2;
+  while (existing.has(`terminal:${n}`)) n += 1;
+  return `terminal:${n}`;
+}
+
+/** 1:1 对齐 Akashic conversation_ui openTool：单开工具已打开则切换过去，终端支持多开新实例；当前停在新标签页时原地替换。 */
+export function openWorkbenchTool(
+  layout: WorkbenchLayout,
+  tool: CoreWorkbenchTabId,
+  options?: { newInstance?: boolean; groupIndex?: 0 | 1; replaceLaunch?: boolean },
+): WorkbenchLayout {
+  const next = cloneLayout(layout);
+  const targetIdx: 0 | 1 =
+    options?.groupIndex !== undefined && next.groups[options.groupIndex]
+      ? options.groupIndex
+      : next.focus < next.groups.length
+        ? next.focus
+        : 0;
+  const targetGroup = next.groups[targetIdx];
+
+  if (tool !== "terminal" || options?.newInstance === false) {
+    for (let gi = 0; gi < next.groups.length; gi += 1) {
+      const hit = next.groups[gi].tabs.find((t) => (tool === "terminal" ? isTerminalTabId(t) : t === tool));
+      if (hit) {
+        // 从新标签页点击已打开的单开工具时撤掉该空白新标签页，避免留空壳
+        if (options?.replaceLaunch && targetGroup.activeTab === "launch" && targetGroup.tabs.length > 1) {
+          targetGroup.tabs = targetGroup.tabs.filter((t) => t !== "launch");
+          targetGroup.activeTab = targetGroup.tabs[0];
+        } else if (options?.replaceLaunch && targetGroup.activeTab === "launch" && gi !== targetIdx && next.groups.length > 1) {
+          next.groups.splice(targetIdx, 1);
+          const adjustedIdx: 0 | 1 = gi > targetIdx ? 0 : (gi as 0 | 1);
+          next.groups[adjustedIdx].activeTab = hit;
+          next.focus = adjustedIdx;
+          next.open = true;
+          return next;
+        }
+        next.groups[gi].activeTab = hit;
+        next.focus = gi as 0 | 1;
+        next.open = true;
+        return next;
+      }
+    }
+  }
+
+  const nextId: WorkbenchTabId = tool === "terminal" ? nextTerminalTabId(next) : tool;
+  const curIdx = targetGroup.tabs.indexOf(targetGroup.activeTab);
+  if (targetGroup.activeTab === "launch" && curIdx >= 0) {
+    targetGroup.tabs.splice(curIdx, 1, nextId);
+  } else {
+    targetGroup.tabs.splice(curIdx < 0 ? targetGroup.tabs.length : curIdx + 1, 0, nextId);
+  }
+  targetGroup.activeTab = nextId;
+  next.focus = targetIdx;
+  next.open = true;
+  return next;
+}
+
+export function openWorkbenchFile(layout: WorkbenchLayout, spec: string): WorkbenchLayout {
+  const clean = spec.trim();
+  if (!clean) return layout;
+  const tabId: WorkbenchTabId = `file:${clean}`;
+  const next = cloneLayout(layout);
+  for (let gi = 0; gi < next.groups.length; gi += 1) {
+    if (next.groups[gi].tabs.includes(tabId)) {
+      next.groups[gi].activeTab = tabId;
+      next.focus = gi as 0 | 1;
+      next.open = true;
+      return next;
+    }
+  }
+  const targetIdx: 0 | 1 = next.focus < next.groups.length ? next.focus : 0;
+  const group = next.groups[targetIdx];
+  const curIdx = group.tabs.indexOf(group.activeTab);
+  if (group.activeTab === "launch" && curIdx >= 0) {
+    group.tabs.splice(curIdx, 1, tabId);
+  } else {
+    group.tabs.splice(curIdx < 0 ? group.tabs.length : curIdx + 1, 0, tabId);
+  }
+  group.activeTab = tabId;
+  next.focus = targetIdx;
+  next.open = true;
+  return next;
+}
+
+/** 1:1 对齐 Akashic openLaunch：当前组已有新标签页则切过去，否则在当前标签后插入新标签页。 */
+export function openWorkbenchLaunch(layout: WorkbenchLayout, groupIndex?: 0 | 1): WorkbenchLayout {
+  const next = cloneLayout(layout);
+  const targetIdx: 0 | 1 =
+    groupIndex !== undefined && next.groups[groupIndex]
+      ? groupIndex
+      : next.focus < next.groups.length
+        ? next.focus
+        : 0;
+  const group = next.groups[targetIdx];
+  if (group.tabs.includes("launch")) {
+    group.activeTab = "launch";
+  } else {
+    const curIdx = group.tabs.indexOf(group.activeTab);
+    group.tabs.splice(curIdx < 0 ? group.tabs.length : curIdx + 1, 0, "launch");
+    group.activeTab = "launch";
+  }
+  next.focus = targetIdx;
+  next.open = true;
+  return next;
+}
+
+/** 1:1 对齐 Akashic closeTab：关闭标签后邻近标签接管，关空最后一个标签时自动重置为新标签页并收起工作台。 */
+export function closeWorkbenchTab(layout: WorkbenchLayout, groupIndex: 0 | 1, tabId: WorkbenchTabId): WorkbenchLayout {
+  const next = cloneLayout(layout);
+  const group = next.groups[groupIndex];
+  if (!group) return next;
+  const idx = group.tabs.indexOf(tabId);
+  if (idx < 0) return next;
+  group.tabs.splice(idx, 1);
+  if (group.activeTab === tabId) {
+    group.activeTab = group.tabs[idx] ?? group.tabs[idx - 1] ?? "launch";
+  }
+  if (group.tabs.length === 0) {
+    if (next.groups.length > 1) {
+      next.groups.splice(groupIndex, 1);
+      next.focus = 0;
+      return next;
+    }
+    return {
+      open: false,
+      maximized: false,
+      focus: 0,
+      groups: [{ tabs: ["launch"], activeTab: "launch" }],
+    };
+  }
+  return next;
+}
+
+/** 1:1 对齐 Akashic toggleSplit：单组→上下分屏（当前标签移入下方或下方开新标签页）；已分屏→合并回上方。 */
+export function toggleWorkbenchSplit(layout: WorkbenchLayout): WorkbenchLayout {
+  const next = cloneLayout(layout);
+  if (next.groups.length > 1) {
+    const [upper, lower] = next.groups;
+    const lowerActive = next.focus === 1 ? lower.activeTab : null;
+    for (const tab of lower.tabs) {
+      if (tab === "launch") continue;
+      if (!upper.tabs.includes(tab)) upper.tabs.push(tab);
+    }
+    if (lowerActive && lowerActive !== "launch" && upper.tabs.includes(lowerActive)) {
+      upper.activeTab = lowerActive;
+    }
+    next.groups = [upper];
+    next.focus = 0;
+    return next;
+  }
+  const upper = next.groups[0];
+  let moving: WorkbenchTabId = "launch";
+  if (upper.tabs.length >= 2) {
+    const idx = upper.tabs.indexOf(upper.activeTab);
+    if (idx >= 0) {
+      moving = upper.tabs[idx];
+      upper.tabs.splice(idx, 1);
+      upper.activeTab = upper.tabs[idx] ?? upper.tabs[idx - 1] ?? "launch";
+    }
+  }
+  next.groups.push({ tabs: [moving], activeTab: moving });
+  next.focus = 1;
+  return next;
+}
+
+/** 标签拖拽重排（支持组内排序与上下分屏跨组搬移）。 */
+export function moveWorkbenchTab(
+  layout: WorkbenchLayout,
+  fromGroup: 0 | 1,
+  tabId: WorkbenchTabId,
+  toGroup: 0 | 1,
+  beforeTabId: WorkbenchTabId | null,
+): WorkbenchLayout {
+  const next = cloneLayout(layout);
+  const src = next.groups[fromGroup];
+  const dst = next.groups[toGroup];
+  if (!src || !dst || tabId === beforeTabId) return next;
+  const srcIdx = src.tabs.indexOf(tabId);
+  if (srcIdx < 0) return next;
+  src.tabs.splice(srcIdx, 1);
+  if (src.activeTab === tabId) {
+    src.activeTab = src.tabs[srcIdx] ?? src.tabs[srcIdx - 1] ?? "launch";
+  }
+  // 跨组目标已有 launch 时去重
+  const dupIdx = dst.tabs.indexOf(tabId);
+  if (dupIdx >= 0) dst.tabs.splice(dupIdx, 1);
+  const at = beforeTabId ? dst.tabs.indexOf(beforeTabId) : -1;
+  dst.tabs.splice(at < 0 ? dst.tabs.length : at, 0, tabId);
+  dst.activeTab = tabId;
+  if (src.tabs.length === 0 && next.groups.length > 1) {
+    next.groups.splice(fromGroup, 1);
+    next.focus = 0;
+  } else {
+    next.focus = toGroup;
+  }
+  return next;
+}
+
+export function isWorkbenchToolVisible(layout: WorkbenchLayout, tabId: WorkbenchTabId): boolean {
+  if (!layout.open) return false;
+  return layout.groups.some((g) => g.activeTab === tabId);
+}
 
 // Codex 20×20 右栏图标：与 Akashic conversation_ui 顶栏工作台开关逐像素一致。
 export const WORKBENCH_TOGGLE_SVG =
@@ -67,6 +341,35 @@ function loadLayouts(): Record<string, StoredLayoutEntry> {
   let raw: string | null = null;
   try {
     raw = window.sessionStorage.getItem(LAYOUTS_KEY) ?? window.localStorage.getItem(LAYOUTS_KEY);
+    if (!raw) {
+      const legacy = window.sessionStorage.getItem(LEGACY_LAYOUTS_KEY) ?? window.localStorage.getItem(LEGACY_LAYOUTS_KEY);
+      if (legacy) {
+        const parsedLegacy = JSON.parse(legacy) as Record<string, { open?: boolean; activeTab?: string; fileTabs?: string[]; at?: number }>;
+        if (parsedLegacy && typeof parsedLegacy === "object" && !Array.isArray(parsedLegacy)) {
+          const migrated: Record<string, StoredLayoutEntry> = {};
+          for (const [k, item] of Object.entries(parsedLegacy)) {
+            if (!item || typeof item !== "object") continue;
+            const active = isValidTabId(item.activeTab) ? item.activeTab : "launch";
+            const files = Array.isArray(item.fileTabs)
+              ? item.fileTabs.filter((x): x is string => typeof x === "string" && x.length > 0).map((f) => `file:${f}` as WorkbenchTabId)
+              : [];
+            const tabs: WorkbenchTabId[] = active === "launch" ? ["launch"] : [active];
+            for (const f of files) {
+              if (!tabs.includes(f)) tabs.push(f);
+            }
+            migrated[k] = {
+              open: item.open === true,
+              maximized: false,
+              focus: 0,
+              groups: [{ tabs, activeTab: active }],
+              at: Number.isFinite(item.at) ? Number(item.at) : 0,
+            };
+          }
+          layoutCache = migrated;
+          return migrated;
+        }
+      }
+    }
   } catch {
     raw = null;
   }
@@ -78,20 +381,12 @@ function loadLayouts(): Record<string, StoredLayoutEntry> {
         for (const [key, item] of Object.entries(parsed as Record<string, unknown>)) {
           if (!item || typeof item !== "object") continue;
           const rec = item as Partial<StoredLayoutEntry>;
-          const fileTabs = Array.isArray(rec.fileTabs)
-            ? rec.fileTabs.filter((x): x is string => typeof x === "string" && x.length > 0).slice(0, 8)
-            : [];
-          const activeTab: WorkbenchTabId =
-            rec.activeTab === "files" || rec.activeTab === "git" || rec.activeTab === "terminal" || rec.activeTab === "design"
-              ? rec.activeTab
-              : typeof rec.activeTab === "string" && rec.activeTab.startsWith("file:") && fileTabs.includes(rec.activeTab.slice(5))
-                ? (rec.activeTab as WorkbenchTabId)
-                : "files";
+          const groups = normalizeGroups(rec.groups);
           map[key] = {
             open: rec.open === true,
-            activeTab,
-            fileTabs,
             maximized: false,
+            focus: rec.focus === 1 && groups.length > 1 ? 1 : 0,
+            groups,
             at: Number.isFinite(rec.at) ? Number(rec.at) : 0,
           };
         }
@@ -107,15 +402,15 @@ function loadLayouts(): Record<string, StoredLayoutEntry> {
 export function readWorkbenchLayout(sessionKey: string): WorkbenchLayout {
   const map = loadLayouts();
   const hit = map[sessionKey];
-  if (!hit) return { open: false, activeTab: "files", fileTabs: [], maximized: false };
+  if (!hit) return defaultWorkbenchLayout();
   hit.at = Date.now();
-  return { open: hit.open, activeTab: hit.activeTab, fileTabs: [...hit.fileTabs], maximized: false };
+  return cloneLayout(hit);
 }
 
 export function saveWorkbenchLayout(sessionKey: string, layout: WorkbenchLayout): void {
   if (!sessionKey) return;
   const map = loadLayouts();
-  map[sessionKey] = { ...layout, maximized: false, at: Date.now() };
+  map[sessionKey] = { ...cloneLayout(layout), maximized: false, at: Date.now() };
   const keys = Object.keys(map);
   if (keys.length > MAX_STORED_SESSIONS) {
     keys
@@ -2016,9 +2311,12 @@ export function HerdrWorkbench({
 }: HerdrWorkbenchProps) {
   const panelRef = useRef<HTMLElement>(null);
   const splitterRef = useRef<HTMLDivElement>(null);
-  const launcherRef = useRef<HTMLDivElement>(null);
+  const dividerRef = useRef<HTMLDivElement>(null);
   const [panelWidthPx, setPanelWidthPx] = useState(520);
-  const [launcherOpen, setLauncherOpen] = useState(false);
+  const [upperRatio, setUpperRatio] = useState(50);
+  const [dividing, setDividing] = useState(false);
+  const [dragTab, setDragTab] = useState<{ fromGroup: 0 | 1; tabId: WorkbenchTabId } | null>(null);
+  const [dropHint, setDropHint] = useState<{ group: 0 | 1; tabId: WorkbenchTabId; after: boolean } | null>(null);
 
   // 优先使用稳定的项目工作区根，避免前台进程切换目录导致工作台根漂移
   const cwd = project.cwd || session.cwd;
@@ -2074,27 +2372,11 @@ export function HerdrWorkbench({
     return () => ro.disconnect();
   }, [layout.open]);
 
-  // 点击外部自动收起 + 快速菜单
-  useEffect(() => {
-    if (!launcherOpen) return;
-    const onPointerDown = (ev: PointerEvent) => {
-      const box = launcherRef.current;
-      if (box && !box.contains(ev.target as Node)) setLauncherOpen(false);
-    };
-    window.addEventListener("pointerdown", onPointerDown);
-    return () => window.removeEventListener("pointerdown", onPointerDown);
-  }, [launcherOpen]);
-
-  // Esc 优先关闭 + 菜单，其次在铺满态时还原
+  // Esc 在铺满态时还原分栏（与 Akashic conversation_ui 一致）
   useEffect(() => {
     if (!layout.open) return;
     const onKey = (ev: KeyboardEvent) => {
       if (ev.key !== "Escape" || ev.defaultPrevented) return;
-      if (launcherOpen) {
-        ev.preventDefault();
-        setLauncherOpen(false);
-        return;
-      }
       if (layout.maximized) {
         ev.preventDefault();
         onChangeLayout({ ...layout, maximized: false });
@@ -2102,28 +2384,11 @@ export function HerdrWorkbench({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [launcherOpen, layout, onChangeLayout]);
+  }, [layout, onChangeLayout]);
 
   const pinFileTab = useCallback(
     (relPath: string) => {
-      const nextFiles = layout.fileTabs.includes(relPath)
-        ? layout.fileTabs
-        : [...layout.fileTabs.slice(-5), relPath];
-      onChangeLayout({ ...layout, open: true, fileTabs: nextFiles, activeTab: `file:${relPath}` });
-    },
-    [layout, onChangeLayout],
-  );
-
-  const closeFileTab = useCallback(
-    (relPath: string) => {
-      const nextFiles = layout.fileTabs.filter((p) => p !== relPath);
-      const nextActive: WorkbenchTabId =
-        layout.activeTab === `file:${relPath}`
-          ? nextFiles.length > 0
-            ? `file:${nextFiles[nextFiles.length - 1]}`
-            : "files"
-          : layout.activeTab;
-      onChangeLayout({ ...layout, fileTabs: nextFiles, activeTab: nextActive });
+      onChangeLayout(openWorkbenchFile(layout, relPath));
     },
     [layout, onChangeLayout],
   );
@@ -2142,7 +2407,9 @@ export function HerdrWorkbench({
   const [designLiveEvents, setDesignLiveEvents] = useState<QueuedDesignEvent[]>([]);
   const designSeqRef = useRef(0);
   const revealDesignRef = useRef(onRevealDesign);
-  revealDesignRef.current = onRevealDesign;
+  useEffect(() => {
+    revealDesignRef.current = onRevealDesign;
+  }, [onRevealDesign]);
 
   // 工作台收起时同样保持轻量 Design live WS 连接：有序排队事件，Agent 一调用 design_* 立即展开右侧「设计」标签。
   useEffect(() => {
@@ -2200,32 +2467,212 @@ export function HerdrWorkbench({
   const handlePublishToDesign = useCallback(
     async (relPath: string, title?: string) => {
       await api.publishHtmlToDesign(machine.id, session.pane_id, cwd, relPath, title);
-      onChangeLayout({ ...layout, open: true, activeTab: "design" });
+      onChangeLayout(openWorkbenchTool(layout, "design"));
     },
     [api, cwd, layout, machine.id, onChangeLayout, session.pane_id],
   );
 
+  // 上下分屏水平分隔条（20%–80% 拖动与双击复位 50%，对齐 Akashic connectDivider）
+  const onDividerPointerDown = (ev: ReactPointerEvent<HTMLDivElement>) => {
+    if (!ev.isPrimary || ev.button !== 0) return;
+    const panel = panelRef.current;
+    const divider = dividerRef.current;
+    if (!panel || !divider) return;
+    ev.preventDefault();
+    try { divider.setPointerCapture(ev.pointerId); } catch { /* ignore */ }
+    setDividing(true);
+    const pid = ev.pointerId;
+    const onMove = (mEv: PointerEvent) => {
+      if (mEv.pointerId !== pid) return;
+      const box = panel.getBoundingClientRect();
+      if (box.height <= 0) return;
+      const pct = Math.min(80, Math.max(20, ((mEv.clientY - box.top) / box.height) * 100));
+      setUpperRatio(pct);
+    };
+    const onUp = (uEv: PointerEvent) => {
+      if (uEv.pointerId !== pid) return;
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+      if (divider.hasPointerCapture(pid)) divider.releasePointerCapture(pid);
+      setDividing(false);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+  };
+
   if (!layout.open) return null;
 
   const wide = panelWidthPx >= 640;
+  const split = layout.groups.length > 1;
+  const allOpenTabs = layout.groups.flatMap((g) => g.tabs);
+  const terminalCount = allOpenTabs.filter(isTerminalTabId).length;
 
-  const tabs: { id: WorkbenchTabId; label: string; closable: boolean; fileSpec?: string; fileTitle?: string }[] = [
-    { id: "files", label: "文件", closable: false },
-    { id: "git", label: "改动", closable: false },
-    { id: "terminal", label: "终端", closable: false },
-    { id: "design", label: "设计", closable: false },
-    ...layout.fileTabs.map((spec) => {
-      const parsed = parseFileTabSpec(spec);
-      const base = basename(parsed.relPath);
+  const describeTab = (tabId: WorkbenchTabId): { label: string; title: string; icon: ReactNode } => {
+    if (tabId === "launch") {
       return {
-        id: `file:${spec}` as WorkbenchTabId,
-        label: parsed.commit ? `${base}@${parsed.commit.slice(0, 7)}` : base,
-        closable: true,
-        fileSpec: spec,
-        fileTitle: parsed.commit ? `${parsed.relPath} @ ${parsed.commit}` : parsed.relPath,
+        label: "新标签页",
+        title: "新标签页",
+        icon: (
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" aria-hidden="true">
+            <path d="M12 5v14M5 12h14" />
+          </svg>
+        ),
       };
-    }),
+    }
+    if (tabId === "files") return { label: "文件", title: "工作区文件", icon: <FilesTabIcon /> };
+    if (tabId === "git") return { label: "改动", title: "Git 改动", icon: <GitTabIcon /> };
+    if (tabId === "design") return { label: "设计", title: "设计画布", icon: <DesignTabIcon /> };
+    if (isTerminalTabId(tabId)) {
+      const suffix = tabId === "terminal" ? "" : ` ${tabId.slice("terminal:".length)}`;
+      return { label: `终端${suffix}`, title: `交互式终端${suffix}`, icon: <TerminalTabIcon /> };
+    }
+    const spec = tabId.slice(5);
+    const parsed = parseFileTabSpec(spec);
+    const base = basename(parsed.relPath);
+    return {
+      label: parsed.commit ? `${base}@${parsed.commit.slice(0, 7)}` : base,
+      title: parsed.commit ? `${parsed.relPath} @ ${parsed.commit}` : parsed.relPath,
+      icon: <FileDocIcon name={base} />,
+    };
+  };
+
+  const launchTools: { id: CoreWorkbenchTabId; label: string; state: string; icon: ReactNode; disabled?: boolean }[] = [
+    {
+      id: "files",
+      label: "文件",
+      state: allOpenTabs.includes("files") ? "已打开 · 点击切过去" : "浏览本机 / SSH 工作区文件与 HTML 预览",
+      icon: <FilesTabIcon />,
+    },
+    {
+      id: "git",
+      label: "改动",
+      state: allOpenTabs.includes("git") ? "已打开 · 点击切过去" : "查看当前工作区 Git 状态与代码 Diff",
+      icon: <GitTabIcon />,
+    },
+    {
+      id: "terminal",
+      label: "终端",
+      state: terminalCount > 0 ? `已开 ${terminalCount} 个 · 点击新建独立终端` : "交互式 ANSI Shell（支持多开）",
+      icon: <TerminalTabIcon />,
+    },
+    {
+      id: "design",
+      label: "设计",
+      state: !designEnabled
+        ? "未启用设计插件"
+        : allOpenTabs.includes("design")
+          ? "已打开 · 点击切过去"
+          : "open-pencil 设计画布与网页原型预览",
+      icon: <DesignTabIcon />,
+      disabled: !designEnabled,
+    },
   ];
+
+  const renderPanelContent = (tabId: WorkbenchTabId, active: boolean, groupIdx: 0 | 1) => {
+    if (tabId === "launch") {
+      return (
+        <div className="herdr-tools-launch">
+          <h2 className="herdr-tools-launch-heading">工具</h2>
+          <div className="herdr-tools-launch-tools">
+            {launchTools.map((tool) => (
+              <button
+                key={tool.id}
+                type="button"
+                className="herdr-tools-launch-tool"
+                aria-disabled={tool.disabled || undefined}
+                onClick={() => {
+                  if (tool.disabled) return;
+                  onChangeLayout(
+                    openWorkbenchTool(layout, tool.id, {
+                      groupIndex: groupIdx,
+                      replaceLaunch: true,
+                      newInstance: tool.id === "terminal",
+                    }),
+                  );
+                }}
+              >
+                {tool.icon}
+                <span className="herdr-tools-launch-name">{tool.label}</span>
+                <span className="herdr-tools-launch-state">{tool.state}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      );
+    }
+    if (tabId === "files") {
+      return (
+        <FilesTabPanel
+          api={api}
+          machine={machine}
+          cwd={cwd}
+          wide={wide}
+          visualsEnabled={visualsEnabled}
+          designEnabled={designEnabled}
+          onPublishToDesign={handlePublishToDesign}
+          initialFile={focusFile}
+          onClearInitialFile={onClearFocusFile}
+          onPinFileTab={pinFileTab}
+          onOpenImage={onOpenImage}
+          onSendRef={onSendRef}
+        />
+      );
+    }
+    if (tabId === "git") {
+      return (
+        <GitTabPanel
+          api={api}
+          machine={machine}
+          cwd={cwd}
+          active={active}
+          initialFile={focusDiffFile}
+          onClearInitialFile={onClearFocusDiffFile}
+          onOpenInFiles={openFileFromGit}
+        />
+      );
+    }
+    if (isTerminalTabId(tabId)) {
+      return (
+        <TerminalTabPanel
+          api={api}
+          machine={machine}
+          project={project}
+          session={session}
+          active={active}
+          onFleetChanged={onFleetChanged}
+        />
+      );
+    }
+    if (tabId === "design") {
+      return (
+        <DesignTabPanel
+          api={api}
+          designSession={designSession}
+          active={active}
+          enabled={designEnabled}
+          liveEvents={designLiveEvents}
+        />
+      );
+    }
+    const spec = tabId.slice(5);
+    const parsed = parseFileTabSpec(spec);
+    return (
+      <WorkspaceFileView
+        api={api}
+        machineId={machine.id}
+        cwd={cwd}
+        relPath={parsed.relPath}
+        commit={parsed.commit}
+        visualsEnabled={visualsEnabled}
+        designEnabled={designEnabled}
+        onPublishToDesign={handlePublishToDesign}
+        onOpenImage={onOpenImage}
+        onSendRef={onSendRef}
+      />
+    );
+  };
 
   return (
     <>
@@ -2241,228 +2688,217 @@ export function HerdrWorkbench({
         onKeyDown={splitter.onKeyDown}
       />
 
-      <aside ref={panelRef} className="herdr-tools" aria-label="多机器工作台">
-        <header className="herdr-tools-bar">
-          <div className="herdr-tools-tabs" role="tablist" aria-label="工作台标签">
-            {tabs.map((tab) => {
-              const isActive = layout.activeTab === tab.id;
-              return (
+      <aside
+        ref={panelRef}
+        className={`herdr-tools${split ? " is-split" : ""}${dividing ? " is-dividing" : ""}`}
+        style={split ? ({ "--herdr-tools-upper": `${upperRatio}%` } as CSSProperties) : undefined}
+        aria-label="多机器工作台"
+      >
+        {layout.groups.map((group, rawIdx) => {
+          const groupIdx = (rawIdx === 1 ? 1 : 0) as 0 | 1;
+          const isFocused = split && layout.focus === groupIdx;
+          return (
+            <div
+              key={`grp-${groupIdx}`}
+              className={`herdr-tools-group${isFocused ? " is-focused" : ""}`}
+              onPointerDown={() => {
+                if (split && layout.focus !== groupIdx) onChangeLayout({ ...layout, focus: groupIdx });
+              }}
+            >
+              <header className="herdr-tools-bar">
                 <div
-                  key={tab.id}
-                  className={`herdr-tools-tab-item${isActive ? " is-active" : ""}`}
-                  onAuxClick={(ev) => {
-                    if (ev.button === 1 && tab.closable && tab.fileSpec) {
-                      ev.preventDefault();
-                      closeFileTab(tab.fileSpec);
+                  className="herdr-tools-tabs"
+                  role="tablist"
+                  aria-label={groupIdx === 0 ? "工作台标签" : "下方工作台标签"}
+                  onDragOver={(ev) => {
+                    if (!dragTab) return;
+                    ev.preventDefault();
+                    ev.dataTransfer.dropEffect = "move";
+                  }}
+                  onDrop={(ev) => {
+                    if (!dragTab) return;
+                    ev.preventDefault();
+                    if (dropHint && dropHint.group === groupIdx) {
+                      const idx = group.tabs.indexOf(dropHint.tabId);
+                      const beforeId = dropHint.after ? (group.tabs[idx + 1] ?? null) : dropHint.tabId;
+                      onChangeLayout(moveWorkbenchTab(layout, dragTab.fromGroup, dragTab.tabId, groupIdx, beforeId));
+                    } else {
+                      onChangeLayout(moveWorkbenchTab(layout, dragTab.fromGroup, dragTab.tabId, groupIdx, null));
                     }
+                    setDragTab(null);
+                    setDropHint(null);
                   }}
                 >
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={isActive}
-                    className="herdr-tools-tab"
-                    title={tab.fileTitle || tab.label}
-                    onClick={() => onChangeLayout({ ...layout, activeTab: tab.id })}
-                  >
-                    {tab.id === "files" ? (
-                      <FilesTabIcon />
-                    ) : tab.id === "git" ? (
-                      <GitTabIcon />
-                    ) : tab.id === "terminal" ? (
-                      <TerminalTabIcon />
-                    ) : tab.id === "design" ? (
-                      <DesignTabIcon />
-                    ) : (
-                      <FileDocIcon name={tab.label} />
-                    )}
-                    <span className="herdr-tools-tab-label">{tab.label}</span>
-                  </button>
-                  {tab.closable && tab.fileSpec ? (
+                  {group.tabs.map((tabId) => {
+                    const isActive = group.activeTab === tabId;
+                    const meta = describeTab(tabId);
+                    const isDrop = dropHint?.group === groupIdx && dropHint.tabId === tabId;
+                    return (
+                      <div
+                        key={tabId}
+                        draggable
+                        className={`herdr-tools-tab-item${isActive ? " is-active" : ""}${isDrop ? " is-drop-target" : ""}${isDrop && dropHint?.after ? " is-drop-after" : ""}`}
+                        onDragStart={(ev) => {
+                          setDragTab({ fromGroup: groupIdx, tabId });
+                          ev.dataTransfer.effectAllowed = "move";
+                          ev.dataTransfer.setData("text/plain", tabId);
+                        }}
+                        onDragEnd={() => {
+                          setDragTab(null);
+                          setDropHint(null);
+                        }}
+                        onDragOver={(ev) => {
+                          if (!dragTab || (dragTab.fromGroup === groupIdx && dragTab.tabId === tabId)) return;
+                          ev.preventDefault();
+                          ev.stopPropagation();
+                          const rect = ev.currentTarget.getBoundingClientRect();
+                          const after = ev.clientX >= rect.left + rect.width / 2;
+                          setDropHint((prev) =>
+                            prev && prev.group === groupIdx && prev.tabId === tabId && prev.after === after
+                              ? prev
+                              : { group: groupIdx, tabId, after },
+                          );
+                        }}
+                        onAuxClick={(ev) => {
+                          if (ev.button === 1) {
+                            ev.preventDefault();
+                            onChangeLayout(closeWorkbenchTab(layout, groupIdx, tabId));
+                          }
+                        }}
+                      >
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={isActive}
+                          className="herdr-tools-tab"
+                          title={meta.title}
+                          onClick={() => {
+                            const nextGroups = layout.groups.map((g, gi) =>
+                              gi === groupIdx ? { ...g, activeTab: tabId } : g,
+                            );
+                            onChangeLayout({ ...layout, focus: groupIdx, groups: nextGroups });
+                          }}
+                        >
+                          {meta.icon}
+                          <span className="herdr-tools-tab-label">{meta.label}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="herdr-tools-tab-close"
+                          tabIndex={-1}
+                          title={`关闭 ${meta.label}`}
+                          aria-label={`关闭 ${meta.label}`}
+                          onClick={(ev) => {
+                            ev.stopPropagation();
+                            onChangeLayout(closeWorkbenchTab(layout, groupIdx, tabId));
+                          }}
+                        >
+                          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">
+                            <path d="M18 6 6 18M6 6l12 12" />
+                          </svg>
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <button
+                  type="button"
+                  className="herdr-tools-button herdr-tools-new"
+                  title="新标签页"
+                  aria-label="新标签页"
+                  onClick={() => onChangeLayout(openWorkbenchLaunch(layout, groupIdx))}
+                >
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" aria-hidden="true">
+                    <path d="M12 5v14M5 12h14" />
+                  </svg>
+                </button>
+
+                {groupIdx === 0 ? (
+                  <div className="herdr-tools-end">
                     <button
                       type="button"
-                      className="herdr-tools-tab-close"
-                      title={`关闭 ${tab.label}`}
-                      aria-label={`关闭 ${tab.label}`}
-                      onClick={(ev) => {
-                        ev.stopPropagation();
-                        closeFileTab(tab.fileSpec!);
-                      }}
+                      className="herdr-tools-button"
+                      title={split ? "取消上下分屏" : "上下分屏"}
+                      aria-label={split ? "取消上下分屏" : "上下分屏"}
+                      aria-pressed={split}
+                      onClick={() => onChangeLayout(toggleWorkbenchSplit(layout))}
                     >
-                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                        <rect x="3" y="4" width="18" height="16" rx="2" />
+                        <path d="M3 12h18" />
+                      </svg>
+                    </button>
+                    <button
+                      type="button"
+                      className="herdr-tools-button herdr-tools-maximize"
+                      title={layout.maximized ? "还原分栏 (Esc)" : "铺满工作台"}
+                      aria-label={layout.maximized ? "还原分栏" : "铺满工作台"}
+                      aria-pressed={layout.maximized}
+                      onClick={() => onChangeLayout({ ...layout, maximized: !layout.maximized })}
+                    >
+                      {layout.maximized ? (
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <path d="M14 10h6M14 10V4M10 14H4M10 14v6M14 10l6-6M10 14l-6 6" />
+                        </svg>
+                      ) : (
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <path d="M15 4h5v5M9 20H4v-5M20 4l-6 6M4 20l6-6" />
+                        </svg>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      className="herdr-tools-button"
+                      title="收起工作台"
+                      aria-label="收起工作台"
+                      onClick={() => onChangeLayout({ ...layout, open: false, maximized: false })}
+                    >
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" aria-hidden="true">
                         <path d="M18 6 6 18M6 6l12 12" />
                       </svg>
                     </button>
-                  ) : null}
-                </div>
-              );
-            })}
-          </div>
+                  </div>
+                ) : null}
+              </header>
 
-          <div ref={launcherRef} className="herdr-tools-launcher-wrap">
-            <button
-              type="button"
-              className="herdr-tools-button"
-              title="快速打开工作台视图"
-              aria-label="快速打开工作台视图"
-              aria-expanded={launcherOpen}
-              onClick={() => setLauncherOpen((v) => !v)}
-            >
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" aria-hidden="true">
-                <path d="M12 5v14M5 12h14" />
-              </svg>
-            </button>
-            {launcherOpen ? (
-              <div className="herdr-tools-launcher-menu" role="menu">
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setLauncherOpen(false);
-                    onChangeLayout({ ...layout, activeTab: "files" });
-                  }}
-                >
-                  浏览工作区文件
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setLauncherOpen(false);
-                    onChangeLayout({ ...layout, activeTab: "git" });
-                  }}
-                >
-                  查看 Git 改动与提交
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setLauncherOpen(false);
-                    onChangeLayout({ ...layout, activeTab: "terminal" });
-                  }}
-                >
-                  交互式终端 / 新建 Shell
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setLauncherOpen(false);
-                    onChangeLayout({ ...layout, activeTab: "design" });
-                  }}
-                >
-                  设计画布（open-pencil）
-                </button>
+              <div className="herdr-tools-content">
+                {group.tabs.map((tabId) => {
+                  const active = layout.open && group.activeTab === tabId;
+                  return (
+                    <div key={`${groupIdx}:${tabId}`} className="herdr-tool-panel" hidden={!active}>
+                      {renderPanelContent(tabId, active, groupIdx)}
+                    </div>
+                  );
+                })}
               </div>
-            ) : null}
-          </div>
 
-          <div className="herdr-tools-end">
-            <button
-              type="button"
-              className="herdr-tools-button herdr-tools-maximize"
-              title={layout.maximized ? "还原分栏 (Esc)" : "铺满工作台"}
-              aria-label={layout.maximized ? "还原分栏" : "铺满工作台"}
-              aria-pressed={layout.maximized}
-              onClick={() => onChangeLayout({ ...layout, maximized: !layout.maximized })}
-            >
-              {layout.maximized ? (
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                  <path d="M14 10h6M14 10V4M10 14H4M10 14v6M14 10l6-6M10 14l-6 6" />
-                </svg>
-              ) : (
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                  <path d="M15 4h5v5M9 20H4v-5M20 4l-6 6M4 20l6-6" />
-                </svg>
-              )}
-            </button>
-            <button
-              type="button"
-              className="herdr-tools-button"
-              title="收起工作台"
-              aria-label="收起工作台"
-              onClick={() => onChangeLayout({ ...layout, open: false, maximized: false })}
-            >
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" aria-hidden="true">
-                <path d="M18 6 6 18M6 6l12 12" />
-              </svg>
-            </button>
-          </div>
-        </header>
-
-        <div className="herdr-tools-content">
-          <div className="herdr-tool-panel" hidden={layout.activeTab !== "files"}>
-            <FilesTabPanel
-              api={api}
-              machine={machine}
-              cwd={cwd}
-              wide={wide}
-              visualsEnabled={visualsEnabled}
-              designEnabled={designEnabled}
-              onPublishToDesign={handlePublishToDesign}
-              initialFile={focusFile}
-              onClearInitialFile={onClearFocusFile}
-              onPinFileTab={pinFileTab}
-              onOpenImage={onOpenImage}
-              onSendRef={onSendRef}
-            />
-          </div>
-
-          <div className="herdr-tool-panel" hidden={layout.activeTab !== "git"}>
-            <GitTabPanel
-              api={api}
-              machine={machine}
-              cwd={cwd}
-              active={layout.open && layout.activeTab === "git"}
-              initialFile={focusDiffFile}
-              onClearInitialFile={onClearFocusDiffFile}
-              onOpenInFiles={openFileFromGit}
-            />
-          </div>
-
-          <div className="herdr-tool-panel" hidden={layout.activeTab !== "terminal"}>
-            <TerminalTabPanel
-              api={api}
-              machine={machine}
-              project={project}
-              session={session}
-              active={layout.open && layout.activeTab === "terminal"}
-              onFleetChanged={onFleetChanged}
-            />
-          </div>
-
-          <div className="herdr-tool-panel" hidden={layout.activeTab !== "design"}>
-            <DesignTabPanel
-              api={api}
-              designSession={designSession}
-              active={layout.open && layout.activeTab === "design"}
-              enabled={designEnabled}
-              liveEvents={designLiveEvents}
-            />
-          </div>
-
-          {layout.fileTabs.map((fileSpec) => {
-            const tabId: WorkbenchTabId = `file:${fileSpec}`;
-            const parsed = parseFileTabSpec(fileSpec);
-            return (
-              <div key={tabId} className="herdr-tool-panel" hidden={layout.activeTab !== tabId}>
-                <WorkspaceFileView
-                  api={api}
-                  machineId={machine.id}
-                  cwd={cwd}
-                  relPath={parsed.relPath}
-                  commit={parsed.commit}
-                  visualsEnabled={visualsEnabled}
-                  designEnabled={designEnabled}
-                  onPublishToDesign={handlePublishToDesign}
-                  onOpenImage={onOpenImage}
-                  onSendRef={onSendRef}
+              {split && groupIdx === 0 ? (
+                <div
+                  ref={dividerRef}
+                  className="herdr-tools-divider"
+                  role="separator"
+                  aria-orientation="horizontal"
+                  aria-label="调整上下分屏高度"
+                  aria-valuenow={Math.round(upperRatio)}
+                  tabIndex={0}
+                  title="拖动调整上下高度，双击恢复一半"
+                  onPointerDown={onDividerPointerDown}
+                  onDoubleClick={() => setUpperRatio(50)}
+                  onKeyDown={(ev) => {
+                    if (ev.key === "ArrowUp") {
+                      ev.preventDefault();
+                      setUpperRatio((v) => Math.max(20, v - 5));
+                    } else if (ev.key === "ArrowDown") {
+                      ev.preventDefault();
+                      setUpperRatio((v) => Math.min(80, v + 5));
+                    }
+                  }}
                 />
-              </div>
-            );
-          })}
-        </div>
+              ) : null}
+            </div>
+          );
+        })}
       </aside>
     </>
   );

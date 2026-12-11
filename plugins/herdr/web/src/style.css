@@ -195,6 +195,73 @@
   list-style: none;
 }
 
+.herdr-session-item { list-style: none; }
+.herdr-group-more-item { list-style: none; margin-top: 2px; }
+.herdr-group-more-btn {
+  display: inline-flex;
+  align-items: center;
+  min-height: 26px;
+  padding: 2px 8px;
+  border: 0;
+  border-radius: var(--ak-radius-xs);
+  background: transparent;
+  color: var(--ak-ink-muted);
+  font: inherit;
+  font-size: 0.75rem;
+  cursor: pointer;
+  transition: color var(--ak-sys-duration-short) var(--ak-sys-motion-standard), background-color var(--ak-sys-duration-short) var(--ak-sys-motion-standard);
+}
+@media (hover: hover) {
+  .herdr-group-more-btn:hover {
+    color: var(--ak-ink-primary);
+    background: color-mix(in oklab, var(--ak-ink-primary) 5%, transparent);
+  }
+}
+
+/* 项目悬停信息浮卡（对齐 Akashic GroupHoverCard，240ms 防误触延迟后仅精准指针设备显现） */
+.herdr-group-hover-card {
+  position: fixed;
+  z-index: 60;
+  width: 264px;
+  padding: 10px 12px;
+  border: 1px solid var(--ak-rule-default);
+  border-radius: var(--ak-radius-md);
+  background: var(--ak-paper-editing);
+  box-shadow: var(--ak-elevation-raised);
+  color: var(--ak-ink-primary);
+  pointer-events: none;
+}
+.herdr-group-hover-card__head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 0.84375rem;
+  font-weight: 600;
+}
+.herdr-group-hover-card__meta {
+  margin-top: 4px;
+  font-size: 0.75rem;
+  color: var(--ak-ink-secondary);
+}
+.herdr-group-hover-card__path {
+  display: block;
+  margin-top: 6px;
+  padding: 4px 6px;
+  border-radius: var(--ak-radius-xs);
+  background: var(--ak-paper-quiet);
+  font-family: var(--ak-type-technical);
+  font-size: 0.6875rem;
+  color: var(--ak-ink-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.herdr-group-hover-card__foot {
+  margin-top: 6px;
+  font-size: 0.6875rem;
+  color: var(--ak-ink-muted);
+}
+
 /* 会话行：对齐 Akashic .group-session（28px 高、7.5% 激活底、静默空闲、悬停让位 ⋯） */
 .herdr-session-row {
   position: relative;
@@ -1564,14 +1631,58 @@
 .herdr-tools {
   grid-column: 3;
   grid-row: 1;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  grid-template-rows: auto minmax(0, 1fr);
+  display: flex;
+  flex-direction: column;
   min-width: 0;
   height: 100%;
   overflow: hidden;
   border-inline-start: 1px solid var(--ak-rule-subtle);
   background: var(--ak-paper-sheet);
+}
+
+/* 工作台分组：单组铺满；上下分屏时上方一组占 --herdr-tools-upper（20%–80%），1:1 对齐 Akashic conversation_ui */
+.herdr-tools-group {
+  display: grid;
+  flex: 1 1 0;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
+  min-width: 0;
+  min-height: 0;
+}
+.herdr-tools.is-split > .herdr-tools-group:first-child {
+  flex: 0 0 var(--herdr-tools-upper, 50%);
+}
+.herdr-tools.is-split .herdr-tools-group:not(.is-focused) .herdr-tools-tab-item.is-active {
+  box-shadow: none;
+}
+
+.herdr-tools-divider {
+  position: relative;
+  z-index: 2;
+  flex: none;
+  height: 1px;
+  background: var(--ak-rule-subtle);
+  cursor: row-resize;
+  touch-action: none;
+}
+.herdr-tools-divider::before {
+  position: absolute;
+  inset-inline: 0;
+  inset-block: -5px;
+  content: "";
+}
+.herdr-tools-divider:hover,
+.herdr-tools-divider:focus-visible,
+.herdr-tools.is-dividing .herdr-tools-divider {
+  height: 2px;
+  margin-block: -1px 0;
+  background: var(--ak-color-action-primary);
+  outline: 0;
+}
+.herdr-tools.is-dividing,
+.herdr-tools.is-dividing * {
+  cursor: row-resize !important;
+  user-select: none !important;
 }
 
 /* 53px 顶栏：与左侧对话标题条共享同一条水平发丝线 */
@@ -1588,7 +1699,7 @@
 }
 .herdr-tools-tabs {
   display: flex;
-  flex: 1 1 auto;
+  flex: 0 1 auto;
   min-width: 0;
   align-items: center;
   gap: 2px;
@@ -1602,12 +1713,20 @@
   position: relative;
   display: flex;
   flex: 0 1 auto;
-  min-width: 72px;
-  max-width: 176px;
+  width: 156px;
+  min-width: 90px;
+  max-width: 220px;
   height: 32px;
   align-items: center;
   border: 1px solid transparent;
   border-radius: var(--ak-radius-sm);
+  container-type: inline-size;
+}
+.herdr-tools-tab-item.is-drop-target {
+  box-shadow: inset 2px 0 0 var(--ak-color-action-primary);
+}
+.herdr-tools-tab-item.is-drop-target.is-drop-after {
+  box-shadow: inset -2px 0 0 var(--ak-color-action-primary);
 }
 .herdr-tools-tab-item + .herdr-tools-tab-item::before {
   position: absolute;
@@ -1651,8 +1770,9 @@
   white-space: nowrap;
   mask-image: linear-gradient(to right, #000 calc(100% - 12px), transparent);
 }
+/* 1:1 对齐 Akashic 关闭按钮：当前标签常显，其余悬停/聚焦显露，窄于 100px 隐藏非当前关闭按钮防误触 */
 .herdr-tools-tab-close {
-  display: inline-grid;
+  display: none;
   place-items: center;
   flex: none;
   width: 22px;
@@ -1665,7 +1785,74 @@
   color: var(--ak-ink-muted);
   cursor: pointer;
 }
+.herdr-tools-tab-item.is-active .herdr-tools-tab-close,
+.herdr-tools-tab-item:hover .herdr-tools-tab-close,
+.herdr-tools-tab-item:focus-within .herdr-tools-tab-close {
+  display: inline-grid;
+}
+@container (max-width: 99px) {
+  .herdr-tools-tab-item:not(.is-active) .herdr-tools-tab-close {
+    display: none;
+  }
+}
 .herdr-tools-tab-close svg { width: 12px; height: 12px; }
+
+/* 新标签页启动器（1:1 对齐 Akashic .conversation-tools-launch） */
+.herdr-tools-launch {
+  display: grid;
+  gap: 6px;
+  max-width: 34rem;
+  margin-inline: auto;
+  padding: 28px 20px;
+}
+.herdr-tools-launch-heading {
+  margin: 10px 10px 4px;
+  color: var(--ak-ink-muted);
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+.herdr-tools-launch-tools {
+  display: grid;
+  gap: 2px;
+}
+.herdr-tools-launch-tool {
+  display: grid;
+  grid-template-columns: 16px minmax(0, auto) minmax(0, 1fr);
+  min-height: 40px;
+  align-items: center;
+  gap: 10px;
+  padding-inline: 10px;
+  border: 0;
+  border-radius: var(--ak-radius-sm);
+  background: transparent;
+  color: var(--ak-ink-primary);
+  font: inherit;
+  font-size: 0.875rem;
+  text-align: start;
+  cursor: pointer;
+}
+.herdr-tools-launch-tool > svg {
+  width: 16px;
+  height: 16px;
+  color: var(--ak-ink-secondary);
+}
+.herdr-tools-launch-name { font-weight: 500; }
+.herdr-tools-launch-state {
+  overflow: hidden;
+  color: var(--ak-ink-muted);
+  font-size: 0.8125rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.herdr-tools-launch-tool[aria-disabled="true"] {
+  color: var(--ak-ink-muted);
+  cursor: default;
+}
+@media (hover: hover) {
+  .herdr-tools-launch-tool:not([aria-disabled="true"]):hover {
+    background: color-mix(in oklab, var(--ak-ink-primary) 6%, transparent);
+  }
+}
 
 .herdr-tools-end {
   display: flex;
