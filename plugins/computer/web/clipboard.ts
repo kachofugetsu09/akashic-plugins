@@ -64,8 +64,15 @@ export class ClipboardPopover {
     close.addEventListener("click", () => this.setOpen(false));
     send.addEventListener("click", () => void this.port.paste(this.text.value).then(
       () => this.say("已粘贴"), (error: unknown) => this.say(message(error))));
-    copy.addEventListener("click", () => void navigator.clipboard.writeText(this.text.value).then(
-      () => this.say("已复制到本机"), (error: unknown) => this.say(message(error))));
+    copy.addEventListener("click", () => {
+      const clip = navigator.clipboard;
+      if (!clip?.writeText) {
+        this.say("当前非安全上下文不支持自动复制，请手动全选文本框内容复制");
+        return;
+      }
+      void clip.writeText(this.text.value).then(
+        () => this.say("已复制到本机"), (error: unknown) => this.say(message(error)));
+    });
     this.element.addEventListener("keydown", event => {
       if (event.key !== "Escape") return;
       event.stopPropagation();

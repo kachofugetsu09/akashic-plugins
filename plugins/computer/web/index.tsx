@@ -118,12 +118,18 @@ function renderComputer(ctx: WebHostContextV1, host: HTMLElement, rawView: unkno
       void navigate("open");
       return;
     }
-    event.preventDefault();
     if (event.type === "keydown" && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "v") {
+      const clip = navigator.clipboard;
+      if (!clip?.readText) {
+        clipboard.report("当前非安全上下文无法读取本机剪贴板，请点工具栏“剪贴板”手动粘贴");
+        return;
+      }
+      event.preventDefault();
       releaseKeys();
-      void navigator.clipboard.readText().then(paste).catch(error => clipboard.report(String(error)));
+      void clip.readText().then(paste).catch(error => clipboard.report(String(error)));
       return;
     }
+    event.preventDefault();
     const keysym = keysymForKey(event.key, event.code);
     if (keysym == null) return;
     if (event.type === "keydown") held.set(event.code, keysym);
