@@ -204,7 +204,17 @@ export interface WebBranding {
   subscribe(listener: () => void): WebUiDisposer;
 }
 
+/** 只覆盖已有主题的公开颜色角色。目标未安装时休眠，优先级高的同名角色胜出。 */
+export interface ThemeOverride {
+  readonly themeId: string;
+  readonly priority: number;
+  readonly material?: Readonly<Record<string, string>>;
+  readonly domain?: Readonly<Record<string, string>>;
+  readonly chart?: Readonly<Record<string, string>>;
+}
+
 export interface WebThemeRegistry {
+  override(patch: ThemeOverride): WebUiDisposer;
   /** Register one paired light/dark theme family for the lifetime of this web module. */
   register(family: ThemeFamilyRegistration): WebUiDisposer;
 }

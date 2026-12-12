@@ -1,5 +1,4 @@
 import type {
-  ThemeFamilyRegistration,
   WebChildRenderOptions,
   WebEntry,
   WebEntryView,
@@ -12,11 +11,10 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import {
   setExternalThemeFamilies,
-  validateThemeFamilyRegistration,
-  type ThemeFamily,
 } from "../../../../../packages/akashic-theme/src/theme-runtime";
 import { pageProviders, WebFactoryTable } from "./webFactories";
 import { WebDataRegistry } from "./webData";
+import { WebThemes } from "./webThemes";
 import { WebNavigation } from "./webNavigation";
 
 type Disposer = WebUiDisposer;
@@ -40,6 +38,10 @@ interface WebModulePayload {
 
 /** 当前宿主运行时支持的最高 WebHostContext 能力版本；服务端要求更高版本时整页刷新而非原地注入不兼容模块。 */
 const SUPPORTED_HOST_PROTOCOL_VERSION = 4;
+
+function isThemeCandidate(module: WebModulePayload): boolean {
+  return !module.requires.length && !module.provides.length && module.stylesheetSha256 === null;
+}
 
 interface WebUiBootstrap {
   schemaVersion: 1;
@@ -75,9 +77,9 @@ class BrandingStore {
   }
 }
 
-interface WebModuleExports {
-  activate(ctx: WebHostContextV1): Disposer;
-}
+type WebModuleExports =
+  | { readonly themeOnly: true; activate(ctx: Pick<WebHostContextV1, "themes">): Disposer }
+  | { readonly themeOnly?: false; activate(ctx: WebHostContextV1): Disposer };
 
 interface MountedEntry {
   readonly entry: WebEntry;
@@ -100,6 +102,8 @@ interface Injection {
 }
 
 interface ModuleActivation {
+  readonly themes: WebThemes;
+  themeOnly: boolean;
   readonly module: WebModulePayload;
   readonly effects: Disposer[];
   admitting: boolean;
@@ -127,7 +131,7 @@ class BrowserCatalogSession implements WebHostSession {
   private readonly mounts = new Map<string, MountNode>();
   private readonly injections: Injection[] = [];
   private readonly activations: ModuleActivation[] = [];
-  private readonly registeredThemes: Array<{ owner: ModuleActivation; family: ThemeFamily }> = [];
+  private retained: ModuleActivation[] | null = null;
   private readonly renderEffects: Disposer[] = [];
   private readonly themeOwnerToken = Symbol("web-theme-session");
   private themesApplied = false;
@@ -141,7 +145,7 @@ class BrowserCatalogSession implements WebHostSession {
   private readonly data = new WebDataRegistry();
 
   constructor(
-    readonly bootstrap: WebUiBootstrap,
+    public bootstrap: WebUiBootstrap,
     private readonly navigation: WebNavigation,
     private readonly branding: BrandingStore,
     private readonly providers: ReturnType<typeof pageProviders>,
@@ -172,10 +176,17 @@ class BrowserCatalogSession implements WebHostSession {
       if (!state.updating && typeof state.assistantName === "string") {
         this.branding.set(state.assistantName);
       }
+      this.clearStale();
       return "current";
     }
     this.markStale();
     return "stale";
+  }
+
+  private clearStale(): void {
+    this.staleCatalog = false;
+    this.staleNotice?.remove();
+    this.staleNotice = null;
   }
 
   private markStale(): void {
@@ -190,15 +201,53 @@ class BrowserCatalogSession implements WebHostSession {
     }
   }
 
+  /** 只装卸纯配色时，不启动第二批页面、订阅与请求。其它模块沿用正常激活路径。 */
+  private async prepareThemes(
+    current: BrowserCatalogSession,
+    ordered: WebModulePayload[],
+    cached: Map<string, string>,
+    preimported: Map<string, Promise<WebModuleExports>>,
+  ): Promise<boolean> {
+    if (current.errors.size || current.bootstrap.snapshotId !== this.bootstrap.snapshotId) return false;
+    const modules = new Map(ordered.map((module) => [module.pluginId, module]));
+    const retained: ModuleActivation[] = [];
+    for (const owner of current.activations) {
+      const previous = owner.module;
+      const next = modules.get(previous.pluginId);
+      if (next && previous.generationId === next.generationId && previous.moduleSha256 === next.moduleSha256
+        && previous.stylesheetSha256 === next.stylesheetSha256 && previous.contractSha256 === next.contractSha256) {
+        retained.push(owner);
+        modules.delete(previous.pluginId);
+      } else if (!owner.themeOnly) return false;
+    }
+    const added = [...modules.values()];
+    if (!added.length && retained.length === current.activations.length) return false;
+    if (!added.every(isThemeCandidate)) return false;
+    for (const module of added) {
+      verifyModuleDescriptor(module);
+      const imported = importModule(module, cached);
+      preimported.set(module.pluginId, imported);
+      if ((await imported).themeOnly !== true) return false;
+    }
+    this.retained = retained;
+    for (const module of added) await this.activateModule(module, preimported.get(module.pluginId)!);
+    if (this.errors.size) throw new Error([...this.errors.values()].map((error) => error.message).join("；"));
+    this.admissionOpen = false;
+    return true;
+  }
+
   async activateModules(
     cached: Map<string, string>,
+    current?: BrowserCatalogSession,
   ): Promise<void> {
     const ordered = activationOrder(this.bootstrap.modules);
     // 描述符完整性校验先行、import 并行预取：下载与编译在浏览器后台线程重叠，
     // activate 调用仍按挂载依赖顺序串行。校验失败的模块不进 import，单模块失败不影响其余。
     // 内联模块字节的整段哈希推迟到真正执行它的回落路径,URL import 由服务端摘要围栏。
     const preimported = new Map<string, Promise<WebModuleExports>>();
+    if (current && await this.prepareThemes(current, ordered, cached, preimported)) return;
     for (const module of ordered) {
+      if (preimported.has(module.pluginId)) continue;
       try {
         verifyModuleDescriptor(module);
       } catch (reason) {
@@ -285,16 +334,46 @@ class BrowserCatalogSession implements WebHostSession {
     return close;
   }
 
+  themes(): WebThemes[] {
+    return [...(this.retained ?? []), ...this.activations].filter((owner) => !owner.disposed).map((owner) => owner.themes);
+  }
+
+  /** 导航守卫放行后才移交配色。未变化的页面继续拥有原来的代次与挂载。 */
+  commitThemes(current: BrowserCatalogSession): boolean {
+    if (!this.retained) return false;
+    current.requireOpen();
+    current.themesApplied = false;
+    for (const owner of [...current.activations].reverse()) {
+      if (this.retained.includes(owner)) continue;
+      owner.disposed = true;
+      disposeReverse(owner.effects);
+      current.activations.splice(current.activations.indexOf(owner), 1);
+    }
+    for (const owner of this.activations) {
+      owner.themes.catalog = current;
+      current.activations.push(owner);
+    }
+    this.activations.length = 0;
+    this.close();
+    current.bootstrap = this.bootstrap;
+    current.clearStale();
+    current.applyThemes();
+    return true;
+  }
+
   applyThemes(): void {
     this.requireOpen();
     activeThemeOwner = this.themeOwnerToken;
     this.themesApplied = true;
-    setExternalThemeFamilies(this.registeredThemes.map((item) => item.family), { settled: true });
+    this.syncThemes();
   }
 
-  private syncThemes(): void {
+  syncThemes(): void {
     if (!this.themesApplied || activeThemeOwner !== this.themeOwnerToken) return;
-    setExternalThemeFamilies(this.registeredThemes.map((item) => item.family), { settled: true });
+    const scopes = this.themes();
+    setExternalThemeFamilies(scopes.flatMap((scope) => [...scope.families]), {
+      overrides: scopes.flatMap((scope) => [...scope.patches]), settled: true,
+    });
   }
 
   close(options: { keepThemes?: boolean } = {}): void {
@@ -308,7 +387,7 @@ class BrowserCatalogSession implements WebHostSession {
       disposeReverse(activation.effects);
     }
     disposeReverse(this.pageEffects);
-    this.registeredThemes.length = 0;
+    this.retained = null;
     if (activeThemeOwner === this.themeOwnerToken && !options.keepThemes) {
       activeThemeOwner = null;
       // 页面卸载（pagehide）关闭会话不是卸载插件，不改写或删除首屏缓存（避免旧标签页清掉新标签页缓存）。
@@ -316,8 +395,7 @@ class BrowserCatalogSession implements WebHostSession {
     }
     this.injections.length = 0;
     this.mounts.clear();
-    this.staleNotice?.remove();
-    this.staleNotice = null;
+    this.clearStale();
     this.closed = true;
     this.closing = false;
   }
@@ -325,10 +403,13 @@ class BrowserCatalogSession implements WebHostSession {
   private async activateModule(module: WebModulePayload, imported: Promise<WebModuleExports>): Promise<void> {
     const activation: ModuleActivation = {
       module,
+      themes: new WebThemes(this),
+      themeOnly: false,
       effects: [],
       admitting: false,
       disposed: false,
     };
+    activation.effects.push(() => activation.themes.close());
     this.activations.push(activation);
     try {
       // 字节已在 activateModules 里统一校验过；这里不重复。
@@ -340,7 +421,11 @@ class BrowserCatalogSession implements WebHostSession {
         throw new Error("web module does not export activate(ctx)");
       }
       activation.admitting = true;
-      const disposer = exports.activate(this.contextFor(activation));
+      activation.themeOnly = exports.themeOnly === true;
+      if (activation.themeOnly && !isThemeCandidate(module)) throw new Error("纯配色模块不能声明挂载点和独立样式");
+      const disposer = exports.themeOnly
+        ? exports.activate({ themes: activation.themes.registry })
+        : exports.activate(this.contextFor(activation));
       activation.admitting = false;
       if (typeof disposer !== "function") {
         throw new Error("web module activate(ctx) must return a disposer");
@@ -367,9 +452,7 @@ class BrowserCatalogSession implements WebHostSession {
         get assistantName() { return branding.current; },
         subscribe: (listener) => this.ownEffect(owner, branding.subscribe(listener)),
       },
-      themes: {
-        register: (family) => this.registerTheme(owner, family),
-      },
+      themes: owner.themes.registry,
       data: {
         resource: (key, load, options) => {
           if (owner.disposed) throw new Error("web module is disposed");
@@ -396,29 +479,6 @@ class BrowserCatalogSession implements WebHostSession {
         onReveal: (listener) => this.ownEffect(owner, this.navigation.onReveal(listener)),
       },
     };
-  }
-
-  private registerTheme(owner: ModuleActivation, raw: ThemeFamilyRegistration): Disposer {
-    this.requireOpen();
-    if (owner.disposed) throw new Error("web module is disposed");
-    const family = validateThemeFamilyRegistration(raw);
-    const conflict = this.registeredThemes.some((entry) =>
-      entry.family.id === family.id
-      || entry.family.light.id === family.light.id
-      || entry.family.dark.id === family.light.id
-      || entry.family.light.id === family.dark.id
-      || entry.family.dark.id === family.dark.id,
-    );
-    if (conflict) throw new Error(`主题配色冲突，重复注册: ${family.id}`);
-    const record = { owner, family };
-    this.registeredThemes.push(record);
-    const disposer = this.ownEffect(owner, () => {
-      const index = this.registeredThemes.indexOf(record);
-      if (index >= 0) this.registeredThemes.splice(index, 1);
-      this.syncThemes();
-    });
-    this.syncThemes();
-    return disposer;
   }
 
   // 模块登记的守卫与监听随模块注销一起撤掉；模块自己先撤也只执行一次。
@@ -841,7 +901,7 @@ export async function startWebHost(host: HTMLElement): Promise<WebHostSession> {
     if (applyBranding) branding.set(bootstrap.assistantName);
     const next = new BrowserCatalogSession(bootstrap, navigation, branding, providers);
     try {
-      await next.activateModules(cached);
+      await next.activateModules(cached, applyBranding ? undefined : session);
       rememberCatalogDigests(next.bootstrap);
       // 经内联字节激活的模块还没有 URL 缓存;空闲时补齐,不占用启动关键路径。
       const missed = next.bootstrap.modules.filter(
@@ -905,9 +965,12 @@ export async function startWebHost(host: HTMLElement): Promise<WebHostSession> {
         if (!available) { window.setTimeout(() => void check(), 0); return; }
         applied = true;
         branding.set(next.bootstrap.assistantName);
-        session.close({ keepThemes: true }); session = next;
-        session.applyThemes();
-        session.renderRoot(host);
+        if (!next.commitThemes(session)) {
+          session.close({ keepThemes: true });
+          session = next;
+          session.applyThemes();
+          session.renderRoot(host);
+        }
         host.dataset.akashicCatalog = session.bootstrap.catalogId;
         clearFastPoll(); notice.remove();
       };

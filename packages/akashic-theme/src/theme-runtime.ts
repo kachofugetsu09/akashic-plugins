@@ -1,3 +1,4 @@
+import type { ThemeOverride } from "@akashic/web-ui-v1";
 import { useSyncExternalStore } from "react";
 import catalogJson from "./theme-catalog.json";
 import { isDarkThemePreferenceFallback, migrateThemePreference } from "./theme-preference";
@@ -660,14 +661,56 @@ export function initializeTheme(): ThemeSelection {
   return selection;
 }
 
+/** 只保留已验证的公开颜色，不允许经补丁写入任意 CSS 或改变主题身份。 */
+export function validateOverride(raw: ThemeOverride): ThemeOverride {
+  if (!raw || typeof raw !== "object" || typeof raw.themeId !== "string"
+    || !THEME_ID_PATTERN.test(raw.themeId) || !Number.isSafeInteger(raw.priority)) {
+    throw new Error("主题覆盖需要主题 ID 和整数优先级");
+  }
+  const groups = { material: MATERIAL_COLOR_ROLES, domain: DOMAIN_COLOR_ROLES, chart: CHART_COLOR_ROLES };
+  const patch: Record<string, Record<string, string>> = {};
+  for (const key of Object.keys(raw)) {
+    if (key === "themeId" || key === "priority") continue;
+    if (key !== "material" && key !== "domain" && key !== "chart") throw new Error(`未知颜色组 ${key}`);
+    const values = raw[key];
+    if (!values || typeof values !== "object" || Array.isArray(values)) throw new Error(`无效颜色组 ${key}`);
+    const roles = new Set<string>(groups[key]);
+    for (const [role, value] of Object.entries(values)) {
+      if (!roles.has(role) || typeof value !== "string" || !HEX_COLOR_PATTERN.test(value)) {
+        throw new Error(`无效的主题颜色 ${key}.${role}`);
+      }
+      (patch[key] ??= {})[role] = value;
+    }
+  }
+  if (!Object.keys(patch).length) throw new Error("主题覆盖缺少颜色");
+  return { themeId: raw.themeId, priority: raw.priority, ...patch };
+}
+
+function applyOverrides(family: ThemeFamily, patches: readonly ThemeOverride[]): ThemeFamily {
+  const apply = (theme: ThemeDefinition) => {
+    const matches = patches.filter((patch) => patch.themeId === theme.id).sort((a, b) => a.priority - b.priority);
+    if (!matches.length) return theme;
+    const { material, domain, chart } = theme;
+    const result = { ...theme, material: { ...material }, domain: { ...domain }, chart: { ...chart } };
+    for (const patch of matches) {
+      Object.assign(result.material, patch.material);
+      Object.assign(result.domain, patch.domain);
+      Object.assign(result.chart, patch.chart);
+    }
+    return result;
+  };
+  return freezeFamily({ ...family, light: apply(family.light), dark: apply(family.dark) });
+}
+
 /** 原子替换当前生效的外部插件配色集合，由 Web Host 在目录提交或关闭时调用。 */
 export function setExternalThemeFamilies(
   families: readonly ThemeFamily[],
-  options: { settled?: boolean; preserveSplash?: boolean } = {},
+  options: { settled?: boolean; preserveSplash?: boolean; overrides?: readonly ThemeOverride[] } = {},
 ): void {
-  const nextFamilyById = new Map(BUILTIN_FAMILY_BY_ID);
-  const nextThemeById = new Map(BUILTIN_THEME_BY_ID);
-  const normalizedFamilies = families.map(freezeFamily);
+  const nextFamilyById = new Map<string, ThemeFamily>();
+  const nextThemeById = new Map<string, ThemeDefinition>();
+  const normalizedFamilies = [...BUILTIN_CATALOG.families, ...families]
+    .map((family) => applyOverrides(family, options.overrides ?? []));
   for (const family of normalizedFamilies) {
     if (nextFamilyById.has(family.id)) {
       throw new Error(`外部配色重复: ${family.id}`);
@@ -679,11 +722,8 @@ export function setExternalThemeFamilies(
     nextThemeById.set(family.light.id, family.light);
     nextThemeById.set(family.dark.id, family.dark);
   }
-  activeFamilies = Object.freeze([...BUILTIN_CATALOG.families, ...normalizedFamilies]);
-  activeThemes = Object.freeze([
-    ...BUILTIN_CATALOG.themes,
-    ...normalizedFamilies.flatMap((family) => [family.light, family.dark]),
-  ]);
+  activeFamilies = Object.freeze(normalizedFamilies);
+  activeThemes = Object.freeze([...nextThemeById.values()]);
   familyById = nextFamilyById;
   themeById = nextThemeById;
   if (options.settled) externalCatalogSettled = true;

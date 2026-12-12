@@ -46,6 +46,33 @@ try {
     await page.goto(server.origin);
     await page.locator(".akashic-chat textarea").first().waitFor();
     await page.locator(".model-picker__trigger").first().waitFor();
+    const draft = page.locator(".akashic-chat textarea").first();
+    await draft.fill("保留这份草稿");
+    await draft.evaluate((node) => { window.originalDraft = node; });
+    const override = descriptor("accent", `
+      export const themeOnly = true;
+      export function activate(ctx) {
+        return ctx.themes.override({themeId:"light", priority:1, material:{primary:"#8b2842"}});
+      }`);
+    const update = async (modules) => {
+      publish(modules);
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      await page.waitForFunction((id) => document.querySelector("[data-akashic-catalog]")?.dataset.akashicCatalog === id,
+        webUi.bootstrap.catalogId);
+      assert.ok(await draft.evaluate((el) => el === window.originalDraft && el === document.activeElement));
+      assert.equal(await draft.inputValue(), "保留这份草稿");
+    };
+    const color = () => page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue("--md-sys-color-primary").trim());
+    const original = await color();
+    await update([...base, themes, override]);
+    assert.equal(await color(), "#8b2842");
+    await update([...base, themes]);
+    assert.equal(await color(), original);
+    await page.evaluate(async () => (await import("@akashic/web-ui-v1")).setThemePreference("parchment", "dark"));
+    await update(base);
+    assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), "dark");
+    await update([...base, themes]);
+    assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), "parchment-dark");
     await page.goto(server.origin + "/#herdr");
     await page.locator(".herdr-stage textarea").waitFor();
     await page.evaluate(async () => {
