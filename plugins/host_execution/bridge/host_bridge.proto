@@ -159,6 +159,7 @@ message FileReply {
     FileImage image = 2;
     FileError error = 3;
     FileChunk chunk = 4;
+    FileAudio audio = 5;
   }
 }
 message ReadFileChunk {
@@ -181,6 +182,11 @@ message FileImage {
   string mime_type = 2;
   optional bytes data = 3;
   string detail = 4;
+}
+message FileAudio {
+  optional string text = 1;
+  string mime_type = 2;
+  optional bytes data = 3;
 }
 
 message SkillRequirementsRequest {

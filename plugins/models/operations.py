@@ -128,7 +128,7 @@ async def register_settings_ops(ctx: Context, control: ModelControl, usage: Cach
                       mirrors=("http:models:POST /command#cancel_auth",)),
         OperationSpec("models.model_add", ("model", "add"), "加入模型", run("add_model"), opts("add_model"),
                       mirrors=("http:models:POST /command#add_model",)),
-        OperationSpec("models.model_update", ("model", "update"), "修改模型的上下文、输出上限与图片输入", run("update_model"), opts("update_model"),
+        OperationSpec("models.model_update", ("model", "update"), "修改模型的上下文、输出上限与输入能力（图片/音频）", run("update_model"), opts("update_model"),
                       mirrors=("http:models:POST /command#update_model",)),
         OperationSpec("models.model_remove", ("model", "remove"), "移除模型", run("remove_model"), opts("remove_model"),
                       mirrors=("http:models:POST /command#remove_model",)),

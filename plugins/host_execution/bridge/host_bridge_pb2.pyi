@@ -276,16 +276,18 @@ class PathInfo(_message.Message):
     def __init__(self, action: _Optional[str] = ..., path: _Optional[str] = ..., base_dir: _Optional[str] = ..., after: _Optional[str] = ..., limit: _Optional[int] = ..., max_bytes: _Optional[int] = ...) -> None: ...
 
 class FileReply(_message.Message):
-    __slots__ = ("text", "image", "error", "chunk")
+    __slots__ = ("text", "image", "error", "chunk", "audio")
     TEXT_FIELD_NUMBER: _ClassVar[int]
     IMAGE_FIELD_NUMBER: _ClassVar[int]
     ERROR_FIELD_NUMBER: _ClassVar[int]
     CHUNK_FIELD_NUMBER: _ClassVar[int]
+    AUDIO_FIELD_NUMBER: _ClassVar[int]
     text: str
     image: FileImage
     error: FileError
     chunk: FileChunk
-    def __init__(self, text: _Optional[str] = ..., image: _Optional[_Union[FileImage, _Mapping]] = ..., error: _Optional[_Union[FileError, _Mapping]] = ..., chunk: _Optional[_Union[FileChunk, _Mapping]] = ...) -> None: ...
+    audio: FileAudio
+    def __init__(self, text: _Optional[str] = ..., image: _Optional[_Union[FileImage, _Mapping]] = ..., error: _Optional[_Union[FileError, _Mapping]] = ..., chunk: _Optional[_Union[FileChunk, _Mapping]] = ..., audio: _Optional[_Union[FileAudio, _Mapping]] = ...) -> None: ...
 
 class ReadFileChunk(_message.Message):
     __slots__ = ("path", "offset", "version")
@@ -328,6 +330,16 @@ class FileImage(_message.Message):
     data: bytes
     detail: str
     def __init__(self, text: _Optional[str] = ..., mime_type: _Optional[str] = ..., data: _Optional[bytes] = ..., detail: _Optional[str] = ...) -> None: ...
+
+class FileAudio(_message.Message):
+    __slots__ = ("text", "mime_type", "data")
+    TEXT_FIELD_NUMBER: _ClassVar[int]
+    MIME_TYPE_FIELD_NUMBER: _ClassVar[int]
+    DATA_FIELD_NUMBER: _ClassVar[int]
+    text: str
+    mime_type: str
+    data: bytes
+    def __init__(self, text: _Optional[str] = ..., mime_type: _Optional[str] = ..., data: _Optional[bytes] = ...) -> None: ...
 
 class SkillRequirementsRequest(_message.Message):
     __slots__ = ("context", "bins", "env")

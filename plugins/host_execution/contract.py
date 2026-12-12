@@ -468,7 +468,14 @@ class FileImage:
     data: bytes
 
 
-FileResult = str | FileError | FileImage
+@dataclass(frozen=True, slots=True)
+class FileAudio:
+    text: str
+    mime_type: str
+    data: bytes
+
+
+FileResult = str | FileError | FileImage | FileAudio
 
 
 FILE_CHUNK_BYTES = 1024 * 1024

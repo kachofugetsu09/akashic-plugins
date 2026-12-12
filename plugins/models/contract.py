@@ -12,13 +12,19 @@ from urllib.parse import urlsplit, urlunsplit
 import httpx
 from core.net.http import retry_after_time
 from plugins.ledger.contract import (
+    MAX_AUDIO_DATA_URI_TOTAL_BYTES as MAX_AUDIO_DATA_URI_TOTAL_BYTES,
+    MAX_AUDIO_FILE_BYTES as MAX_AUDIO_FILE_BYTES,
+    MAX_AUDIO_TOTAL_BYTES as MAX_AUDIO_TOTAL_BYTES,
     MAX_IMAGE_DATA_URI_BYTES as MAX_IMAGE_DATA_URI_BYTES,
     MAX_IMAGE_DATA_URI_TOTAL_BYTES as MAX_IMAGE_DATA_URI_TOTAL_BYTES,
     MAX_IMAGE_EDGE as MAX_IMAGE_EDGE,
     MAX_IMAGE_FILE_BYTES as MAX_IMAGE_FILE_BYTES,
     MAX_IMAGE_PIXELS as MAX_IMAGE_PIXELS,
     MAX_IMAGE_TOTAL_BYTES as MAX_IMAGE_TOTAL_BYTES,
+    SUPPORTED_AUDIO_MIME_TYPES as SUPPORTED_AUDIO_MIME_TYPES,
+    encode_audio_bytes as encode_audio_bytes,
     encode_image_bytes as encode_image_bytes,
+    validate_audio_attachment_budget as validate_audio_attachment_budget,
     validate_image_attachment_budget as validate_image_attachment_budget,
 )
 from core.common.file_io import shield_until_done
@@ -674,6 +680,7 @@ class ModelContent(Protocol):
         *,
         accepts_images: bool,
         current_artifact_ids: frozenset[str],
+        accepts_audio: bool = False,
     ) -> Mapping[str, tuple[Mapping[str, Any], ...]]: ...
 
 
@@ -1136,34 +1143,37 @@ class ModelControlUnavailable(ModelError):
 @dataclass(frozen=True, slots=True)
 class RevisionConflictError(ModelError): ...
 
-# 图片按固定成本计入估算：base64 正文长度与模型实际看到的图片 token 无关，
-# 按字符计会让几张截图就把估算推到窗口以上，压缩也无从切起。
+# 图片与音频按固定成本计入估算：base64 正文长度与模型实际看到的媒体 token 无关，
+# 按字符计会让截图或音频把估算推到窗口以上，压缩也无从切起。
 IMAGE_TOKENS = 8192
 LOW_DETAIL_IMAGE_TOKENS = 1024
+AUDIO_TOKENS = 4096
 
 
 def message_size(message: Mapping[str, Any]) -> tuple[int, int]:
-    """统计一条消息的字符与图片成本；调用方按各自字符比取整，保持容量边界。"""
+    """统计一条消息的字符与媒体成本；调用方按各自字符比取整，保持容量边界。"""
     # 渲染视图跨轮复用冻结行；长会话每次请求都要测量全部历史行，只算一次。
     return frozen_memo(message, "models.message_size", lambda: _measure_message(message))
 
 
 def _measure_message(message: Mapping[str, Any]) -> tuple[int, int]:
-    text_chars = image_tokens = 0
+    text_chars = media_tokens = 0
     content: object = message.get("content")
     if isinstance(content, Sequence) and not isinstance(content, (str, bytes)):
         for block in cast(Sequence[object], content):
-            if isinstance(block, Mapping) and cast(Mapping[str, object], block).get("type") in {
-                "image_url",
-                "input_image",
-            }:
-                fields = cast(Mapping[str, object], block)
-                detail = fields.get("detail")
-                image = fields.get("image_url")
-                if isinstance(image, Mapping):
-                    detail = cast(Mapping[str, object], image).get("detail", detail)
-                image_tokens += LOW_DETAIL_IMAGE_TOKENS if detail == "low" else IMAGE_TOKENS
-                continue
+            if isinstance(block, Mapping):
+                block_type = cast(Mapping[str, object], block).get("type")
+                if block_type in {"image_url", "input_image"}:
+                    fields = cast(Mapping[str, object], block)
+                    detail = fields.get("detail")
+                    image = fields.get("image_url")
+                    if isinstance(image, Mapping):
+                        detail = cast(Mapping[str, object], image).get("detail", detail)
+                    media_tokens += LOW_DETAIL_IMAGE_TOKENS if detail == "low" else IMAGE_TOKENS
+                    continue
+                if block_type == "input_audio":
+                    media_tokens += AUDIO_TOKENS
+                    continue
             text_chars += len(
                 json.dumps(block, ensure_ascii=False, separators=(",", ":"), default=dict)
             )
@@ -1181,7 +1191,7 @@ def _measure_message(message: Mapping[str, Any]) -> tuple[int, int]:
             default=dict,
         )
     )
-    return text_chars, image_tokens
+    return text_chars, media_tokens
 
 
 def estimate_tokens(

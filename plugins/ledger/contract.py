@@ -1108,6 +1108,72 @@ def detect_supported_image_mime(head: bytes) -> str | None:
     return None
 
 
+SUPPORTED_AUDIO_MIME_TYPES = frozenset({
+    "audio/wav",
+    "audio/mpeg",
+    "audio/mp4",
+    "audio/webm",
+    "audio/ogg",
+})
+
+
+def _audio_extension(filename: str | None) -> str:
+    if not filename:
+        return ""
+    name = filename.rsplit("/", 1)[-1].rsplit("\\", 1)[-1].lower()
+    if "." not in name:
+        return ""
+    return "." + name.rsplit(".", 1)[-1]
+
+
+def detect_supported_audio_mime(
+    head: bytes,
+    *,
+    filename: str | None = None,
+    media_type: str | None = None,
+) -> str | None:
+    """根据容器签名（辅以扩展名/MIME 消歧）识别受支持的音频格式。"""
+
+    ext = _audio_extension(filename)
+    declared = (media_type or "").split(";", 1)[0].strip().lower()
+    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WAVE":
+        return "audio/wav"
+    if head.startswith(b"OggS"):
+        if ext == ".ogv" or declared.startswith("video/"):
+            return None
+        return "audio/ogg"
+    if head.startswith(b"ID3"):
+        if ext in {".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi"}:
+            return None
+        return "audio/mpeg"
+    # 无 ID3 头的裸 MPEG-1/2/2.5 Layer III 帧同步：结合扩展名或声明 MIME 防止误判普通二进制。
+    if (
+        len(head) >= 4
+        and head[0] == 0xFF
+        and (head[1] & 0xE0) == 0xE0
+        and (head[1] & 0x18) != 0x08
+        and (head[1] & 0x06) == 0x02
+        and (head[2] & 0xF0) != 0xF0
+        and (head[2] & 0x0C) != 0x0C
+        and (ext == ".mp3" or declared in {"audio/mpeg", "audio/mp3"})
+    ):
+        return "audio/mpeg"
+    if len(head) >= 12 and head[4:8] == b"ftyp":
+        brand = head[8:12]
+        if brand in {b"M4A ", b"M4B ", b"M4P "}:
+            return "audio/mp4"
+        if brand in {b"isom", b"iso2", b"iso5", b"mp42", b"MP41"} and (
+            ext in {".m4a", ".m4b"} or declared in {"audio/mp4", "audio/x-m4a", "audio/m4a"}
+        ):
+            return "audio/mp4"
+        return None
+    if head.startswith(b"\x1a\x45\xdf\xa3"):
+        if b"webm" in head[:128].lower() and (ext in {".webm", ".weba"} or declared == "audio/webm"):
+            return "audio/webm"
+        return None
+    return None
+
+
 # ---- Message 出处：作者身份在写入器绑定时固定，读取方只调用这里的判定（ADR 0145）。 ----
 
 
@@ -1541,6 +1607,45 @@ def _validate_image_pixels(width: int, height: int) -> None:
             f"上限为 {MAX_IMAGE_PIXELS // 1_000_000} 百万像素。"
             "请缩小图片或裁剪后重试。"
         )
+
+
+MAX_AUDIO_FILE_BYTES = 12 * 1024 * 1024
+MAX_AUDIO_TOTAL_BYTES = 24 * 1024 * 1024
+MAX_AUDIO_DATA_URI_TOTAL_BYTES = 32 * 1024 * 1024
+
+
+def validate_audio_attachment_budget(sizes: list[int]) -> None:
+    """Bound raw audio bytes across a model request, including retained history."""
+
+    oversized = next((size for size in sizes if size > MAX_AUDIO_FILE_BYTES), None)
+    if oversized is not None:
+        raise ValueError(
+            f"单个音频不能超过 {MAX_AUDIO_FILE_BYTES // 1024 // 1024}MB"
+            f"（当前 {oversized / 1024 / 1024:.1f}MB）。请裁剪或压缩后再读取。"
+        )
+    total = sum(sizes)
+    if total > MAX_AUDIO_TOTAL_BYTES:
+        raise ValueError(
+            f"模型请求中的音频（含历史消息）合计不能超过 "
+            f"{MAX_AUDIO_TOTAL_BYTES // 1024 // 1024}MB"
+            f"（当前 {total / 1024 / 1024:.1f}MB）。"
+        )
+
+
+def encode_audio_bytes(
+    raw: bytes,
+    *,
+    filename: str | None = None,
+    media_type: str | None = None,
+) -> tuple[str, str]:
+    """从已核验只读音频 bytes 构造 data URL，不重编码音频字节。"""
+
+    validate_audio_attachment_budget([len(raw)])
+    mime = detect_supported_audio_mime(raw[:128], filename=filename, media_type=media_type)
+    if mime is None:
+        raise ValueError("不支持的音频格式。仅支持 WAV、MP3、M4A、OGG、WebM。")
+    encoded = base64.b64encode(raw).decode("ascii")
+    return mime, f"data:{mime};base64,{encoded}"
 
 
 @dataclass(frozen=True, slots=True)

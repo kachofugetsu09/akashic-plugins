@@ -287,6 +287,7 @@ class UpdateModelPayload(_Payload):
     context_window: int | None = Field(default=None, gt=0)
     max_output_tokens: int | None = Field(default=None, gt=0)
     image_input: bool
+    audio_input: bool | None = None
 
 
 class SyncModelsPayload(_Payload):
@@ -667,6 +668,7 @@ def _command(payload: CommandPayload) -> ModelChange:
             context_window=payload.context_window,
             max_output_tokens=payload.max_output_tokens,
             image_input=payload.image_input,
+            audio_input=payload.audio_input,
         )
     if isinstance(payload, SetDefaultPayload):
         return SetDefaultModel(

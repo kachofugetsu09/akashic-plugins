@@ -12,7 +12,13 @@ from pathlib import Path
 from typing import TypeVar
 from uuid import uuid4
 
-from plugins.ledger.contract import AttachmentKind, AttachmentRef, detect_supported_image_mime
+from plugins.ledger.contract import (
+    AttachmentKind,
+    AttachmentRef,
+    SUPPORTED_AUDIO_MIME_TYPES,
+    detect_supported_audio_mime,
+    detect_supported_image_mime,
+)
 from .artifact_store import AttachmentArtifactRecord, ArtifactStore
 
 
@@ -46,14 +52,24 @@ def _verified_attachment_type(
     declared_kind: AttachmentKind,
     declared_media_type: str | None,
     signature_head: bytes,
+    *,
+    filename: str | None = None,
 ) -> tuple[AttachmentKind, str | None]:
-    """用受支持的文件签名拥有图片 kind，不信任文件名或 MIME。"""
+    """用受支持的文件签名核验媒体 kind 与 MIME，不信任伪造的文件名或 MIME。"""
 
     detected = detect_supported_image_mime(signature_head)
     if detected is not None:
         return AttachmentKind.IMAGE, detected
     if declared_kind is AttachmentKind.IMAGE:
         return AttachmentKind.FILE, declared_media_type
+    audio_mime = detect_supported_audio_mime(
+        signature_head, filename=filename, media_type=declared_media_type
+    )
+    if audio_mime is not None:
+        return AttachmentKind.FILE, audio_mime
+    normalized = (declared_media_type or "").split(";", 1)[0].strip().lower()
+    if normalized in SUPPORTED_AUDIO_MIME_TYPES:
+        return AttachmentKind.FILE, None
     return declared_kind, declared_media_type
 
 
@@ -147,7 +163,8 @@ class ChannelAttachmentArtifactStore:
         kind, media_type = _verified_attachment_type(
             kind,
             media_type,
-            data[:12],
+            data[:128],
+            filename=filename,
         )
         candidate = AttachmentRef(
             artifact_id=uuid4().hex,
@@ -294,6 +311,7 @@ class ChannelAttachmentArtifactStore:
             kind,
             media_type,
             fingerprint.signature_head,
+            filename=filename,
         )
         return AttachmentRef(
             artifact_id=artifact_id,
@@ -511,7 +529,7 @@ class ChannelAttachmentArtifactStore:
                 if not chunk:
                     break
                 if not signature_head:
-                    signature_head = chunk[:12]
+                    signature_head = chunk[:128]
                 digest.update(chunk)
             after = os.fstat(fd)
             if (

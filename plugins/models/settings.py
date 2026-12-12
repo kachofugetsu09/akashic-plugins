@@ -82,13 +82,14 @@ class VerifyModel:
 
 @dataclass(frozen=True, slots=True)
 class UpdateModel:
-    """写入一个对话模型的用户声明能力参数（上下文窗口/最大输出/图像输入）。"""
+    """写入一个对话模型的用户声明能力参数（上下文窗口/最大输出/输入模态）。"""
 
     expected_revision: int
     model_id: str
     context_window: int | None
     max_output_tokens: int | None
     image_input: bool
+    audio_input: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)

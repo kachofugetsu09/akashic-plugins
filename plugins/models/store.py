@@ -882,6 +882,10 @@ class ModelsStore:
                 modalities.append("image")
             if not command.image_input:
                 modalities = [item for item in modalities if item != "image"]
+            if command.audio_input is True and "audio" not in modalities:
+                modalities.append("audio")
+            elif command.audio_input is False:
+                modalities = [item for item in modalities if item != "audio"]
             if not modalities:
                 modalities = ["text"]
 

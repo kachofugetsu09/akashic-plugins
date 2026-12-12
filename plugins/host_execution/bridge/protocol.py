@@ -5,7 +5,18 @@ from collections.abc import Iterable
 from google.protobuf.message import Message
 
 from . import host_bridge_pb2 as pb
-from plugins.host_execution.contract import FileError, FileImage, FileResult, FileChunk, FILE_CHUNK_BYTES, FILE_IMPORT_BYTES, TerminalInfo, TerminalOutput
+from plugins.host_execution.contract import (
+    FileAudio,
+    FileChunk,
+    FileError,
+    FileImage,
+    FileResult,
+    FILE_CHUNK_BYTES,
+    FILE_IMPORT_BYTES,
+    TerminalInfo,
+    TerminalOutput,
+)
+from plugins.ledger.contract import SUPPORTED_AUDIO_MIME_TYPES
 from plugins.host_execution.contract import (
     ExecutionCleanupFailure, ExecutionCleanupReport, ExecutionResult, ExecutionState, UnknownExecutionError
 )
@@ -168,6 +179,10 @@ def encode_file_result(result: FileResult | FileChunk) -> pb.FileReply:
         return pb.FileReply(chunk=pb.FileChunk(
             data=result.data, filename=result.filename, size=result.size, version=result.version,
         ))
+    if isinstance(result, FileAudio):
+        return pb.FileReply(audio=pb.FileAudio(
+            text=result.text, mime_type=result.mime_type, data=result.data,
+        ))
     return pb.FileReply(image=pb.FileImage(
         text=result.text, mime_type=result.mime_type, data=result.data, detail="high",
     ))
@@ -184,6 +199,12 @@ def decode_file_result(reply: pb.FileReply) -> FileResult:
         if not error.is_error:
             raise ValueError("Host Bridge 文件错误结果必须标记 is_error")
         return FileError(error.text)
+    if kind == "audio":
+        audio = reply.audio
+        require_fields(audio, "text", "data")
+        if audio.mime_type not in SUPPORTED_AUDIO_MIME_TYPES or not audio.data:
+            raise ValueError("Host Bridge 文件音频响应不符合合同")
+        return FileAudio(audio.text, audio.mime_type, audio.data)
     if kind != "image":
         raise ValueError("Host Bridge 文件响应缺少结果")
     image = reply.image

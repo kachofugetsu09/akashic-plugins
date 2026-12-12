@@ -220,6 +220,7 @@ async def run_reply(
                     artifacts = await model_content.load_artifacts(
                         artifact_reader, refs,
                         accepts_images="image" in model.descriptor.capabilities.input_modalities,
+                        accepts_audio="audio" in model.descriptor.capabilities.input_modalities,
                         current_artifact_ids=frozenset(ref.artifact_id for ref in current),
                     )
             check()

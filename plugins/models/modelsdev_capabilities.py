@@ -146,13 +146,13 @@ def _bare_id(model: str) -> str:
 
 
 def _capabilities(entry: Mapping[str, Any]) -> CatalogCapabilities:
-    image = _image_input(entry)
+    modalities = _input_modalities(entry)
     reasoning = entry.get("reasoning") is True
     return CatalogCapabilities(
         context_window=_limit(entry, "context"),
         max_output_tokens=_limit(entry, "output"),
-        input_modalities=("text", "image") if image else ("text",),
-        input_modalities_known=image is not None,
+        input_modalities=modalities if modalities is not None else ("text",),
+        input_modalities_known=modalities is not None,
         reasoning=reasoning,
         tool_call=entry.get("tool_call") is True,
         supported_reasoning_efforts=_efforts(entry) if reasoning else (),
@@ -161,13 +161,13 @@ def _capabilities(entry: Mapping[str, Any]) -> CatalogCapabilities:
 
 # 多家服务商都列出同一模型时，每个字段各自取多数，未声明的不参与投票。
 def _majority(entries: list[Mapping[str, Any]]) -> CatalogCapabilities:
-    image = _vote(entries, _image_input)
+    modalities = _vote(entries, _input_modalities)
     reasoning = _vote(entries, lambda entry: entry.get("reasoning") if isinstance(entry.get("reasoning"), bool) else None)
     return CatalogCapabilities(
         context_window=_vote(entries, lambda entry: _limit(entry, "context") or None) or 0,
         max_output_tokens=_vote(entries, lambda entry: _limit(entry, "output") or None) or 0,
-        input_modalities=("text", "image") if image else ("text",),
-        input_modalities_known=image is not None,
+        input_modalities=modalities if modalities is not None else ("text",),
+        input_modalities_known=modalities is not None,
         reasoning=reasoning is True,
         tool_call=_vote(entries, lambda entry: entry.get("tool_call") if isinstance(entry.get("tool_call"), bool) else None) is True,
         supported_reasoning_efforts=(_vote(entries, lambda entry: _efforts(entry) or None) or ()) if reasoning else (),
@@ -179,14 +179,20 @@ def _vote(entries: list[Mapping[str, Any]], read: Callable[[Mapping[str, Any]], 
     return votes.most_common(1)[0][0] if votes else None
 
 
-def _image_input(entry: Mapping[str, Any]) -> bool | None:
+def _input_modalities(entry: Mapping[str, Any]) -> tuple[str, ...] | None:
     modalities = entry.get("modalities")
     if not isinstance(modalities, Mapping):
         return None
     declared = cast(Mapping[str, Any], modalities).get("input")
     if not isinstance(declared, list):
         return None
-    return "image" in {str(item).lower() for item in cast(list[object], declared)}
+    normalized = {str(item).lower() for item in cast(list[object], declared)}
+    items = ["text"]
+    if "image" in normalized:
+        items.append("image")
+    if "audio" in normalized:
+        items.append("audio")
+    return tuple(items)
 
 
 def _efforts(entry: Mapping[str, Any]) -> tuple[str, ...]:

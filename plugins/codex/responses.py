@@ -470,8 +470,8 @@ def _responses_input(
         if role == "system":
             instructions = f"{instructions}\n\n{message.get('content', '')}".strip()
             continue
-        # 1. Responses 只接受 user 行带图：assistant/tool 的图片先拆出，正文照常转换。
-        content, moved = _split_images(message)
+        # 1. Responses 只接受 user 行带媒体：assistant/tool 的图片与音频先拆出，正文照常转换。
+        content, moved = _split_media(message)
         images.extend(moved)
         if role == "tool":
             call_id = str(message.get("tool_call_id") or "")
@@ -481,18 +481,18 @@ def _responses_input(
             calls = message.get("tool_calls")
             if role == "assistant" and isinstance(calls, (list, tuple)):
                 if images and pending:
-                    raise _unsent(InvalidRequestError("图片所在工具请求尚未完成配对").exception())
+                    raise _unsent(InvalidRequestError("媒体附件所在工具请求尚未完成配对").exception())
                 items = _function_calls(calls)
                 pending = {item["call_id"] for item in items}
                 result.extend(items)
             if content not in (None, ""):
                 result.append({"role": role, "content": _responses_content(role, content)})
-        # 2. 本组工具调用全部配对后，图片作为一条 user 行补在后面，不打断调用与结果的配对。
+        # 2. 本组工具调用全部配对后，媒体作为一条 user 行补在后面，不打断调用与结果的配对。
         if images and not pending:
             result.append({"role": "user", "content": images})
             images = []
     if images:
-        raise _unsent(InvalidRequestError("图片所在工具请求缺少结果，不能重排为有效历史").exception())
+        raise _unsent(InvalidRequestError("媒体附件所在工具请求缺少结果，不能重排为有效历史").exception())
     return result, instructions
 
 
@@ -515,22 +515,32 @@ def _function_calls(calls: Sequence[object]) -> list[dict[str, Any]]:
     return items
 
 
-# assistant/tool 行的图片拆成带来源标签的 user 图片块；行内只留文字，全是图时留一句指引。
-def _split_images(message: Mapping[str, Any]) -> tuple[object, list[dict[str, Any]]]:
+# assistant/tool 行的图片与音频拆成带来源标签的 user 媒体块；行内只留文字，全是媒体时留一句指引。
+def _split_media(message: Mapping[str, Any]) -> tuple[object, list[dict[str, Any]]]:
     role = message.get("role")
     content = message.get("content")
     if role not in {"assistant", "tool"} or not isinstance(content, (list, tuple)):
         return content, []
-    pictures = [block for block in content if isinstance(block, Mapping) and block.get("type") == "image_url"]
-    if not pictures:
+    media = [
+        block for block in content
+        if isinstance(block, Mapping) and block.get("type") in {"image_url", "input_audio"}
+    ]
+    if not media:
         return content, []
-    label = f"工具结果 {message.get('tool_call_id')} 的图片" if role == "tool" else "Agent 输出消息中的图片"
-    rest = [block for block in content if not (isinstance(block, Mapping) and block.get("type") == "image_url")]
-    moved = cast(list[dict[str, Any]], _responses_content("user", [{"type": "text", "text": label}, *pictures]))
-    return rest or [{"type": "text", "text": "图片见本组消息后的图像内容。"}], moved
+    has_images = any(block.get("type") == "image_url" for block in media)
+    has_audio = any(block.get("type") == "input_audio" for block in media)
+    noun = "图片与音频" if has_images and has_audio else "音频" if has_audio else "图片"
+    label = f"工具结果 {message.get('tool_call_id')} 的{noun}" if role == "tool" else f"Agent 输出消息中的{noun}"
+    rest = [
+        block for block in content
+        if not (isinstance(block, Mapping) and block.get("type") in {"image_url", "input_audio"})
+    ]
+    moved = cast(list[dict[str, Any]], _responses_content("user", [{"type": "text", "text": label}, *media]))
+    fallback = f"{noun}见本组消息后的媒体内容。" if has_audio else "图片见本组消息后的图像内容。"
+    return rest or [{"type": "text", "text": fallback}], moved
 
 
-# 工具结果只能是文本：文字块按序拼接，图片已由 _split_images 挪走。
+# 工具结果只能是文本：文字块按序拼接，图片与音频已由 _split_media 挪走。
 def _tool_output(content: object) -> str:
     if isinstance(content, (list, tuple)):
         return "\n".join(
@@ -564,6 +574,15 @@ def _responses_content(role: object, content: object) -> object:
             if isinstance(image, Mapping) and image.get("detail"):
                 item["detail"] = image["detail"]
             converted.append(item)
+        elif block_type == "input_audio" and role == "user":
+            audio_url = raw.get("audio_url")
+            file_id = raw.get("file_id")
+            if isinstance(audio_url, str) and audio_url:
+                converted.append({"type": "input_audio", "audio_url": audio_url})
+            elif isinstance(file_id, str) and file_id:
+                converted.append({"type": "input_audio", "file_id": file_id})
+            else:
+                raise _unsent(InvalidRequestError("input_audio block misses audio_url or file_id").exception())
         else:
             raise _unsent(InvalidRequestError(f"unsupported Responses content block: {block_type}").exception())
     return converted
