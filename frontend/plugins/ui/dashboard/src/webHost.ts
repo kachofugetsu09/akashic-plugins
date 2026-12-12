@@ -221,7 +221,7 @@ class BrowserCatalogSession implements WebHostSession {
     this.flushInjections();
     this.rejectUnresolvedInjections();
     this.verifyContractUse();
-    this.factories.seal();
+    this.factoryConflicts = this.factories.seal();
     this.admissionOpen = false;
     this.data.warmWhenIdle();
   }
@@ -257,11 +257,12 @@ class BrowserCatalogSession implements WebHostSession {
   }
 
   private partialNotice?: HTMLElement;
+  private factoryConflicts: string[] = [];
   private themeConflicts: string[] = [];
   private showErrors(): void {
     this.partialNotice?.remove();
     const messages = [...this.errors].map(([id, error]) => `${id}：${error.message}`);
-    messages.push(...this.themeConflicts);
+    messages.push(...this.factoryConflicts, ...this.themeConflicts);
     if (!messages.length) return;
     const notice = document.createElement("div");
     this.partialNotice = notice;

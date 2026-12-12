@@ -5,7 +5,7 @@ import * as ReactDOMClient from "react-dom/client";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ChevronDown } from "lucide-react";
 import { copyText } from "./copy-text";
-import { MarqueeText } from "./marquee-text";
+import { MarqueeText } from "../../../../../packages/akashic-plugin-kit/src/marquee-text";
 import { formatToolDuration, PreviewText, SeparatorDisclosure, ToolDataValue } from "./tool-result-view";
 import "../../../../../packages/akashic-chat-ui-v1/header-marker.css";
 import {

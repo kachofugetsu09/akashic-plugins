@@ -218,7 +218,7 @@ export interface WebFactoryReader {
 }
 
 export interface WebFactoryRegistry extends WebFactoryReader {
-  /** 仅在 activate 内登记，随模块卸载。大值优先，同名同优先级拒绝。 */
+  /** 仅在 activate 内登记，随模块卸载。0 为默认，正整数越大越优先。最高分并列时报告冲突并退回唯一默认值。 */
   provide<K extends keyof WebFactories>(name: K, value: WebFactories[K], priority?: number): void;
 }
 

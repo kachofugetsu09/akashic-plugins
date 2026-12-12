@@ -8,8 +8,23 @@ export class WebFactoryTable {
   private readonly providers = new Map<Name, Provider[]>();
   private sealed = false;
 
-  seal(): void {
+  private readonly selected = new Map<Name, Provider>();
+
+  /** 只在登记结束后选定实现。并列最高分不分先后，退回唯一的默认实现。 */
+  seal(): string[] {
     this.sealed = true;
+    const conflicts: string[] = [];
+    for (const [name, entries] of this.providers) {
+      const highest = Math.max(...entries.map((entry) => entry.priority));
+      let winners = entries.filter((entry) => entry.priority === highest);
+      if (winners.length > 1) {
+        const owners = winners.map((entry) => entry.owner).sort().join("、");
+        conflicts.push(`组件冲突 ${name}（${owners}）`);
+        winners = entries.filter((entry) => entry.priority === 0);
+      }
+      if (winners.length === 1) this.selected.set(name, winners[0]);
+    }
+    return conflicts;
   }
 
   scope(owner: string, admitting: () => boolean, disposed: () => boolean, effects: WebUiDisposer[]): WebFactoryRegistry {
@@ -17,7 +32,7 @@ export class WebFactoryTable {
       get: <K extends Name>(name: K): WebFactories[K] => {
         if (disposed()) throw new Error(`${owner} 已卸载`);
         if (!this.sealed) throw new Error(`请在渲染时读取 ${name}`);
-        const selected = this.providers.get(name)?.[0];
+        const selected = this.selected.get(name);
         if (!selected) throw new Error(`${owner} 缺少界面组件 ${name}`);
         return selected.value as WebFactories[K];
       },
@@ -26,15 +41,13 @@ export class WebFactoryTable {
       ...reader,
       provide: (name, value, priority = 0) => {
         if (!admitting() || disposed() || this.sealed) throw new Error("只能在模块激活期间注册界面组件");
-        if (!/^[a-z][a-zA-Z0-9.-]*\.v[1-9]\d*$/u.test(name) || typeof value !== "function" || !Number.isSafeInteger(priority)) {
+        if (!/^[a-z][a-zA-Z0-9.-]*\.v[1-9]\d*$/u.test(name) || (typeof value !== "function" && (!value || typeof value !== "object"))
+          || !Number.isSafeInteger(priority) || priority < 0) {
           throw new Error(`${owner} 注册了无效的界面组件 ${name}`);
         }
         const entries = this.providers.get(name) ?? [];
-        const conflict = entries.find((item) => item.priority === priority);
-        if (conflict) throw new Error(`${name} 优先级 ${priority} 已由 ${conflict.owner} 注册`);
         const entry = { owner, value, priority };
         entries.push(entry);
-        entries.sort((a, b) => b.priority - a.priority);
         this.providers.set(name, entries);
         effects.push(() => {
           entries.splice(entries.indexOf(entry), 1);

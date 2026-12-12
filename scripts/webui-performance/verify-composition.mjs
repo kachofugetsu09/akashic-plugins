@@ -159,12 +159,19 @@ try {
     import { createElement } from "react";
     export function activate(ctx) {
       ctx.factories.provide("model.capsule.v1", () => createElement("button", {id:"custom-picker"}, "自定义模型"), 10);
-      ctx.factories.provide("sidebar.toolbar.v1", ({children}) =>
-        createElement("div", {className:"chat-sidebar__toolbar", "data-custom-toolbar":""}, children), 10);
+      const Box = ({children}) => createElement("div", null, children);
+      ctx.factories.provide("space.sidebar.v1", {
+        SidebarToolbar: ({children}) => createElement("div", {"data-custom-toolbar":""}, children),
+        SidebarBrandCard: Box, SidebarSearchBar: Box, SidebarSpaceDock: Box,
+        SidebarDisclosure: Box, SidebarScrollArea: Box, SidebarFooter: Box,
+        NavigationRowMenu: Box, SessionStatusMark: Box,
+      }, 10);
       return () => {};
     }`);
   publish([...base, extension]);
   const page = await browser.newPage();
+  await page.route("**/api/dashboard/probe/remove", (route) =>
+    route.fulfill({ body: route.request().headers()["x-akashic-web-catalog"] }));
   page.setDefaultTimeout(8000);
   await page.goto(server.origin);
   await page.locator("#custom-picker").waitFor();
@@ -173,8 +180,25 @@ try {
   await page.locator(".herdr-root [data-custom-toolbar]").first().waitFor();
   await page.goto(server.origin + "/#chat");
   await page.locator("#custom-picker").first().waitFor();
+  const duplicate = descriptor("second", `
+    export function activate(ctx) {
+      ctx.factories.provide("model.capsule.v1", () => null, 10);
+      return () => {};
+    }`);
+  for (const pair of [[extension, duplicate], [duplicate, extension]]) {
+    publish([...base, ...pair]);
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await page.waitForFunction((id) => document.querySelector("[data-akashic-catalog]")?.dataset.akashicCatalog === id,
+      webUi.bootstrap.catalogId);
+    await page.locator(".model-picker__trigger").first().waitFor();
+    assert.match(await page.locator(".web-host-partial-error").textContent(), /custom-picker、second/);
+    await page.locator(".akashic-chat [data-custom-toolbar]").first().waitFor();
+    assert.equal(await page.evaluate(() => window.write()), webUi.bootstrap.catalogId);
+  }
   publish(base);
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await page.waitForFunction((id) => document.querySelector("[data-akashic-catalog]")?.dataset.akashicCatalog === id,
+    webUi.bootstrap.catalogId);
   await page.locator(".model-picker__trigger").first().waitFor();
   assert.equal(await page.locator("#custom-picker").count(), 0);
   assert.equal(await page.locator("link[rel=stylesheet][href*='/static/web/style.css']").count(), 1);

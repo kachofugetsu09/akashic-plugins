@@ -1,5 +1,5 @@
 import type {} from "@akashic/web-ui-v1";
-import type { ComponentType, KeyboardEvent, PointerEvent, ReactNode, RefObject } from "react";
+import type { ComponentType, KeyboardEvent, ReactNode, RefObject } from "react";
 
 export interface ShellSpaceItem {
   readonly id: string;
@@ -73,17 +73,10 @@ export interface WorkbenchSplitterOptions {
   onCollapse?: () => void;
 }
 
-export interface SpaceFactories {
-  "space.shell.v1": ComponentType<ChatSpaceShellProps>;
-  "workbench.splitter.v1": (options: WorkbenchSplitterOptions) => {
-    applyInitialWidth(host: HTMLElement): void;
-    onPointerDown(event: PointerEvent<HTMLDivElement>): void;
-    onDoubleClick(): void;
-    onKeyDown(event: KeyboardEvent<HTMLDivElement>): void;
-  };
-  "text.marquee.v1": ComponentType<{ children: ReactNode; still?: boolean }>;
-  "session.status.v1": ComponentType<{ status?: "running" | "unread" }>;
-  "navigation.rowMenu.v1": ComponentType<{
+/** 侧栏的滚动定位和折叠动画共享同一棵 DOM，一并替换。 */
+export interface SpaceSidebar {
+  SessionStatusMark: ComponentType<{ status?: "running" | "unread" }>;
+  NavigationRowMenu: ComponentType<{
     title: string;
     actions?: NavigationRowAction[];
     className: string;
@@ -93,19 +86,19 @@ export interface SpaceFactories {
     /** 搜索隐藏：行保留挂载但整行 display:none，避免大目录逐键收窄时的成批卸载。 */
     hidden?: boolean;
   }>;
-  "sidebar.brand.v1": ComponentType<{
+  SidebarBrandCard: ComponentType<{
     heroRef?: RefObject<HTMLDivElement | null>;
     title: string;
     subtitle?: string;
     trailing?: ReactNode;
   } & ({ iconSvg: string; icon?: never } | { icon: ReactNode; iconSvg?: never })>;
-  "sidebar.spaces.v1": ComponentType<{
+  SidebarSpaceDock: ComponentType<{
     activeId: string;
     items: readonly ShellSpaceItem[];
     heroRef?: RefObject<HTMLElement | null>;
     onActivate: (id: string, geometry: { heroRect?: ShellSpaceRect; tileRect?: ShellSpaceRect }) => void;
   }>;
-  "sidebar.search.v1": ComponentType<{
+  SidebarSearchBar: ComponentType<{
     open: boolean;
     query: string;
     placeholder?: string;
@@ -119,13 +112,13 @@ export interface SpaceFactories {
     onSubmitFirst?: () => void;
     onNavigate?: (event: KeyboardEvent<HTMLInputElement>) => void;
   }>;
-  "sidebar.scroll.v1": ComponentType<{
+  SidebarScrollArea: ComponentType<{
     onKeyDown?: (event: KeyboardEvent<HTMLDivElement>) => void;
     searching?: boolean;
     hasStickyGroup?: boolean;
     children: ReactNode;
   }>;
-  "sidebar.disclosure.v1": ComponentType<{
+  SidebarDisclosure: ComponentType<{
     open: boolean;
     instant?: boolean;
     groupKey?: string;
@@ -133,9 +126,14 @@ export interface SpaceFactories {
     children: ReactNode;
     className?: string;
   }>;
-  "sidebar.toolbar.v1": ComponentType<{ children: ReactNode }>;
-  "sidebar.footer.v1": ComponentType<{ children: ReactNode }>;
-  "space.actions.v1": ComponentType<{
+  SidebarToolbar: ComponentType<{ children: ReactNode }>;
+  SidebarFooter: ComponentType<{ children: ReactNode }>;
+}
+
+/** 供外部空间装配。主聊天页有自己的页面布局和标题栏。 */
+export interface SpaceShell {
+  ChatSpaceShell: ComponentType<ChatSpaceShellProps>;
+  SpaceHeaderActions: ComponentType<{
     compact: boolean;
     actions: readonly SpaceHeaderActionItem[];
     showNewButton?: boolean;
@@ -144,15 +142,20 @@ export interface SpaceFactories {
   }>;
 }
 
-export type NavigationRowMenuProps = React.ComponentProps<SpaceFactories["navigation.rowMenu.v1"]>;
-export type SidebarBrandCardProps = React.ComponentProps<SpaceFactories["sidebar.brand.v1"]>;
-export type SidebarSpaceDockProps = React.ComponentProps<SpaceFactories["sidebar.spaces.v1"]>;
-export type SidebarSearchBarProps = React.ComponentProps<SpaceFactories["sidebar.search.v1"]>;
-export type SidebarScrollAreaProps = React.ComponentProps<SpaceFactories["sidebar.scroll.v1"]>;
-export type SidebarDisclosureProps = React.ComponentProps<SpaceFactories["sidebar.disclosure.v1"]>;
-export type SidebarToolbarProps = React.ComponentProps<SpaceFactories["sidebar.toolbar.v1"]>;
-export type SidebarFooterProps = React.ComponentProps<SpaceFactories["sidebar.footer.v1"]>;
-export type SpaceHeaderActionsProps = React.ComponentProps<SpaceFactories["space.actions.v1"]>;
+export type NavigationRowMenuProps = React.ComponentProps<SpaceSidebar["NavigationRowMenu"]>;
+export type SidebarBrandCardProps = React.ComponentProps<SpaceSidebar["SidebarBrandCard"]>;
+export type SidebarSpaceDockProps = React.ComponentProps<SpaceSidebar["SidebarSpaceDock"]>;
+export type SidebarSearchBarProps = React.ComponentProps<SpaceSidebar["SidebarSearchBar"]>;
+export type SidebarScrollAreaProps = React.ComponentProps<SpaceSidebar["SidebarScrollArea"]>;
+export type SidebarDisclosureProps = React.ComponentProps<SpaceSidebar["SidebarDisclosure"]>;
+export type SidebarToolbarProps = React.ComponentProps<SpaceSidebar["SidebarToolbar"]>;
+export type SidebarFooterProps = React.ComponentProps<SpaceSidebar["SidebarFooter"]>;
+export type SpaceHeaderActionsProps = React.ComponentProps<SpaceShell["SpaceHeaderActions"]>;
+
+export interface SpaceFactories {
+  "space.sidebar.v1": SpaceSidebar;
+  "space.shell.v1": SpaceShell;
+}
 
 declare module "@akashic/web-ui-v1" {
   interface WebFactories extends SpaceFactories {}

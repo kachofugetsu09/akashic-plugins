@@ -23,7 +23,7 @@ import {
   type WorkbenchLayout,
   type WorkbenchTabId,
 } from "./workbench-layout";
-import { useSpaceFactories } from "./factories";
+import { useWorkbenchSplitter } from "@akashic/plugin-kit/workbench-splitter";
 import { DESIGN_RETRY_MS, DesignTabIcon, DesignTabPanel, herdrDesignSessionId, type DesignLiveEvent, type QueuedDesignEvent } from "./workbench-design";
 import { FileDocIcon, FilesTabIcon, FilesTabPanel } from "./workbench-files";
 import { GitTabIcon, GitTabPanel } from "./workbench-git";
@@ -93,7 +93,6 @@ export function HerdrWorkbench({
   const cwd = project.cwd || session.cwd;
 
   // 复用 共享 人体工学分隔条：磁吸势阱 + Apple 橡皮筋 + 甩手弹簧收起，共享工作台宽度偏好
-  const { useWorkbenchSplitter } = useSpaceFactories();
   const splitter = useWorkbenchSplitter({
     workspaceRef,
     panelRef,
