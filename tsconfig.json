@@ -16,6 +16,7 @@
       "@akashic/conversation-ui-v1": ["./packages/akashic-conversation-ui-v1/index.d.ts"],
       "@akashic/models-ui-v1": ["./packages/akashic-models-ui-v1/index.d.ts"],
       "@akashic/web-ui-v1": ["./packages/akashic-web-ui-v1/index.d.ts"],
+      "@akashic/chat-ui-v1/loader": ["./packages/akashic-chat-ui-v1/loader.d.ts"],
       "@akashic/chat-ui-v1": ["./packages/akashic-chat-ui-v1/index.d.ts"],
       "@akashic/shell-ui-v1": ["./packages/akashic-shell-ui-v1/index.d.ts"],
       "@akashic/conversation-tools-v2": ["./packages/akashic-conversation-tools-v2/index.d.ts"],

@@ -1,3 +1,4 @@
+import { reportMissingRenderer } from "./render-assets";
 import { retryChunk } from "@akashic/chat-ui-v1/loader";
 import { memo, useEffect, useLayoutEffect, useRef, useSyncExternalStore } from "react";
 import type { KatexOptions } from "katex";
@@ -34,6 +35,7 @@ export function preloadMath(): Promise<void> {
     for (const listener of listeners) listener();
     await Promise.allSettled(["KaTeX_Main", "KaTeX_Math", "KaTeX_Size1", "KaTeX_Size2"].map((family) => document.fonts.load(`1em ${family}`)));
   }, () => {
+    reportMissingRenderer();
     katexLoad = null;
     if (listeners.size) window.setTimeout(() => void preloadMath(), retryDelay);
     retryDelay = Math.min(retryDelay * 2, 60_000);

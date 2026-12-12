@@ -47,7 +47,7 @@ function slowLink(): boolean {
 
 export function mountChat(host: HTMLElement, link: ChatHostLink, factories: WebFactoryReader): MountedChat {
   // 1. 样式、版本与公开运行时先就位，聊天插件模块随后才会加载。
-  exposeChatRuntime();
+  const releaseRuntime = exposeChatRuntime();
   // 2. 聊天根节点承载布局、按键范围与弹层。
   const title = document.title;
   const frame = document.createElement("div");
@@ -110,6 +110,7 @@ export function mountChat(host: HTMLElement, link: ChatHostLink, factories: WebF
       cancelWarmup();
       clearProjection();
       root.unmount();
+      releaseRuntime();
       stopKeys();
       stopLayout();
       disconnect();

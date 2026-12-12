@@ -3,6 +3,12 @@ import type { WebFactories, WebFactoryReader, WebFactoryRegistry, WebUiDisposer 
 type Name = keyof WebFactories;
 type Provider = { owner: string; priority: number; value: WebFactories[Name] };
 
+/** 组合工厂按默认实现的公开成员整体替换，宿主无需认识具体业务接口。 */
+function matchesDefault(value: Provider["value"], base: Provider["value"]): boolean {
+  if (typeof base === "function") return typeof value === "function";
+  return typeof value === "object" && Object.keys(base).every((key) => Object.hasOwn(value, key));
+}
+
 /** 每份候选目录独立解析。注册只在激活期开放，渲染期拿到稳定的组件和 Hook 身份。 */
 export class WebFactoryTable {
   private readonly providers = new Map<Name, Provider[]>();
@@ -15,12 +21,18 @@ export class WebFactoryTable {
     this.sealed = true;
     const conflicts: string[] = [];
     for (const [name, entries] of this.providers) {
-      const highest = Math.max(...entries.map((entry) => entry.priority));
-      let winners = entries.filter((entry) => entry.priority === highest);
+      const defaults = entries.filter((entry) => entry.priority === 0);
+      const valid = defaults.length === 1 ? entries.filter(({ value, owner }) => {
+        if (matchesDefault(value, defaults[0].value)) return true;
+        conflicts.push(`组件接口不完整 ${name}（${owner}）`);
+        return false;
+      }) : entries;
+      const highest = Math.max(...valid.map((entry) => entry.priority));
+      let winners = valid.filter((entry) => entry.priority === highest);
       if (winners.length > 1) {
         const owners = winners.map((entry) => entry.owner).sort().join("、");
         conflicts.push(`组件冲突 ${name}（${owners}）`);
-        winners = entries.filter((entry) => entry.priority === 0);
+        winners = defaults;
       }
       if (winners.length === 1) this.selected.set(name, winners[0]);
     }
@@ -45,12 +57,18 @@ export class WebFactoryTable {
       ...reader,
       provide: (name, value, priority = 0) => {
         if (!admitting() || disposed() || this.sealed) throw new Error("只能在模块激活期间注册界面组件");
-        if (!/^[a-z][a-zA-Z0-9.-]*\.v[1-9]\d*$/u.test(name) || (typeof value !== "function" && (!value || typeof value !== "object"))
+        if (!/^[a-z][a-zA-Z0-9.-]*\.v[1-9]\d*$/u.test(name) || (typeof value !== "function" && (
+          !value || typeof value !== "object" || Array.isArray(value) || !Object.keys(value).length
+          || Object.values(value).some((member) => typeof member !== "function")))
           || !Number.isSafeInteger(priority) || priority < 0) {
           throw new Error(`${owner} 注册了无效的界面组件 ${name}`);
         }
         const entries = this.providers.get(name) ?? [];
-        const entry = { owner, value, priority };
+        const entry: Provider = { owner, value, priority };
+        if (typeof value === "object") {
+          entry.value = Object.assign({}, value);
+          Object.freeze(entry.value);
+        }
         entries.push(entry);
         this.providers.set(name, entries);
         effects.push(() => {

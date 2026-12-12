@@ -8,11 +8,13 @@
     ".": {
       "types": "./index.d.ts"
     },
+    "./loader": { "types": "./loader.d.ts" },
     "./navigation.css": "./navigation.css",
     "./header-marker.css": "./header-marker.css"
   },
   "files": [
     "index.d.ts",
+    "loader.d.ts",
     "navigation.css",
     "header-marker.css"
   ],

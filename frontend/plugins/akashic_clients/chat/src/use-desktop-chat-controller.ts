@@ -1,3 +1,4 @@
+import { useMissingRenderer } from "./render-assets";
 import { createUuid, createUuidV7 } from "./browser-uuid.ts";
 import { startTransition, type SetStateAction, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -175,13 +176,7 @@ export function useDesktopChatController() {
   const [error, setError] = useState("");
   const [errorFromSend, setErrorFromSend] = useState(false);
   const [connectionError, setConnectionError] = useState("");
-  const [pageOutdated, setPageOutdated] = useState(false);
-  // 旧标签页可能延迟请求已退役的渲染分块，保留正文并给出恢复动作。
-  useEffect(() => {
-    const failed = () => setPageOutdated(true);
-    window.addEventListener("vite:preloadError", failed);
-    return () => window.removeEventListener("vite:preloadError", failed);
-  }, []);
+  const pageOutdated = useMissingRenderer();
   const [backendUpdatedCommit, setBackendUpdatedCommit] = useState<string | null>(null);
   const [shellState, setShellState] = useState<WebShellState | null>(null);
   // 就绪轮询是否已见到 chatReady、最近一次拿到 shell state 的时刻（onopen 据此去重 build 核对，见下）。

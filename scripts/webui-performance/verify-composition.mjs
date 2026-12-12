@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import postcss from "postcss";
 import { chromium } from "playwright-core";
 import { startDesktopFixtureServer } from "./desktop-fixture-server.mjs";
 import { createWebUiBootstrap } from "./web-ui-fixtures.mjs";
@@ -21,6 +22,7 @@ const webUi = createWebUiBootstrap(process.cwd());
 const probe = descriptor("probe", `
   export function activate(ctx) {
     window.write = () => ctx.http.request("/api/dashboard/probe/remove", {method:"POST"}).then(r => r.text());
+    window.lateFactory = () => ctx.factories.provide("space.sidebar.v1", {}, 8);
     window.late = () => ctx.themes.override({themeId:"light", priority:8, material:{primary:"#aec320"}});
     return () => {};
   }`);
@@ -35,6 +37,13 @@ function publish(modules) {
 }
 publish([...base, themes]);
 const chat = resolve("static/chat");
+// 共享组件样式跨多个挂载点使用。只允许组件命名空间、公共 token 与宿主投影。
+postcss.parse(readFileSync(resolve(chat, "style.css"))).walkRules((rule) => {
+  if (rule.parent.name === "keyframes") return;
+  for (const selector of rule.selectors) {
+    assert.match(selector, /:root|\.akashic-chat\b|\[data-chat|\[data-shell-tools/u);
+  }
+});
 const server = await startDesktopFixtureServer(chat, { dashboardRoot: resolve("static/dashboard"), chatAppRoot: chat, webUi });
 const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
 try {
@@ -90,6 +99,7 @@ try {
     await update([...base, themes, override]);
     assert.equal(await color(), "#8b2842");
     await assert.rejects(page.evaluate(() => window.late()), /激活期间/);
+    await assert.rejects(page.evaluate(() => window.lateFactory()), /激活期间/);
     const conflict = palette("other", override.module.replace("#8b2842", "#372101"));
     for (const pair of [[override, conflict], [conflict, override]]) {
       await update([...base, themes, ...pair]);
@@ -203,7 +213,55 @@ try {
   assert.equal(await page.locator("#custom-picker").count(), 0);
   assert.equal(await page.locator("link[rel=stylesheet][href*='/static/web/style-']").count(), 1);
   assert.equal(await page.locator("[data-custom-toolbar]").count(), 0);
+  const incomplete = descriptor("incomplete", `
+    export function activate(ctx) {
+      ctx.factories.provide("space.sidebar.v1", { SidebarToolbar: () => null }, 2);
+      ctx.factories.provide("model.capsule.v1", () => "模型仍可用", 2);
+      return () => {};
+    }`);
+  publish([...base, incomplete]);
+  await page.reload();
+  await page.getByText("模型仍可用").first().waitFor();
+  await page.locator(".chat-sidebar__search-trigger").first().waitFor();
+  assert.match(await page.locator(".web-host-partial-error").textContent(), /space.sidebar.v1.*incomplete/);
   console.log("双空间替换与撤销侧栏、模型组件通过");
+  // 旧目录的懒加载路径在新版本生效后失效，正文必须仍可读，刷新后恢复富文本。
+  const guard = descriptor("editor", `
+    export function activate(ctx) {
+      return ctx.navigation.guard((request) => {
+        if (request.reason === "catalog" && document.querySelector(".akashic-chat textarea")?.value) {
+          request.hold();
+          window.held = true;
+        }
+      });
+    }`);
+  publish([...base, guard]);
+  const failures = [];
+  page.on("pageerror", (error) => failures.push(error.message));
+  await page.addInitScript(() => Object.defineProperty(navigator.connection, "saveData", {value:true}));
+  await page.reload();
+  const draft = page.locator(".akashic-chat textarea").first();
+  await draft.fill("未提交的编辑");
+  const previous = base.find((module) => module.bundleSha256);
+  const { contractDigests, provides, requires } = previous;
+  const contract = {bundleSha256:sha("changed"), contractDigests, provides, requires};
+  const next = { ...previous, ...contract, generationId:"changed", contractSha256:sha(JSON.stringify(contract)) };
+  publish([...base.map((module) => module === previous ? next : module), guard]);
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await page.waitForFunction(() => window.held);
+  assert.equal(await draft.inputValue(), "未提交的编辑");
+  const retired = page.waitForResponse((response) => response.url().includes(previous.bundleSha256)
+    && response.url().includes("message-response-") && response.status() === 404);
+  await page.getByText("性能基线会话", {exact:true}).first().click();
+  await page.getByRole("button", {name:"刷新页面"}).first().waitFor();
+  await retired;
+  await page.locator(".static-message-response").getByText("性能节点 99").first().waitFor();
+
+  await page.getByRole("button", {name:"刷新页面"}).first().click();
+  await page.getByText("性能节点 99").first().waitFor();
+  assert.equal(await page.locator(".update-line").count(), 0);
+  assert.deepEqual(failures, []);
+  console.log("已退役分块 404 时正文可读，刷新恢复");
 } finally {
   await browser.close();
   await server.close();

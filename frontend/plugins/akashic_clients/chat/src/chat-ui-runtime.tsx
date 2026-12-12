@@ -124,7 +124,10 @@ const ChatUi = {
 export type ChatUiRuntime = typeof ChatUi;
 
 // 必须在任何插件模块导入之前发布。同文档挂载时外壳已登记 React 等共享运行时（与本模块用的是同一份），只追加 ChatUi。
-export function exposeChatRuntime(): void {
+export function exposeChatRuntime(): () => void {
   const host = window as unknown as { __akashicRuntime?: Record<string, unknown> };
-  host.__akashicRuntime = { React, ReactJSXRuntime, ReactDOM, ReactDOMClient, ...host.__akashicRuntime, ChatUi };
+  const runtime = host.__akashicRuntime = { React, ReactJSXRuntime, ReactDOM, ReactDOMClient, ...host.__akashicRuntime, ChatUi };
+  return () => {
+    if (host.__akashicRuntime === runtime) delete host.__akashicRuntime.ChatUi;
+  };
 }
