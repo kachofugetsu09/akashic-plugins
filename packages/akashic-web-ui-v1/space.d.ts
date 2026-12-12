@@ -119,6 +119,7 @@ export interface SpaceFactories {
     onSubmitFirst?: () => void;
   }>;
   "sidebar.scroll.v1": ComponentType<{
+    onKeyDown?: (event: KeyboardEvent<HTMLDivElement>) => void;
     searching?: boolean;
     hasStickyGroup?: boolean;
     children: ReactNode;

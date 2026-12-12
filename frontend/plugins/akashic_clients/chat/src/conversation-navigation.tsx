@@ -1,9 +1,9 @@
+import { useChatFactories } from "./chat-factories";
 import { ChevronRight, PenLine, Pin, Trash2 } from "lucide-react";
 import { Fragment, memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import "./conversation-navigation.css";
-import { SessionStatusMark, type SessionStatus } from "./session-status-mark";
-import { MarqueeText } from "./marquee-text";
-import { NavigationRowMenu, type NavigationRowAction } from "./navigation-row-menu";
+import type { SessionStatus } from "./session-status-mark";
+import type { NavigationRowAction } from "@akashic/web-ui-v1";
 import { SESSION_DRAG_TYPE } from "./composer-references";
 
 export interface ConversationDestination {
@@ -232,6 +232,7 @@ export const ConversationSessionRow = memo(function ConversationSessionRow({ ses
   onDelete?: (session: ConversationSession) => Promise<void>;
   onRename?: (session: ConversationSession, title: string) => Promise<void>;
 }) {
+  const { MarqueeText, NavigationRowMenu, SessionStatusMark } = useChatFactories();
   const [armed, setArmed] = useState(false);
   const [renaming, setRenaming] = useState(false);
   const [renameValue, setRenameValue] = useState("");

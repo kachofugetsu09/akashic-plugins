@@ -1,4 +1,6 @@
-import type { WebFactoryRegistry } from "@akashic/web-ui-v1";
+import { createElement } from "react";
+import { ChatFactoryScope } from "./chat-factories";
+import type { WebFactoryRegistry, WebFactoryReader, SpaceFactories, ModelFactories, ConversationFactories } from "@akashic/web-ui-v1";
 import { mountChat } from "./mount";
 import { ConversationContentView } from "./conversation-surface";
 import { MarqueeText } from "./marquee-text";
@@ -20,24 +22,33 @@ import { useWorkbenchSplitter } from "./workbench-splitter";
 
 import { acquireStyles } from "./styles";
 
-export function activate(factories: WebFactoryRegistry) {
-  factories.provide("chat.page.v1", (host, link) => mountChat(host, link, factories));
-  factories.provide("text.marquee.v1", MarqueeText);
-  factories.provide("navigation.rowMenu.v1", NavigationRowMenu);
-  factories.provide("session.status.v1", SessionStatusMark);
-  factories.provide("sidebar.brand.v1", SidebarBrandCard);
-  factories.provide("sidebar.disclosure.v1", SidebarDisclosure);
-  factories.provide("sidebar.footer.v1", SidebarFooter);
-  factories.provide("sidebar.scroll.v1", SidebarScrollArea);
-  factories.provide("sidebar.search.v1", SidebarSearchBar);
-  factories.provide("sidebar.spaces.v1", SidebarSpaceDock);
-  factories.provide("sidebar.toolbar.v1", SidebarToolbar);
-  factories.provide("space.actions.v1", SpaceHeaderActions);
-  factories.provide("space.shell.v1", ChatSpaceShell);
-  factories.provide("model.capsule.v1", ModelCapsulePicker);
-  factories.provide("model.picker.v1", ModelPickerBody);
-  factories.provide("workbench.splitter.v1", useWorkbenchSplitter);
-  factories.provide("conversation.content.v1", ConversationContentView);
+/** 页面和独立夹具共用同一组默认实现，每个目录绑定自己的读取端。 */
+export function defaultFactories(reader: WebFactoryReader): SpaceFactories & ModelFactories & ConversationFactories {
+  return {
+    "chat.page.v1": (host, link) => mountChat(host, link, reader),
+    "text.marquee.v1": MarqueeText,
+    "navigation.rowMenu.v1": NavigationRowMenu,
+    "session.status.v1": SessionStatusMark,
+    "sidebar.brand.v1": SidebarBrandCard,
+    "sidebar.disclosure.v1": SidebarDisclosure,
+    "sidebar.footer.v1": SidebarFooter,
+    "sidebar.scroll.v1": SidebarScrollArea,
+    "sidebar.search.v1": SidebarSearchBar,
+    "sidebar.spaces.v1": SidebarSpaceDock,
+    "sidebar.toolbar.v1": SidebarToolbar,
+    "space.actions.v1": SpaceHeaderActions,
+    "space.shell.v1": ChatSpaceShell,
+    "model.capsule.v1": (props) => createElement(ChatFactoryScope, { reader }, createElement(ModelCapsulePicker, props)),
+    "model.picker.v1": ModelPickerBody,
+    "workbench.splitter.v1": useWorkbenchSplitter,
+    "conversation.content.v1": (props) => createElement(ChatFactoryScope, { reader }, createElement(ConversationContentView, props)),
+  };
+}
 
+export function activate(factories: WebFactoryRegistry) {
+  const defaults = defaultFactories({ get: factories.get });
+  for (const name of Object.keys(defaults) as (keyof typeof defaults)[]) {
+    factories.provide(name, defaults[name]);
+  }
   return acquireStyles();
 }

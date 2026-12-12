@@ -37,6 +37,7 @@ export interface PluginUiQueryOptions {
 
 /** 每次挂载都有的宿主能力，与插槽无关。 */
 export interface PluginUiHostContext {
+  readonly factories: import("@akashic/web-ui-v1").WebFactoryReader;
   /** 挂载内的事实失效提示；不改变挂载身份。 */
   onInvalidate(callback: () => void): () => void;
   /** 异步展示失败时交还宿主降级内容；不改变消息。 */
@@ -129,7 +130,7 @@ export interface PluginUiSlotFacts {
   /** 标题下的说明行：插件不渲染界面，只经 meta.publish 登记说明项，摆放与收起都由宿主负责。 */
   "header.meta": { sessionId: string; meta: HeaderMetaControls };
   /** 输入框工具位；新会话还没有 sessionId。 */
-  "composer.toolbar": { sessionId?: string; composer: ComposerControls; factories: import("@akashic/web-ui-v1").WebFactoryReader };
+  "composer.toolbar": { sessionId?: string; composer: ComposerControls };
   "composer.status": { sessionId: string };
   /** 会话导航下的插件面板；没有会话时不挂载。 */
   "drawer.panel": { sessionId: string };

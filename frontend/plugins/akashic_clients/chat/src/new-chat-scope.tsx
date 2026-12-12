@@ -1,9 +1,9 @@
+import { useChatFactories } from "./chat-factories";
 import { Check } from "lucide-react";
 import type { NavigationGroup } from "@akashic/chat-ui-v1";
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { MarqueeText } from "./marquee-text";
 import { FolderMark, type GroupRef, type NavigationGroupsState } from "./navigation-groups";
 import { PluginUiSlot } from "./plugin-ui-runtime";
 import { useScopeMeta } from "./scope-meta-store";
@@ -17,6 +17,7 @@ function ScopeInlineMeta({ dimension, value }: { dimension: string; value: strin
 
 // 一个分组选项：图标与结构化短标签并排，挑项目时能看清归属与附加策略。
 function ScopeOption({ dimension, group }: { dimension: string; group: NavigationGroup }) {
+  const { MarqueeText } = useChatFactories();
   return <span className="new-chat-scope__option">
     <FolderMark icon={group.icon} color={group.color} size={16} trigger="none" />
     <span>
@@ -34,6 +35,7 @@ export function NewChatScope({ groups, onStart, onUngrouped }: {
   onStart: (ref: GroupRef) => void;
   onUngrouped: () => void;
 }) {
+  const { MarqueeText } = useChatFactories();
   const sections = groups.sections.filter((section) => section.groups.length > 0);
   if (!sections.length) return null;
   const active = groups.active;

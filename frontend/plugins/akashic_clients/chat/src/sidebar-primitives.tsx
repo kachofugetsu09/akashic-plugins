@@ -195,6 +195,7 @@ export function SidebarSearchBar({
 
 /** 侧栏列表滚动面（共享 .chat-sidebar__navigation 与 24px 滚动驱动上下渐隐遮罩）。 */
 export function SidebarScrollArea({
+  onKeyDown,
   searching,
   hasStickyGroup,
   children,
@@ -202,6 +203,7 @@ export function SidebarScrollArea({
   return (
     <div
       className="chat-sidebar__navigation"
+      onKeyDown={onKeyDown}
       data-searching={searching || undefined}
       data-has-sticky-group={hasStickyGroup || undefined}
     >

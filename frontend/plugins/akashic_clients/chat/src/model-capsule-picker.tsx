@@ -1,3 +1,4 @@
+import { useChatFactories } from "./chat-factories";
 export type {
   ChatModelRuntime,
   ModelCapsulePickerProps,
@@ -538,6 +539,7 @@ export function ModelCapsulePicker({
   footerAction,
   statusHint,
 }: ModelCapsulePickerProps) {
+  const { ModelPickerBody: Picker } = useChatFactories();
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -590,7 +592,7 @@ export function ModelCapsulePicker({
       </button>
       {open && panelStyle ? (
         <div className="model-picker__panel" role="dialog" aria-label="选择模型" style={panelStyle}>
-          <ModelPickerBody runtimes={runtimes} selectedId={selectedRuntimeId} onChoose={choose} follow={resolvedFollow} />
+          <Picker runtimes={runtimes} selectedId={selectedRuntimeId} onChoose={choose} follow={resolvedFollow} />
           {effort ? <EffortRow runtime={visibleModel} effort={effort} explicit={Boolean(explicitModel)} onChange={onChange} /> : null}
           {statusHint ? <p className="model-picker__effort-hint" style={{ padding: "0 10px 6px" }}>{statusHint}</p> : null}
           {footerAction ? (

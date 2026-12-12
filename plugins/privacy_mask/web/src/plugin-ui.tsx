@@ -1,10 +1,10 @@
 import { Eye, EyeOff } from "lucide-react";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { HeaderMarkerActions, MarqueeText, render, type PluginUiDefinition } from "@akashic/chat-ui-v1";
+import { HeaderMarkerActions, render, type PluginUiDefinition } from "@akashic/chat-ui-v1";
 import { acquirePrivacyMaskEngine, type PrivacyMaskEngine } from "./privacy-engine";
 import "./plugin-ui.css";
 
-function PrivacyMaskControl({ engine }: { engine: PrivacyMaskEngine }) {
+function PrivacyMaskControl({ engine, MarqueeText }: { engine: PrivacyMaskEngine; MarqueeText: import("@akashic/web-ui-v1").WebFactories["text.marquee.v1"] }) {
   const snapshot = useSyncExternalStore(engine.subscribe, engine.getSnapshot, engine.getSnapshot);
   const [open, setOpen] = useState(false);
   // Esc 把焦点还给触发按钮；未开启时按钮要等焦点离开后再卸载，否则键盘焦点掉回 body。
@@ -140,9 +140,10 @@ const definition: PluginUiDefinition = {
     "header.end": {
       // 排在工作目录等标记之后。
       order: 2,
-      mount(host) {
+      mount(host, { factories }) {
+        const MarqueeText = factories.get("text.marquee.v1");
         const engine = acquirePrivacyMaskEngine();
-        const unmount = render(host, <PrivacyMaskControl engine={engine} />);
+        const unmount = render(host, <PrivacyMaskControl engine={engine} MarqueeText={MarqueeText} />);
         return () => {
           unmount();
           engine.release();

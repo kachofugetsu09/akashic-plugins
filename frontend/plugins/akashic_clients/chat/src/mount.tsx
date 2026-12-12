@@ -17,7 +17,7 @@ import { setPageBuild } from "./chat-version";
 import { WebUiErrorBoundary } from "./webui-error-boundary";
 
 import type { MountedChat, WebFactoryReader } from "@akashic/web-ui-v1";
-import { ChatFactories } from "./chat-factories";
+import { ChatFactoryScope } from "./chat-factories";
 
 // 发布构建时替换为本次产物的版本（vite.config.ts 的 stampChatBuild），用来发现服务端已换了前端；夹具页面不替换，不做版本核对。
 const MODULE_BUILD = "__AKASHIC_CHAT_BUILD__";
@@ -77,7 +77,7 @@ export function mountChat(host: HTMLElement, link: ChatHostLink, factories: WebF
     <WebUiErrorBoundary>
       <TooltipProvider>
         <Suspense fallback={<div className="webui-entry-loading">正在载入界面…</div>}>
-          <ChatFactories.Provider value={factories}><DesktopChatApp /></ChatFactories.Provider>
+          <ChatFactoryScope reader={factories}><DesktopChatApp /></ChatFactoryScope>
         </Suspense>
       </TooltipProvider>
     </WebUiErrorBoundary>,

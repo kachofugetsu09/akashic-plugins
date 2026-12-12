@@ -27,7 +27,7 @@ import { readToolIcon } from "./message-timeline";
 import React, { useEffect, useMemo, useState } from "react";
 import type { HostMountContext, HostMountFacts, HostRenderer, InlineSlotName, PluginMountExtra, PluginUiCatalogItem } from "./plugin-ui-contract";
 import type { ScopeFields } from "./scope-fields";
-import { ChatFactories } from "./chat-factories";
+import { useChatFactories } from "./chat-factories";
 import { createOwnerId, releaseQueryOwner } from "./plugin-ui-queries";
 import { shownSubscriptions } from "./plugin-ui-visibility";
 import { composerControls } from "./composer-contributions";
@@ -296,7 +296,7 @@ export function composerSuggestSources(): ComposerSuggestSource[] {
 }
 
 // 挂载点按插槽给出的事实：插件合同里的事实去掉宿主自己构造的输入框与表单控制。
-type HostSlotFacts<S extends InlineSlotName> = Omit<PluginUiSlotFacts[S], "composer" | "factories" | "fields" | "meta" | "menu">
+type HostSlotFacts<S extends InlineSlotName> = Omit<PluginUiSlotFacts[S], "composer" | "fields" | "meta" | "menu">
   & (S extends "scope.fields" ? { fields: ScopeFields } : unknown);
 
 interface SlotMatch {
@@ -430,7 +430,7 @@ function MountedPlugin({
 }) {
   const hostRef = React.useRef<HTMLDivElement>(null);
   const [error, setError] = useState<string | null>(null);
-  const factories = React.useContext(ChatFactories);
+  const { reader: factories } = useChatFactories();
   const ownerIdRef = React.useRef(createOwnerId());
   const invalidatorsRef = React.useRef<Set<() => void> | null>(null);
   const previousRefreshToken = React.useRef(refreshToken);
@@ -472,7 +472,7 @@ function MountedPlugin({
     });
     try {
       const queryContext: HostMountContext = {
-        slot, sessionId, messageId, block: stableBlock,
+        slot, sessionId, messageId, factories, block: stableBlock,
         onInvalidate: (callback) => {
           invalidators.add(callback);
           return () => { invalidators.delete(callback); };
@@ -493,7 +493,7 @@ function MountedPlugin({
           open: (name, payload) => live ? openInWorkbench(name, sessionId ?? "", payload) : Promise.resolve("invalid"),
         },
         selectMessages: (request) => live ? selectMessages(request) : Promise.resolve(null),
-        ...(composer && factories ? { composer: composer.controls, factories } : {}),
+        ...(composer ? { composer: composer.controls } : {}),
         ...(dimension ? { scope: { dimension, ...(scopeValue ? { value: scopeValue } : {}) } } : {}),
         ...(scopeFields ? { fields: scopeFields.controls } : {}),
         ...extra,

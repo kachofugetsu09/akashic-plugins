@@ -317,7 +317,6 @@ export type HostMountContext = PluginUiHostContext & {
   block?: unknown;
   scope?: { dimension: string; value?: string };
   composer?: ComposerControls;
-  factories?: import("@akashic/web-ui-v1").WebFactoryReader;
   fields?: ScopeFieldControls;
   form?: NavigationFormControls;
   navigation?: NavigationControls;

@@ -1,9 +1,9 @@
+import { useChatFactories } from "./chat-factories";
 import { ArrowDown } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useStickToBottomContext } from "use-stick-to-bottom";
 
 import type { ChatMessage } from "./chat-message";
-import { MarqueeText } from "./marquee-text";
 import type { StreamProjectionStore } from "./stream-projection";
 import { isGeneratingChatStatus, type ChatStatus } from "./web-chat-status";
 import { chatLayout, subscribeChatLayout } from "./chat-layout";
@@ -739,6 +739,7 @@ function activeTurn(scroller: HTMLElement, segments: TurnSegment[]): string {
 
 /** 宽屏右侧的提问目录：每轮一道刻度，悬停或聚焦展开为提问列表，点选停到那一轮开头。 */
 export function TurnRail({ revision }: { revision: string }) {
+  const { MarqueeText } = useChatFactories();
   const { scrollRef, stopScroll } = useStickToBottomContext();
   const [segments, setSegments] = useState<TurnSegment[]>([]);
   const [active, setActive] = useState("");

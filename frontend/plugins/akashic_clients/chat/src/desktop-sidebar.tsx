@@ -1,3 +1,4 @@
+import { useChatFactories } from "./chat-factories";
 import {
   GroupFormDialog,
   GroupNavigation,
@@ -104,6 +105,7 @@ export const DesktopSidebar = memo(function DesktopSidebar({
   rail,
   initialSessionRows,
 }: DesktopSidebarProps) {
+  const { SidebarToolbar, SidebarFooter, SidebarScrollArea } = useChatFactories();
   const [query, setQuery] = useState("");
   // 目的地指向的会话只在顶上出现：不进置顶、分组与最近会话。
   const destinationId = destination?.value?.sessionId;
@@ -399,7 +401,7 @@ export const DesktopSidebar = memo(function DesktopSidebar({
 
   return (
     <aside ref={sidebarRef} className="chat-sidebar chat-sidebar--entry" data-space-region="sidebar">
-      <div className="chat-sidebar__toolbar">
+      <SidebarToolbar>
         {destination?.value ? <div className="chat-sidebar__brand-row chat-sidebar__brand-row--destination" data-space-hero="">
           <IdentityDestinationRow destination={destination.value} mark={brandMask} status={destinationRow?.status}
             updatedAt={destinationRow?.updatedAt} active={Boolean(destinationId) && activeSessionId === destinationId}
@@ -477,10 +479,10 @@ export const DesktopSidebar = memo(function DesktopSidebar({
             </button>
           </>}
         </div>
-      </div>
+      </SidebarToolbar>
 
-      <div className="chat-sidebar__navigation" data-searching={searching || undefined}
-        data-has-sticky-group={searching || navigationPins.expandedGroups.size > 0 || undefined}
+      <SidebarScrollArea searching={searching}
+        hasStickyGroup={searching || navigationPins.expandedGroups.size > 0 || undefined}
         onKeyDown={(event) => moveSessionFocus(event, completeRowsForEnd)}>
       {searching && !hasMatches ? <p className="navigation-search-empty" role="status">没有匹配的会话或分组</p> : null}
       {navigationPins.error ? <div className="navigation-pins-error" role="alert">
@@ -561,9 +563,9 @@ export const DesktopSidebar = memo(function DesktopSidebar({
       />
       {initialSessionRows && mountedRecent < recentCount ? <div ref={tail} aria-hidden="true" /> : null}
       {activeSessionId && <PluginUiSlot name="drawer.panel" sessionId={activeSessionId} quiet />}
-      </div>
+      </SidebarScrollArea>
       {/* 底栏：扩展面板收在功能设置左侧；两项均无时由 :empty 隐藏。 */}
-      <div className="chat-sidebar__footer">
+      <SidebarFooter>
         <SidebarPanelLauncher sheet={!!onOpenPanels} onOpenSheet={onOpenPanels} />
         {railAction ? <button type="button" className="chat-sidebar__action" onClick={() => {
           const activate = () => activateShellRailAction(railAction.id);
@@ -572,7 +574,7 @@ export const DesktopSidebar = memo(function DesktopSidebar({
           <span className="chat-sidebar__action-icon" aria-hidden="true" dangerouslySetInnerHTML={{ __html: railAction.iconSvg }} />
           <span>{railAction.label}</span>
         </button> : null}
-      </div>
+      </SidebarFooter>
       {rail ? <SidebarRailResizer rail={rail} sidebarRef={sidebarRef} /> : null}
       {destinationForm && destination?.source && destinationControls ? <DestinationFormDialog source={destination.source}
         form={destinationForm} controls={destinationControls} onClose={() => { setDestinationForm(null); destination.reload(); }} /> : null}

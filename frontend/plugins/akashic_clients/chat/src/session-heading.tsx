@@ -1,5 +1,5 @@
+import { useChatFactories } from "./chat-factories";
 import { useEffect, useRef, useState } from "react";
-import { MarqueeText } from "./marquee-text";
 
 // 标签页标题跟随当前会话，开着几个标签也分得清；页面在后台时本轮答完，标题前加"●"，回到页面即清除。
 export function useDocumentTitle(title: string, generating: boolean, assistantName: string): void {
@@ -25,6 +25,7 @@ export function SessionHeadingTitle({ heading, value, onRename }: {
   value: string;
   onRename?: (title: string) => Promise<void>;
 }) {
+  const { MarqueeText } = useChatFactories();
   const [editing, setEditing] = useState(false);
   const [busy, setBusy] = useState(false);
   const [draft, setDraft] = useState("");

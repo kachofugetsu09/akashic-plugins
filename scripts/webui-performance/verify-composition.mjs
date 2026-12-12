@@ -98,11 +98,13 @@ try {
     await page.close();
     console.log(width, "Chat / Models / Herdr / 亮暗配色通过");
   }
-  // 只替换模型胶囊，卸载后恢复默认。其它界面继续使用内置组件。
+  // 同一个组件覆盖应同时影响主界面和第三方空间，卸载后恢复默认。
   const extension = descriptor("custom-picker", `
     import { createElement } from "react";
     export function activate(ctx) {
       ctx.factories.provide("model.capsule.v1", () => createElement("button", {id:"custom-picker"}, "自定义模型"), 10);
+      ctx.factories.provide("sidebar.toolbar.v1", ({children}) =>
+        createElement("div", {className:"chat-sidebar__toolbar", "data-custom-toolbar":""}, children), 10);
       return () => {};
     }`);
   publish([...base, extension]);
@@ -110,12 +112,18 @@ try {
   page.setDefaultTimeout(8000);
   await page.goto(server.origin);
   await page.locator("#custom-picker").waitFor();
+  await page.locator(".akashic-chat [data-custom-toolbar]").first().waitFor();
+  await page.goto(server.origin + "/#herdr");
+  await page.locator(".herdr-root [data-custom-toolbar]").first().waitFor();
+  await page.goto(server.origin + "/#chat");
+  await page.locator("#custom-picker").first().waitFor();
   publish(base);
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
   await page.locator(".model-picker__trigger").first().waitFor();
   assert.equal(await page.locator("#custom-picker").count(), 0);
   assert.equal(await page.locator("link[rel=stylesheet][href*='chat-app.css']").count(), 1);
-  console.log("替换与撤销模型组件通过");
+  assert.equal(await page.locator("[data-custom-toolbar]").count(), 0);
+  console.log("双空间替换与撤销侧栏、模型组件通过");
 } finally {
   await browser.close();
   await server.close();

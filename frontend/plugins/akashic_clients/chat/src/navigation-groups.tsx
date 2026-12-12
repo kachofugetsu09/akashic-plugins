@@ -1,13 +1,13 @@
+import { useChatFactories } from "./chat-factories";
 import { ChevronDown, Folder, FolderOpen, FolderPlus, Plus, SlidersHorizontal, Sparkles } from "lucide-react";
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import type { NavigationControls, NavigationForm, NavigationFormControls, NavigationGroup, NavigationGroupView } from "@akashic/chat-ui-v1";
 import { foregroundOverlay } from "@akashic/web-ui-v1";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { NavigationRowMenu, type NavigationRowAction } from "./navigation-row-menu";
+import type { NavigationRowAction } from "@akashic/web-ui-v1";
 import { IconSwap } from "./icon-swap";
-import { SessionStatusLabel, SessionStatusMark, summarizeStatus, type SessionStatus } from "./session-status-mark";
-import { MarqueeText } from "./marquee-text";
+import { SessionStatusLabel, summarizeStatus, type SessionStatus } from "./session-status-mark";
 import { followingInView, motionTiming, settle, slideClose, slideOpen } from "./motion";
 import { keepAt } from "./tool-result-view";
 import { NavigationGroupMount, PluginUiSlot, navigationGroupSources, navigationGroupsPending, type NavigationGroupSource } from "./plugin-ui-runtime";
@@ -374,6 +374,7 @@ export function GroupNavigationRow({
   searching?: boolean;
   renderSession?: (item: GroupSessionItem) => ReactNode;
 }) {
+  const { MarqueeText, NavigationRowMenu, SessionStatusMark } = useChatFactories();
   // 折叠时分组行汇总会话状态，展开后状态回到各自的会话前。
   const collapsedStatus = open ? undefined : summarizeStatus(items.map((item) => item.status));
   // 状态消失时图标还要淡出：退场期间 b 槽沿用上一个状态，不立刻变空。
