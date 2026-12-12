@@ -137,12 +137,16 @@ def build(core: Path, synth: Path, bare: Path, remote: str | None, plan: Path) -
         run("git", "init", "-q", "--bare", "--initial-branch=index", str(bare))
     if run("git", "rev-parse", "--is-bare-repository", cwd=bare) != "true":
         raise ValueError(f"发布输出必须是裸仓库: {bare}")
+    # 并发 stage_tree 向同一裸仓库写入松散对象：关闭自动 gc/maintenance，避免后台维护竞态。
+    run("git", "config", "gc.auto", "0", cwd=bare)
+    run("git", "config", "maintenance.auto", "false", cwd=bare)
 
     if remote:
         refs = run("git", "ls-remote", "--heads", remote, "refs/heads/release/*", "refs/heads/index", cwd=bare)
         wanted = [line.split("\t")[1] for line in refs.splitlines()]
         if wanted:
-            run("git", "fetch", "-q", "--no-tags", "--depth=1", remote, *(f"+{ref}:{ref}" for ref in wanted), cwd=bare)
+            run("git", "fetch", "-q", "--no-auto-maintenance", "--no-tags", "--depth=1", remote,
+                *(f"+{ref}:{ref}" for ref in wanted), cwd=bare)
     before = release_heads(bare)
     old_index = run("git", "for-each-ref", "--format=%(objectname)", "refs/heads/index", cwd=bare)
     rows, text = build_releases(synth, bare, before)
