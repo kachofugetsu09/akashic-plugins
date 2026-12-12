@@ -2,7 +2,8 @@ import type { SuggestSigil, SurfaceSuggestProvider } from "@akashic/web-ui-v1";
 export type { SuggestSigil, SurfaceSuggestProvider } from "@akashic/web-ui-v1";
 import { FileText } from "lucide-react";
 import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type RefObject } from "react";
-import { composerSuggestSources, subscribePluginUiCatalog, usePluginUiCatalogVersion, type ComposerSuggestSource, type ComposerSuggestion } from "./plugin-ui-runtime";
+import { composerSuggestSources, type ComposerSuggestSource, type ComposerSuggestion } from "./plugin-ui-runtime";
+import { subscribePluginUiCatalog, usePluginUiCatalogVersion } from "./plugin-ui-catalog";
 
 /** 菜单里的一项：插件给的建议加上宿主需要的来源身份与分组。 */
 interface SuggestItem extends ComposerSuggestion {

@@ -6,7 +6,7 @@ import { createUuid, createUuidV7 } from "./browser-uuid.ts";
 import type { ChatMessage } from "./chat-message";
 import type { ComposerFile } from "./desktop-composer";
 import { invalidatePluginUiSession, receivePluginUiEvent, receivePluginUiSlotInvalidated, resetPluginUiEvents } from "./plugin-ui-events";
-import { loadWebPluginCatalogPatiently, recheckWebPluginCatalog, usePluginUiCatalogVersion } from "./plugin-ui-runtime";
+import { loadWebPluginCatalogPatiently, recheckWebPluginCatalog, usePluginUiCatalogVersion } from "./plugin-ui-catalog";
 import { onPageShown } from "./plugin-ui-visibility";
 import { groupKey, useNavigationGroupSections, type GroupRef, type NavigationGroupsState } from "./navigation-groups";
 import { useIdentityDestination, type IdentityDestinationState } from "./navigation-destinations";

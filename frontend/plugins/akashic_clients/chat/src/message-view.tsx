@@ -1,6 +1,7 @@
 import { chatPortalRoot } from "./chat-layout";
 import { readToolIcon } from "./message-timeline";
-import { PluginUiSlot, pluginSlotAccepts, pluginToolSummary, slotFallbackDeferred, usePluginUiCatalogVersion } from "./plugin-ui-runtime";
+import { PluginUiSlot, pluginSlotAccepts, pluginToolSummary } from "./plugin-ui-runtime";
+import { slotFallbackDeferred, usePluginUiCatalogVersion } from "./plugin-ui-catalog";
 import { ToolStepIcon } from "./tool-icon";
 import type { ToolSummaryFacts, ToolTaskSummary } from "@akashic/chat-ui-v1";
 import { ThinkingPlaceholder } from "./thinking-placeholder";

@@ -10,14 +10,8 @@ import { SessionStatusLabel, SessionStatusMark, summarizeStatus, type SessionSta
 import { MarqueeText } from "./marquee-text";
 import { followingInView, motionTiming, settle, slideClose, slideOpen } from "./motion";
 import { keepAt } from "./tool-result-view";
-import {
-  NavigationGroupMount,
-  PluginUiSlot,
-  navigationGroupSources,
-  navigationGroupsPending,
-  type NavigationGroupSource,
-  usePluginUiCatalogVersion,
-} from "./plugin-ui-runtime";
+import { NavigationGroupMount, PluginUiSlot, navigationGroupSources, navigationGroupsPending, type NavigationGroupSource } from "./plugin-ui-runtime";
+import { usePluginUiCatalogVersion } from "./plugin-ui-catalog";
 import { onPageShown } from "./plugin-ui-visibility";
 import { onPluginUiSlotInvalidated } from "./plugin-ui-events";
 import { InvokePluginRender, SafePluginBoundary } from "./chat-kernel-react";
