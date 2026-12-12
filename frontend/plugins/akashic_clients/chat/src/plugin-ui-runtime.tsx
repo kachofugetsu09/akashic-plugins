@@ -1,19 +1,51 @@
-import { ChatFactories } from "./chat-factories";
-import React, { useEffect, useMemo, useState, useSyncExternalStore } from "react";
-
-import { createUuid as createRequestId } from "./browser-uuid.ts";
-import { PluginUiQueryQueue } from "./plugin-ui-query-queue";
+import type {
+  ChatKernelDisposer,
+  ChatPluginRuntimeContext,
+  ComposerControls,
+  ComposerSuggestProvider,
+  DestinationControls,
+  DestinationForm,
+  HeaderMetaControls,
+  MessageMenuControls,
+  MessageMetaControls,
+  NavigationControls,
+  NavigationDestinationView,
+  NavigationDestinationsProvider,
+  NavigationForm,
+  NavigationFormControls,
+  NavigationGroupView,
+  NavigationGroupsProvider,
+  NavigationNotice,
+  PluginUiDefinition,
+  PluginUiHostContext,
+  PluginUiMountSlotName,
+  PluginUiSlotFacts,
+  PluginUiSlotName,
+  ScopeFieldControls,
+  ScopeMetaProvider,
+  SidebarPanelControls,
+  SidebarPanelProvider,
+  ToolIconFacts,
+  ToolIconProvider,
+  ToolIconSpec,
+  ToolSummaryFacts,
+  ToolSummaryProvider,
+  ToolTaskSummary,
+} from "@akashic/chat-ui-v1";
+import { chatKernel, type ChatKernelLease } from "./chat-kernel";
+import { createOwnerId, enqueuePluginQuery, invalidateQueries, releaseQueryOwner, type PluginQuery } from "./plugin-ui-queries";
 import { takeStartupResponse } from "./web-chat-data";
-import { PluginUiResultCache } from "./plugin-ui-result-cache";
-import { composerControls } from "./composer-contributions";
+import { definitions } from "./plugin-ui-definitions";
+import { retirePushes, subscribePush } from "./plugin-ui-events";
+import { ChatSlotOutlet, useChatSlotEntries } from "./chat-kernel-react";
+import { readToolIcon } from "./message-timeline";
+import React, { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import type { ScopeFields } from "./scope-fields";
+import { ChatFactories } from "./chat-factories";
+import { shownSubscriptions } from "./plugin-ui-visibility";
+import { composerControls } from "./composer-contributions";
 import { openInWorkbench, subscribeWorkbenchIntents, workbenchAccepts } from "./shell-workbench";
 import { selectMessages } from "./message-selection";
-import { readToolIcon } from "./message-timeline";
-import { chatKernel, type ChatKernelLease } from "./chat-kernel";
-import { ChatSlotOutlet, useChatSlotEntries } from "./chat-kernel-react";
-
-import type { ChatKernelDisposer, ChatPluginRuntimeContext, ComposerControls, ComposerSuggestProvider, DestinationControls, DestinationForm, HeaderMetaControls, MessageMenuControls, MessageMetaControls, NavigationControls, NavigationDestinationView, NavigationDestinationsProvider, NavigationForm, NavigationFormControls, NavigationGroupView, NavigationGroupsProvider, NavigationNotice, PluginUiDefinition, PluginUiHostContext, PluginUiMountSlotName, PluginUiQueryOptions, PluginUiSlotFacts, PluginUiSlotName, ScopeFieldControls, ScopeMetaProvider, SidebarPanelControls, SidebarPanelProvider, ToolIconFacts, ToolIconProvider, ToolIconSpec, ToolSummaryFacts, ToolSummaryProvider, ToolTaskSummary } from "@akashic/chat-ui-v1";
 
 // 插槽合同由 @akashic/chat-ui-v1 发布，宿主与插件共用同一份类型。
 export type { ComposerSuggestProvider, ComposerSuggestion, PluginUiContext, PluginUiDefinition, PluginUiQueryOptions, PluginUiRenderer, PluginUiSlotName } from "@akashic/chat-ui-v1";
@@ -33,48 +65,8 @@ export interface PluginUiCatalogItem {
   slots: PluginUiSlotName[];
   clientKernel?: boolean;
 }
-
-export interface PluginUiResult {
-  requestId: string;
-  resultJson?: string;
-  error?: string;
-}
-
-const definitions = new Map<string, {
-  revision: string;
-  definition: PluginUiDefinition;
-}>();
 const styleNodes = new Map<string, HTMLLinkElement>();
 const listeners = new Set<() => void>();
-const shownListeners = new Set<() => void>();
-interface PendingQuery {
-  pluginId: string;
-  method: string;
-  sessionId?: string;
-  messageId?: string;
-  queuedAt: number;
-  resolve: (value: Record<string, unknown>) => void;
-  reject: (error: Error) => void;
-  ownerId: string;
-  timeout?: number;
-  cacheKey?: string;
-  sharedKey?: string;
-  interactive: boolean;
-  slot: PluginUiSlotName;
-  started: boolean;
-  abort: AbortController;
-  send: () => void;
-}
-
-const pendingQueries = new PluginUiQueryQueue<PendingQuery>(
-  (request) => request.interactive,
-);
-const immutableResults = new PluginUiResultCache();
-const sharedQueries = new Map<string, {
-  requestId: string;
-  promise: Promise<Record<string, unknown>>;
-  owners: Set<string>;
-}>();
 let catalog: PluginUiCatalog = {
   catalogRevision: "",
   updating: true,
@@ -142,9 +134,8 @@ export function receivePluginUiCatalog(next: PluginUiCatalog): Promise<void> {
   const revisionChanged = next.catalogRevision !== catalog.catalogRevision;
   // 核对读到同一份目录：不清缓存、不打断在途查询，也不让订阅目录版本的消息行重渲染。
   if (!revisionChanged && !next.updating && !catalog.updating && next.error === catalog.error) return activation;
-  if (revisionChanged) immutableResults.clear();
   catalog = next;
-  if (next.updating || revisionChanged) rejectAllPending("插件界面正在更新");
+  if (next.updating || revisionChanged) invalidateQueries(revisionChanged);
   // 目录发布时立即撤销被删除或已换代插件的微内核 lease（先关准入，不等异步 import 队列）。
   if (!next.updating && !next.error) {
     const nextById = new Map(next.plugins.map((item) => [item.id, item.revision]));
@@ -902,183 +893,7 @@ export function usePluginUiCatalogVersion(): { version: number; catalogRevision:
   return { version, catalogRevision: catalog.catalogRevision };
 }
 
-// 插件推送按“插件|revision|会话”记住最新一帧，晚挂载的界面先拿到当前状态；换代后旧代的帧（包括它的 null）
-// 碰不到新代界面。新代帧可能先于新目录到达，所以目录激活时只清掉被这次激活确认退役的 revision，其余留着。
-const pushed = new Map<string, Record<string, unknown>>();
-const pushListeners = new Map<string, Set<(value: Record<string, unknown> | null) => void>>();
-
-function pushKey(pluginId: string, revision: string, sessionId: string): string {
-  return JSON.stringify([pluginId, revision, sessionId]);
-}
-
-// 结束帧是尽力送达的：同一插件与会话只留当前 revision 和最新到达的一个未确认 revision，丢了 null 也不会越攒越多。
-function capPushes(pluginId: string, latest: string, sessionId: string) {
-  const current = definitions.get(pluginId)?.revision;
-  for (const key of pushed.keys()) {
-    const [id, revision, session] = JSON.parse(key) as [string, string, string];
-    if (id === pluginId && session === sessionId && revision !== latest && revision !== current) pushed.delete(key);
-  }
-}
-
-function retirePushes(retired: ReadonlySet<string>) {
-  for (const key of pushed.keys()) {
-    const [pluginId, revision] = JSON.parse(key) as [string, string, string];
-    if (retired.has(JSON.stringify([pluginId, revision]))) pushed.delete(key);
-  }
-}
-
-function deliverPush(key: string, value: Record<string, unknown> | null) {
-  for (const listener of pushListeners.get(key) ?? []) {
-    try { listener(value); }
-    catch (error) { console.error(`[plugin-ui] push listener failed: ${key}`, error); }
-  }
-}
-
-const slotInvalidationListeners = new Map<string, Set<() => void>>();
-
-/** 订阅某全局插槽的失效通知（例如 navigation.groups）。 */
-export function onPluginUiSlotInvalidated(slot: string, listener: () => void): () => void {
-  const listeners = slotInvalidationListeners.get(slot) ?? new Set();
-  slotInvalidationListeners.set(slot, listeners);
-  listeners.add(listener);
-  return () => {
-    listeners.delete(listener);
-    if (!listeners.size) slotInvalidationListeners.delete(slot);
-  };
-}
-
-/** WebSocket 上的插件插槽失效帧；不是该帧时返回 false，交给其他解析器。 */
-export function receivePluginUiSlotInvalidated(value: unknown): boolean {
-  if (typeof value !== "object" || value === null || (value as { type?: unknown }).type !== "plugin_ui.slot_invalidated") return false;
-  const frame = value as Record<string, unknown>;
-  if (typeof frame.slot !== "string" || !frame.slot || typeof frame.epoch !== "number" || !Number.isInteger(frame.epoch) || frame.epoch < 1) {
-    throw new Error("插件插槽失效帧无效");
-  }
-  for (const listener of [...(slotInvalidationListeners.get(frame.slot) ?? [])]) {
-    try { listener(); }
-    catch (error) { console.error(`[plugin-ui] slot invalidation listener failed: ${frame.slot}`, error); }
-  }
-  return true;
-}
-
-/** WebSocket 上的插件推送帧；不是该帧时返回 false，交给其他解析器。 */
-export function receivePluginUiEvent(value: unknown, activeSessionId: string): boolean {
-  if (typeof value !== "object" || value === null || (value as { type?: unknown }).type !== "plugin_ui.event") return false;
-  const frame = value as Record<string, unknown>;
-  const state = frame.value;
-  if (typeof frame.plugin_id !== "string" || typeof frame.plugin_revision !== "string" || typeof frame.session_id !== "string"
-    || (state !== null && (typeof state !== "object" || Array.isArray(state)))) throw new Error("插件推送帧无效");
-  // 已换会话时，旧订阅在途的帧不能重新填回被清空的状态。
-  if (frame.session_id !== activeSessionId) return true;
-  const key = pushKey(frame.plugin_id, frame.plugin_revision, frame.session_id);
-  // null 表示流已结束，直接忘掉这个键，长连接跨会话不会越攒越多。
-  if (state === null) pushed.delete(key);
-  else {
-    pushed.set(key, state as Record<string, unknown>);
-    capPushes(frame.plugin_id, frame.plugin_revision, frame.session_id);
-  }
-  deliverPush(key, state as Record<string, unknown> | null);
-  return true;
-}
-
-/** 连接结束时全部推送状态失效；重连后的基线帧再装回。 */
-export function resetPluginUiEvents() {
-  const keys = [...pushed.keys()];
-  pushed.clear();
-  keys.forEach((key) => deliverPush(key, null));
-}
-
-/** 连接保留、只换跟随的会话切换：旧会话的推送状态即刻失效，回到它时由新跟随的基线帧重建。 */
-export function invalidatePluginUiSession(sessionId: string) {
-  const keys = [...pushed.keys()]
-    .filter((key) => (JSON.parse(key) as [string, string, string])[2] === sessionId);
-  for (const key of keys) {
-    pushed.delete(key);
-    deliverPush(key, null);
-  }
-}
-
-function subscribePush(pluginId: string, revision: string, sessionId: string | undefined, callback: (value: Record<string, unknown> | null) => void): () => void {
-  if (!sessionId) return () => undefined;
-  const key = pushKey(pluginId, revision, sessionId);
-  const listeners = pushListeners.get(key) ?? new Set();
-  pushListeners.set(key, listeners);
-  listeners.add(callback);
-  const latest = pushed.get(key);
-  if (latest) callback(latest);
-  return () => {
-    listeners.delete(callback);
-    if (!listeners.size) pushListeners.delete(key);
-  };
-}
-
-export function receivePluginUiResult(response: PluginUiResult) {
-  const request = pendingQueries.get(response.requestId);
-  if (!request) return;
-  tracePluginQuery(response.requestId, request, response.error ? "failed" : "received");
-  completePending(response.requestId, request);
-  if (response.error) {
-    request.reject(new Error(response.error));
-    return;
-  }
-  try {
-    const resultJson = response.resultJson ?? "{}";
-    const result = JSON.parse(resultJson) as Record<string, unknown>;
-    if (
-      request.cacheKey
-      && result.pending !== true
-      && Object.values(result).some((value) => value !== null)
-    ) {
-      immutableResults.set(request.cacheKey, resultJson);
-    }
-    request.resolve(result);
-  } catch (error) {
-    request.reject(error instanceof Error ? error : new Error("插件响应 JSON 无效"));
-  }
-}
-
 type InlineSlotName = PluginUiMountSlotName;
-
-// 页面重新可见的三种来源合成一个信号：标签切回、窗口获得焦点、宿主重新显示聊天（经 ChatHandle.shown）。
-export function notifyShown(): void {
-  windowLeft = false;
-  for (const listener of [...shownListeners]) {
-    try { listener(); }
-    catch (error) { console.error("[plugin-ui] shown callback failed", error); }
-  }
-}
-
-// 切回标签时 visibilitychange 与 focus 几乎同时到达：按“离开→回来”一个周期只算一次，订阅者不重复读取。
-// 在后台标签里打开、从没获得过焦点的页面，第一次切过来也算回来。
-let windowLeft = typeof document !== "undefined" && (document.visibilityState !== "visible" || !document.hasFocus());
-const windowReturned = () => { if (windowLeft) notifyShown(); };
-const windowDeparted = () => { windowLeft = true; };
-
-if (typeof window !== "undefined") {
-  window.addEventListener("focus", windowReturned);
-  window.addEventListener("blur", windowDeparted);
-  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") windowReturned(); else windowDeparted(); });
-}
-
-// 宿主组件订阅同一个合并后的"重新可见"信号。
-export function onPageShown(listener: () => void): () => void {
-  shownListeners.add(listener);
-  return () => { shownListeners.delete(listener); };
-}
-
-// 一次挂载登记的"重新可见"回调；挂载卸载时一并撤销，卸载后不再回调。
-function shownSubscriptions(isLive: () => boolean): { onShown(callback: () => void): () => void; dispose(): void } {
-  const owned = new Set<() => void>();
-  return {
-    onShown(callback) {
-      const listener = () => { if (isLive()) callback(); };
-      owned.add(listener);
-      shownListeners.add(listener);
-      return () => { owned.delete(listener); shownListeners.delete(listener); };
-    },
-    dispose() { owned.forEach((listener) => shownListeners.delete(listener)); owned.clear(); },
-  };
-}
 
 // 宿主内部组装挂载上下文用的松散形状；各挂载点必须给出的事实由 PluginUiSlot 的属性类型保证。
 type HostMountContext = PluginUiHostContext & {
@@ -1362,96 +1177,14 @@ function MountedPlugin({
     {error !== null && <><p role="status">交互内容暂不可用：{error}</p>{fallback}</>}</>;
 }
 
-/** 页面缓存查询拥有独立请求，折叠只释放订阅，不打断已经发出的读取。 */
-function queryPlugin({ pluginId, pluginRevision, ownerId, slot, sessionId, messageId, method, payload, options, prefetch }: {
-  pluginId: string; pluginRevision: string; ownerId: string; slot: PluginUiSlotName;
-  sessionId?: string; messageId?: string; method: string; payload: Record<string, unknown>;
-  options: PluginUiQueryOptions; prefetch: boolean;
-}): Promise<Record<string, unknown>> {
+function queryPlugin(request: PluginQuery) {
+  const { pluginId, pluginRevision } = request;
   // 1. 已读卡片可暂留；旧上下文不能发送请求或读取新版本缓存。
   const current = catalog.plugins.find(plugin => plugin.id === pluginId);
   if (catalog.updating || current?.revision !== pluginRevision || definitions.get(pluginId)?.revision !== pluginRevision) {
     return Promise.reject(new WebPluginError(409, "插件界面正在更新或暂不可用，请刷新页面。", "plugin_ui_stale_revision"));
   }
-  // 参数只在插件调用边界校验；缓存沿用原有插件、消息与版本身份。
-  if (method.length < 1 || method.length > 256) return Promise.reject(new Error("插件方法名无效"));
-  let encoded: string;
-  try {
-    encoded = JSON.stringify(payload);
-  } catch (error) {
-    return Promise.reject(error instanceof Error ? error : new Error("插件参数无法序列化"));
-  }
-  if (new TextEncoder().encode(encoded).byteLength > 64 * 1024) {
-    return Promise.reject(new Error("插件参数超过 64 KiB"));
-  }
-  const cacheKey = options.cache === "immutable" || options.cache === "memory"
-    ? pluginQueryCacheKey(pluginId, pluginRevision, method, encoded, sessionId) : undefined;
-  const cachedJson = cacheKey === undefined ? undefined : immutableResults.get(cacheKey);
-  if (cachedJson !== undefined) return Promise.resolve(JSON.parse(cachedJson) as Record<string, unknown>);
-  const sharedKey = options.cache === "memory" ? cacheKey : undefined;
-  const shared = sharedKey === undefined ? undefined : sharedQueries.get(sharedKey);
-  if (shared) {
-    shared.owners.add(ownerId);
-    const request = pendingQueries.get(shared.requestId)!;
-    if (!prefetch && !request.started) request.interactive = true;
-    drainQueryQueue();
-    return shared.promise;
-  }
-
-  // 2. 同一内存缓存键共享一个有界请求。
-  const requestId = createRequestId();
-  const requestOwnerId = sharedKey === undefined ? ownerId : createOwnerId();
-  const promise = new Promise<Record<string, unknown>>((resolve, reject) => {
-    const abort = new AbortController();
-    const request: PendingQuery = {
-      resolve, reject, ownerId: requestOwnerId, cacheKey, sharedKey, slot, started: false, abort,
-      pluginId, method, sessionId, messageId, queuedAt: performance.now(),
-      // 已挂载的槽位是用户正在看的内容，走交互通道；只有预取占后台名额。
-      interactive: !prefetch,
-      send: () => {
-        tracePluginQuery(requestId, request, "sent");
-        request.timeout = window.setTimeout(() => {
-          tracePluginQuery(requestId, request, "timeout");
-          rejectOwnerPending(requestOwnerId, "插件请求超时");
-        }, 30_000);
-        void queryWebPluginUi({ pluginId, pluginRevision, method, payload, slot, sessionId,
-          signal: abort.signal }).then(
-          (result) => receivePluginUiResult({ requestId, resultJson: JSON.stringify(result) }),
-          (error: unknown) => {
-            const pending = pendingQueries.get(requestId);
-            if (!pending) return;
-            tracePluginQuery(requestId, pending, "failed");
-            completePending(requestId, pending);
-            pending.reject(error instanceof Error ? error : new Error("插件查询失败"));
-          },
-        );
-      },
-    };
-    try {
-      pendingQueries.enqueue(requestId, request);
-      tracePluginQuery(requestId, request, "queued");
-    } catch (error) {
-      reject(error instanceof Error ? error : new Error("插件请求无法入队"));
-    }
-  });
-  if (sharedKey !== undefined && pendingQueries.get(requestId)) {
-    sharedQueries.set(sharedKey, { requestId, promise, owners: new Set([ownerId]) });
-  }
-  drainQueryQueue();
-  return promise;
-}
-
-/** 未发出的孤立预取直接撤销；在途读取最多继续到现有传输期限。 */
-function releaseQueryOwner(ownerId: string) {
-  for (const shared of sharedQueries.values()) {
-    shared.owners.delete(ownerId);
-    const request = pendingQueries.get(shared.requestId)!;
-    if (shared.owners.size === 0 && !request.started) {
-      completePending(shared.requestId, request, false);
-      request.reject(new Error("插件界面已卸载"));
-    }
-  }
-  rejectOwnerPending(ownerId, "插件界面已卸载");
+  return enqueuePluginQuery(request, (signal) => queryWebPluginUi({ ...request, signal }));
 }
 
 async function queryWebPluginUi({
@@ -1532,73 +1265,4 @@ async function webPluginError(response: Response): Promise<WebPluginError> {
     }
   }
   return new WebPluginError(response.status, typeof detail === "string" ? detail : `插件请求失败 (${response.status})`);
-}
-
-function pluginQueryCacheKey(
-  pluginId: string,
-  pluginRevision: string,
-  method: string,
-  payloadJson: string,
-  sessionId?: string,
-): string {
-  return [pluginId, pluginRevision, method, sessionId ?? "", payloadJson].join("\n");
-}
-
-function rejectOwnerPending(ownerId: string, message: string) {
-  const owned = pendingQueries.removeOwner(ownerId);
-  for (const [, request] of owned) {
-    if (request.sharedKey) sharedQueries.delete(request.sharedKey);
-    window.clearTimeout(request.timeout);
-    request.abort.abort();
-    request.reject(new Error(message));
-  }
-  drainQueryQueue();
-}
-
-function rejectAllPending(message: string) {
-  const requests = pendingQueries.clear();
-  sharedQueries.clear();
-  for (const [, request] of requests) {
-    window.clearTimeout(request.timeout);
-    request.abort.abort();
-    request.reject(new Error(message));
-  }
-  drainQueryQueue();
-}
-
-function drainQueryQueue() {
-  while (true) {
-    const next = pendingQueries.startNext();
-    if (!next) return;
-    const [requestId, request] = next;
-    try {
-      request.send();
-    } catch (error) {
-      completePending(requestId, request, false);
-      request.reject(error instanceof Error ? error : new Error("插件请求失败"));
-    }
-  }
-}
-
-function completePending(requestId: string, request: PendingQuery, shouldDrain = true) {
-  if (pendingQueries.complete(requestId) !== request) {
-    throw new Error("插件请求完成状态失配");
-  }
-  if (request.sharedKey) sharedQueries.delete(request.sharedKey);
-  window.clearTimeout(request.timeout);
-  if (shouldDrain) drainQueryQueue();
-}
-
-function createOwnerId(): string {
-  return `owner:${createRequestId()}`;
-}
-
-/** 复用原生已有的结构日志入口，只记录请求身份和阶段耗时。 */
-function tracePluginQuery(requestId: string, request: PendingQuery, phase: string) {
-  console.log(`[akashic-trace] ${JSON.stringify({
-    event: `webui.plugin_query.${phase}`, request_id: requestId, owner_id: request.ownerId,
-    plugin_id: request.pluginId, method: request.method, slot: request.slot,
-    session_id: request.sessionId, message_id: request.messageId, wall_ms: Date.now(),
-    elapsed_ms: Math.round((performance.now() - request.queuedAt) * 1000) / 1000,
-  })}`);
 }

@@ -9,7 +9,7 @@ import { exposeChatRuntime } from "./chat-ui-runtime";
 import { setHeaderActions } from "./header-actions";
 import { DesktopChatApp } from "./desktop-chat-app";
 import { warmMessageRenderer } from "./message-view";
-import { notifyShown } from "./plugin-ui-runtime";
+import { notifyShown } from "./plugin-ui-visibility";
 import { setShellRailActions } from "./shell-rail-actions";
 import { setShellSpaces } from "./shell-spaces";
 import { receiveWorkbenchQuote, setWorkbenchIntents } from "./shell-workbench";

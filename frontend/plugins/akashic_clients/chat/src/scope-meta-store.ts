@@ -1,12 +1,8 @@
 import { useEffect, useMemo, useSyncExternalStore } from "react";
 import type { ScopeMetaItem } from "@akashic/chat-ui-v1";
-import {
-  onPageShown,
-  onPluginUiSlotInvalidated,
-  scopeMetaSources,
-  subscribePluginUiCatalog,
-  type ScopeMetaSource,
-} from "./plugin-ui-runtime";
+import { onPageShown } from "./plugin-ui-visibility";
+import { onPluginUiSlotInvalidated } from "./plugin-ui-events";
+import { scopeMetaSources, subscribePluginUiCatalog, type ScopeMetaSource } from "./plugin-ui-runtime";
 
 export interface ScopeMetaRecord {
   readonly owner: string;
