@@ -22,7 +22,7 @@
 
 ## 手机端权限开启全指南（推荐全开）
 
-通过 `/api/phone/apk` 安装 `akashic-shell-v0.8.0.apk` 后，引导页与设置页会显示 **5 项权限解锁进度**：
+通过 `/api/phone/apk` 安装 `akashic-shell-v0.9.0.apk` 后，引导页与设置页会显示 **5 项权限解锁进度**：
 
 1. **通知权限** — 接收定时任务与主动提醒。
 2. **忽略电池优化** — 保活长连接，减少锁屏断连。
@@ -33,7 +33,7 @@
 
 ## 配套版本与协议
 
-- **phone-use 0.6.0** 需要 Akashic Shell 0.5.0+（事件订阅需要 0.6.0+，正则过滤需要 0.7.1+，**前台主屏操控与全权限引导需要 0.8.0+**）；`/api/phone/apk` 下发仓库内的 `akashic-shell-v0.8.0.apk`。
+- **phone-use 0.7.0** 需要 Akashic Shell 0.5.0+（事件订阅需要 0.6.0+，正则过滤需要 0.7.1+，**前台主屏操控与全权限引导需要 0.8.0+**）；`/api/phone/apk` 下发仓库内的 `akashic-shell-v0.9.0.apk`。
 - **连接身份**：注册时服务端在 `welcome` 里下发 `connection_id`，端侧回传均校验它；旧连接迟到回传返回 409。
 - **结果不明不重放**：发送后断连或超时报告“结果不确定，可能已执行”，不自动重试；模型应先 `phone_observe` 核实。
 - **收尾归属**：旧 Turn 闭合时若设备已被新 Turn 占用，不发送 `finish`。
@@ -43,3 +43,7 @@
 ```sh
 PYTHONPATH=/path/to/akashic-agent pytest -q tests/
 ```
+
+## 本机授权的交互归档（Shell 0.9.0+）
+
+Shell 0.9.0 在设置 → 应用事件 → 管理，逐应用选择「记录操作」。0.10.0 起还可在手机上开启「黑名单模式」，默认记录未屏蔽的普通应用（含新安装应用）。模式按服务器授权，切换服务器即重置，原有订阅不变。配合手机控制、无障碍及 `welcome.interaction_archive=true`，由端侧批量 POST `/api/phone/events`。`phone_events(adapter="interaction")` 查询；不是 `device_subscribe` 可远程开启的订阅。交互不进 Watch，主屏来源不等于用户亲手执行，控件状态不等于业务成功。飞书等已知工作包的事件在入口额外丢弃。其他来源、混用应用中的工作内容不在包名拦截保证内。

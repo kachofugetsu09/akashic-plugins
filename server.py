@@ -27,7 +27,23 @@ logger = logging.getLogger(__name__)
 HEARTBEAT_SECONDS = 10.0
 MIN_SHELL_VERSION = "0.5.0"
 # /api/phone/apk 下发的版本；可高于协议下限。
-BUNDLED_SHELL_VERSION = "0.8.0"
+BUNDLED_SHELL_VERSION = "0.9.0"
+
+# Defense in depth for older shells. Never infer permission to collect interactions
+# from a server subscription: only the device owner can opt in locally.
+_PROTECTED = (
+    "com.ss.android.lark", "com.larksuite.suite", "com.bytedance.lark",
+    "com.volcengine.corplink", "com.arraynetworks.authentication",
+    "com.tencent.wework", "com.alibaba.android.rimet", "com.microsoft.teams",
+    "com.didi.es.psngr", "com.tencent.wemeet.app", "com.azure.authenticator",
+    "com.google.android.apps.authenticator2",
+)
+
+
+def _protected_event(item: Mapping[str, object]) -> bool:
+    package = str(item.get("package_name") or "").strip().partition(":")[0]
+    return any(package == p or package.startswith(p + ".") for p in _PROTECTED)
+
 
 
 class PhoneListenerServer(uvicorn.Server):
@@ -138,6 +154,7 @@ def create_phone_app(
         }
         if event_store is not None and session.supports_events:
             payload.update(event_store.get_rules_payload())
+            payload["interaction_archive"] = True
         return payload
 
     @app.get("/api/phone/apk")
@@ -251,9 +268,12 @@ def create_phone_app(
         if len(raw_events) > 200:
             raise HTTPException(status_code=400, detail="单次上报事件数不能超过 200")
         normalized: list[Mapping[str, object]] = [item for item in raw_events if isinstance(item, dict)]
+        normalized = [item for item in normalized if not _protected_event(item)]
         accepted = await run_file_io(lambda: event_store.ingest_events(device_id, normalized))
-        if accepted and on_events_ingested is not None:
-            await on_events_ingested(accepted)
+        # Unknown rule IDs ordinarily fall through to Watch. Interactions must never do so.
+        dispatch = [ev for ev in accepted if ev.adapter != "interaction"]
+        if dispatch and on_events_ingested is not None:
+            await on_events_ingested(dispatch)
         rules_info = await run_file_io(event_store.get_rules_payload)
         return JSONResponse({
             "ok": True,
