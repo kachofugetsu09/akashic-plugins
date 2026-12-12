@@ -476,7 +476,7 @@ dialog.settings-scrim::backdrop { background: transparent; }
 .settings-chip-toolbar .settings-text-button { min-height: 2.25rem; padding-inline: 0.5rem; font-size: var(--models-type-caption); }
 .settings-chip-toolbar .settings-text-button[aria-expanded="true"] { color: var(--ak-ink-primary); background: var(--ak-paper-quiet); }
 
-/* 参数表：模型、上下文、最大输出、看图、验证各一列。 */
+/* 参数表：模型、上下文、输入能力、更多；展开行放其余参数与验证。 */
 .settings-model-manage .settings-model-hint:empty { display: none; }
 
 /* 编辑态底栏归宿主：插件自己的标题与底栏隐藏，取消与保存靠右。 */
@@ -695,8 +695,8 @@ dialog.settings-scrim::backdrop { background: transparent; }
 
 /* 只填密钥的新建：密钥下方一行「去拿密钥」与服务地址。 */
 
-/* 模型表：勾选、型号、上下文、识图、更多；表头勾选是「全部」，展开行放其余参数。 */
-.settings-model-table { display: grid; grid-template-columns: 2rem minmax(0, 1fr) 4.5rem 5.5rem 2.75rem; align-items: stretch; overflow: hidden; border: 1px solid var(--ak-rule-subtle); border-radius: var(--ak-radius-md); }
+/* 模型表：勾选、型号、上下文、输入能力、更多；表头勾选是「全部」，展开行放其余参数。 */
+.settings-model-table { display: grid; grid-template-columns: 2rem minmax(0, 1fr) 4.5rem 8.5rem 2.75rem; align-items: stretch; overflow: hidden; border: 1px solid var(--ak-rule-subtle); border-radius: var(--ak-radius-md); }
 .settings-model-row { display: contents; }
 .settings-model-row > * { min-height: 2.5rem; display: flex; align-items: center; padding-inline: 0.375rem; border-block-start: 1px solid var(--ak-rule-subtle); font-size: var(--models-type-body); font-variant-numeric: tabular-nums; }
 .settings-model-row > :first-child { padding-inline-start: 0.75rem; }
@@ -708,15 +708,16 @@ dialog.settings-scrim::backdrop { background: transparent; }
 .settings-model-name strong { min-width: 0; padding-block: 0.375rem; font-family: var(--ak-type-technical); font-weight: 500; line-height: 1.35; overflow-wrap: anywhere; }
 .settings-model-vendor { color: var(--ak-ink-muted); font-weight: 400; }
 .settings-model-name em { flex: none; color: var(--ak-color-action-primary); font-size: var(--models-type-caption); font-style: normal; font-weight: 600; }
-.settings-model-vision { gap: 0.375rem; color: var(--ak-ink-secondary); }
-.settings-vision-switch { display: inline-flex; align-items: center; gap: 0.375rem; cursor: pointer; }
-.settings-vision-switch input { appearance: none; position: relative; width: 1.875rem; height: 1.125rem; margin: 0; border-radius: var(--ak-radius-full); background: var(--ak-rule-strong); cursor: pointer; transition: background-color var(--ak-sys-duration-short) var(--ak-sys-motion-standard); }
-.settings-vision-switch input::after { content: ""; position: absolute; inset: 2px auto auto 2px; width: 0.875rem; height: 0.875rem; border-radius: 50%; background: var(--ak-paper-editing); transition: translate var(--ak-sys-duration-short) var(--ak-sys-motion-standard); }
-.settings-vision-switch input:checked { background: var(--ak-color-action-primary); }
-.settings-vision-switch input:checked::after { translate: 0.75rem 0; }
-.settings-vision-switch input:focus-visible { outline: 2px solid var(--md-sys-color-primary); outline-offset: 2px; }
-.settings-vision-switch small { color: var(--ak-ink-secondary); font-size: var(--models-type-caption); }
-.settings-model-more { width: 2rem; min-width: 2rem; justify-content: center; min-height: 2rem; padding: 0; color: var(--ak-ink-secondary); letter-spacing: 0.08em; }
+.settings-model-modalities { gap: 0.375rem; color: var(--ak-ink-secondary); }
+.settings-modality-group { display: inline-flex; align-items: center; gap: 0.25rem; white-space: nowrap; }
+.settings-mod-pill { display: inline-flex; align-items: center; gap: 0.1875rem; height: 1.5rem; padding-inline: 0.4375rem; border: 1px solid var(--ak-rule-strong); border-radius: var(--ak-radius-full); background: transparent; color: var(--ak-ink-muted); font: inherit; font-size: var(--models-type-caption); font-weight: 500; line-height: 1; cursor: pointer; transition: background-color var(--ak-sys-duration-short) var(--ak-sys-motion-standard), border-color var(--ak-sys-duration-short) var(--ak-sys-motion-standard), color var(--ak-sys-duration-short) var(--ak-sys-motion-standard); }
+.settings-mod-pill:hover { border-color: var(--ak-ink-secondary); color: var(--ak-ink-primary); }
+.settings-mod-pill:focus-visible { outline: 2px solid var(--md-sys-color-primary); outline-offset: 2px; }
+.settings-mod-pill[aria-pressed="true"][data-mod="image"] { background: color-mix(in oklab, var(--ak-color-action-primary) 12%, transparent); border-color: color-mix(in oklab, var(--ak-color-action-primary) 42%, transparent); color: var(--ak-color-action-primary); font-weight: 600; }
+.settings-mod-pill[aria-pressed="true"][data-mod="audio"] { background: color-mix(in oklab, var(--ak-color-status-success) 13%, transparent); border-color: color-mix(in oklab, var(--ak-color-status-success) 44%, transparent); color: var(--ak-color-status-success); font-weight: 600; }
+.settings-mod-pill[data-source="unknown"]:not([aria-pressed="true"]) { border-style: dashed; }
+.settings-mod-source { color: var(--ak-ink-secondary); font-size: var(--models-type-caption); margin-inline-start: 0.125rem; }
+.settings-model-more { display: inline-flex; align-items: center; justify-content: center; width: 2rem; min-width: 2rem; min-height: 2rem; padding: 0; color: var(--ak-ink-secondary); }
 .settings-model-more[aria-expanded="true"] { color: var(--ak-ink-primary); }
 .settings-model-extra { grid-column: 1 / -1; border-block-start: 1px solid var(--ak-rule-subtle); display: flex; flex-wrap: wrap; align-items: end; gap: 0.5rem 1rem; padding: 0.625rem 0.75rem 0.75rem 2.75rem; background: var(--ak-paper-quiet); font-size: var(--models-type-caption); }
 .settings-model-extra label { display: grid; gap: 0.25rem; color: var(--ak-ink-secondary); }
@@ -725,6 +726,10 @@ dialog.settings-scrim::backdrop { background: transparent; }
 .settings-model-extra .settings-text-button { min-height: 2rem; font-size: var(--models-type-caption); }
 .settings-model-extra small { flex-basis: 100%; color: var(--ak-ink-secondary); }
 @media (max-width: 640px) {
-  .settings-model-table { grid-template-columns: 2rem minmax(0, 1fr) 5.5rem 2.75rem; }
+  .settings-model-table { grid-template-columns: 1.75rem minmax(0, 1fr) 7.5rem 2.25rem; }
+  .settings-model-row > :first-child { padding-inline: 0.5rem 0.125rem; }
   .settings-model-row > :nth-child(3) { display: none; }
+  .settings-model-name { flex-wrap: wrap; align-content: center; gap: 0.125rem 0.375rem; padding-block: 0.375rem; }
+  .settings-model-name strong { padding-block: 0; }
+  .settings-model-modalities { gap: 0.25rem; padding-inline: 0.25rem; }
 }

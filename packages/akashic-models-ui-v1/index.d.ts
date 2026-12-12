@@ -60,6 +60,7 @@ export interface ProviderActions {
     context_window: number | null;
     max_output_tokens: number | null;
     image_input: boolean;
+    audio_input?: boolean;
   }): Promise<void>;
   removeModel(modelId: string): Promise<void>;
   /** Discover, choose and save models; false means cancelled before saving; failed or interrupted saves reject. */

@@ -9,7 +9,7 @@ from typing import Any, Protocol, cast
 from pydantic import BaseModel, ConfigDict, field_validator
 
 from agent.plugin_composition import Context
-from plugins.host_execution.contract import FILES, FileError, FileImage
+from plugins.host_execution.contract import FILES, FileAudio, FileError, FileImage
 from plugins.ledger.contract import ARTIFACT_IMPORT
 from plugins.ledger.contract import AttachmentKind
 from plugins.tools.contract import (
@@ -114,16 +114,35 @@ class FileTool:
             return Result("success", (ContentPart("text", value),))
         if isinstance(value, FileError):
             return Result("error", (ContentPart("text", value.text),))
-        return Result("success", (ContentPart("text", value.text), await self._import_image(value)))
+        if isinstance(value, FileAudio):
+            return Result("success", (ContentPart("text", value.text), await self._import_media(value, AttachmentKind.FILE, audio=True)))
+        return Result("success", (ContentPart("text", value.text), await self._import_media(value, AttachmentKind.IMAGE)))
 
-    async def _import_image(self, image: FileImage) -> ContentPart:
-        """将后端已校验的图片保存为权威附件，临时文件随 scope 释放。"""
-        suffixes = {"image/png": ".png", "image/jpeg": ".jpg",
-                    "image/webp": ".webp", "image/gif": ".gif"}
-        with TemporaryDirectory(prefix="akashic-file-image-") as folder:
-            path = Path(folder) / ("image" + suffixes[image.mime_type])
-            _ = path.write_bytes(image.data)
-            ref = await self._ctx.require(ARTIFACT_IMPORT).import_source(str(path), AttachmentKind.IMAGE)
+    async def _import_media(
+        self,
+        media: FileImage | FileAudio,
+        kind: AttachmentKind,
+        *,
+        audio: bool = False,
+    ) -> ContentPart:
+        """将后端已校验的媒体保存为权威附件，临时文件随 scope 释放。"""
+        suffixes = {
+            "image/png": ".png",
+            "image/jpeg": ".jpg",
+            "image/webp": ".webp",
+            "image/gif": ".gif",
+            "audio/wav": ".wav",
+            "audio/mpeg": ".mp3",
+            "audio/mp4": ".m4a",
+            "audio/ogg": ".ogg",
+            "audio/webm": ".webm",
+        }
+        prefix = "akashic-file-audio-" if audio else "akashic-file-image-"
+        stem = "audio" if audio else "image"
+        with TemporaryDirectory(prefix=prefix) as folder:
+            path = Path(folder) / (stem + suffixes[media.mime_type])
+            _ = path.write_bytes(media.data)
+            ref = await self._ctx.require(ARTIFACT_IMPORT).import_source(str(path), kind)
         return ContentPart("artifact_ref", ref.artifact_id)
 
     async def query(self, key: str) -> Result | None:
@@ -167,7 +186,8 @@ async def register_file(
             await backend.aclose()
 
     description = (
-        "读取文件。文本带行号，支持 offset/limit 分页；图片保存为附件。支持图片的主模型直接查看，不支持时结果会提示未提供图片内容。"
+        "读取文件。文本带行号，支持 offset/limit 分页；图片与音频（WAV/MP3/M4A/OGG/WebM）保存为附件。"
+        "支持对应模态的主模型直接查看或收听，不支持时结果会提示未提供内容。"
         if backend_type is ReadFileTool else prototype.description
     )
     return cast(ToolRef, await ctx.require(TOOLS).register(

@@ -1101,7 +1101,7 @@ function registerModels(ctx, mount, catalogResource) {
             </div>
             <div class="settings-model-manual" data-manual hidden><input aria-label="模型 ID" maxlength="256" placeholder="型号，例如 gpt-5"><button type="button" class="settings-secondary-button" data-manual-add>加入</button></div>
             <div class="settings-model-table" data-rows></div>
-            <p class="settings-model-hint">识图打开后，图片直接发给这个模型；「未知」是目录没写，按不能识图处理，确认能看再打开。</p>
+            <p class="settings-model-hint">识图与听音打开后，媒体直接发给这个模型；「未知」是目录没写，按不支持处理，确认支持再打开。</p>
             <p class="settings-model-hint" data-manage-status role="status"></p>
             <p class="settings-inline-error" data-manage-error role="alert" hidden></p>
           </div></div>`;
@@ -1133,7 +1133,7 @@ function registerModels(ctx, mount, catalogResource) {
         const reportDirty = () => dirty(isDirty() || !!manualInput.value);
         for (const type of ["input", "change"]) section.addEventListener(type, (event) => { event.stopPropagation(); reportDirty(); });
 
-        // 一行一个可选模型：勾选决定用不用，已保存的对话模型可直接切识图，「···」展开其余参数。
+        // 一行一个可选模型：勾选决定用不用，已保存的对话模型可直接切输入能力，「···」展开其余参数。
         function renderRows() {
           const used = usedByMap();
           const saved = new Map(savedModels().map((model) => [key(model.kind, model.model), model]));
@@ -1155,7 +1155,7 @@ function registerModels(ctx, mount, catalogResource) {
         function tableHead(all) {
           const head = document.createElement("div");
           head.className = "settings-model-row is-head";
-          head.innerHTML = `<span><input type="checkbox" aria-label="全部模型，以后新上的也收进来"></span><span>全部 <small></small></span><span>上下文</span><span>识图</span><span></span>`;
+          head.innerHTML = `<span><input type="checkbox" aria-label="全部模型，以后新上的也收进来"></span><span>全部 <small></small></span><span>上下文</span><span>输入能力</span><span></span>`;
           const box = head.querySelector("input");
           box.checked = mode === "all";
           box.indeterminate = mode !== "all" && picked.size > 0;
@@ -1171,8 +1171,8 @@ function registerModels(ctx, mount, catalogResource) {
         function modelRow(id, item, model, used) {
           const row = document.createElement("div");
           row.className = "settings-model-row";
-          row.innerHTML = `<span><input type="checkbox"></span><span class="settings-model-name"><strong></strong><em></em></span><span></span><span class="settings-model-vision"></span><span></span>`;
-          const [cell, name, context, vision, more] = row.children;
+          row.innerHTML = `<span><input type="checkbox"></span><span class="settings-model-name"><strong></strong><em></em></span><span></span><span class="settings-model-modalities"></span><span></span>`;
+          const [cell, name, context, modalitiesCell, more] = row.children;
           const pick = cell.firstElementChild;
           pick.checked = picked.has(id);
           pick.setAttribute("aria-label", `使用 ${item.model}`);
@@ -1193,35 +1193,67 @@ function registerModels(ctx, mount, catalogResource) {
           const caps = model?.capabilities ?? item.capabilities ?? {};
           context.textContent = shortTokens(caps.contextWindow);
           if (model?.kind === "chat") {
-            vision.append(visionSwitch(model));
+            modalitiesCell.append(modalityPills(model));
             const button = document.createElement("button");
             button.type = "button";
             button.className = "settings-text-button settings-model-more";
-            button.textContent = "···";
+            button.innerHTML = `<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><circle cx="3.5" cy="8" r="1.25"/><circle cx="8" cy="8" r="1.25"/><circle cx="12.5" cy="8" r="1.25"/></svg>`;
             button.setAttribute("aria-label", `${model.model} 的更多参数`);
             button.setAttribute("aria-expanded", String(expanded.has(model.id)));
             button.addEventListener("click", () => { if (!expanded.delete(model.id)) expanded.add(model.id); renderRows(); });
             more.append(button);
           } else {
-            const sees = (caps.inputModalities ?? []).includes("image");
-            vision.textContent = item.kind === "embedding" ? "向量" : sees ? "能" : "未知";
+            const modalities = caps.inputModalities ?? [];
+            const marks = [modalities.includes("image") ? "看图" : "", modalities.includes("audio") ? "听音" : ""].filter(Boolean);
+            modalitiesCell.textContent = item.kind === "embedding" ? "向量" : marks.length ? marks.join(" / ") : "未知";
           }
           return row;
         }
 
-        // 识图开关改的是草稿；用户改过的标「手动」，目录没写的标「未知」。
-        function visionSwitch(model) {
+        // 输入能力双胶囊改的是草稿；用户改过的标「手动」，目录没写的标「未知」。
+        function modalityPills(model) {
           const base = draftBase(model);
-          const label = document.createElement("label");
-          label.className = "settings-vision-switch";
-          label.innerHTML = `<input type="checkbox" role="switch"><small></small>`;
-          const input = label.querySelector("input");
-          input.checked = (drafts.get(model.id) ?? base)[2];
-          input.setAttribute("aria-label", `${model.model} 识图`);
-          const source = model.capabilitySources?.inputModalities;
-          label.querySelector("small").textContent = source === "user" ? "手动" : source === "unknown" ? "未知" : "";
-          input.addEventListener("change", () => setDraft(model, 2, input.checked));
-          return label;
+          const draft = drafts.get(model.id) ?? base;
+          const group = document.createElement("div");
+          group.className = "settings-modality-group";
+          const source = model.capabilitySources?.inputModalities ?? "unknown";
+          const specs = [
+            {
+              index: 2,
+              mod: "image",
+              label: "图",
+              aria: `${model.model} 看图`,
+              icon: `<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="2.25" y="2.75" width="11.5" height="10.5" rx="2"/><circle cx="5.75" cy="6.25" r="1.15"/><path d="M2.5 11.25l3.25-3 2.5 2.25 2.25-1.75 3 2.5"/></svg>`,
+            },
+            {
+              index: 3,
+              mod: "audio",
+              label: "音",
+              aria: `${model.model} 听音`,
+              icon: `<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M3 6.25v3.5M6 4.25v7.5M9.5 2.75v10.5M13 5.75v4.5"/></svg>`,
+            },
+          ];
+          for (const spec of specs) {
+            const button = document.createElement("button");
+            button.type = "button";
+            button.className = "settings-mod-pill";
+            button.dataset.mod = spec.mod;
+            button.dataset.source = source;
+            button.setAttribute("aria-pressed", String(Boolean(draft[spec.index])));
+            button.setAttribute("aria-label", spec.aria);
+            button.innerHTML = `${spec.icon}<span>${spec.label}</span>`;
+            button.addEventListener("click", () => {
+              const next = button.getAttribute("aria-pressed") !== "true";
+              button.setAttribute("aria-pressed", String(next));
+              setDraft(model, spec.index, next);
+            });
+            group.append(button);
+          }
+          const sourceTag = document.createElement("small");
+          sourceTag.className = "settings-mod-source";
+          sourceTag.textContent = source === "user" ? "手动" : source === "unknown" ? "未知" : "";
+          group.append(sourceTag);
+          return group;
         }
 
         function extraRow(model) {
@@ -1252,7 +1284,13 @@ function registerModels(ctx, mount, catalogResource) {
 
         function draftBase(model) {
           const caps = model.capabilities ?? {};
-          return [formatTokenCount(caps.contextWindow), formatTokenCount(caps.maxOutputTokens), (caps.inputModalities ?? []).includes("image")];
+          const modalities = caps.inputModalities ?? [];
+          return [
+            formatTokenCount(caps.contextWindow),
+            formatTokenCount(caps.maxOutputTokens),
+            modalities.includes("image"),
+            modalities.includes("audio"),
+          ];
         }
 
         function setDraft(model, index, value) {
@@ -1267,7 +1305,7 @@ function registerModels(ctx, mount, catalogResource) {
         // 1. 先校验全部参数草稿，任何一格不合法都不开始写入。
         function parsedDrafts() {
           const patches = [];
-          for (const [modelId, [context, output, image]] of drafts) {
+          for (const [modelId, [context, output, image, audio]] of drafts) {
             const model = savedModels().find((item) => item.id === modelId);
             if (!model || !picked.has(key(model.kind, model.model))) continue;
             const contextWindow = parseTokenCount(context);
@@ -1277,7 +1315,10 @@ function registerModels(ctx, mount, catalogResource) {
               renderRows();
               throw new Error("参数请输入正整数或带 K/M 后缀的数值；留空表示未知。");
             }
-            patches.push([modelId, {context_window: contextWindow, max_output_tokens: maxOutputTokens, image_input: image}]);
+            patches.push([
+              modelId,
+              {context_window: contextWindow, max_output_tokens: maxOutputTokens, image_input: image, audio_input: audio},
+            ]);
           }
           return patches;
         }
@@ -1348,7 +1389,11 @@ function registerModels(ctx, mount, catalogResource) {
           if (dialogClosed()) return;
           renderAccount(account, connection);
           // 正在输入参数时不重绘，免得丢焦点。
-          if (!rows.contains(document.activeElement) || document.activeElement?.type === "checkbox") renderRows();
+          if (
+            !rows.contains(document.activeElement)
+            || document.activeElement?.type === "checkbox"
+            || document.activeElement?.classList?.contains("settings-mod-pill")
+          ) renderRows();
         }
 
         filterInput.addEventListener("input", renderRows);
@@ -2037,15 +2082,17 @@ export function createDialogAuthOwner(cancelAttempt) {
 
 export function capabilitySummary(models) {
   const visionCount = models.filter((model) => model.capabilities.inputModalities.includes("image")).length;
+  const audioCount = models.filter((model) => model.capabilities.inputModalities.includes("audio")).length;
   const unknownCount = models.filter((model) => model.capabilitySources.inputModalities === "unknown").length;
   return [
     `${models.length} 个模型`,
     visionCount ? `${visionCount} 个可看图` : "",
+    audioCount ? `${audioCount} 个可听音` : "",
     unknownCount ? `${unknownCount} 个待识别` : "",
   ].filter(Boolean).join(" · ");
 }
 
-// 模型与探测候选共享同一组能力徽标：上下文、多模态、开放强度。
+// 模型与探测候选共享同一组能力徽标：上下文、输入能力、开放强度。
 export function capabilityBadges(capabilities) {
   const caps = capabilities ?? {};
   const badges = [];
@@ -2054,7 +2101,9 @@ export function capabilityBadges(capabilities) {
       ? `${Number((caps.contextWindow / 1_000_000).toFixed(1))}M`
       : `${Math.round(caps.contextWindow / 1000)}K`);
   }
-  if ((caps.inputModalities ?? []).includes("image")) badges.push("多模态");
+  const modalities = caps.inputModalities ?? [];
+  if (modalities.includes("image")) badges.push("看图");
+  if (modalities.includes("audio")) badges.push("听音");
   const efforts = caps.supportedReasoningEfforts ?? [];
   if (efforts.length) badges.push(efforts.map(effortShort).join("·"));
   return badges;

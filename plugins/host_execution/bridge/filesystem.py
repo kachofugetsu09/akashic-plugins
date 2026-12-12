@@ -21,11 +21,21 @@ from plugins.host_execution.contract import LIST_DIR_MAX_ENTRIES, LIST_DIR_MAX_B
 from core.common.file_io import run_file_io as _run_file_io
 
 from plugins.ledger.contract import (
+    detect_supported_audio_mime,
     detect_supported_image_mime,
     encode_image_bytes,
+    validate_audio_attachment_budget,
     validate_image_attachment_budget,
 )
-from plugins.host_execution.contract import FileError, FileImage, FileResult, FileChunk, FILE_CHUNK_BYTES, FILE_IMPORT_BYTES
+from plugins.host_execution.contract import (
+    FileAudio,
+    FileChunk,
+    FileError,
+    FileImage,
+    FileResult,
+    FILE_CHUNK_BYTES,
+    FILE_IMPORT_BYTES,
+)
 from infra.persistence.json_store import atomic_write_text
 
 if TYPE_CHECKING:
@@ -154,6 +164,20 @@ def _read_image(file_path: Path) -> FileImage:
     return FileImage(
         text=f"[已读取图片文件 {file_path.name}]",
         mime_type=header[5:], data=base64.b64decode(encoded, validate=True),
+    )
+
+
+def _read_audio(file_path: Path) -> FileAudio:
+    validate_audio_attachment_budget([file_path.stat().st_size])
+    raw = file_path.read_bytes()
+    validate_audio_attachment_budget([len(raw)])
+    mime = detect_supported_audio_mime(raw[:128], filename=file_path.name)
+    if mime is None:
+        raise ValueError("不支持的音频格式。仅支持 WAV、MP3、M4A、OGG、WebM。")
+    return FileAudio(
+        text=f"[已读取音频文件 {file_path.name}]",
+        mime_type=mime,
+        data=raw,
     )
 
 
@@ -351,9 +375,15 @@ class ReadFileOperation(_FileOperation):
                     return _read_image(file_path)
                 except ValueError as error:
                     return FileError(text=f"图片处理失败：{error}")
+            audio_mime = detect_supported_audio_mime(head, filename=file_path.name)
+            if audio_mime:
+                try:
+                    return _read_audio(file_path)
+                except ValueError as error:
+                    return FileError(text=f"音频读取失败：{error}")
             if _looks_binary(head):
                 return FileError(
-                    text=f"错误：{path} 看起来是二进制文件，read_file 仅适合文本和图片。"
+                    text=f"错误：{path} 看起来是二进制文件，read_file 仅适合文本、图片和受支持音频。"
                     "建议改用 shell 搭配 file/xxd/strings 查看。",
                 )
 

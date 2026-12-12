@@ -1117,6 +1117,7 @@ async def apply(ctx: Context) -> None:
                     artifacts = await model_content.load_artifacts(
                         artifact_reader, refs,
                         accepts_images="image" in business.descriptor.capabilities.input_modalities,
+                        accepts_audio="audio" in business.descriptor.capabilities.input_modalities,
                         current_artifact_ids=frozenset(),
                     )
                     projection = model_projection.create(

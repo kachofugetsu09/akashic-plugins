@@ -1,7 +1,7 @@
 export type { ChatModelRuntime, ModelCapsulePickerProps, ModelPickerBodyProps } from "@akashic/models-ui-v1";
 import type { ChatModelRuntime, ModelCapsulePickerProps, ModelPickerBodyProps } from "@akashic/models-ui-v1";
 /** 共享模型与思考强度胶囊选择器：供全装 Akashic Chat（models 插件）与 Herdr 共用同一实现与样式。 */
-import { Check, Eye, LayoutGrid, Search, Sparkles, Star } from "lucide-react";
+import { AudioLines, Check, Eye, LayoutGrid, Search, Sparkles, Star } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react";
 import "./model-capsule-picker.css";
 
@@ -36,14 +36,16 @@ const FAVORITES_KEY = "akashic.chat.model-favorites";
 
 function CapabilityMarks({ runtime }: { runtime: ChatModelRuntime }) {
   const vision = runtime.inputModalities.some((modality) => modality === "image" || modality === "video");
+  const audio = runtime.inputModalities.includes("audio");
   const reasoning = runtime.supportedReasoningEfforts.length > 0;
   const ctx = runtime.contextWindow >= 1e6
     ? `${Math.round(runtime.contextWindow / 1e6)}M`
     : runtime.contextWindow >= 1e3 ? `${Math.round(runtime.contextWindow / 1e3)}K` : "";
-  if (!vision && !reasoning && !ctx) return null;
+  if (!vision && !audio && !reasoning && !ctx) return null;
   return (
     <>
-      {vision ? <Eye size={11} aria-label="多模态输入" /> : null}
+      {vision ? <Eye size={11} aria-label="可看图" /> : null}
+      {audio ? <AudioLines size={11} aria-label="可听音" /> : null}
       {reasoning ? <Sparkles size={11} aria-label="支持思考强度" /> : null}
       {ctx ? <i title={`${runtime.contextWindow.toLocaleString()} tokens`}>{ctx}</i> : null}
     </>
