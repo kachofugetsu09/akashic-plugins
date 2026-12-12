@@ -1,3 +1,20 @@
+export type {
+  ChatSpaceShellRenderContext, ChatSpaceShellProps,
+  SpaceHeaderActionItem,
+  WorkbenchSplitterOptions,
+} from "@akashic/web-ui-v1";
+import type {
+  ChatSpaceShellProps,
+  SidebarBrandCardProps,
+  SidebarDisclosureProps,
+  SidebarFooterProps,
+  SidebarScrollAreaProps,
+  SidebarSearchBarProps,
+  SidebarSpaceDockProps,
+  SidebarToolbarProps,
+  SpaceHeaderActionsProps,
+  WorkbenchSplitterOptions,
+} from "@akashic/web-ui-v1";
 /**
  * 空间共享外壳与侧栏原语（@akashic/chat-app-v1）：
  * 让外部空间（如 Herdr）直接挂载在同一套 .akashic-chat 样式根、--chat-* / --ak-* 令牌、
@@ -15,7 +32,6 @@ import {
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
-  type RefObject,
 } from "react";
 import {
   DropdownMenu,
@@ -39,9 +55,8 @@ import {
   recordRailSample,
   useSidebarRail,
   type RailSample,
-  type SidebarRailControl,
 } from "./use-sidebar-rail";
-import type { ShellSpaceItem, ShellSpaceRect } from "./shell-spaces";
+import type { ShellSpaceRect } from "./shell-spaces";
 
 const SHORT_COARSE_QUERY = "(max-height: 30rem) and (pointer: coarse)";
 
@@ -55,28 +70,6 @@ function toSpaceRect(node: Element | null | undefined): ShellSpaceRect | undefin
 
 function prefersReducedMotion(): boolean {
   return typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
-}
-
-export interface ChatSpaceShellRenderContext {
-  rail: SidebarRailControl;
-  compact: boolean;
-  drawerOpen: boolean;
-  openDrawer: () => void;
-  closeDrawer: () => void;
-  /** 宽屏收起时渲染 SidebarExpandButton，紧凑/移动端渲染 44px compact-navigation-trigger。 */
-  navigationTrigger: ReactNode;
-}
-
-export interface ChatSpaceShellProps {
-  className?: string;
-  sidebarLabel?: string;
-  renderSidebar: (ctx: {
-    inDrawer: boolean;
-    closeDrawer: () => void;
-    /** 抽屉模式下先关抽屉、待模态遮罩退场后再执行二级弹窗动作（对齐 CompactNavigation.afterClose，防双模态叠加）。 */
-    afterClose: (action: () => void) => void;
-  }) => ReactNode;
-  children: (ctx: ChatSpaceShellRenderContext) => ReactNode;
 }
 
 /** 空间外壳：与 Akashic 主聊天共享同一套 .akashic-chat 样式根、磁吸弹簧侧栏轨道与 820px/横屏矮屏移动抽屉。 */
@@ -321,7 +314,7 @@ export function ChatSpaceShell({
 }
 
 /** 侧栏顶部工具区（与 Akashic DesktopSidebar 共享 --chat-rail-inline 轴线）。 */
-export function SidebarToolbar({ children }: { children: ReactNode }) {
+export function SidebarToolbar({ children }: SidebarToolbarProps) {
   return <div className="chat-sidebar__toolbar">{children}</div>;
 }
 
@@ -332,13 +325,7 @@ export function SidebarBrandCard({
   title,
   subtitle,
   trailing,
-}: {
-  heroRef?: RefObject<HTMLDivElement | null>;
-  iconSvg: string;
-  title: string;
-  subtitle?: string;
-  trailing?: ReactNode;
-}) {
+}: SidebarBrandCardProps) {
   return (
     <div ref={heroRef} className="chat-sidebar__brand-row chat-sidebar__brand-row--destination" data-space-hero="">
       <div className="navigation-menu-row destination-row">
@@ -367,12 +354,7 @@ export function SidebarSpaceDock({
   items,
   heroRef,
   onActivate,
-}: {
-  activeId: string;
-  items: readonly ShellSpaceItem[];
-  heroRef?: RefObject<HTMLElement | null>;
-  onActivate: (id: string, geometry: { heroRect?: ShellSpaceRect; tileRect?: ShellSpaceRect }) => void;
-}) {
+}: SidebarSpaceDockProps) {
   const dormant = items.filter((item) => item.id !== activeId);
   if (!dormant.length) return null;
   return (
@@ -424,19 +406,7 @@ export function SidebarSearchBar({
   onChange,
   onNew,
   onSubmitFirst,
-}: {
-  open: boolean;
-  query: string;
-  placeholder?: string;
-  newLabel?: string;
-  inputRef?: RefObject<HTMLInputElement | null>;
-  triggerRef?: RefObject<HTMLButtonElement | null>;
-  onOpen: () => void;
-  onClose: (restoreFocus?: boolean) => void;
-  onChange: (value: string) => void;
-  onNew: () => void;
-  onSubmitFirst?: () => void;
-}) {
+}: SidebarSearchBarProps) {
   const showSearch = open || Boolean(query.trim());
   return (
     <div className="chat-sidebar__search-row">
@@ -519,11 +489,7 @@ export function SidebarScrollArea({
   searching,
   hasStickyGroup,
   children,
-}: {
-  searching?: boolean;
-  hasStickyGroup?: boolean;
-  children: ReactNode;
-}) {
+}: SidebarScrollAreaProps) {
   return (
     <div
       className="chat-sidebar__navigation"
@@ -542,13 +508,7 @@ export function SidebarDisclosure({
   header,
   children,
   className,
-}: {
-  open: boolean;
-  instant?: boolean;
-  header: ReactNode;
-  children: ReactNode;
-  className?: string;
-}) {
+}: SidebarDisclosureProps) {
   const [wasOpen, setWasOpen] = useState(open);
   const [closing, setClosing] = useState(false);
   if (open !== wasOpen) {
@@ -648,20 +608,11 @@ export function SidebarDisclosure({
 }
 
 /** 侧栏底部操作栏（共享 .chat-sidebar__footer 与 safe-area-inset-bottom）。 */
-export function SidebarFooter({ children }: { children: ReactNode }) {
+export function SidebarFooter({ children }: SidebarFooterProps) {
   return <footer className="chat-sidebar__footer">{children}</footer>;
 }
 
-export interface SpaceHeaderActionItem {
-  id: string;
-  label: string;
-  hint?: string;
-  icon: ReactNode;
-  attention?: boolean;
-  active?: boolean;
-  keys?: string;
-  onSelect: () => void;
-}
+
 
 /**
  * 空间标题行动作区（1:1 对齐 Akashic HeaderActions）：
@@ -675,13 +626,7 @@ export function SpaceHeaderActions({
   showNewButton = false,
   newLabel = "新会话",
   onNew,
-}: {
-  compact: boolean;
-  actions: readonly SpaceHeaderActionItem[];
-  showNewButton?: boolean;
-  newLabel?: string;
-  onNew?: () => void;
-}) {
+}: SpaceHeaderActionsProps) {
   const [moreOpen, setMoreOpen] = useState(false);
   const pendingRef = useRef<(() => void) | null>(null);
 
@@ -815,17 +760,7 @@ function saveToolsSamples(samples: readonly RailSample[]): void {
   }
 }
 
-export interface WorkbenchSplitterOptions {
-  workspaceRef: RefObject<HTMLElement | null>;
-  panelRef: RefObject<HTMLElement | null>;
-  splitterRef: RefObject<HTMLElement | null>;
-  cssVarName?: string;
-  minPanelPx?: number;
-  minChatPx?: number;
-  defaultRatio?: number;
-  disabled?: boolean;
-  onCollapse?: () => void;
-}
+
 
 /**
  * 右侧工作台人体工学分隔条（与左侧栏共享 RAIL_ERGO 磁吸势阱、Apple 橡皮筋阻尼、甩手收起与临界阻尼弹簧）。

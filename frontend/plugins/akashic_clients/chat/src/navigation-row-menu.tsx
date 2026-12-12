@@ -1,29 +1,14 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import type { NavigationRowMenuProps } from "@akashic/web-ui-v1";
+export type { NavigationRowAction } from "@akashic/web-ui-v1";
+import { useEffect, useRef, useState } from "react";
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 
-export interface NavigationRowAction {
-  label: string;
-  icon: ReactNode;
-  disabled?: boolean;
-  /** 破坏性动作以 error 墨色呈现，仍走各自的就地确认。 */
-  danger?: boolean;
-  /** event.preventDefault() 保持菜单开启——就地两段确认使用。 */
-  onSelect: (event: Event) => void;
-}
+
 
 /** 导航行共享操作菜单；长按不打开会话，滑动仍交给目录滚动。 */
-export function NavigationRowMenu({ title, actions = [], className, children, onOpenChange, hidden }: {
-  title: string;
-  actions?: NavigationRowAction[];
-  className: string;
-  children: ReactNode;
-  /** 菜单开合通知；行内确认态等在菜单关闭时复位。 */
-  onOpenChange?: (open: boolean) => void;
-  /** 搜索隐藏：行保留挂载但整行 display:none，避免大目录逐键收窄时的成批卸载。 */
-  hidden?: boolean;
-}) {
+export function NavigationRowMenu({ title, actions = [], className, children, onOpenChange, hidden }: NavigationRowMenuProps) {
   const [open, setOpen] = useState(false);
   // Radix Menu 根一挂载就在 document 上常驻一个 capture keydown 监听（只用于判断键盘使用）；
   // 目录里每行一个菜单时每次按键都是 O(行数)，所以首次打开意图前不挂 Radix，只渲染等价的静态按钮。

@@ -1,9 +1,11 @@
-import { Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import type { ConversationSurfaceState } from "@akashic/web-ui-v1";
+export type { SurfaceTurnAnchor, ConversationSurfaceState } from "@akashic/web-ui-v1";
+import { Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { Conversation, ConversationContent } from "@/components/ai-elements/conversation";
 import { ChatPortalContext, observeChatLayout } from "./chat-layout";
-import { DesktopComposer, type ComposerApi, type ComposerFile } from "./desktop-composer";
+import { DesktopComposer, type ComposerApi } from "./desktop-composer";
 import { DesktopTimelineMessages } from "./desktop-conversation";
 import { useComposerClearance } from "./desktop-chat-view";
 import {
@@ -17,52 +19,9 @@ import {
 import { SelectionQuote } from "./selection-quote";
 import { ReplyActivityView } from "./message-view";
 import { PaperTooltipLayer } from "./paper-tooltip";
-import { timelineReplyGroups, timelineToolResults, type ReplyActivity, type TimelineAttachment, type TimelineMessage } from "./message-timeline";
-import type { SurfaceSuggestProvider } from "./composer-suggest";
+import { timelineReplyGroups, timelineToolResults, type ReplyActivity } from "./message-timeline";
 import { ensureStylesheet } from "./mount";
 import { WebUiErrorBoundary } from "./webui-error-boundary";
-
-export interface SurfaceTurnAnchor {
-  readonly id: string;
-  readonly label: string;
-}
-
-export interface ConversationSurfaceState {
-  /** Adapter-namespaced identity; never interpreted as a Core session ID. */
-  readonly id: string;
-  readonly messages: TimelineMessage[];
-  readonly busy: boolean;
-  readonly stopping?: boolean;
-  readonly canSend: boolean;
-  readonly sendProblem?: string;
-  readonly waiting?: string;
-  readonly error?: string;
-  readonly title: string;
-  readonly subtitle?: string;
-  readonly navigation?: ReactNode;
-  readonly headerActions?: ReactNode;
-  readonly emptyState?: ReactNode;
-  readonly tools?: ReactNode;
-  readonly afterMessages?: ReactNode;
-  /** 输入框上方统一状态/审批/队列托盘，由宿主 useComposerClearance 自动预留底部安全距。 */
-  readonly aboveComposer?: ReactNode;
-  /** 历史向上分页（参考 Alma hdcOlderMeasure）：由宿主在 pre-pend 后同步补偿滚动偏移，确保 0px 跳动。 */
-  readonly hasOlder?: boolean;
-  readonly loadingOlder?: boolean;
-  readonly onLoadOlder?: () => Promise<void>;
-  /** 右侧极简轮次标尺（Turn Ruler）。 */
-  readonly turns?: readonly SurfaceTurnAnchor[];
-  /** 对话内查找栏开关（⌘F）。 */
-  readonly findOpen?: boolean;
-  readonly onCloseFind?: () => void;
-  /** 外部对话面的补全源（如 Codex `$skill`、`/` 命令、`@file`），复用宿主原生建议浮层。 */
-  readonly suggestProviders?: readonly SurfaceSuggestProvider[];
-  readonly attachmentAccept?: string;
-  readonly renderAttachment?: (attachment: TimelineAttachment) => ReactNode;
-  readonly send: (text: string, files: ComposerFile[]) => Promise<string | undefined>;
-  readonly onSteer?: (text: string) => Promise<boolean>;
-  readonly stop?: () => void;
-}
 
 const noAction = () => {};
 const noTurnAction = async () => {};

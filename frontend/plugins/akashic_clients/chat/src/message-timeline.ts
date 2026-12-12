@@ -1,52 +1,9 @@
-import type { ToolIconSpec, ToolTaskSummary } from "@akashic/chat-ui-v1";
+import type { TimelineAttachment, TimelinePart, TimelineMessage } from "@akashic/web-ui-v1";
+export type { TimelineAttachment, TimelinePart, OwnerPart, TimelineBody, TimelineMessage, TimelineActor } from "@akashic/web-ui-v1";
+import type { ToolIconSpec } from "@akashic/chat-ui-v1";
 import { toolDataText } from "./message-rendering-policy";
 import { markdownPlainText } from "./static-markdown";
 
-export interface TimelineAttachment {
-  artifact_id: string;
-  kind: "file" | "image";
-  filename: string | null;
-  media_type: string | null;
-  size_bytes: number;
-  sha256: string;
-}
-
-export type TimelinePart =
-  | { kind: "text" | "artifact_ref" | "reply_ref"; value: string }
-  | { kind: "tool_call"; binding_id: string; name: string; owner?: string; icon?: ToolIconSpec; label?: string; task_summary?: ToolTaskSummary; arguments: Record<string, unknown> }
-  | { kind: "context.notice"; value: { text: string } }
-  | { kind: "history.provenance" | "history.transcript" | "history.record" | "history.turn_input"; archive: unknown }
-  | { kind: string; display: "unavailable" | "hidden" }
-  // owner 声明的思考过程：宿主只按通用思考行展示 text，不解读 owner 的 kind 与字段。
-  | { kind: string; display: "thinking"; text: string | null }
-  | { kind: string; display: "data"; value: unknown; rendered?: unknown }
-  | OwnerPart;
-
-// owner 经 message.display 公开的内部部件（例如压缩边界）：宿主不解读字段，交给认领该 kind 的 message.part 插槽。
-export type OwnerPart = { kind: string; display: "part"; value: unknown };
-
-export type TimelineBody =
-  | { kind: "input"; parts: TimelinePart[] }
-  | { kind: "output"; parts: TimelinePart[]; finish: "continue" | "complete" | "quiet"; truncated?: boolean }
-  | { kind: "tool_result"; parts: TimelinePart[]; call_ref: { message_id: string; part_index: number }; outcome: "success" | "denied" | "error" | "interrupted" }
-  | { kind: "control"; action: "pause" | "resume" | "abandon" | "failure"; through_seq: number; reason: string | null };
-
-/** 两端共用的展示合同；不把正文类型当作作者身份。 */
-export interface TimelineMessage {
-  id: string;
-  session_id: string;
-  seq: number;
-  timestamp: string;
-  author: string;
-  /** 服务端按 ADR 0145 派生的出处；页面只读它，不比较作者字符串。 */
-  actor: TimelineActor;
-  source: string;
-  attachments: TimelineAttachment[];
-  body: TimelineBody;
-  metadata: Record<string, unknown>;
-}
-
-export type TimelineActor = "user" | "model" | "tool" | "host" | "automation";
 const ACTORS: readonly string[] = ["user", "model", "tool", "host", "automation"];
 
 /** 经渠道进入的用户输入：气泡、编辑、重跑、引导与回合起点只认它；插件自动产生的输入不打断回合。 */

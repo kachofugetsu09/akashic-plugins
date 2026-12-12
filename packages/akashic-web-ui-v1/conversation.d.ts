@@ -1,0 +1,139 @@
+import type { ReactNode } from "react";
+import type { ComposerSuggestion, ToolIconSpec, ToolTaskSummary } from "@akashic/chat-ui-v1";
+
+export interface TimelineAttachment {
+  artifact_id: string;
+  kind: "file" | "image";
+  filename: string | null;
+  media_type: string | null;
+  size_bytes: number;
+  sha256: string;
+}
+
+export type TimelinePart =
+  | { kind: "text" | "artifact_ref" | "reply_ref"; value: string }
+  | { kind: "tool_call"; binding_id: string; name: string; owner?: string; icon?: ToolIconSpec; label?: string; task_summary?: ToolTaskSummary; arguments: Record<string, unknown> }
+  | { kind: "context.notice"; value: { text: string } }
+  | { kind: "history.provenance" | "history.transcript" | "history.record" | "history.turn_input"; archive: unknown }
+  | { kind: string; display: "unavailable" | "hidden" }
+  // owner 声明的思考过程：宿主只按通用思考行展示 text，不解读 owner 的 kind 与字段。
+  | { kind: string; display: "thinking"; text: string | null }
+  | { kind: string; display: "data"; value: unknown; rendered?: unknown }
+  | OwnerPart;
+
+// owner 经 message.display 公开的内部部件（例如压缩边界）：宿主不解读字段，交给认领该 kind 的 message.part 插槽。
+export type OwnerPart = { kind: string; display: "part"; value: unknown };
+
+export type TimelineBody =
+  | { kind: "input"; parts: TimelinePart[] }
+  | { kind: "output"; parts: TimelinePart[]; finish: "continue" | "complete" | "quiet"; truncated?: boolean }
+  | { kind: "tool_result"; parts: TimelinePart[]; call_ref: { message_id: string; part_index: number }; outcome: "success" | "denied" | "error" | "interrupted" }
+  | { kind: "control"; action: "pause" | "resume" | "abandon" | "failure"; through_seq: number; reason: string | null };
+
+/** 两端共用的展示合同；不把正文类型当作作者身份。 */
+export interface TimelineMessage {
+  id: string;
+  session_id: string;
+  seq: number;
+  timestamp: string;
+  author: string;
+  /** 服务端按 ADR 0145 派生的出处；页面只读它，不比较作者字符串。 */
+  actor: TimelineActor;
+  source: string;
+  attachments: TimelineAttachment[];
+  body: TimelineBody;
+  metadata: Record<string, unknown>;
+}
+
+export type TimelineActor = "user" | "model" | "tool" | "host" | "automation";
+
+export type ComposerFile = { filename?: string; mediaType?: string; url?: string; sizeBytes?: number };
+
+export type SuggestSigil = "/" | "@" | "$";
+
+/** 外部对话面（如 Herdr）传入的轻量补全数据源，复用宿主原生建议浮层与键盘导航。 */
+export interface SurfaceSuggestProvider {
+  readonly id: string;
+  readonly label: string;
+  readonly sigils: readonly SuggestSigil[];
+  readonly prefix: SuggestSigil;
+  readonly empty: string;
+  readonly keepOpenOnMatch?: boolean;
+  load(query: string): Promise<readonly ComposerSuggestion[]>;
+}
+
+export interface SurfaceTurnAnchor {
+  readonly id: string;
+  readonly label: string;
+}
+
+export interface ConversationSurfaceState {
+  /** Adapter-namespaced identity; never interpreted as a Core session ID. */
+  readonly id: string;
+  readonly messages: TimelineMessage[];
+  readonly busy: boolean;
+  readonly stopping?: boolean;
+  readonly canSend: boolean;
+  readonly sendProblem?: string;
+  readonly waiting?: string;
+  readonly error?: string;
+  readonly title: string;
+  readonly subtitle?: string;
+  readonly navigation?: ReactNode;
+  readonly headerActions?: ReactNode;
+  readonly emptyState?: ReactNode;
+  readonly tools?: ReactNode;
+  readonly afterMessages?: ReactNode;
+  /** 输入框上方统一状态/审批/队列托盘，由宿主 useComposerClearance 自动预留底部安全距。 */
+  readonly aboveComposer?: ReactNode;
+  /** 历史向上分页（参考 Alma hdcOlderMeasure）：由宿主在 pre-pend 后同步补偿滚动偏移，确保 0px 跳动。 */
+  readonly hasOlder?: boolean;
+  readonly loadingOlder?: boolean;
+  readonly onLoadOlder?: () => Promise<void>;
+  /** 右侧极简轮次标尺（Turn Ruler）。 */
+  readonly turns?: readonly SurfaceTurnAnchor[];
+  /** 对话内查找栏开关（⌘F）。 */
+  readonly findOpen?: boolean;
+  readonly onCloseFind?: () => void;
+  /** 外部对话面的补全源（如 Codex `$skill`、`/` 命令、`@file`），复用宿主原生建议浮层。 */
+  readonly suggestProviders?: readonly SurfaceSuggestProvider[];
+  readonly attachmentAccept?: string;
+  readonly renderAttachment?: (attachment: TimelineAttachment) => ReactNode;
+  readonly send: (text: string, files: ComposerFile[]) => Promise<string | undefined>;
+  readonly onSteer?: (text: string) => Promise<boolean>;
+  readonly stop?: () => void;
+}
+
+export type WorkbenchIntentStatus = "handled" | "unhandled" | "invalid" | "failed";
+
+/** 聊天到宿主：会话、遮罩、底栏与标题行动作激活、工具区意图。 */
+export interface ChatHostLink {
+  activateRailAction(id: string): void;
+  activateHeaderAction(id: string): void;
+  activateSpace?(id: string, geometry?: unknown): void;
+  reportSession(sessionId: string | null): void;
+  reportOverlay(open: boolean): void;
+  requestIntent(name: string, session: string, payload: unknown): Promise<WorkbenchIntentStatus>;
+}
+
+/** 宿主到聊天：外壳与工具区的状态只经这里进入聊天；入参来自宿主，聊天自行校验形状。 */
+export interface ChatHandle {
+  setRailActions(actions: unknown): void;
+  setHeaderActions(actions: unknown): void;
+  setWorkbenchIntents(names: unknown): void;
+  setSpaces?(snapshot: unknown): void;
+  setAssistantName?(name: unknown): void;
+  quote(quote: unknown): void;
+  shown(): void;
+  // 标题行上某个宿主动作的按钮；紧凑外壳里动作收进「⋯」菜单时给菜单按钮。宿主收起面板后把焦点还给它。
+  headerActionTarget(id: string): HTMLElement | null;
+}
+
+export interface MountedChat extends ChatHandle {
+  dispose(): void;
+}
+
+export interface ConversationFactories {
+  "chat.page.v1": (host: HTMLElement, link: ChatHostLink) => MountedChat;
+  "conversation.content.v1": React.ComponentType<{ state: ConversationSurfaceState }>;
+}

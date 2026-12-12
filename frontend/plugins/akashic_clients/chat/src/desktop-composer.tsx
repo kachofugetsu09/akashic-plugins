@@ -1,3 +1,5 @@
+import type { ComposerFile } from "@akashic/web-ui-v1";
+export type { ComposerFile } from "@akashic/web-ui-v1";
 import { FileText, FolderOpen, ImageIcon, Paperclip } from "lucide-react";
 import { memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type ChangeEvent, type CSSProperties, type FocusEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type Ref, type RefObject } from "react";
 import { createPortal, flushSync } from "react-dom";
@@ -33,7 +35,7 @@ import { PluginUiSlot } from "./plugin-ui-runtime";
 import { chatLayerOpen, inChat } from "./chat-host";
 import { chatPortalRoot } from "./chat-layout";
 
-export type ComposerFile = { filename?: string; mediaType?: string; url?: string; sizeBytes?: number };
+
 
 /** 空态推荐等外部入口写入草稿的窄接口。 */
 export interface ComposerApi {
