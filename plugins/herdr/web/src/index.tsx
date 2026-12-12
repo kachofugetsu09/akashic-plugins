@@ -3,7 +3,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExterna
 import { createRoot } from "react-dom/client";
 import type { WebHostContextV1, WebUiDisposer } from "@akashic/web-ui-v1";
 import "./style.css";
-import { HerdrApi } from "./api";
+import { HerdrApi, machineImagePath } from "./api";
 import { bindSpaceFactories, SpaceFactories, useSpaceFactories } from "./factories";
 import type { ConversationSurfaceState, SurfaceSuggestProvider } from "@akashic/conversation-ui-v1";
 import type { SpaceHeaderActionItem } from "@akashic/space-ui-v1";
@@ -131,6 +131,8 @@ interface ActivePaneRef {
   paneId: string;
 }
 
+const EMPTY_ITEMS: ChatItem[] = [];
+
 interface PaneCacheEntry {
   items: ChatItem[];
   startOffset: number;
@@ -185,7 +187,7 @@ function HerdrSpaceApp({
   const { ChatSpaceShell, SpaceHeaderActions } = useSpaceFactories();
   const [fleet, setFleet] = useState<FleetSnapshot | null>(null);
   const [active, setActive] = useState<ActivePaneRef | null>(null);
-  const [items, setItems] = useState<ChatItem[]>([]);
+  const [transcript, setTranscript] = useState<{ key: string; items: ChatItem[] } | null>(null);
   const [hasOlder, setHasOlder] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [approval, setApproval] = useState<BlockedApproval | null>(null);
@@ -483,7 +485,8 @@ function HerdrSpaceApp({
       const incoming = res.items ?? [];
       const shouldReplace = mode === "tail" || Boolean(res.reset) || pathSwitched;
       if (shouldReplace || incoming.length > 0) {
-        setItems((prev) => {
+        setTranscript((current) => {
+          const prev = current?.key === key ? current.items : [];
           const next = shouldReplace
             ? [...incoming]
             : mode === "older"
@@ -501,7 +504,7 @@ function HerdrSpaceApp({
             pendingModel: res.pending_model !== undefined ? res.pending_model : paneCacheRef.current.get(key)?.pendingModel ?? null,
             pendingPermission: res.pending_permission !== undefined ? res.pending_permission : paneCacheRef.current.get(key)?.pendingPermission ?? null,
           });
-          return next;
+          return { key, items: next };
         });
       } else {
         const prevEntry = paneCacheRef.current.get(key);
@@ -539,7 +542,7 @@ function HerdrSpaceApp({
           startOffsetRef.current = cached.startOffset;
           endOffsetRef.current = cached.endOffset;
           transcriptPathRef.current = cached.transcriptPath;
-          setItems(cached.items);
+          setTranscript({ key, items: cached.items });
           setHasOlder(cached.hasOlder);
           setPaneStatus(cached.status);
           setApproval(cached.approval);
@@ -550,7 +553,7 @@ function HerdrSpaceApp({
           startOffsetRef.current = 0;
           endOffsetRef.current = 0;
           transcriptPathRef.current = null;
-          setItems([]);
+          setTranscript(null);
           setHasOlder(false);
           setApproval(null);
           setPendingModel(null);
@@ -912,7 +915,7 @@ function HerdrSpaceApp({
 
   const handleStartNew = useCallback((machineId?: string, project?: HerdrProjectMeta) => {
     setActive(null);
-    setItems([]);
+    setTranscript(null);
     setHasOlder(false);
     setApproval(null);
     setPendingModel(null);
@@ -1053,6 +1056,8 @@ function HerdrSpaceApp({
   const handleCloseFind = useCallback(() => setFindOpen(false), []);
 
   const selectedKey = active ? `${active.machineId}/${active.paneId}` : null;
+  // 切窗格后，旧消息不能借新机器的权限取图。等该窗格的缓存或响应就绪再展示。
+  const items = transcript?.key === selectedKey ? transcript.items : EMPTY_ITEMS;
   const surfaceId = selectedKey ? `herdr:${selectedKey}` : `new:herdr:${selection.machineId}/${selection.workspaceId}`;
   const chosenModel =
     selection.model && (!catalog || catalog.state !== "ready" || catalog.models.some(({ id }) => id === selection.model))
@@ -1241,6 +1246,12 @@ function HerdrSpaceApp({
 
   const machineIdForAttachment = machine?.id ?? "";
   const activePaneKeyForAttachment = active ? `${active.machineId}/${active.paneId}` : "";
+  const imageMachine = active?.machineId;
+  const markdownImages = useMemo<ConversationSurfaceState["markdownImages"]>(() => imageMachine ? {
+    resolve: machineImagePath,
+    load: (path) => api.loadImageUrl(imageMachine, path),
+    open: openLightbox,
+  } : undefined, [api, imageMachine, openLightbox]);
   const renderAttachment = useCallback<NonNullable<ConversationSurfaceState["renderAttachment"]>>(
     ({ artifact_id, filename }) => {
       if (artifact_id.startsWith("herdr-visual:")) {
@@ -1610,6 +1621,7 @@ function HerdrSpaceApp({
       error: actionErr || undefined,
       attachmentAccept: "image/*",
       renderAttachment,
+      markdownImages,
       title: sessionTitle,
       subtitle: surfaceSubtitle,
       tools: toolsSlot,
@@ -1632,6 +1644,7 @@ function HerdrSpaceApp({
       loadingOlder,
       paneStatus,
       renderAttachment,
+      markdownImages,
       sessionTitle,
       stableSend,
       stopping,

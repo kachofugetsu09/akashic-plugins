@@ -1,5 +1,6 @@
+import { loadMarkdownImage, MarkdownImageSource } from "./markdown-images";
 import { reportMissingRenderer } from "./render-assets";
-import { memo, useCallback, useEffect, useMemo, useRef, type ComponentType } from "react";
+import { memo, useCallback, useContext, useEffect, useMemo, useRef, type ComponentType } from "react";
 import type { MessageResponseProps } from "@/components/ai-elements/message-response";
 import { copiedCodeLineLabel, copyReadingCode, highlightCopiedBlock, jumpToFootnote, watchOverflowEdges } from "./markdown-reading";
 import { FILE_INTENT, DOCUMENT_INTENT, fileIntent, markdownLinkRef, workbenchAccepts, openFileInWorkbench, useWorkbenchAccepts, workspaceFileRef } from "./shell-workbench";
@@ -8,7 +9,8 @@ import { closeStreamingInline, renderStaticMarkdown, splitStreamingMarkdown } fr
 // 流式正文的一段：文字没变就不重新解析，也不替换已有 DOM。
 // 首段和末段用属性标出，样式不在中间层用 :first-child（见 message-view.css 的 #1586 说明）。
 const StaticBlock = memo(function StaticBlock({ markdown, edge, blockKind }: { markdown: string; edge: string | undefined; blockKind: "heading" | "block" }) {
-  const html = useMemo(() => renderStaticMarkdown(markdown), [markdown]);
+  const images = useContext(MarkdownImageSource);
+  const html = useMemo(() => renderStaticMarkdown(markdown, images), [markdown, images]);
   return <div className="static-block" data-edge={edge} data-block-kind={blockKind} dangerouslySetInnerHTML={{ __html: html }} />;
 });
 
@@ -27,8 +29,17 @@ export const StaticMessageResponse = memo(function StaticMessageResponse({
     parts[parts.length - 1] = closeStreamingInline(parts[parts.length - 1]);
     return parts;
   }, [children, streaming]);
-  const html = useMemo(() => blocks ? "" : renderStaticMarkdown(children), [blocks, children]);
+  const images = useContext(MarkdownImageSource);
+  // 保持同一份 HTML 对象，避免调整视口时 React 重建节点，丢失已加载的图片和工作台按钮。
+  const html = useMemo(() => ({ __html: blocks ? "" : renderStaticMarkdown(children, images) }), [blocks, children, images]);
   const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!images || !ref.current) return;
+    const stops = [...ref.current.querySelectorAll<HTMLImageElement>("img[data-markdown-image]")].map(
+      (image) => loadMarkdownImage(image, images, image.dataset.markdownImage!),
+    );
+    return () => stops.forEach((stop) => stop());
+  }, [html, blocks, images]);
   // 必要 effect：静态 HTML 里的宽表同样要标出哪边还有列；内容换了就重新接上。
   useEffect(() => {
     const tables = ref.current ? [...ref.current.querySelectorAll<HTMLElement>(".reading-table")] : [];
@@ -117,7 +128,7 @@ export const StaticMessageResponse = memo(function StaticMessageResponse({
       {...(blocks ? { children: blocks.map((block, index) => <StaticBlock key={index} markdown={block}
         blockKind={/^\s{0,3}#{1,6}(?:\s|$)/u.test(block) ? "heading" : "block"}
         edge={[index === 0 && "first", index === blocks.length - 1 && "last"].filter(Boolean).join(" ") || undefined} />) }
-        : { dangerouslySetInnerHTML: { __html: html } })}
+        : { dangerouslySetInnerHTML: html })}
     />
   );
 });

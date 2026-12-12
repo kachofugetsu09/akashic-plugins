@@ -17,6 +17,7 @@ import {
 } from "./desktop-auto-scroll";
 import { SelectionQuote } from "./selection-quote";
 import { ReplyActivityView } from "./message-view";
+import { MarkdownImageSource } from "./markdown-images";
 import { PaperTooltipLayer } from "./paper-tooltip";
 import { timelineReplyGroups, timelineToolResults, type ReplyActivity } from "./message-timeline";
 import { WebUiErrorBoundary } from "./webui-error-boundary";
@@ -61,6 +62,21 @@ function ConversationSurface({ state }: { state: ConversationSurfaceState }) {
   const toolResults = useMemo(() => timelineToolResults(messages), [messages]);
   const committed = useMemo(() => new Set(messages.map((row) => row.id)), [messages]);
   const onError = (issue: unknown) => setLocalError(issue instanceof Error ? issue.message : String(issue));
+  const openMarkdownImage = (event: React.MouseEvent) => {
+    const images = state.markdownImages;
+    if (!images || !(event.target instanceof Element)) return;
+    const link = event.target.closest<HTMLAnchorElement>(".markdown-reading a[href]");
+    if (!link) return;
+    const path = images.resolve(link.getAttribute("href")!);
+    if (!path) return;
+    event.preventDefault();
+    event.stopPropagation();
+    // 等远程文件返回时可能已经切换会话。
+    void images.load(path).then(
+      (url) => { if (link.isConnected) images.open(url); },
+      (error) => { if (link.isConnected) onError(error); },
+    );
+  };
   const fresh = id.startsWith("new:") && !busy && messages.length === 0;
 
   // 向上加载更早历史后，在绘制前同步补偿 scrollTop，确保当前阅读行 0px 跳动。
@@ -139,7 +155,8 @@ function ConversationSurface({ state }: { state: ConversationSurfaceState }) {
           <button type="button" onClick={onCloseFind} aria-label="关闭查找">×</button>
         </div>
       ) : null}
-      <Conversation key={id} className="conversation" resize="instant">
+      <MarkdownImageSource.Provider value={state.markdownImages}>
+      <Conversation key={id} className="conversation" resize="instant" onClickCapture={openMarkdownImage}>
         <ConversationContent className={fresh ? "conversation-content empty" : "conversation-content"}>
           {hasOlder && onLoadOlder ? (
             <div className="surface-load-older">
@@ -170,6 +187,7 @@ function ConversationSurface({ state }: { state: ConversationSurfaceState }) {
         />
         <TurnRail revision={`${id}:${messages.length}:${messages[0]?.id ?? ""}`} />
       </Conversation>
+      </MarkdownImageSource.Provider>
       <div ref={composerWrap} className={`composer-wrap${fresh ? " home" : ""}`}>
         {aboveComposer}
         {sendProblem ? <p className="chat-send-notice" role="status">{sendProblem}</p> : null}
