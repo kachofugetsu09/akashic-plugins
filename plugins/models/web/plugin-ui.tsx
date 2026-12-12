@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { render, type ComposerControls, type PluginUiContext, type PluginUiDefinition } from "@akashic/chat-ui-v1";
 import { chatModelState, modelProblem, type ChatModelState } from "./capsule-data";
-import { ModelCapsulePicker } from "./capsule-picker";
 import { formatModelCallStats, readModelCallStats } from "./call-stats";
 import "./capsule.css";
 import { usagePanel } from "./usage-panel";
@@ -140,7 +139,11 @@ function useCapsuleSubscriptions(context: PluginUiContext<"composer.toolbar">, c
 }
 
 // 输入框里的模型胶囊：改过的选择随下一条消息作为 model.selection 片段发出，当前模型不可用时阻止发送并说明原因。
-function ModelCapsule({ context, composer }: { context: PluginUiContext<"composer.toolbar">; composer: ComposerControls }) {
+function ModelCapsule({ context, composer, ModelCapsulePicker }: {
+  context: PluginUiContext<"composer.toolbar">;
+  composer: ComposerControls;
+  ModelCapsulePicker: import("@akashic/web-ui-v1").WebFactories["model.capsule.v1"];
+}) {
   const { state, error, selection, busy, load, choose } = useCapsuleState(context, composer);
   const errorId = useId();
   const modelId = (selection.dirty ? selection.runtimeId : selection.runtimeId || state?.sessionOverride) || state?.defaultRuntime || "";
@@ -170,7 +173,8 @@ const definition: PluginUiDefinition = {
     "message.meta": { mount: answerUsage },
     "composer.status": { mount: callSummary },
     "composer.toolbar": {
-      mount: (host, context) => render(host, <ModelCapsule context={context} composer={context.composer} />),
+      mount: (host, context) => render(host, <ModelCapsule context={context} composer={context.composer}
+        ModelCapsulePicker={context.factories.get("model.capsule.v1")} />),
     },
     "sidebar.panels": usagePanel,
   },

@@ -129,7 +129,7 @@ export interface PluginUiSlotFacts {
   /** 标题下的说明行：插件不渲染界面，只经 meta.publish 登记说明项，摆放与收起都由宿主负责。 */
   "header.meta": { sessionId: string; meta: HeaderMetaControls };
   /** 输入框工具位；新会话还没有 sessionId。 */
-  "composer.toolbar": { sessionId?: string; composer: ComposerControls };
+  "composer.toolbar": { sessionId?: string; composer: ComposerControls; factories: import("@akashic/web-ui-v1").WebFactoryReader };
   "composer.status": { sessionId: string };
   /** 会话导航下的插件面板；没有会话时不挂载。 */
   "drawer.panel": { sessionId: string };

@@ -905,7 +905,7 @@ function registerModels(ctx, mount, catalogResource) {
           });
         return modelSheet({
           title, groups: [],
-          mount: (host, settle) => mountModelPicker(host, {runtimes, selectedId: currentId, follow: null, onChoose: settle}),
+          mount: (host, settle) => mountModelPicker(ctx.factories, host, {runtimes, selectedId: currentId, follow: null, onChoose: settle}),
         });
       }
 

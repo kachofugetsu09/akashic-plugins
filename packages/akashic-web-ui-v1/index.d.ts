@@ -209,7 +209,18 @@ export interface WebThemeRegistry {
   register(family: ThemeFamilyRegistration): WebUiDisposer;
 }
 
+export interface WebFactoryReader {
+  /** 目录激活结束后按版本取实现。缺失时抛出含调用方和组件名的错误。 */
+  get<K extends keyof WebFactories>(name: K): WebFactories[K];
+}
+
+export interface WebFactoryRegistry extends WebFactoryReader {
+  /** 仅在 activate 内登记，随模块卸载。大值优先，同名同优先级拒绝。 */
+  provide<K extends keyof WebFactories>(name: K, value: WebFactories[K], priority?: number): void;
+}
+
 export interface WebHostContextV1 {
+  readonly factories: WebFactoryRegistry;
   readonly branding: WebBranding;
   readonly themes: WebThemeRegistry;
   readonly navigation: {

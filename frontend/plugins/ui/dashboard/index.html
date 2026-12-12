@@ -29,8 +29,7 @@
       "react-dom": "/dashboard/assets/sdk/react-dom.js",
       "react-dom/client": "/dashboard/assets/sdk/react-dom-client.js",
       "@akashic/web-ui-v1": "/dashboard/assets/sdk/web-ui-v1.js",
-      "@akashic/chat-ui-v1": "/dashboard/assets/sdk/chat-ui-v1.js",
-      "@akashic/chat-app-v1": "/assets/chat-app.js"
+      "@akashic/chat-ui-v1": "/dashboard/assets/sdk/chat-ui-v1.js"
     }
   }
   </script>
@@ -39,9 +38,9 @@
        由 frontend/plugins/akashic_clients/chat/vite.config.ts 拥有）。不用提前 import 执行：聊天模块依赖
        window.__akashicRuntime（SDK 垫片顶层解引用），在外壳运行时发布前执行会失败并被模块图缓存住。
        文件名稳定，发布构建由聊天构建器给这三个 URL 加同一构建版本，避免 CDN 缓存旧入口。
-       样式只暖缓存不应用，挂载入口 ensureStylesheet 按 href 去重。 -->
+       样式只暖缓存不应用，组件包激活时按目录计数。 -->
   <!-- Vite 6 recognizes self-closing preload tags when placing the import map. -->
-  <link rel="modulepreload" href="/assets/chat-app.js" />
+  <link rel="modulepreload" data-web-provider href="/assets/chat-app.js" />
   <link rel="modulepreload" href="/assets/chat-app-mount.js" />
   <link rel="preload" as="style" href="/assets/chat-app.css">
   <!-- Host SDK 同样在解析 head 时就开始下载，不等入口脚本执行到 startWebHost（运行时那份 preloadHostModules 留作兜底，

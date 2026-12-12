@@ -10,7 +10,7 @@ import { defineConfig, type Plugin } from "vite";
 import { emitThemeCatalog } from "../../../../packages/akashic-theme/src/vite-theme-plugin";
 
 
-// 聊天的发布构建：挂载模块 chat-app.js 由 conversation_ui 经 Host SDK @akashic/chat-app-v1 在外壳页面里 import。
+// 聊天的发布构建：外壳加载页面组件包，插件通过目录内的工厂取得实现。
 // React、外壳运行时与聊天公开运行时都经外壳 import map 取同一份，不打进本包；入口和样式用稳定文件名。
 // 开发与夹具脚本用的独立页面见 vite.harness.config.ts。
 const here = dirname(fileURLToPath(import.meta.url));
@@ -169,15 +169,15 @@ export default defineConfig({
     cssCodeSplit: false,
     // 不用库模式：库模式会把字体等资源全部内联进样式表。普通构建保留入口导出，资源各自成文件。
     rollupOptions: {
-      input: { "chat-app": resolve(here, "src", "mount.tsx") },
+      input: { "chat-app": resolve(here, "src", "providers.ts") },
       preserveEntrySignatures: "exports-only",
       external: ["react", "react/jsx-runtime", "react-dom", "react-dom/client", "@akashic/web-ui-v1", "@akashic/chat-ui-v1"],
       output: {
         entryFileNames: "[name].js",
-        // 入口唯一的静态依赖分块（mount.tsx 本体）用稳定文件名：外壳 index.html 直接 modulepreload 它
+        // 入口唯一的静态依赖分块（providers.ts 本体）用稳定文件名：外壳 index.html 直接 modulepreload 它
         // （浏览器的 modulepreload 不抓依赖分块，带哈希的名字外壳无从得知）。缓存合同与入口/样式一致
         // （ETag 校验，见 plugins/akashic_clients/static.py 的 _STABLE_ENTRY）。懒加载分块仍带内容哈希。
-        chunkFileNames: (chunk) => chunk.name === "mount" ? "chat-app-mount.js" : "chat-app-[name]-[hash].js",
+        chunkFileNames: (chunk) => chunk.name === "providers" ? "chat-app-mount.js" : "chat-app-[name]-[hash].js",
         // 合并出的样式在 Vite 里叫 style.css；按 ?url 引用的样式（如 katex）保留带哈希的文件名，由使用处自己加载。
         assetFileNames: (asset) => asset.names.includes("style.css") ? "chat-app.css" : "[name]-[hash][extname]",
       },

@@ -1,5 +1,3 @@
-import { mountChat } from "@akashic/chat-app-v1";
-
 const WIDTH_KEY = "akashic.conversation.tools.width";
 const SAMPLES_KEY = "akashic.conversation.tools.samples";
 const DEFAULT_WIDTH_RATIO = 0.42;
@@ -62,7 +60,7 @@ function recordWidthSample(samples, width, at, t = SNAP_TUNING) {
 }
 
 // 聊天由 Host SDK 挂进同一文档（ADR 0126）。聊天发来的事件经 hooks 转给工作台，没有工作台时取默认值。
-function connectChat(chatHost, railActions, initialAssistantName, spaces) {
+function connectChat(mountChat, chatHost, railActions, initialAssistantName, spaces) {
   const hooks = { session() {}, overlay() {}, headerAction() {}, intent: async () => "unhandled" };
   const handle = mountChat(chatHost, {
     activateRailAction: (id) => railActions.find((entry) => entry.id === id)?.onActivate(),
@@ -1585,7 +1583,7 @@ function renderConversation(ctx, host, view, props) {
   root.appendChild(chatHost);
   host.replaceChildren(root);
   const spaces = props?.spaces;
-  const chat = connectChat(chatHost, railActions, ctx.branding?.assistantName, spaces);
+  const chat = connectChat(ctx.factories.get("chat.page.v1"), chatHost, railActions, ctx.branding?.assistantName, spaces);
   const stopSpaces = spaces?.subscribe
     ? spaces.subscribe(() => chat.handle.setSpaces?.(spaces.snapshot()))
     : () => {};

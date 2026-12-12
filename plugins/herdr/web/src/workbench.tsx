@@ -11,7 +11,7 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
-import { useWorkbenchSplitter } from "@akashic/chat-app-v1";
+import { useSpaceFactories } from "./factories";
 import { currentTheme, subscribeTheme } from "@akashic/web-ui-v1";
 import type { HerdrApi } from "./api";
 import { parseAnsiLines } from "./ansi";
@@ -2321,7 +2321,8 @@ export function HerdrWorkbench({
   // 优先使用稳定的项目工作区根，避免前台进程切换目录导致工作台根漂移
   const cwd = project.cwd || session.cwd;
 
-  // 复用 Core @akashic/chat-app-v1 人体工学分隔条：磁吸势阱 + Apple 橡皮筋 + 甩手弹簧收起，共享工作台宽度偏好
+  // 复用 共享 人体工学分隔条：磁吸势阱 + Apple 橡皮筋 + 甩手弹簧收起，共享工作台宽度偏好
+  const { useWorkbenchSplitter } = useSpaceFactories();
   const splitter = useWorkbenchSplitter({
     workspaceRef,
     panelRef,

@@ -32,7 +32,6 @@ _WEB_MODULE_IMPORTS = frozenset(
         "react/jsx-runtime",
         "react-dom/client",
         "@akashic/web-ui-v1",
-        "@akashic/chat-app-v1",
     }
 )
 
@@ -149,7 +148,7 @@ def encode_web_ui_bootstrap(catalog: WebUiCatalog, snapshot_id: str, *, assistan
 
     payload = {
         "schemaVersion": 1,
-        "hostProtocolVersion": 3,
+        "hostProtocolVersion": 4,
         "snapshotId": snapshot_id,
         "catalogId": catalog.identity,
         "assistantName": assistant_name,

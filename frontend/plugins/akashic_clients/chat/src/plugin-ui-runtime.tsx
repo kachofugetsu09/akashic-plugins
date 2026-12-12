@@ -1,3 +1,4 @@
+import { ChatFactories } from "./chat-factories";
 import React, { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 
 import { createUuid as createRequestId } from "./browser-uuid.ts";
@@ -1087,6 +1088,7 @@ type HostMountContext = PluginUiHostContext & {
   block?: unknown;
   scope?: { dimension: string; value?: string };
   composer?: ComposerControls;
+  factories?: import("@akashic/web-ui-v1").WebFactoryReader;
   fields?: ScopeFieldControls;
   form?: NavigationFormControls;
   navigation?: NavigationControls;
@@ -1107,7 +1109,7 @@ interface HostRenderer {
 }
 
 // 挂载点按插槽给出的事实：插件合同里的事实去掉宿主自己构造的输入框与表单控制。
-type HostSlotFacts<S extends InlineSlotName> = Omit<PluginUiSlotFacts[S], "composer" | "fields" | "meta" | "menu">
+type HostSlotFacts<S extends InlineSlotName> = Omit<PluginUiSlotFacts[S], "composer" | "factories" | "fields" | "meta" | "menu">
   & (S extends "scope.fields" ? { fields: ScopeFields } : unknown);
 
 interface SlotMatch {
@@ -1260,6 +1262,7 @@ function MountedPlugin({
 }) {
   const hostRef = React.useRef<HTMLDivElement>(null);
   const [error, setError] = useState<string | null>(null);
+  const factories = React.useContext(ChatFactories);
   const ownerIdRef = React.useRef(createOwnerId());
   const invalidatorsRef = React.useRef<Set<() => void> | null>(null);
   const previousRefreshToken = React.useRef(refreshToken);
@@ -1322,7 +1325,7 @@ function MountedPlugin({
           open: (name, payload) => live ? openInWorkbench(name, sessionId ?? "", payload) : Promise.resolve("invalid"),
         },
         selectMessages: (request) => live ? selectMessages(request) : Promise.resolve(null),
-        ...(composer ? { composer: composer.controls } : {}),
+        ...(composer && factories ? { composer: composer.controls, factories } : {}),
         ...(dimension ? { scope: { dimension, ...(scopeValue ? { value: scopeValue } : {}) } } : {}),
         ...(scopeFields ? { fields: scopeFields.controls } : {}),
         ...extra,
@@ -1354,7 +1357,7 @@ function MountedPlugin({
       }
       host.replaceChildren();
     };
-  }, [messageId, pluginId, pluginRevision, renderer, sessionId, slot, stableBlock, prefetch, dimension, scopeValue, fields, extra]);
+  }, [messageId, pluginId, pluginRevision, renderer, sessionId, slot, stableBlock, prefetch, dimension, scopeValue, fields, extra, factories]);
   return <><div ref={hostRef} className="plugin-ui-host" data-plugin={pluginId} hidden={error !== null} />
     {error !== null && <><p role="status">交互内容暂不可用：{error}</p>{fallback}</>}</>;
 }

@@ -16,95 +16,11 @@ import { receiveWorkbenchQuote, setWorkbenchIntents } from "./shell-workbench";
 import { setPageBuild } from "./use-desktop-chat-controller";
 import { WebUiErrorBoundary } from "./webui-error-boundary";
 
-export type { ChatHandle, ChatHostLink } from "./chat-host";
-export { mountConversationSurface, type ConversationSurfaceState, type SurfaceTurnAnchor } from "./conversation-surface";
-export type { SurfaceSuggestProvider } from "./composer-suggest";
-export {
-  ModelCapsulePicker,
-  ModelPickerBody,
-  EFFORT_LABELS,
-  compatibleEffort,
-  type ChatModelRuntime,
-  type ModelCapsulePickerProps,
-  type ModelPickerBodyProps,
-} from "./model-capsule-picker";
-export {
-  useSidebarRail,
-  RAIL_ERGO,
-  RAIL_SNAP_DEFAULTS,
-  mapErgonomicRailPx,
-  favouriteRailWidth,
-  recordRailSample,
-  SIDEBAR_RAIL_MIN_REM,
-  SIDEBAR_RAIL_MAX_REM,
-  SIDEBAR_RAIL_STEP_REM,
-  type SidebarRailControl,
-  type RailSample,
-  type RailSnapTuning,
-  type RailDragZone,
-} from "./use-sidebar-rail";
-export {
-  SidebarRailResizer,
-  SidebarEdgePull,
-  SidebarExpandButton,
-} from "./sidebar-rail-controls";
-export { observeChatLayout, type ChatLayout } from "./chat-layout";
-export { useExitPresence, type ExitPresence } from "./presence";
-export {
-  followingInView,
-  motionTiming,
-  slideOpen,
-  slideClose,
-  settle,
-  type MotionPhase,
-} from "./motion";
-export { NewChatIcon } from "./new-chat-icon";
-export {
-  SessionStatusMark,
-  SessionStatusLabel,
-  type SessionStatus,
-} from "./session-status-mark";
-export {
-  NavigationRowMenu,
-  type NavigationRowAction,
-} from "./navigation-row-menu";
-export { MarqueeText } from "./marquee-text";
-export {
-  ChatSpaceShell,
-  SidebarToolbar,
-  SidebarBrandCard,
-  SidebarSpaceDock,
-  SidebarSearchBar,
-  SidebarScrollArea,
-  SidebarDisclosure,
-  SidebarFooter,
-  SpaceHeaderActions,
-  useWorkbenchSplitter,
-  type ChatSpaceShellProps,
-  type ChatSpaceShellRenderContext,
-  type SpaceHeaderActionItem,
-  type WorkbenchSplitterOptions,
-} from "./space-shell";
-
-export interface MountedChat extends ChatHandle {
-  dispose(): void;
-}
+import type { MountedChat, WebFactoryReader } from "@akashic/web-ui-v1";
+import { ChatFactories } from "./chat-factories";
 
 // 发布构建时替换为本次产物的版本（vite.config.ts 的 stampChatBuild），用来发现服务端已换了前端；夹具页面不替换，不做版本核对。
 const MODULE_BUILD = "__AKASHIC_CHAT_BUILD__";
-
-// 样式与本模块同目录发布；同一文档只插一次。开发服务器经模块注入样式，没有这份文件。
-export function ensureStylesheet(): void {
-  if (import.meta.env.DEV) return;
-  const stylesheet = new URL(/* @vite-ignore */ "./chat-app.css", import.meta.url);
-  stylesheet.search = new URL(import.meta.url).search;
-  const href = stylesheet.href;
-  if ([...document.querySelectorAll<HTMLLinkElement>("link[rel=stylesheet]")].some((link) => link.href === href)) return;
-  const link = document.createElement("link");
-  link.rel = "stylesheet";
-  link.href = href;
-  document.head.append(link);
-}
 
 // 宿主到聊天的句柄：外壳与工具区的状态只经这里进入聊天。
 function chatHandle(frame: HTMLElement): ChatHandle {
@@ -132,9 +48,8 @@ function slowLink(): boolean {
   return !!navigation && navigation.responseStart - navigation.requestStart > SLOW_LINK_TTFB_MS;
 }
 
-export function mountChat(host: HTMLElement, link: ChatHostLink): MountedChat {
+export function mountChat(host: HTMLElement, link: ChatHostLink, factories: WebFactoryReader): MountedChat {
   // 1. 样式、版本与公开运行时先就位，聊天插件模块随后才会加载。
-  ensureStylesheet();
   if (!MODULE_BUILD.startsWith("__")) setPageBuild(MODULE_BUILD);
   exposeChatRuntime();
   // 2. 聊天根节点承载布局、按键范围与弹层。
@@ -162,7 +77,7 @@ export function mountChat(host: HTMLElement, link: ChatHostLink): MountedChat {
     <WebUiErrorBoundary>
       <TooltipProvider>
         <Suspense fallback={<div className="webui-entry-loading">正在载入界面…</div>}>
-          <DesktopChatApp />
+          <ChatFactories.Provider value={factories}><DesktopChatApp /></ChatFactories.Provider>
         </Suspense>
       </TooltipProvider>
     </WebUiErrorBoundary>,

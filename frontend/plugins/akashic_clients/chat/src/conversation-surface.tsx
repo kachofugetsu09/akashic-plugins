@@ -1,7 +1,6 @@
 import type { ConversationSurfaceState } from "@akashic/web-ui-v1";
 export type { SurfaceTurnAnchor, ConversationSurfaceState } from "@akashic/web-ui-v1";
 import { Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { createRoot } from "react-dom/client";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { Conversation, ConversationContent } from "@/components/ai-elements/conversation";
 import { ChatPortalContext, observeChatLayout } from "./chat-layout";
@@ -20,30 +19,20 @@ import { SelectionQuote } from "./selection-quote";
 import { ReplyActivityView } from "./message-view";
 import { PaperTooltipLayer } from "./paper-tooltip";
 import { timelineReplyGroups, timelineToolResults, type ReplyActivity } from "./message-timeline";
-import { ensureStylesheet } from "./mount";
 import { WebUiErrorBoundary } from "./webui-error-boundary";
 
 const noAction = () => {};
 const noTurnAction = async () => {};
 
-/** Presentation-only. The caller owns the transcript, effects and navigation. */
-export function mountConversationSurface(host: HTMLElement) {
-  ensureStylesheet();
-  const frame = document.createElement("div");
-  frame.className = "akashic-chat";
-  frame.dataset.akashicOwnSelection = "";
-  host.replaceChildren(frame);
-  // Set CSS breakpoints on this surface without moving the primary chat's portals or keyboard scope.
-  const stopLayout = observeChatLayout(frame, false);
-  const root = createRoot(frame);
-  return {
-    update(next: ConversationSurfaceState) {
-      root.render(<WebUiErrorBoundary><ChatPortalContext.Provider value={frame}><TooltipProvider><Suspense fallback={null}>
-        <ConversationSurface state={next} />
-      </Suspense></TooltipProvider></ChatPortalContext.Provider></WebUiErrorBoundary>);
-    },
-    dispose() { root.unmount(); stopLayout(); frame.remove(); },
-  };
+/** 跟随调用方的 React 树，共享上下文。每个实例独占布局观察器与弹层目标。 */
+export function ConversationContentView({ state }: { state: ConversationSurfaceState }) {
+  const [frame, setFrame] = useState<HTMLDivElement | null>(null);
+  useLayoutEffect(() => frame ? observeChatLayout(frame, false) : undefined, [frame]);
+  return <div className="akashic-chat" data-akashic-own-selection="" ref={setFrame}>
+    {frame && <WebUiErrorBoundary><ChatPortalContext.Provider value={frame}><TooltipProvider><Suspense fallback={null}>
+      <ConversationSurface state={state} />
+    </Suspense></TooltipProvider></ChatPortalContext.Provider></WebUiErrorBoundary>}
+  </div>;
 }
 
 function ConversationSurface({ state }: { state: ConversationSurfaceState }) {

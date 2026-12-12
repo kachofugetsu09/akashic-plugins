@@ -1,4 +1,4 @@
-/* Herdr 空间纸墨样式表：根节点与侧栏外壳直接复用 Core @akashic/chat-app-v1（ChatSpaceShell / Sidebar* 原语与 --ak-* / --chat-* 令牌），本文件仅定义 Herdr 专属内容与工作台，零全局 at-rule，纯合成层动效。 */
+/* Herdr 空间纸墨样式表：根节点与侧栏外壳直接复用 Core @akashic/web-ui-v1（ChatSpaceShell / Sidebar* 原语与 --ak-* / --chat-* 令牌），本文件仅定义 Herdr 专属内容与工作台，零全局 at-rule，纯合成层动效。 */
 
 .herdr-root {
   font-size: 14px;

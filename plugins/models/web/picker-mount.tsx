@@ -1,12 +1,8 @@
 import { createRoot } from "react-dom/client";
-import { ensureStylesheet } from "@akashic/chat-app-v1";
-import { ModelPickerBody, type ChatModelRuntime, type ModelPickerBodyProps } from "./capsule-picker";
+import type { ModelPickerBodyProps, WebFactoryReader } from "@akashic/web-ui-v1";
 
-export type { ChatModelRuntime };
-
-// 设置页是原生 DOM：在浮层里挂载与聊天胶囊同一个选择器主体，返回卸载函数。
-export function mountModelPicker(host: HTMLElement, props: ModelPickerBodyProps): () => void {
-  ensureStylesheet();
+export function mountModelPicker(factories: WebFactoryReader, host: HTMLElement, props: ModelPickerBodyProps): () => void {
+  const ModelPickerBody = factories.get("model.picker.v1");
   const root = createRoot(host);
   root.render(<ModelPickerBody {...props} />);
   return () => root.unmount();

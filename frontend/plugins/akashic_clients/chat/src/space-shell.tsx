@@ -16,7 +16,7 @@ import type {
   WorkbenchSplitterOptions,
 } from "@akashic/web-ui-v1";
 /**
- * 空间共享外壳与侧栏原语（@akashic/chat-app-v1）：
+ * 空间共享外壳与侧栏原语：
  * 让外部空间（如 Herdr）直接挂载在同一套 .akashic-chat 样式根、--chat-* / --ak-* 令牌、
  * 磁吸弹簧侧栏轨道、移动端抽屉过渡与 FLIP 项目树动效之上，确保设计语言单源同步。
  */
@@ -42,7 +42,6 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { ChatPortalContext, observeChatLayout } from "./chat-layout";
 import { followingInView, motionTiming, settle, slideClose, slideOpen } from "./motion";
-import { ensureStylesheet } from "./mount";
 import { NewChatIcon } from "./new-chat-icon";
 import { useExitPresence } from "./presence";
 import { SidebarEdgePull, SidebarExpandButton, SidebarRailResizer } from "./sidebar-rail-controls";
@@ -79,7 +78,6 @@ export function ChatSpaceShell({
   renderSidebar,
   children,
 }: ChatSpaceShellProps) {
-  ensureStylesheet();
   const [portalEl, setPortalEl] = useState<HTMLDivElement | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const setRootNode = useCallback((node: HTMLDivElement | null) => {

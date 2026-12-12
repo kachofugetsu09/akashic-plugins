@@ -15,6 +15,7 @@ import {
   validateThemeFamilyRegistration,
   type ThemeFamily,
 } from "../../../../../packages/akashic-theme/src/theme-runtime";
+import { loadPageProviders, WebFactoryTable } from "./webFactories";
 import { WebDataRegistry } from "./webData";
 import { WebNavigation } from "./webNavigation";
 
@@ -38,7 +39,7 @@ interface WebModulePayload {
 }
 
 /** 当前宿主运行时支持的最高 WebHostContext 能力版本；服务端要求更高版本时整页刷新而非原地注入不兼容模块。 */
-const SUPPORTED_HOST_PROTOCOL_VERSION = 3;
+const SUPPORTED_HOST_PROTOCOL_VERSION = 4;
 
 interface WebUiBootstrap {
   schemaVersion: 1;
@@ -135,6 +136,8 @@ class BrowserCatalogSession implements WebHostSession {
   private closed = false;
   private staleCatalog = false;
   private staleNotice: HTMLElement | null = null;
+  private readonly factories = new WebFactoryTable();
+  private readonly pageEffects: Disposer[] = [];
   private readonly data = new WebDataRegistry();
 
   constructor(
@@ -208,6 +211,22 @@ class BrowserCatalogSession implements WebHostSession {
       imported.catch(() => undefined);
       preimported.set(module.pluginId, imported);
     }
+    for (const provider of loadPageProviders()) {
+      const effects: Disposer[] = [];
+      let admitting = true;
+      try {
+        const { activate } = await provider.load();
+        const scope = this.factories.scope(provider.id, () => admitting, () => this.closed, effects);
+        const stop = activate(scope);
+        if (typeof stop !== "function") throw new Error("组件包必须返回清理函数");
+        this.pageEffects.push(...effects, stop);
+      } catch (reason) {
+        disposeReverse(effects);
+        this.errors.set(provider.id, asError(reason));
+      } finally {
+        admitting = false;
+      }
+    }
     for (const module of ordered) {
       const imported = preimported.get(module.pluginId);
       if (imported) await this.activateModule(module, imported);
@@ -215,6 +234,7 @@ class BrowserCatalogSession implements WebHostSession {
     this.flushInjections();
     this.rejectUnresolvedInjections();
     this.verifyContractUse();
+    this.factories.seal();
     this.admissionOpen = false;
     this.data.warmWhenIdle();
   }
@@ -286,6 +306,7 @@ class BrowserCatalogSession implements WebHostSession {
       activation.disposed = true;
       disposeReverse(activation.effects);
     }
+    disposeReverse(this.pageEffects);
     this.registeredThemes.length = 0;
     if (activeThemeOwner === this.themeOwnerToken && !options.keepThemes) {
       activeThemeOwner = null;
@@ -340,6 +361,7 @@ class BrowserCatalogSession implements WebHostSession {
     const keys = new Set<string>();
     const branding = this.branding;
     return {
+      factories: this.factories.scope(owner.module.pluginId, () => owner.admitting, () => owner.disposed, owner.effects),
       branding: {
         get assistantName() { return branding.current; },
         subscribe: (listener) => this.ownEffect(owner, branding.subscribe(listener)),

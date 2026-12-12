@@ -1,4 +1,4 @@
-import type { SurfaceTurnAnchor, TimelineMessage } from "@akashic/chat-app-v1";
+import type { SurfaceTurnAnchor, TimelineMessage } from "@akashic/web-ui-v1";
 import type { ChatItem } from "./types";
 
 function toolPresentation(name: string): { label?: string; icon?: { kind: "lucide"; name: string } } {
