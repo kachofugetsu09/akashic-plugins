@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 AdapterKind = Literal["notification", "foreground", "appops", "media", "device"]
+QueryAdapter = AdapterKind | Literal["interaction"]
 DeliveryKind = Literal["realtime", "batch"]
 RedactKind = Literal["full", "summary", "metadata_only"]
 
@@ -204,7 +205,7 @@ class StoredPhoneEvent:
 
 class RecentEventsParams(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    adapter: AdapterKind | None = None
+    adapter: QueryAdapter | None = None
     package_name: str | None = Field(default=None, min_length=1, max_length=256)
     device_id: str | None = Field(default=None, min_length=1, max_length=128)
     since_hours: float = Field(default=24.0, gt=0, le=720.0)
@@ -334,7 +335,7 @@ class PhoneEventStore:
         self,
         *,
         package_name: str | None = None,
-        adapter: AdapterKind | None = None,
+        adapter: QueryAdapter | None = None,
     ) -> int:
         clauses: list[str] = []
         args: list[object] = []

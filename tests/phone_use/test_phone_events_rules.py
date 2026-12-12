@@ -170,5 +170,40 @@ def test_purge_events_removes_only_target_noise(tmp_path: Path):
 
 def test_bundled_apk_version_matches_file():
     root = Path(__file__).resolve().parents[2] / "plugins" / "phone_use"
-    assert server_mod.BUNDLED_SHELL_VERSION == "0.8.0"
+    assert server_mod.BUNDLED_SHELL_VERSION == "0.9.0"
     assert (root / f"akashic-shell-v{server_mod.BUNDLED_SHELL_VERSION}.apk").is_file()
+
+
+def test_interactions_are_archive_only(tmp_path: Path):
+    from fastapi.testclient import TestClient
+
+    store = PhoneEventStore(tmp_path)
+    notify = AsyncMock()
+    app = server_mod.create_phone_app(server_mod.PhoneBridge(), event_store=store, on_events_ingested=notify)
+    click = {"event_id": "ui:1", "adapter": "interaction", "event_type": "click",
+             "package_name": "org.example.reader", "payload": {"control": "定时关闭", "selected": True}}
+    ordinary = {"event_id": "media:1", "adapter": "media", "package_name": "org.example.reader"}
+    blocked = [{**ordinary, "event_id": pkg, "package_name": pkg} for pkg in (
+        "com.ss.android.lark", "com.larksuite.suite.beta", "com.volcengine.corplink", "com.arraynetworks.authentication",
+    )]
+    with TestClient(app) as client:
+        with client.websocket_connect("/api/phone/ws") as ws:
+            ws.send_json({"type": "hello", "device_id": "test", "supports_snapshot_ref": True,
+                          "supports_events": True, "supports_tree_v2": True, "shell_version": "0.9.0"})
+            assert ws.receive_json()["interaction_archive"] is True
+
+        def send(batch):
+            reply = client.post("/api/phone/events", json={"device_id": "test", "events": batch})
+            assert reply.status_code == 200 and reply.json()["ok"]
+            return reply.json()["accepted"]
+
+        assert send([click, *blocked]) == 1
+        assert send([click]) == 0
+        notify.assert_not_awaited()
+        assert send([{**click, "event_id": "ui:2"}, ordinary]) == 2
+        notify.assert_awaited_once()
+        assert [ev.adapter for ev in notify.await_args.args[0]] == ["media"]
+    assert store.query_recent_events()["count"] == 3
+    assert tools_mod.PhoneEventsInput(adapter="interaction").adapter == "interaction"
+    rows = store.query_recent_events(adapter="interaction")
+    assert rows["count"] == 2 and rows["events"][0]["payload"] == click["payload"]

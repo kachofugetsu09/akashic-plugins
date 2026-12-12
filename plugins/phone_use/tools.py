@@ -28,9 +28,9 @@ from plugins.turn_projection.contract import TurnProjection
 from .bridge import PhoneBridge, PhoneNodeError
 from .contract import PhoneActionKind, PhoneApp, PhoneDisplayTarget, PhoneScreenSnapshot
 from .events import (
-    AdapterKind,
     PhoneEventStore,
     PhoneSubscriptionRule,
+    QueryAdapter,
 )
 from .safety import format_screen_snapshot
 
@@ -388,7 +388,7 @@ class PhoneEventsInput(BaseModel):
         default="recent_events",
         description="recent_events（查询最近事件）、app_sessions（前台应用会话时长）、current_state（最近一次前台/媒体/设备状态）",
     )
-    adapter: AdapterKind | None = Field(default=None, description="按适配器过滤：notification / foreground / appops / media / device")
+    adapter: QueryAdapter | None = Field(default=None, description="按适配器过滤：notification / foreground / appops / media / device / interaction（仅归档）")
     package_name: str | None = Field(default=None, min_length=1, max_length=256)
     device_id: str | None = Field(default=None, min_length=1, max_length=128)
     since_hours: float = Field(default=24.0, gt=0, le=720.0)
