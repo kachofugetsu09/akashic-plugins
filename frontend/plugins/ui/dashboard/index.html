@@ -21,6 +21,7 @@
       .map((url) => [url, fetch(url, {headers: {Accept: "application/json"}})
         .then((response) => ({response, at: performance.now()}), () => null)]));
   </script>
+  <!-- COMPAT_V3_BRIDGE 旧 SDK 只在旧模块显式引用时下载。 -->
   <script type="importmap">
   {
     "imports": {

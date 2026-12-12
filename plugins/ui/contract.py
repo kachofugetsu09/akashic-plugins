@@ -110,6 +110,8 @@ class UiBranding:
 
 
 class UiRegistry(Protocol):
+    host_protocol_version: int
+
     @property
     def root_instance_token(self) -> object: ...
 

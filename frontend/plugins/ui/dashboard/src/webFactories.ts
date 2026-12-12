@@ -29,6 +29,10 @@ export class WebFactoryTable {
 
   scope(owner: string, admitting: () => boolean, disposed: () => boolean, effects: WebUiDisposer[]): WebFactoryRegistry {
     const reader: WebFactoryReader = {
+      has: (name) => {
+        if (disposed() || !this.sealed) throw new Error("只能在组件目录生效期间查询");
+        return this.selected.has(name);
+      },
       get: <K extends Name>(name: K): WebFactories[K] => {
         if (disposed()) throw new Error(`${owner} 已卸载`);
         if (!this.sealed) throw new Error(`请在渲染时读取 ${name}`);

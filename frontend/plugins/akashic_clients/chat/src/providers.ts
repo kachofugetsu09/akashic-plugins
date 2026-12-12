@@ -37,7 +37,7 @@ export function defaultFactories(reader: WebFactoryReader): SpaceFactories & Mod
 }
 
 export function provideComponents(factories: WebFactoryRegistry) {
-  const defaults = defaultFactories({ get: factories.get });
+  const defaults = defaultFactories({ get: factories.get, has: factories.has });
   for (const name of Object.keys(defaults) as (keyof typeof defaults)[]) {
     factories.provide(name, defaults[name]);
   }

@@ -14,4 +14,9 @@ inject = (UI,)
 
 
 async def apply(ctx: Context) -> None:
-    _ = await ctx.require(UI).register(ctx, web="web_module.js", theme_only=True)
+    registry = ctx.require(UI)
+    # COMPAT_V3_BRIDGE 旧宿主仍可按普通模块加载完整配色。
+    if hasattr(registry, "host_protocol_version"):
+        _ = await registry.register(ctx, web="web_module.js", theme_only=True)
+    else:
+        _ = await registry.register(ctx, web="web_module.js")

@@ -1809,6 +1809,11 @@ export function activate(ctx: WebHostContextV1): WebUiDisposer {
       subscribeStatus: statusBus.subscribe,
       render(host: HTMLElement, _view?: unknown, rawProps?: unknown) {
         const props = (rawProps ?? {}) as ShellPropsLike;
+        // COMPAT_V3_BRIDGE
+        if (!ctx.factories || !ctx.factories.has("space.sidebar.v1")) {
+          host.textContent = "Herdr 需要更新界面插件，请运行 pkg upgrade ui conversation-ui。";
+          return () => host.replaceChildren();
+        }
         const factories = bindSpaceFactories(ctx.factories);
         const root = createRoot(host);
         root.render(

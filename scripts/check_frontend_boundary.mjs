@@ -47,7 +47,7 @@ function units(pluginDirs) {
       if (!statSync(base).isDirectory()) continue;
       // 有 web/ 源码目录时，插件根下的 web_module.* 是构建产物；没有时它就是手写源码。
       const roots = existsSync(join(base, "web")) ? [join(base, "web")]
-        : readdirSync(base).filter((f) => /^web_module\.(js|css)$/.test(f)).map((f) => join(base, f));
+        : readdirSync(base).filter((f) => /^web_module(?:_v3)?\.(js|css)$/.test(f)).map((f) => join(base, f));
       out.push({ name: plugin, host: false, public: false, roots: roots.filter(existsSync), pythonRoot: base });
     }
   }
@@ -207,6 +207,8 @@ function checkImports(unit, file, report) {
         (id.startsWith(".") && relative(join(repoRoot, "packages/akashic-web-ui-v1"), target).startsWith("..")))) {
         report("host-names-plugin", file, path.getStart(source), id);
       }
+      // COMPAT_V3_BRIDGE 只有上一版聊天入口可使用旧 SDK，禁止增加消费者。
+      if (id === "@akashic/chat-app-v1" && file.path === join(repoRoot, "plugins/conversation_ui/web_module_v3.js")) return;
       if (id.startsWith("@/") || id.startsWith("@akashic/chat-app-")
         || (id.startsWith(".") && (!privateSource.startsWith("..") && !((unit.name === "root" || unit.name === "sdk:web-ui") && privateSource.startsWith("ui/dashboard/"))
           || (!peer.startsWith("..") && peer.split("/")[0] !== unit.name)))) {

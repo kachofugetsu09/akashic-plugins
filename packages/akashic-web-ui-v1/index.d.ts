@@ -213,6 +213,7 @@ export interface WebThemeRegistry {
 }
 
 export interface WebFactoryReader {
+  has(name: keyof WebFactories): boolean;
   /** 目录激活结束后按版本取实现。缺失时抛出含调用方和组件名的错误。 */
   get<K extends keyof WebFactories>(name: K): WebFactories[K];
 }

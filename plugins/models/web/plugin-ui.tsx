@@ -173,8 +173,14 @@ const definition: PluginUiDefinition = {
     "message.meta": { mount: answerUsage },
     "composer.status": { mount: callSummary },
     "composer.toolbar": {
-      mount: (host, context) => render(host, <ModelCapsule context={context} composer={context.composer}
-        ModelCapsulePicker={context.factories.get("model.capsule.v1")} />),
+      mount: (host, context) => {
+        // COMPAT_V3_BRIDGE
+        if (!context.factories || !context.factories.has("model.capsule.v1")) {
+          return render(host, <span>选择模型需要更新界面插件，请运行 pkg upgrade ui conversation-ui。</span>);
+        }
+        return render(host, <ModelCapsule context={context} composer={context.composer}
+          ModelCapsulePicker={context.factories.get("model.capsule.v1")} />);
+      },
     },
     "sidebar.panels": usagePanel,
   },

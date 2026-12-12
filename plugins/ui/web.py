@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import json
 import os
 import re
@@ -16,6 +17,7 @@ from tree_sitter import Language, Node, Parser, Query, QueryCursor
 from plugins.ui.contract import WebBundle, WebModuleAsset, WebModuleDescriptor, WebUiCatalog
 
 
+HOST_PROTOCOL_VERSION = 4
 WEB_MODULE_MAX_BYTES = 4 * 1024 * 1024
 WEB_STYLESHEET_MAX_BYTES = 1024 * 1024
 WEB_CATALOG_MAX_BYTES = 16 * 1024 * 1024
@@ -131,6 +133,9 @@ def resolve_web_module(
     ):
         raise RuntimeError(f"插件 web module 无效: {declared}")
     module = _read_text(module_path, WEB_MODULE_MAX_BYTES, "web module")
+    # COMPAT_V3_BRIDGE 保留一个发布周期。记录仍使用旧入口的已安装插件。
+    if "@akashic/chat-app-v1" in module:
+        logging.getLogger(__name__).warning("deprecated_web_sdk sdk=chat-app-v1 plugin=%s", root.name)
     bundle = _read_bundle(root, module)
     if bundle and (theme_only or declared != "web_module.js"):
         raise RuntimeError("分块只能属于普通 web_module.js")
@@ -228,7 +233,7 @@ def encode_web_ui_bootstrap(catalog: WebUiCatalog, snapshot_id: str, *, assistan
 
     payload = {
         "schemaVersion": 1,
-        "hostProtocolVersion": 4,
+        "hostProtocolVersion": HOST_PROTOCOL_VERSION,
         "snapshotId": snapshot_id,
         "catalogId": catalog.identity,
         "assistantName": assistant_name,

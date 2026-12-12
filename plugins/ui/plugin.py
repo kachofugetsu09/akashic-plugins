@@ -41,7 +41,7 @@ from .plugin_ui import PluginUiSlots
 from .queries import LivePluginUiProvider
 from plugins.ui.contract import PLUGIN_UI, MESSAGE_DISPLAY
 from .message_display import project_message_rows
-from .web import build_web_ui_catalog, encode_web_ui_bootstrap, resolve_web_module
+from .web import HOST_PROTOCOL_VERSION, build_web_ui_catalog, encode_web_ui_bootstrap, resolve_web_module
 
 api_version = 3
 name = "ui"
@@ -72,6 +72,8 @@ class ConfigRequest(BaseModel):
 
 class Ui:
     """一个 Root 的唯一 UI 注册表；关闭不删除代码或插件数据。"""
+
+    host_protocol_version = HOST_PROTOCOL_VERSION
 
     def __init__(self, ctx: Context, routes: tuple[object, ...]) -> None:
         self._ctx = ctx
