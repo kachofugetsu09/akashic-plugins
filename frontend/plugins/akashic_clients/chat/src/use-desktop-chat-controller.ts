@@ -1,73 +1,53 @@
-import { CONNECTION_ABORTED, runConnection, sleepInterruptible } from "./chat-connection";
-import { useHistoryWindow } from "./history-window";
-import { mergeTimelineMessages, readMessageLogFrame, type ReplyActivity, type TimelineMessage, type TimelineReply } from "./message-timeline";
-import { startTransition, useCallback, useEffect, useMemo, useRef, useState, type SetStateAction } from "react";
 import { createUuid, createUuidV7 } from "./browser-uuid.ts";
-import type { ChatMessage } from "./chat-message";
-import type { ComposerFile } from "./desktop-composer";
-import { invalidatePluginUiSession, receivePluginUiEvent, receivePluginUiSlotInvalidated, resetPluginUiEvents } from "./plugin-ui-events";
-import { loadWebPluginCatalogPatiently, recheckWebPluginCatalog, usePluginUiCatalogVersion } from "./plugin-ui-catalog";
-import { onPageShown } from "./plugin-ui-visibility";
-import { groupKey, useNavigationGroupSections, type GroupRef, type NavigationGroupsState } from "./navigation-groups";
-import { useIdentityDestination, type IdentityDestinationState } from "./navigation-destinations";
-import type { DestinationSource } from "./plugin-ui-runtime";
-import { useNavigationPins } from "./use-navigation-pins";
-import { readSessionActivityFrame, useSessionActivity, type SessionHead } from "./use-session-activity";
-import { StreamProjectionStore } from "./stream-projection";
-import { canProjectWebStreamWithoutRoot, publishWebStreamChanges } from "./web-stream-projection";
-import { isGeneratingChatStatus, replyChatStatus, type ChatStatus } from "./web-chat-status";
-import { reportShellSession } from "./shell-rail-actions";
+import { startTransition, type SetStateAction, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ChatRequestError,
+  appendTailSnapshot,
   chatHistoryPage,
   errorMessage,
   fetchChatJson,
   isAbortError,
-  appendTailSnapshot, mergeRecentSessions, readSessionsSnapshot, readTailSnapshot, sessionPage, snapshotChanges, writeSessionsSnapshot,
-  writeTailSnapshot,
-  type SessionsRefresh, type SessionsRefreshTrigger,
+  mergeRecentSessions,
+  readSessionsSnapshot,
   renameChatSession,
+  sessionPage,
   setChatSessionDeleted,
+  snapshotChanges,
+  type SessionRow,
+  type SessionsRefresh,
+  type SessionsRefreshTrigger,
+  type WebShellState,
   uploadFiles,
   webShellState,
-  type SessionRow,
-  type WebShellState,
+  writeSessionsSnapshot,
+  writeTailSnapshot,
 } from "./web-chat-data";
-import {
-  sessionLabel,
-  uploadedFileToAttachment,
-} from "./web-chat-message-data";
-import { parseChatFrame, sendWhenOpen } from "./web-chat-transport";
-import type { DesktopSidebarSession } from "./desktop-sidebar";
-import { useSteers, type SteerResult } from "./use-steers";
+import { groupKey, type GroupRef, type NavigationGroupsState, useNavigationGroupSections } from "./navigation-groups";
+import { loadWebPluginCatalogPatiently, recheckWebPluginCatalog, usePluginUiCatalogVersion } from "./plugin-ui-catalog";
+import { StreamProjectionStore } from "./stream-projection";
+import type { ChatMessage } from "./chat-message";
+import { mergeTimelineMessages, readMessageLogFrame, type ReplyActivity, type TimelineMessage, type TimelineReply } from "./message-timeline";
+import { canProjectWebStreamWithoutRoot, publishWebStreamChanges } from "./web-stream-projection";
 import { webTurnTrace } from "./web-turn-trace";
-import { composerContributions, notifyComposerSent, useComposerContributions, type ComposerInputPart } from "./composer-contributions";
+import { isGeneratingChatStatus, replyChatStatus, type ChatStatus } from "./web-chat-status";
+import { type SteerResult, useSteers } from "./use-steers";
+import { SESSION_TAIL_CACHE_LIMIT, SESSION_TAIL_FRESH_MS, seedTailCache, type SessionTail } from "./session-tail";
+import { useNavigationPins } from "./use-navigation-pins";
+import { reportShellSession } from "./shell-rail-actions";
+import { useHistoryWindow } from "./history-window";
+import { readSessionActivityFrame, type SessionHead, useSessionActivity } from "./use-session-activity";
+import { composerContributions, notifyComposerSent, type ComposerInputPart, useComposerContributions } from "./composer-contributions";
+import { invalidatePluginUiSession, receivePluginUiEvent, receivePluginUiSlotInvalidated, resetPluginUiEvents } from "./plugin-ui-events";
+import { CONNECTION_ABORTED, runConnection, sleepInterruptible } from "./chat-connection";
+import { parseChatFrame, sendWhenOpen } from "./web-chat-transport";
+import { checkRuntimeState, pageBuild, pageBuildOutdated } from "./chat-version";
+import { onPageShown } from "./plugin-ui-visibility";
+import { type IdentityDestinationState, useIdentityDestination } from "./navigation-destinations";
+import type { DestinationSource } from "./plugin-ui-runtime";
+import type { ComposerFile } from "./desktop-composer";
+import { sessionLabel, uploadedFileToAttachment } from "./web-chat-message-data";
+import { shareSidebarRows } from "./sidebar-rows";
 
-/** 回访会话时先展示的尾页快照；只做展示缓存，事实仍以服务端分页与实时帧为准。 */
-interface SessionTail {
-  items: TimelineMessage[];
-  throughSeq: number;
-  beforeSeq: number | null;
-  hasMore: boolean;
-  deleted: boolean;
-  fetchedAt: number;
-}
-
-const SESSION_TAIL_CACHE_LIMIT = 8;
-
-// 本机快照放进尾页缓存但不算新鲜：激活会话时先显示，再照常读最新尾页替换。
-function seedTailCache(): Map<string, SessionTail> {
-  const snapshot = readTailSnapshot();
-  if (!snapshot) return new Map();
-  try {
-    const page = chatHistoryPage(snapshot.payload, "本机会话快照");
-    if (page.items.some((row) => row.session_id !== snapshot.sessionId)) return new Map();
-    return new Map([[snapshot.sessionId, { items: page.items, throughSeq: page.throughSeq, beforeSeq: page.beforeSeq,
-      hasMore: page.hasMore, deleted: page.deleted, fetchedAt: 0 }]]);
-  } catch { return new Map(); }
-}
-// 新鲜快照激活时不再重复拉尾页；超过窗口或实时跟随断档仍回到权威分页。
-const SESSION_TAIL_FRESH_MS = 30_000;
 const SEND_ACK_TIMEOUT_MS = 10_000;
 const SEND_ATTEMPTS = 3;
 
@@ -101,54 +81,6 @@ class SendFailed extends Error {}
 class HistoryUnavailable extends Error {}
 
 const RECONNECTING_NOTICE = "连接已断开，正在重新连接…";
-
-function sameScope(a: Readonly<Record<string, string>> | undefined, b: Readonly<Record<string, string>> | undefined): boolean {
-  if (a === b) return true;
-  const aEntries = Object.entries(a ?? {});
-  const bRecord = b ?? {};
-  const bEntries = Object.entries(bRecord);
-  return aEntries.length === bEntries.length && aEntries.every(([key, value]) => bRecord[key] === value);
-}
-
-/** 目录行的结构共享缓存：字段全等的会话跨渲染复用同一对象，侧栏行 memo 才能命中。 */
-const sidebarRowCache = new Map<string, DesktopSidebarSession>();
-
-function shareSidebarRows(rows: DesktopSidebarSession[]): DesktopSidebarSession[] {
-  const shared = rows.map((row) => {
-    const kept = sidebarRowCache.get(row.id);
-    const reusable = kept && kept.title === row.title && kept.preview === row.preview
-      && kept.updatedAt === row.updatedAt && kept.createdAt === row.createdAt
-      && kept.active === row.active && kept.status === row.status && kept.scoped === row.scoped
-      && sameScope(kept.scope, row.scope);
-    return reusable ? kept : row;
-  });
-  sidebarRowCache.clear();
-  for (const row of shared) sidebarRowCache.set(row.id, row);
-  return shared;
-}
-// 页面版本：挂载入口给出构建时写入的版本；夹具页面没有，不做版本核对。
-let pageBuild: string | null = null;
-
-export function setPageBuild(build: string): void {
-  pageBuild = build;
-}
-
-const PAGE_BUILD_RETRY_MS = [2_000, 5_000, 15_000];
-
-function pageBuildOutdated(state: WebShellState): boolean {
-  return Boolean(pageBuild && state.build && state.build !== pageBuild);
-}
-
-// 服务端升级后旧页面的展示合同或后端代码可能已更新：每次连上都对照页面自带的版本与首次见到的 commit。
-// 读取失败（重启中的短暂 503 等）按退避有限重试；live 为假时本次连接已结束，不再重试。
-function checkRuntimeState(onState: (state: WebShellState) => void, live: () => boolean, attempt = 0) {
-  void fetchChatJson<unknown>("/api/shell/state").then(webShellState).then((state) => {
-    onState(state);
-  }).catch(() => {
-    const delay = PAGE_BUILD_RETRY_MS[attempt];
-    if (delay !== undefined) window.setTimeout(() => { if (live()) checkRuntimeState(onState, live, attempt + 1); }, delay);
-  });
-}
 
 export function useDesktopChatController() {
   const [surface, setSurface] = useState<"chat" | "runtime">(

@@ -13,7 +13,7 @@ import { notifyShown } from "./plugin-ui-visibility";
 import { setShellRailActions } from "./shell-rail-actions";
 import { setShellSpaces } from "./shell-spaces";
 import { receiveWorkbenchQuote, setWorkbenchIntents } from "./shell-workbench";
-import { setPageBuild } from "./use-desktop-chat-controller";
+import { setPageBuild } from "./chat-version";
 import { WebUiErrorBoundary } from "./webui-error-boundary";
 
 import type { MountedChat, WebFactoryReader } from "@akashic/web-ui-v1";
