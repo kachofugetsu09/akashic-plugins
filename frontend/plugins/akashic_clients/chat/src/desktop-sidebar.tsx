@@ -6,8 +6,9 @@ import {
   ArrowUpToLine,
   X,
 } from "lucide-react";
+import { chatLayout, subscribeChatLayout } from "./chat-layout";
 import { NewChatIcon } from "./new-chat-icon";
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from "react";
 import { useAssistantName } from "./assistant-name";
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuRadioGroup,
@@ -155,16 +156,26 @@ function useRovingTabStop(sidebarRef: RefObject<HTMLElement | null>) {
 // 补齐一次就不再回退：搜索（靠 hidden 收窄，要求全部行已挂载）与 End 键都会立即补齐。
 const FIRST_SESSION_ROWS = 120;
 const SESSION_ROW_BATCH = 200;
-function useProgressiveRows(total: number, searching: boolean, initialRows = FIRST_SESSION_ROWS): { count: number; completeNow: () => void } {
-  const [mounted, setMounted] = useState(initialRows);
+function useProgressiveRows(total: number, searching: boolean, initialRows?: number) {
+  const tail = useRef<HTMLDivElement>(null);
+  const [mounted, setMounted] = useState(initialRows ?? FIRST_SESSION_ROWS);
   if (searching && Number.isFinite(mounted)) setMounted(Number.POSITIVE_INFINITY);
   useEffect(() => {
     if (mounted >= total) return;
+    // 抽屉通常只用来点首屏或切换空间。靠近尾部才追加，避免动画期间补挂整个目录。
+    const marker = tail.current;
+    if (initialRows && marker && typeof IntersectionObserver !== "undefined") {
+      const observer = new IntersectionObserver(([entry]) => {
+        if (entry?.isIntersecting) setMounted((count) => count === mounted ? count + initialRows : count);
+      }, { root: marker.parentElement, rootMargin: "0px 0px 240px" });
+      observer.observe(marker);
+      return () => observer.disconnect();
+    }
     const timer = window.setTimeout(() => setMounted((count) => count + SESSION_ROW_BATCH), 30);
     return () => window.clearTimeout(timer);
-  }, [mounted, total]);
+  }, [mounted, total, initialRows]);
   const completeNow = useCallback(() => setMounted(Number.POSITIVE_INFINITY), []);
-  return { count: searching ? total : Math.min(mounted, total), completeNow };
+  return { tail, count: searching ? total : Math.min(mounted, total), completeNow };
 }
 
 // 焦点在行上时 ↑↓ 逐行、Home/End 到首末行，从第一行再按 ↑ 回到搜索框。
@@ -278,7 +289,7 @@ export interface DesktopSidebarProps {
   onOpenPanels?: (open: () => void) => void;
   /** 手机抽屉里点底部动作（如功能设置）：抽屉先关再执行。抽屉是模态框，开着时 body 不接收指针，压在上面的设置页点不动。 */
   onRailAction?: (activate: () => void) => void;
-  /** 首帧同步挂载的最近会话上限；手机抽屉按首屏可见范围收紧，其余由宏任务分批补齐。 */
+  /** 首帧同步挂载的最近会话上限；手机抽屉按首屏可见范围收紧，其余临近列表尾部时追加。 */
   initialSessionRows?: number;
 }
 
@@ -473,7 +484,10 @@ export const DesktopSidebar = memo(function DesktopSidebar({
       && (groups?.ready !== false || !Object.values(session.scope ?? {}).some(Boolean)))
       .map((session) => sessionViews.get(session.id) ?? session),
     [sortedSessions, pinnedSessions, groupOf, sessionViews, groups?.ready]);
-  const { count: mountedRecent, completeNow: completeRecentRows } = useProgressiveRows(recentSessions.length, searching, initialSessionRows);
+  // 保留桌面侧栏自身的表单、搜索和弹层状态，不在紧凑模式再挂一份隐藏的最近会话。
+  const compact = useSyncExternalStore(subscribeChatLayout, () => chatLayout().compact);
+  const recentCount = rail && compact ? 0 : recentSessions.length;
+  const { tail, count: mountedRecent, completeNow: completeRecentRows } = useProgressiveRows(recentCount, searching, initialSessionRows);
   const focusEndRef = useRef(false);
   const completeRowsForEnd = useCallback(() => {
     if (mountedRecent >= recentSessions.length) return false;
@@ -758,6 +772,7 @@ export const DesktopSidebar = memo(function DesktopSidebar({
         onSessionPrefetch={onPrefetchSession}
         pendingSessionId={pendingSessionId}
       />
+      {initialSessionRows && mountedRecent < recentCount ? <div ref={tail} aria-hidden="true" /> : null}
       {activeSessionId && <PluginUiSlot name="drawer.panel" sessionId={activeSessionId} quiet />}
       </div>
       {/* 底栏：扩展面板收在功能设置左侧；两项均无时由 :empty 隐藏。 */}
