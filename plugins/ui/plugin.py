@@ -82,6 +82,7 @@ class Ui:
         self._brandings: dict[str, tuple[Context, UiBranding]] = {}
         self._last_branding: UiBranding | None = None
         # bootstrap 字节只随目录或 generation 变化；每次请求重编码 1MB JSON 会占住事件循环。
+        self._catalog_cache: tuple[tuple[str, ...], WebUiCatalog] | None = None
         self._bootstrap_cache: tuple[tuple[str, str, str], bytes] | None = None
 
     def _is_updating(self) -> bool:
@@ -191,7 +192,7 @@ class Ui:
         module = None
         if web is not None:
             _path(root, web, ".js")
-            asset = resolve_web_module(root, web, requires=requires, provides=provides,
+            asset = resolve_web_module(root, web, plugin_id=owner, requires=requires, provides=provides,
                                        contract_digests=tuple(sorted(digests.items())),
                                        fact_root=ctx.runtime.data_dir / "web-module-facts")
             assert asset is not None
@@ -264,11 +265,16 @@ class Ui:
         return registration.effect
 
     def catalog(self) -> WebUiCatalog:
-        return build_web_ui_catalog(tuple(
+        active = tuple(
             entry.web for _, entry in sorted(self._entries.items())
             if entry.web is not None and entry.initialized
             and entry.ctx.fiber.state is FiberState.ACTIVE
-        ))
+        )
+        # 注册项冻结，激活集合可以在初始化/停用之间变化。按注册身份复用摘要与契约校验。
+        key = tuple(item.registration_uuid for item in active)
+        if self._catalog_cache is None or self._catalog_cache[0] != key:
+            self._catalog_cache = (key, build_web_ui_catalog(active))
+        return self._catalog_cache[1]
 
     def bindings(self) -> tuple[DashboardBinding, ...]:
         return tuple(

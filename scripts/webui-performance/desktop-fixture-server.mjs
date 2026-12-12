@@ -204,7 +204,7 @@ export async function startDesktopFixtureServer(root, { port = 0, historyCount =
       if (!item) return response.writeHead(404).end();
       if (bundle[2] === "web_module.js") {
         response.writeHead(200, { "content-type": "text/javascript" });
-        return response.end(item.module);
+        return response.end(readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), "../../plugins", item.directory, "web_module.js")));
       }
       if (!bundle[2].startsWith("static/web/")) return response.writeHead(404).end();
       assetRoot = chatAppRoot ?? root;

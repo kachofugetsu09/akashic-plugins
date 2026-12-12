@@ -89,11 +89,13 @@ def stage_tree(synth: Path, source: str, name: str, bare: Path, load_manifest) -
         if (generated / "static").is_dir():
             shutil.copytree(generated / "static", package / "static", dirs_exist_ok=True, symlinks=True)
         # COMPAT_V3_BRIDGE 只保留旧客户端已发布的不可变静态树，改新聊天不会推进通道分支。
-        if name == "akashic_clients" and subprocess.run(
-            ["git", "show-ref", "--verify", "--quiet", "refs/heads/release/akashic_clients"], cwd=bare
-        ).returncode == 0:
-            legacy = "94e5cdece8522c27fa2fe8d1be6f708fa9898723"
-            data = subprocess.check_output(["git", "archive", "--format=tar", legacy], cwd=bare)
+        if name == "akashic_clients":
+            ref = "refs/heads/release/akashic_clients:static/chat"
+            result = subprocess.run(["git", "rev-parse", "--verify", "--quiet", ref], cwd=bare,
+                                    capture_output=True, text=True)
+            if result.returncode or result.stdout.strip() != "94e5cdece8522c27fa2fe8d1be6f708fa9898723":
+                raise ValueError("v3 过渡资源缺失或不匹配，需通过 --remote 获取已核对的 release/akashic_clients")
+            data = subprocess.check_output(["git", "archive", "--format=tar", ref], cwd=bare)
             with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as stream:
                 stream.extractall(package / "static/chat", filter="data")
         _copy_declared_generated_assets(generated, package)

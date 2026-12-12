@@ -34,6 +34,7 @@ function moduleUrl(pluginId: string, sha256: string): string {
 
 async function importModuleFromBytes(module: WebModulePayload): Promise<WebModuleExports> {
   // 只有真正执行内联字节时才支付整模块哈希;URL import 的字节由服务端按摘要围栏。
+  if (module.module === null) throw new Error("分块入口不能通过内联字节加载");
   await verifyAssetAsync(module.module, module.moduleBytes, module.moduleSha256);
   const url = URL.createObjectURL(new Blob([module.module], { type: "text/javascript" }));
   try {

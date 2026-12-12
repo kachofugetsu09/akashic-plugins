@@ -269,6 +269,7 @@ jobs:
           for path in modules:
               resolve_web_module(path.parent, path.name)
           PY
+          PYTHONPATH=. .venv/bin/python scripts/verify_web_delivery.py
 
       - name: Verify shared components, theme updates and responsive layout
         working-directory: synth

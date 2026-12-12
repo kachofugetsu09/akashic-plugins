@@ -46,7 +46,7 @@ _WEB_MODULE_IMPORTS = frozenset(
 @dataclass(frozen=True)
 class WebBundle:
     digest: str
-    style_digest: str
+    style_digest: str | None
     files: Mapping[str, bytes]
 
     @property
@@ -74,8 +74,35 @@ def _module_kind(entry: Path) -> str:
     return raw["kind"]
 
 
-_FILE_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*\.(?:m?js|css|woff2?|ttf|svg|png|webp|json|txt|wasm)")
+MEDIA_TYPES = {
+    ".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css",
+    ".woff": "font/woff", ".woff2": "font/woff2", ".ttf": "font/ttf",
+    ".svg": "image/svg+xml", ".png": "image/png", ".webp": "image/webp",
+    ".json": "application/json", ".txt": "text/plain", ".wasm": "application/wasm",
+}
+_FILE_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
 _MAX_BUNDLE_BYTES = 64 * 1024 * 1024
+
+
+def _validate_bundle_styles(files: Mapping[str, bytes]) -> None:
+    """共享样式可引用本包资源和宿主字体，禁止导入其他样式或跨包取文件。"""
+    for name, body in files.items():
+        if not name.endswith(".css"):
+            continue
+        css = _CSS_COMMENT.sub("", body.decode("utf-8"))
+        # 先还原 CSS 标识符中的转义，否则 @\69mport 和 u\72l 可绕开资源检查。
+        css = re.sub(r"\\([0-9a-fA-F]{1,6})\s?|\\([^\r\n\f])",
+                     lambda m: chr(min(int(m[1], 16), 0x10FFFF)) if m[1] else m[2], css)
+        if re.search(r"@import\b|(?:image-set|src)\s*\(", css, re.IGNORECASE):
+            raise RuntimeError(f"分块样式不能导入外部资源: {name}")
+        for _, raw in _CSS_URL.findall(css):
+            url = raw.strip()
+            if url.startswith(("data:", "#")):
+                continue
+            if re.fullmatch(r"/dashboard/assets/[\w.-]+\.(?:woff2?|ttf)", url):
+                continue
+            if not url.startswith("./") or "static/web/" + url[2:] not in files:
+                raise RuntimeError(f"分块样式引用越界或缺失: {name} -> {url[:100]}")
 
 
 def _read_bundle(root: Path, module: str) -> WebBundle:
@@ -86,7 +113,8 @@ def _read_bundle(root: Path, module: str) -> WebBundle:
     files = {"web_module.js": module.encode()}
     remaining = _MAX_BUNDLE_BYTES
     for path in sorted(folder.iterdir()):
-        if not _FILE_NAME.fullmatch(path.name) or path.is_symlink() or not path.is_file():
+        if (not _FILE_NAME.fullmatch(path.name) or path.suffix not in MEDIA_TYPES
+                or path.is_symlink() or not path.is_file()):
             raise RuntimeError(f"插件 web 分块无效: {path.name}")
         if path.stat().st_size > remaining or len(files) > 1024:
             raise RuntimeError("插件 web 分块超过预算")
@@ -95,15 +123,18 @@ def _read_bundle(root: Path, module: str) -> WebBundle:
         if remaining < 0:
             raise RuntimeError("插件 web 分块超过预算")
         files[f"static/web/{path.name}"] = data
-    if "static/web/style.css" not in files:
-        raise RuntimeError("分块缺少共享样式 static/web/style.css")
+    _validate_bundle_styles(files)
     # 独立样式有自己的内容地址。只换样式不使旧 JS 的懒加载路径失效。
-    style = files.pop("static/web/style.css")
-    style_digest = hashlib.sha256(style).hexdigest()
+    style = files.pop("static/web/style.css", None)
+    style_digest = hashlib.sha256(style).hexdigest() if style is not None else None
     digest = hashlib.sha256()
     for name, content in files.items():
         digest.update(name.encode() + b"\0" + hashlib.sha256(content).digest())
-    files[f"static/web/style-{style_digest}.css"] = style
+    if style is not None:
+        path_key = f"static/web/style-{style_digest}.css"
+        if path_key in files:
+            raise RuntimeError("分块占用了共享样式地址")
+        files[path_key] = style
     return WebBundle(digest.hexdigest(), style_digest, MappingProxyType(files))
 
 
@@ -146,6 +177,7 @@ def resolve_web_module(
     plugin_dir: Path,
     declared: str | None,
     *,
+    plugin_id: str | None = None,
     requires: tuple[str, ...] = (),
     provides: tuple[str, ...] = (),
     contract_digests: tuple[tuple[str, str], ...] = (),
@@ -169,8 +201,8 @@ def resolve_web_module(
         raise RuntimeError(f"插件 web module 无效: {declared}")
     module = _read_text(module_path, WEB_MODULE_MAX_BYTES, "web module")
     # COMPAT_V3_BRIDGE 保留一个发布周期。记录仍使用旧入口的已安装插件。
-    if "@akashic/chat-app-v1" in module:
-        logging.getLogger(__name__).warning("deprecated_web_sdk sdk=chat-app-v1 plugin=%s", root.name)
+    if plugin_id and "@akashic/chat-app-v1" in module:
+        logging.getLogger(__name__).warning("deprecated_web_sdk sdk=chat-app-v1 plugin=%s", plugin_id)
     kind = _module_kind(raw_module)
     theme_only = kind == "theme"
     bundle = _read_bundle(root, module) if kind == "bundle" else None
@@ -268,7 +300,7 @@ def build_web_ui_catalog(modules: tuple[WebModuleDescriptor, ...]) -> WebUiCatal
 
 
 def encode_web_ui_bootstrap(catalog: WebUiCatalog, snapshot_id: str, *, assistant_name: str = "Akashic") -> bytes:
-    """Encode one exact catalog together with every executable byte."""
+    """内联单文件入口，分块由已批准的地址提供。"""
 
     payload = {
         "schemaVersion": 1,
@@ -283,7 +315,7 @@ def encode_web_ui_bootstrap(catalog: WebUiCatalog, snapshot_id: str, *, assistan
                 "themeOnly": asset.theme_only,
                 "bundleStyleSha256": asset.bundle.style_digest if asset.bundle else None,
                 "bundleSha256": asset.bundle.digest if asset.bundle else None,
-                "module": item.asset.module,
+                "module": None if asset.bundle else asset.module,
                 "moduleSha256": item.asset.module_sha256,
                 "moduleBytes": item.asset.module_bytes,
                 "stylesheet": item.asset.stylesheet,

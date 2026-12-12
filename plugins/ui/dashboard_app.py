@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import html as html_escape
 import logging
-import mimetypes
+import gzip
 from typing import cast
 from collections.abc import Callable
 from pathlib import Path
@@ -11,9 +11,9 @@ import re
 from fastapi import FastAPI, Request
 from fastapi.responses import Response
 from core.common.file_io import run_file_io
-from plugins.ui.contract import CompressedStaticFiles, UiBranding, WebUiCatalog
+from plugins.ui.contract import CompressedStaticFiles, UiBranding, WebUiCatalog, accepts_gzip_header
 
-from .web import BrowserAsset
+from .web import MEDIA_TYPES, BrowserAsset
 
 logger = logging.getLogger(__name__)
 
@@ -81,16 +81,29 @@ def create_dashboard_app(static_dir: Path, *, catalog: Callable[[], WebUiCatalog
             response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
         return response
 
+    compressed: dict[tuple[str, str], bytes] = {}
+
     @app.get("/dashboard/modules/{digest}/{name:path}")
-    async def module_resource(digest: str, name: str) -> Response:
+    async def module_resource(request: Request, digest: str, name: str) -> Response:
         """只提供活动目录批准的完整构建，旧版本不能命中新版同名文件。"""
         if catalog is not None:
             for item in catalog().modules:
                 bundle = cast(BrowserAsset, item.asset).bundle
                 if bundle and bundle.digest == digest and name in bundle.files:
-                    return Response(bundle.files[name], media_type=mimetypes.guess_type(name)[0] or "application/octet-stream",
-                                    headers={"Cache-Control": "public, max-age=31536000, immutable",
-                                             "X-Content-Type-Options": "nosniff"})
+                    headers = {"Cache-Control": "private, max-age=31536000, immutable",
+                               "X-Content-Type-Options": "nosniff", "Vary": "Accept-Encoding"}
+                    body = bundle.files[name]
+                    suffix = Path(name).suffix
+                    if (len(body) >= 8192 and suffix in {".js", ".mjs", ".css", ".json", ".svg", ".wasm"}
+                            and accepts_gzip_header(request.headers.get("accept-encoding", ""))):
+                        key = (digest, name)
+                        if key not in compressed:
+                            compressed[key] = await run_file_io(lambda: gzip.compress(body, compresslevel=6, mtime=0))
+                            if len(compressed) > 64:
+                                del compressed[next(iter(compressed))]
+                        body = compressed[key]
+                        headers["Content-Encoding"] = "gzip"
+                    return Response(body, media_type=MEDIA_TYPES[suffix], headers=headers)
         return Response(status_code=404, headers={"Cache-Control": "no-store"})
 
     # Vite 构建产物被 gitignore，新 clone 或 CI 环境可能没有该目录。
@@ -127,7 +140,8 @@ def create_dashboard_app(static_dir: Path, *, catalog: Callable[[], WebUiCatalog
             # import map 必须先于 modulepreload，避免分块的裸 SDK 名称提前解析失败。
             links = "".join(
                 f'<link rel="modulepreload" href="{bundle.base}web_module.js">'
-                f'<link rel="preload" as="style" href="{bundle.base}static/web/style-{bundle.style_digest}.css">'
+                + (f'<link rel="preload" as="style" href="{bundle.base}static/web/style-{bundle.style_digest}.css">'
+                   if bundle.style_digest else "")
                 for item in catalog().modules if (bundle := cast(BrowserAsset, item.asset).bundle)
             )
             html = html.replace("</head>", links + "</head>", 1)

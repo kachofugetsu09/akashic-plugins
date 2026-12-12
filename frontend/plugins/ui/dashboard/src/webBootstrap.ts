@@ -7,7 +7,7 @@ export interface WebModulePayload {
   themeOnly?: boolean;
   bundleSha256?: string | null;
   bundleStyleSha256?: string | null;
-  module: string;
+  module: string | null;
   moduleSha256: string;
   moduleBytes: number;
   stylesheet: string;
@@ -64,7 +64,7 @@ export function parseBootstrap(value: unknown): WebUiBootstrap {
     if (!isRecord(raw)
       || typeof raw.pluginId !== "string" || !raw.pluginId
       || typeof raw.generationId !== "string" || !raw.generationId
-      || typeof raw.module !== "string"
+      || (raw.bundleSha256 != null ? raw.module !== null : typeof raw.module !== "string")
       || typeof raw.moduleSha256 !== "string" || !/^[0-9a-f]{64}$/.test(raw.moduleSha256)
       || typeof raw.moduleBytes !== "number" || !Number.isSafeInteger(raw.moduleBytes) || raw.moduleBytes < 1
       || typeof raw.stylesheet !== "string"
@@ -114,8 +114,8 @@ export async function verifyAssetAsync(content: string, bytes: number, digest: s
 }
 
 export function verifyModuleDescriptor(module: WebModulePayload): void {
-  if ((module.bundleSha256 != null || module.bundleStyleSha256 != null)
-    && (!/^[0-9a-f]{64}$/.test(module.bundleSha256 ?? "") || !/^[0-9a-f]{64}$/.test(module.bundleStyleSha256 ?? ""))) {
+  if ((module.bundleSha256 != null && !/^[0-9a-f]{64}$/.test(module.bundleSha256))
+    || (module.bundleStyleSha256 != null && (!module.bundleSha256 || !/^[0-9a-f]{64}$/.test(module.bundleStyleSha256)))) {
     throw new Error("Web UI bundle digest is invalid");
   }
   if (module.stylesheetSha256 !== null) {

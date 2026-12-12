@@ -197,7 +197,8 @@ class BrowserCatalogSession implements WebHostSession {
         if (!previous.themeOnly) return null;
         continue;
       }
-      if (previous.bundleStyleSha256 !== next.bundleStyleSha256 && owner.style && !owner.disposed) {
+      if (previous.bundleStyleSha256 !== next.bundleStyleSha256) {
+        if (!next.bundleStyleSha256 || !owner.style || owner.disposed) return null;
         changed.set(owner, next);
       } else if (previous.generationId !== next.generationId) {
         if (!previous.themeOnly) return null;
@@ -401,7 +402,7 @@ class BrowserCatalogSession implements WebHostSession {
       if (module.stylesheetSha256 !== null) {
         activation.effects.push(installStyle(module));
       }
-      if (module.bundleSha256) {
+      if (module.bundleStyleSha256) {
         activation.style = prepareBundleStyle(module);
         activation.effects.push(() => activation.style?.close());
       }
