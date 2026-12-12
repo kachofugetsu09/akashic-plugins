@@ -53,7 +53,7 @@ def compose(core: Path, ref: str, out: Path) -> None:
     for old in (out / "scripts").glob("*.mjs"):
         old.unlink()
     for source in (ROOT / "scripts").iterdir():
-        if source.is_file() and source.suffix == ".mjs":
+        if source.is_file() and source.suffix in (".mjs", ".py"):
             shutil.copy(source, out / "scripts")
         elif source.is_dir() and not source.name.startswith((".", "_")):
             target = out / "scripts" / source.name

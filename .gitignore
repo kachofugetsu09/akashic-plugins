@@ -10,6 +10,8 @@ node_modules/
 /plugins/*/web_module.css
 /plugins/*/plugin_ui.js
 /plugins/*/plugin_ui.css
+/plugins/*/runner_ui.js
+/plugins/*/runner_ui.css
 /plugins/*/message_ui.js
 /plugins/*/message_ui.css
 !/plugins/conversation_ui/web_module.js
