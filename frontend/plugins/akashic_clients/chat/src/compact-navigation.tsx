@@ -1,5 +1,5 @@
 import { Menu } from "lucide-react";
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useAssistantName } from "./assistant-name";
 import { Dialog, DialogContent, DialogTitle } from "./components/ui/dialog";
 import { useExitPresence } from "./presence";
@@ -21,11 +21,46 @@ const COMPACT_INITIAL_SESSION_ROWS = 20;
 /** Expose the desktop navigation contract as a modal drawer on narrow viewports. */
 export const CompactNavigation = memo(function CompactNavigation(props: DesktopSidebarProps) {
   const assistantName = useAssistantName();
+  const floating = useSyncExternalStore(subscribeChatLayout, () => chatLayout().floatingRail);
+  const [railOpen, setRailOpen] = useState(false);
   const [open, setOpen] = useState(false);
   const drawer = useExitPresence(open, 260);
   const [formRequest, setFormRequest] = useState<GroupFormRequest | null>(null);
   const [destinationForm, setDestinationForm] = useState<DestinationForm | null>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  // 分屏复用原有侧栏，非模态：点右侧文件时不拦截那次点击，也不锁整个工作台。
+  useEffect(() => {
+    if (!railOpen) return;
+    const trigger = triggerRef.current;
+    const sidebar = trigger?.closest(".chat-shell-body")?.querySelector<HTMLElement>(":scope > .chat-sidebar");
+    if (!floating || !sidebar) { setRailOpen(false); return; }
+    sidebar.querySelector<HTMLElement>(".chat-sidebar__new, .chat-sidebar__search input")?.focus({ preventScroll: true });
+    const outside = (event: Event) => {
+      const target = event.target;
+      if (!(target instanceof Element) || sidebar.contains(target) || trigger?.contains(target)) return;
+      if (!target.closest('[role="menu"], [role="dialog"], [data-radix-popper-content-wrapper]')) setRailOpen(false);
+    };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || !sidebar.contains(document.activeElement)) return;
+      setRailOpen(false);
+      trigger?.focus({ preventScroll: true });
+    };
+    const activate = (event: MouseEvent) => {
+      if (event.target instanceof Element && event.target.closest(
+        ".conversation-session, .group-session:not(.group-session--more), .destination-row__open, .chat-sidebar__new, .navigation-group__new-chat, .chat-space-dock__tile, .chat-sidebar__action",
+      )) setRailOpen(false);
+    };
+    document.addEventListener("pointerdown", outside, true);
+    document.addEventListener("focusin", outside);
+    document.addEventListener("keydown", escape);
+    sidebar.addEventListener("click", activate);
+    return () => {
+      document.removeEventListener("pointerdown", outside, true);
+      document.removeEventListener("focusin", outside);
+      document.removeEventListener("keydown", escape);
+      sidebar.removeEventListener("click", activate);
+    };
+  }, [floating, railOpen]);
   // 分组对话框不叠在抽屉上：先关抽屉，关完再打开。
   const formAfterClose = useRef<GroupFormRequest | null>(null);
   // 插件面板同理：底部抽屉等导航抽屉关完、焦点处理完再弹出。
@@ -47,7 +82,7 @@ export const CompactNavigation = memo(function CompactNavigation(props: DesktopS
   // 必要 effect：平板旋转、分屏拖宽时视口离开紧凑断点，抽屉藏了但模态遮罩还压着整页，必须跟着关掉。
   useEffect(() => {
     if (!open) return;
-    return subscribeChatLayout(() => { if (!chatLayout().compact) setOpen(false); });
+    return subscribeChatLayout(() => { if (!chatLayout().compact || chatLayout().floatingRail) setOpen(false); });
   }, [open]);
   useEffect(() => {
     if (!overlayOpen) return;
@@ -78,7 +113,9 @@ export const CompactNavigation = memo(function CompactNavigation(props: DesktopS
 
   return <>
     <button ref={triggerRef} className="compact-navigation-trigger" type="button" data-alert={panelAlert || undefined}
+      aria-expanded={floating ? railOpen : open}
       aria-label={panelAlert ? "打开导航，插件面板有提醒" : "打开导航"} onClick={() => {
+      if (floating) { setRailOpen(!railOpen); return; }
       returnFocus.current = triggerRef.current;
       setOpen(true);
     }}>

@@ -14,13 +14,15 @@ const TOUCH = "(hover: none)";
 export interface ChatLayout {
   /** 紧凑外壳：宽度不超过 820px，或横屏手机这类矮的触屏。 */
   compact: boolean;
+  /** 宽桌面被工作台挤窄时，临时浮出原有侧栏，不切换到触屏抽屉。 */
+  floatingRail: boolean;
   /** 窄阅读列：宽度不超过 36rem。 */
   narrow: boolean;
   /** 右侧留白放得下提问目录：宽度至少 1200px。 */
   wide: boolean;
 }
 
-let current: ChatLayout = { compact: false, narrow: false, wide: true };
+let current: ChatLayout = { compact: false, floatingRail: false, narrow: false, wide: true };
 let portalRoot: HTMLElement | null = null;
 const listeners = new Set<() => void>();
 
@@ -51,6 +53,7 @@ export function observeChatLayout(frame: HTMLElement, publish = true): () => voi
   if (publish) portalRoot = frame;
   const low = window.matchMedia(LOW);
   const shortCoarse = window.matchMedia(SHORT_COARSE);
+  const desktop = window.matchMedia("(min-width: 821px) and (hover: hover) and (pointer: fine)");
   const touch = window.matchMedia(TOUCH);
   const apply = () => {
     // 隐藏态（如切到其他空间页）或 3D 旋转瞬间不要按 0 宽把桌面侧栏塌成窄屏；clientWidth 读取真实布局宽不受 transform 投影影响。
@@ -63,15 +66,17 @@ export function observeChatLayout(frame: HTMLElement, publish = true): () => voi
     toggle(frame, "chatLow", low.matches);
     toggle(frame, "chatShort", shortCoarse.matches);
     toggle(frame, "chatTouch", touch.matches);
+    const floatingRail = publish && width <= 820 && desktop.matches;
+    toggle(frame, "chatFloatingRail", floatingRail);
     if (!publish) return;
-    const next = { compact: width <= 820 || shortCoarse.matches, narrow: width <= 36 * rem, wide: width >= WIDE };
-    if (next.compact === current.compact && next.narrow === current.narrow && next.wide === current.wide) return;
+    const next = { floatingRail, compact: width <= 820 || shortCoarse.matches, narrow: width <= 36 * rem, wide: width >= WIDE };
+    if (next.floatingRail === current.floatingRail && next.compact === current.compact && next.narrow === current.narrow && next.wide === current.wide) return;
     current = next;
     for (const listener of [...listeners]) listener();
   };
   const observer = new ResizeObserver(apply);
   observer.observe(frame);
-  const queries = [low, shortCoarse, touch];
+  const queries = [low, shortCoarse, touch, desktop];
   for (const query of queries) query.addEventListener("change", apply);
   apply();
   return () => {

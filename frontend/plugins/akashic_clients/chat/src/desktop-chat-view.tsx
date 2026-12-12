@@ -144,7 +144,7 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
             activeSessionId={activeSessionId} pendingSessionId={pendingSessionId} chatReady={chatReady}
             groups={navigationGroups} navigationPins={controller.navigationPins} destination={controller.destination} onSelectSession={activateSession}
             onPrefetchSession={prefetchSessionTail}
-            onNewChat={startNewChat} rail={rail}
+            onNewChat={startNewChat} rail={rail} initialSessionRows={28}
             onDeleteSession={deleteSession}
             onRenameSession={renameSession}
           />
