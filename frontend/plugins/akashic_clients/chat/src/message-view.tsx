@@ -1,60 +1,87 @@
-import { chatPortalRoot } from "./chat-layout";
-import { readToolIcon } from "./message-timeline";
-import { PluginUiSlot, pluginSlotAccepts, pluginToolSummary } from "./plugin-ui-runtime";
-import { slotFallbackDeferred, usePluginUiCatalogVersion } from "./plugin-ui-catalog";
-import { ToolStepIcon } from "./tool-icon";
-import type { ToolSummaryFacts, ToolTaskSummary } from "@akashic/chat-ui-v1";
-import { ThinkingPlaceholder } from "./thinking-placeholder";
-import { MentionText } from "./composer-suggest";
-import { usePacedText } from "./stream-pace";
-import { SentAttachments, type SentAttachmentItem } from "./attachment-card";
 import {
-  Message,
-  MessageContent,
-} from "@/components/ai-elements/message";
-import { detectMessageRenderingFeatures, messageNeedsMarkdown, readToolData, toolDataText } from "@/message-rendering-policy";
-import {
-  Reasoning,
-  ReasoningTrigger,
-  useReasoning,
-} from "@/components/ai-elements/reasoning";
-import { AlertCircle, Bot, Brain, Check, ChevronDown, Copy, Download, Gauge, Minimize2, Wrench } from "lucide-react";
-import { createPortal } from "react-dom";
-import {
-  createContext,
   Fragment,
+  Suspense,
+  createContext,
   lazy,
   memo,
   startTransition,
-  Suspense,
   type ComponentType,
   type MouseEvent,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
   type TransitionEvent,
+  useCallback,
+  useContext,
   useEffect,
   useId,
   useLayoutEffect,
-  useRef,
-  useCallback,
-  useContext,
   useMemo,
+  useRef,
   useState,
 } from "react";
-import type {
-  AgentBlock,
-  ChatMessage,
-  MessageAttachment,
-  ToolBlock,
-} from "./chat-message";
-import type { ModelAttempt, OwnerPart, ReplyActivity, TimelineAttachment, TimelineMessage, TimelinePart } from "./message-timeline";
-import { userInput, timelineText, timelineReply, timelineTruncated, timelineToolOutput, historyTranscript, isPartOnlyMessage, isTimelinePartVisible, needsBeforeReasoningFallback } from "./message-timeline";
-import { MessageReplyReference } from "./message-actions";
-import { StaticMessageResponse, richRendererFallback } from "./static-message-response";
 import type { MessageResponseProps } from "@/components/ai-elements/message-response";
-import { Disclosure, formatToolDuration, keepAt, prefersReducedMotion, SeparatorDisclosure, ToolResultContent, useStickyDisclosure } from "./tool-result-view";
+import { StaticMessageResponse, richRendererFallback } from "./static-message-response";
+import { detectMessageRenderingFeatures, messageNeedsMarkdown, readToolData, toolDataText } from "@/message-rendering-policy";
+import {
+  historyTranscript,
+  isPartOnlyMessage,
+  isTimelinePartVisible,
+  needsBeforeReasoningFallback,
+  timelineReply,
+  timelineText,
+  timelineTruncated,
+  type ModelAttempt,
+  type OwnerPart,
+  type ReplyActivity,
+  type TimelineAttachment,
+  type TimelineMessage,
+  type TimelinePart,
+  userInput,
+} from "./message-timeline";
+import {
+  flowItemFindText,
+  flowRank,
+  historyBlocks,
+  outcomeLabels,
+  timelineAttachmentItem,
+  timelineFlow,
+  type FlowItem,
+  type TaskFlowMember,
+} from "./message-flow";
+import { PluginUiSlot, pluginSlotAccepts, pluginToolSummary } from "./plugin-ui-runtime";
+import { ThinkingPlaceholder } from "./thinking-placeholder";
+import { usePacedText } from "./stream-pace";
+import {
+  Disclosure,
+  SeparatorDisclosure,
+  ToolResultContent,
+  formatToolDuration,
+  keepAt,
+  prefersReducedMotion,
+  useStickyDisclosure,
+} from "./tool-result-view";
+import type { AgentBlock, ChatMessage, MessageAttachment, ToolBlock } from "./chat-message";
+import { Message, MessageContent } from "@/components/ai-elements/message";
+import { slotFallbackDeferred, usePluginUiCatalogVersion } from "./plugin-ui-catalog";
+import { AlertCircle, Bot, Brain, Check, ChevronDown, Download, Gauge, Minimize2, Wrench } from "lucide-react";
 import { FindRegionCount, useFindRegion } from "./thread-find";
-import { IconSwap } from "./icon-swap";
+import { SentAttachments } from "./attachment-card";
+import { MentionText } from "./composer-suggest";
+import { MessageReplyReference } from "./message-actions";
+import {
+  ToolDetailSurface,
+  ToolStepSummary,
+  agentBlockFindText,
+  firstLine,
+  toolDescription,
+  toolDetailFindText,
+  toolErrorHeadline,
+  toolHasDetails,
+} from "./tool-details";
+import { Reasoning, ReasoningTrigger, useReasoning } from "@/components/ai-elements/reasoning";
+import type { ToolSummaryFacts, ToolTaskSummary } from "@akashic/chat-ui-v1";
+import { createPortal } from "react-dom";
+import { chatPortalRoot } from "./chat-layout";
 
 const LazyMessageResponse = lazy<ComponentType<MessageResponseProps>>(() =>
   import("@/components/ai-elements/message-response").then(({ MessageResponse }) => ({ default: MessageResponse }), richRendererFallback),
@@ -306,71 +333,6 @@ export function ChatMessageView({
   );
 }
 
-type FlowItem =
-  | { kind: "thinking"; key: string; origin: TimelineMessage; index: number; part: TimelinePart; content: string }
-  | { kind: "tool"; key: string; origin: TimelineMessage; index: number; part: TimelinePart; block: ToolBlock }
-  | { kind: "narration"; key: string; origin: TimelineMessage; index: number; part: TimelinePart; text: string }
-  | { kind: "notice"; key: string; origin: TimelineMessage; index: number; part: TimelinePart; text: string }
-  | { kind: "owner-part"; key: string; origin: TimelineMessage; index: number; part: OwnerPart }
-  | { kind: "part"; key: string; origin: TimelineMessage; index: number; part: TimelinePart };
-
-/** 组内全部成员按 part 顺序展开成独立流项：思考、工具、中途正文、末条正文各归原位。 */
-function timelineFlow(messages: TimelineMessage[], finalId: string | undefined, toolResults: ReadonlyMap<string, TimelineMessage>, active = false): FlowItem[] {
-  return messages.flatMap((origin) => origin.body.kind !== "output" ? [] :
-    origin.body.parts.map((part, index) => ({ part, index }))
-    // 上下文提示发生在生成之前，排在思考之前；思考再排在正文之前。
-    .sort((left, right) => flowRank(right.part) - flowRank(left.part))
-    .flatMap(({ part, index }): FlowItem[] => {
-      const key = `${origin.id}:${index}`;
-      if ("display" in part) {
-        return part.display === "thinking" && part.text ? [{ kind: "thinking", key, origin, index, part, content: part.text }]
-          : part.display === "part" ? [{ kind: "owner-part", key, origin, index, part }] : [];
-      }
-      if ("archive" in part) {
-        return part.kind === "history.transcript"
-          ? historyBlocks(part.archive).flatMap((block, blockIndex): FlowItem[] => block.kind === "thinking"
-            ? [{ kind: "thinking", key: `${key}:h${blockIndex}`, origin, index, part, content: block.content }]
-            : block.kind === "text"
-            ? [{ kind: "narration", key: `${key}:h${blockIndex}`, origin, index, part, text: block.content }]
-            : [{ kind: "tool", key: `${key}:h${blockIndex}`, origin, index, part, block }])
-          : [];
-      }
-      if (part.kind === "tool_call") {
-        const result = toolResults.get(key);
-        const outcome = result?.body.kind === "tool_result" ? result.body.outcome : null;
-        return [{ kind: "tool", key, origin, index, part, block: {
-          kind: "tool", callId: key, name: part.name, owner: part.owner, icon: readToolIcon(part.icon),
-          label: typeof part.label === "string" && part.label.trim() ? part.label.trim() : undefined,
-          taskSummary: part.task_summary,
-          input: part.arguments,
-          output: result ? timelineToolOutput(result) : undefined,
-          attachments: toolImages(result),
-          status: outcome === null ? active ? "input-available" : "output-unknown" : outcome === "success" ? "output-available" : "output-error",
-          errorText: outcome === null && !active ? "未收到工具回执；外部效果可能已经发生，请先检查状态。"
-            : outcome && outcome !== "success" ? outcomeLabels[outcome] : undefined } }];
-      }
-      if (part.kind === "context.notice") return [{ kind: "notice", key, origin, index, part, text: part.value.text }];
-      if (origin.id === finalId) {
-        return isTimelinePartVisible(part) ? [{ kind: "part", key, origin, index, part }] : [];
-      }
-      if (part.kind === "text" && isTimelinePartVisible(part)) {
-        return [{ kind: "narration", key, origin, index, part, text: part.value }];
-      }
-      return [];
-    }));
-}
-
-// 只有图片观察进调用卡片；文件附件仍作为回复插图展示，不在卡片里重复。
-function toolImages(result: TimelineMessage | undefined): SentAttachmentItem[] | undefined {
-  const images = result?.attachments.filter((ref) => ref.kind === "image") ?? [];
-  return images.length ? images.map(timelineAttachmentItem) : undefined;
-}
-
-function flowRank(part: TimelinePart): number {
-  if ("display" in part) return part.display === "thinking" ? 1 : 0;
-  return part.kind === "context.notice" ? 2 : 0;
-}
-
 // owner 部件交给认领该 kind 的 message.part 插槽；插件还在加载时先留空，确实没人认领才写“无法展示”。
 function OwnerPartView({ part, origin, standalone = false, silent = false }: {
   part: OwnerPart;
@@ -545,9 +507,6 @@ function CollapsedToolGroup({ count, durationMs, findText, children }: {
     </div>
   );
 }
-
-type ToolFlowItem = Extract<FlowItem, { kind: "tool" }>;
-type TaskFlowMember = { item: ToolFlowItem; task: ToolTaskSummary };
 type TaskBatchItem = { kind: "task-batch"; key: string; origin: TimelineMessage; members: TaskFlowMember[] };
 type RenderFlowItem = FlowItem | TaskBatchItem;
 
@@ -913,11 +872,6 @@ export function TimelineMessageView({ message, lookupMessage, toolResults, onNav
   </div>;
 }
 
-function timelineAttachmentItem(ref: TimelineAttachment): SentAttachmentItem {
-  return { id: ref.artifact_id, name: ref.filename ?? "附件", mediaType: ref.media_type ?? undefined,
-    url: `/api/chat/artifacts/${encodeURIComponent(ref.artifact_id)}`, sizeBytes: ref.size_bytes };
-}
-
 // 长输入（粘贴的日志、整段代码）收成约 12 行，下面一行安静的"展开全部"；短输入不受影响。
 // 是否溢出取决于当前宽度，只在收起时测量，宽度变化时重测。
 // 按最窄阅读宽度（约 12 个汉字一行）粗估行数；含图片、代码块、表格时高度无法从字数推断，一律测量。
@@ -1168,18 +1122,6 @@ function TimelineToolCallRow({ name, arguments: args }: { name: string; argument
   </div>;
 }
 
-/** 将归档转换成既有过程组件的展示块，原日志不变。 */
-function historyBlocks(archive: unknown): AgentBlock[] {
-  const groups = historyTranscript(archive);
-  return groups?.flatMap((group, index): AgentBlock[] => [
-    ...(group.thinking ? [{ kind: "thinking" as const, content: group.thinking }] : []),
-    ...(group.text ? [{ kind: "text" as const, content: group.text }] : []),
-    ...group.calls.map((call, callIndex) => ({ kind: "tool" as const,
-      callId: `history-${index}-${callIndex}`, name: call.name, input: call.arguments,
-      output: call.result, status: "output-available" as const, errorText: undefined })),
-  ]) ?? [];
-}
-
 function TimelineTranscript({ archive, hideProcess = false }: { archive: unknown; hideProcess?: boolean }) {
   if (historyTranscript(archive) === null) return <p>这段历史过程暂无法展示。</p>;
   const blocks = historyBlocks(archive).filter((block) => !hideProcess || block.kind === "text");
@@ -1187,7 +1129,6 @@ function TimelineTranscript({ archive, hideProcess = false }: { archive: unknown
 }
 
 const controlLabels = { pause: "已暂停", resume: "已恢复", abandon: "已放弃", failure: "执行失败" };
-const outcomeLabels = { success: "成功", denied: "已拒绝", error: "失败", interrupted: "已中断" };
 
 const MessageAttachments = memo(function MessageAttachments({ attachments, pending }: { attachments: MessageAttachment[]; pending: boolean }) {
   // 发送中的附件还是本地 Blob：骨架闪烁到上传完成换成服务端附件。
@@ -1432,180 +1373,6 @@ const ToolStep = memo(function ToolStep({
   );
 });
 
-function toolHasDetails(block: ToolBlock): boolean {
-  const resultValue = block.output === undefined ? block.errorText : block.output;
-  return toolHasParameters(block.input) || toolHasValue(resultValue) || Boolean(block.attachments?.length);
-}
-
-// 展开后的参数与结果：工具行与任务卡共用；收起时不计算参数与结果文字。
-// 标题行写过的参数只在它够短、且省掉后参数区还在时省略：长值要有处看全文，唯一参数也要留住复制入口。
-function omitRepeated(parameters: [string, string][], omit: string | undefined): [string, string][] {
-  const repeated = parameters.find(([name]) => name === omit);
-  if (!repeated || parameters.length < 2 || repeated[1].length > 80) return parameters;
-  return parameters.filter(([name]) => name !== omit);
-}
-
-function ToolDetailSurface({ block, open, onCopyDetail, className = "", omit, named = false }: {
-  block: ToolBlock;
-  open: boolean;
-  onCopyDetail?: (text: string) => void;
-  className?: string;
-  /** 标题行已经完整写出的参数，展开后不再重复；复制仍给全部参数。 */
-  omit?: string;
-  /** 工具行显示的是动作短语时，在第一节小标题后补上工具原名。 */
-  named?: boolean;
-}) {
-  const resultValue = block.output === undefined ? block.errorText : block.output;
-  const hasResult = toolHasValue(resultValue) || Boolean(block.attachments?.length);
-  const parameters = useMemo(() => open ? omitRepeated(toolParameters(block.input), omit) : [], [block.input, open, omit]);
-  const errorMessage = useMemo(() => open && block.status === "output-error" ? toolErrorMessage(resultValue) : null, [block.status, open, resultValue]);
-  const toolName = named ? block.name : undefined;
-  const result = useMemo(() => open ? toolDataText(resultValue) : "", [open, resultValue]);
-  const parameterCopyText = useMemo(() => open ? toolParameterCopyText(block.input) : "", [block.input, open]);
-  const [copiedDetail, setCopiedDetail] = useState<{ section: "parameters" | "result"; text: string } | null>(null);
-  useEffect(() => {
-    if (copiedDetail === null) return;
-    const timer = window.setTimeout(() => setCopiedDetail(null), 1600);
-    return () => window.clearTimeout(timer);
-  }, [copiedDetail]);
-  const copy = (section: "parameters" | "result", text: string) => onCopyDetail ? () => {
-    onCopyDetail(text);
-    setCopiedDetail({ section, text });
-  } : undefined;
-  const error = block.status === "output-error";
-  return (
-    <div className={`tool-detail-surface${className ? ` ${className}` : ""}`}>
-      {parameters.length > 0 ? (
-        <section
-          className="tool-detail-section"
-          data-copied-highlight={copiedDetail?.section === "parameters" && copiedDetail.text === parameterCopyText ? "true" : undefined}
-          aria-label="工具参数"
-        >
-          <ToolDetailHeading label="参数" meta={toolName} onCopy={copy("parameters", parameterCopyText)}
-            copied={copiedDetail?.section === "parameters" && copiedDetail.text === parameterCopyText} />
-          <dl className="tool-parameter-list">
-            {parameters.map(([name, value]) => (
-              <div className="tool-parameter" key={name}>
-                <dt>{name}</dt>
-                <dd>{value}</dd>
-              </div>
-            ))}
-          </dl>
-        </section>
-      ) : null}
-      {open && hasResult ? (
-        <section
-          className={`tool-detail-section${error ? " is-error" : ""}`}
-          data-copied-highlight={copiedDetail?.section === "result" && copiedDetail.text === result ? "true" : undefined}
-          aria-label={error ? "工具错误" : "工具结果"}
-        >
-          <ToolDetailHeading label={error ? "错误" : "结果"} meta={parameters.length ? undefined : toolName}
-            onCopy={copy("result", result)}
-            copied={copiedDetail?.section === "result" && copiedDetail.text === result} />
-          {errorMessage !== null ? <ToolResultContent value={errorMessage} error />
-            : toolHasValue(resultValue) ? <ToolResultContent value={resultValue} error={error}
-              tool={{ owner: block.owner, name: block.name, arguments: block.input }} /> : null}
-          {block.attachments?.length ? <SentAttachments items={block.attachments} /> : null}
-        </section>
-      ) : null}
-    </div>
-  );
-}
-
-function ToolDetailHeading({
-  label,
-  meta,
-  copied,
-  onCopy,
-}: {
-  label: string;
-  meta?: string;
-  copied: boolean;
-  onCopy?: () => void;
-}) {
-  return (
-    <div className="tool-detail-heading">
-      <h4>{label}{meta ? <span className="tool-detail-meta"> · {meta}</span> : null}</h4>
-      {onCopy ? (
-        <button
-          className={copied ? "tool-detail-copy copied" : "tool-detail-copy"}
-          type="button"
-          aria-label={copied ? `${label}已复制` : `复制工具${label}`}
-          onClick={onCopy}
-        >
-          <IconSwap state={copied} a={<Copy size={14} aria-hidden="true" />} b={<Check size={14} aria-hidden="true" />} />
-          <span aria-live="polite">{copied ? "已复制" : "复制"}</span>
-        </button>
-      ) : null}
-    </div>
-  );
-}
-
-function ToolStepSummary({
-  block,
-  description,
-  stateLabel,
-  quietState = false,
-  expandable,
-  open,
-  matches = 0,
-}: {
-  block: ToolBlock;
-  description: ToolDescription;
-  stateLabel: ReactNode;
-  /** 只有耗时：悬停或展开时才出现，静止的过程行只留动作与对象。 */
-  quietState?: boolean;
-  expandable: boolean;
-  open: boolean;
-  matches?: number;
-}) {
-  return (
-    <span className="tool-step-heading">
-      <span className="tool-step-title">
-        <ToolStepIcon block={block} className="tool-step-icon" size={14} />
-        <span title={block.label ? block.name : undefined}>{block.label ?? block.name}</span>
-      </span>
-      <ToolDescriptionText description={description} />
-      <span className={`tool-step-state${quietState ? " is-quiet" : ""}`}><FindRegionCount count={matches} />{stateLabel}</span>
-      {expandable ? <ChevronDown className={`tool-step-chevron ${open ? "open" : ""}`} size={14} /> : null}
-    </span>
-  );
-}
-
-// 路径摘要放不下时先收目录、保住文件名："plugins/runtime_di…/profiling.py"，而不是把文件名截成"profilin…"。
-// 路径保持一个文本节点（拆成多个 flex 子项时，选中复制会在目录与文件名之间插入换行）；
-// 放不下时从左侧省略，离文件最近的目录与文件名留到最后。title 是工具参数里的原始路径。
-function ToolDescriptionText({ description }: { description: ToolDescription }) {
-  if (description.kind !== "path") return <span className="tool-step-description">{description.text}</span>;
-  return (
-    <span className="tool-step-description tool-step-description--path" title={description.full}>
-      <bdi>{description.text}</bdi>
-    </span>
-  );
-}
-
-/** repeats：行里已经完整写出的参数名，展开后的参数表不再重复它。 */
-type ToolDescription = ({ kind: "text"; text: string } | { kind: "path"; text: string; full: string }) & { repeats?: string };
-
-// 工具行摘要：优先模型写的 description；没有时取调用目标（文件、网址、检索词、命令），
-// 不展开也知道读了哪个文件、搜了什么——只有工具名的一行等于没说。
-function toolDescription(input: unknown): ToolDescription {
-  if (typeof input !== "object" || input === null || Array.isArray(input)) {
-    return { kind: "text", text: "" };
-  }
-  const args = input as Record<string, unknown>;
-  const text = (name: string) => typeof args[name] === "string" ? (args[name] as string).trim() : "";
-  if (text("description")) return { kind: "text", text: text("description") };
-  // 路径行只写末三段，完整路径在悬停提示里；网址只去掉协议。两者都算已写出。
-  if (text("path")) return { kind: "path", text: text("path").split(/[\\/]/u).filter(Boolean).slice(-3).join("/"), full: text("path"), repeats: "path" };
-  if (text("url")) return { kind: "text", text: text("url").replace(/^https?:\/\//u, ""), repeats: "url" };
-  for (const name of ["query", "label", "title"]) if (text(name)) return { kind: "text", text: text(name), repeats: name };
-  // 任务与命令只取首行：多行时展开后仍要看全文。
-  const multiline = (name: string) => text(name).includes("\n") ? undefined : name;
-  if (text("task")) return { kind: "text", text: firstLine(text("task")), repeats: multiline("task") };
-  return { kind: "text", text: text("command").split("\n")[0] ?? "", repeats: text("command") ? multiline("command") : undefined };
-}
-
 const SUMMARY_STATUS: Record<ToolBlock["status"], ToolSummaryFacts["status"]> = {
   "input-available": "running",
   "output-available": "done",
@@ -1665,17 +1432,6 @@ function taskView(block: ToolBlock, task: ToolTaskSummary): TaskView {
     tone,
     stateLabel,
   };
-}
-
-function firstLine(text: string): string {
-  for (let start = 0; start < text.length;) {
-    const end = text.indexOf("\n", start);
-    const line = text.slice(start, end < 0 ? text.length : end).trim();
-    if (line) return line;
-    if (end < 0) break;
-    start = end + 1;
-  }
-  return "";
 }
 
 function TaskGlyph({ tone }: { tone: TaskTone }) {
@@ -1900,78 +1656,3 @@ function TaskBatchCard({ members, onCopyToolDetail }: {
     </div>
   );
 }
-
-// 收起时查找要计数的文字：展开后会看到的参数与结果；整组收起时再加上每一步的摘要行。
-function toolDetailFindText(block: ToolBlock): string {
-  const parameters = toolParameters(block.input).map(([name, value]) => `${name} ${value}`);
-  return [...parameters, toolDataText(block.output === undefined ? block.errorText : block.output)].join("\n");
-}
-
-function agentBlockFindText(block: AgentBlock): string {
-  return block.kind === "tool"
-    ? `${block.name} ${toolDescription(block.input).text}\n${toolDetailFindText(block)}` : block.content;
-}
-
-function flowItemFindText(item: FlowItem): string {
-  return item.kind === "thinking" ? item.content
-    : item.kind === "tool" ? agentBlockFindText(item.block)
-    : item.kind === "narration" || item.kind === "notice" ? item.text : "";
-}
-
-function toolParameters(input: unknown): [string, string][] {
-  if (typeof input !== "object" || input === null || Array.isArray(input)) return [];
-  return Object.entries(input as Record<string, unknown>)
-    .filter(([name]) => name !== "description")
-    .map(([name, value]) => [name, toolValue(value)]);
-}
-
-function toolParameterCopyText(input: unknown): string {
-  if (typeof input !== "object" || input === null || Array.isArray(input)) return "";
-  const parameters = Object.fromEntries(
-    Object.entries(input as Record<string, unknown>).filter(([name]) => name !== "description"),
-  );
-  return JSON.stringify(parameters, null, 2);
-}
-
-function toolHasParameters(input: unknown): boolean {
-  return typeof input === "object"
-    && input !== null
-    && !Array.isArray(input)
-    && Object.keys(input).some((name) => name !== "description");
-}
-
-// 报错常包在 JSON 里（{"error": "..."}）：取出给人读的那句；取不到时返回 null，照原样显示。
-function toolErrorMessage(value: unknown): string | null {
-  const data = readToolData(value);
-  if (typeof data === "string") return data;
-  if (data === null || typeof data !== "object" || Array.isArray(data)) return null;
-  const record = data as Record<string, unknown>;
-  for (const key of ["error", "message", "detail"]) {
-    const item = record[key];
-    if (typeof item === "string" && item.trim()) return item;
-    if (item !== null && typeof item === "object" && typeof (item as Record<string, unknown>).message === "string") {
-      return (item as Record<string, string>).message;
-    }
-  }
-  return null;
-}
-
-// 失败行尾的一句原因：报错的首个非空行，长度交给样式省略。
-function toolErrorHeadline(block: ToolBlock): string {
-  const value = block.output === undefined ? block.errorText : block.output;
-  const text = toolErrorMessage(value) ?? toolDataText(value);
-  return text.split("\n").map((line) => line.trim()).find(Boolean)?.slice(0, 160) ?? "";
-}
-
-function toolHasValue(value: unknown): boolean {
-  return value !== undefined;
-}
-
-function toolValue(value: unknown): string {
-  if (value === undefined) return "";
-  if (value === null) return "null";
-  if (typeof value === "string") return value;
-  if (typeof value === "number" || typeof value === "boolean") return String(value);
-  return JSON.stringify(value, null, 2) ?? String(value);
-}
-
