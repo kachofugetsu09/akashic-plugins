@@ -233,6 +233,50 @@ try {
       assert.deepEqual(cursor.errors, []);
       report.checks.push({ case: 'stale and ahead cursor frames recover', follows: follows().length });
     } finally { await savePage(cursor.page, 'cursor'); await cursor.context.close(); }
+    // 6. 重连时提问已在窗口里，但工具调用还不在。不能只处理页首连续的结果。
+    const result = { ...input, id: 'result', seq: 2, actor: 'tool', author: 'tool',
+      body: { kind: 'tool_result', outcome: 'success', call_ref: { message_id: 'call', part_index: 0 },
+        parts: [{ kind: 'text', value: '{"output":"未展开的测试日志"}' }] } };
+    for (const more of [true, false]) {
+      const test = await openPage();
+      const { page } = test;
+      let release;
+      const pending = new Promise(done => { release = done; });
+      try {
+        await page.route('**/messages?*', async route => {
+          const older = new URL(route.request().url()).searchParams.has('before_seq');
+          if (older) await pending;
+          const call = { ...input, seq: 0, id: 'call', author: 'assistant', actor: 'model',
+            body: { kind: 'output', finish: 'continue', parts: [
+              { kind: 'tool_call', name: 'shell', binding_id: 'test-call', arguments: { command: 'echo sample' } },
+            ] } };
+          await route.fulfill({ json: { version: 2, through_seq: 2, has_more: more && !older,
+            before_seq: more && !older ? 1 : null, items: older ? [call] : [{ ...input, seq: 1 }, result] } });
+        });
+        await page.locator('.conversation-session').filter({ hasText: '重连后的停止验证' }).click();
+        await page.setViewportSize({ width: 412, height: 850 });
+        await page.locator('[data-message-id="reconnect-input"]').waitFor();
+        const log = page.getByText('未展开的测试日志', { exact: true });
+        assert.equal(await log.count(), 0);
+        assert.equal(await page.getByText('调用不在当前记录中').count(), 0);
+        if (more) {
+          assert.equal(await page.locator('[data-message-id="result"]').count(), 0);
+          release();
+          await page.locator('[data-message-id="call"]').waitFor({ state: 'attached', timeout: 5000 });
+          assert.equal(await page.locator('[data-message-id="result"]').count(), 0);
+          assert.equal(await log.count(), 0);
+        } else {
+          const trigger = page.getByRole('button', { name: '工具结果 · 成功' });
+          assert.equal(await trigger.getAttribute('aria-expanded'), 'false');
+          await trigger.click();
+          await log.waitFor({ state: 'attached' });
+          await trigger.click();
+          assert.equal(await log.count(), 0);
+        }
+        assert.deepEqual(test.errors, []);
+        report.checks.push({ case: more ? 'recover missing call on prepend' : 'collapse unpaired result' });
+      } finally { release(); await test.context.close(); }
+    }
   }
   assert.equal(received.filter(frame => frame.type === 'message.send').length, baseline ? 0 : 1);
   writeFileSync(root + '/report.json', JSON.stringify(report, null, 2));
