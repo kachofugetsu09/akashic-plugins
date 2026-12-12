@@ -84,7 +84,7 @@ interface Injection {
 interface ModuleActivation {
   readonly themes: WebThemes;
   style?: ReturnType<typeof prepareBundleStyle>;
-  readonly module: WebModulePayload;
+  module: WebModulePayload;
   readonly effects: Disposer[];
   admitting: boolean;
   disposed: boolean;
@@ -112,6 +112,9 @@ class BrowserCatalogSession implements WebHostSession {
   private readonly injections: Injection[] = [];
   private readonly activations: ModuleActivation[] = [];
   private retained: ModuleActivation[] | null = null;
+  private readonly replacements = new Map<ModuleActivation, {
+    module: WebModulePayload; style: ReturnType<typeof prepareBundleStyle>;
+  }>();
   private readonly renderEffects: Disposer[] = [];
   private readonly themeOwnerToken = Symbol("web-theme-session");
   private themesApplied = false;
@@ -136,7 +139,7 @@ class BrowserCatalogSession implements WebHostSession {
     });
   }
 
-  async checkCurrent(): Promise<"current" | "stale"> {
+  async checkCurrent(): Promise<"current" | "stale" | "updating"> {
     this.requireOpen();
     const response = await fetch("/api/chat/web-ui/state", {
       headers: { Accept: "application/json" },
@@ -158,7 +161,7 @@ class BrowserCatalogSession implements WebHostSession {
       return "current";
     }
     this.markStale();
-    return "stale";
+    return state.updating ? "updating" : "stale";
   }
 
   private clearStale(): void {
@@ -179,30 +182,58 @@ class BrowserCatalogSession implements WebHostSession {
     }
   }
 
-  /** 只替换纯配色模块。失败的模块也有目录身份，卸载它时无需重建页面。 */
-  private prepareThemes(current: BrowserCatalogSession, ordered: WebModulePayload[]): WebModulePayload[] | null {
+  /** 配色和外部样式不重建页面。只有代码、挂载契约及作用域样式均未变化时才能移交。 */
+  private async prepareAppearance(current: BrowserCatalogSession, ordered: WebModulePayload[]): Promise<WebModulePayload[] | null> {
     if (current.bootstrap.snapshotId !== this.bootstrap.snapshotId) return null;
     const added = new Map(ordered.map((item) => [item.pluginId, item]));
     const retained: ModuleActivation[] = [];
+    const changed = new Map<ModuleActivation, WebModulePayload>();
     for (const owner of current.activations) {
       const previous = owner.module;
       const next = added.get(previous.pluginId);
-      if (next && previous.generationId === next.generationId && previous.moduleSha256 === next.moduleSha256
-        && previous.stylesheetSha256 === next.stylesheetSha256 && previous.contractSha256 === next.contractSha256) {
-        retained.push(owner);
-        added.delete(previous.pluginId);
-      } else if (!previous.themeOnly) return null;
+      const unchanged = next && previous.moduleSha256 === next.moduleSha256
+        && previous.stylesheetSha256 === next.stylesheetSha256 && previous.contractSha256 === next.contractSha256;
+      if (!unchanged || !next) {
+        if (!previous.themeOnly) return null;
+        continue;
+      }
+      if (previous.bundleStyleSha256 !== next.bundleStyleSha256 && owner.style && !owner.disposed) {
+        changed.set(owner, next);
+      } else if (previous.generationId !== next.generationId) {
+        if (!previous.themeOnly) return null;
+        continue;
+      }
+      retained.push(owner);
+      added.delete(previous.pluginId);
     }
     if (![...added.values()].every((item) => item.themeOnly === true)) return null;
+    // 任一新样式不可用时，让普通模块错误边界处理；候选链接不污染当前页面。
+    try {
+      for (const [owner, module] of changed) {
+        verifyModuleDescriptor(module);
+        const style = prepareBundleStyle(module);
+        this.replacements.set(owner, { module, style });
+        await style.ready;
+      }
+    } catch (error) {
+      console.warn("[web-host] cannot update styles in place", error);
+      this.discardStyles();
+      return null;
+    }
     this.retained = retained;
     return [...added.values()];
   }
 
-  get themesOnly(): boolean { return this.retained !== null; }
+  private discardStyles(): void {
+    for (const { style } of this.replacements.values()) style.close();
+    this.replacements.clear();
+  }
+
+  get appearanceOnly(): boolean { return this.retained !== null; }
 
   async activateModules(cached: Map<string, string>, current?: BrowserCatalogSession): Promise<void> {
     const all = activationOrder(this.bootstrap.modules);
-    const ordered = (current && this.prepareThemes(current, all)) ?? all;
+    const ordered = (current && await this.prepareAppearance(current, all)) ?? all;
     // 两条提交路径共享校验和激活，预取失败也交给对应模块的错误边界。
     const preimported = new Map<string, Promise<WebModuleExports>>();
     for (const module of ordered) {
@@ -217,7 +248,7 @@ class BrowserCatalogSession implements WebHostSession {
       const imported = preimported.get(module.pluginId);
       if (imported) await this.activateModule(module, imported);
     }
-    if (this.themesOnly) { this.admissionOpen = false; return; }
+    if (this.appearanceOnly) { this.admissionOpen = false; return; }
     this.flushInjections();
     this.rejectUnresolvedInjections();
     this.verifyContractUse();
@@ -285,10 +316,17 @@ class BrowserCatalogSession implements WebHostSession {
   }
 
   /** 纯配色变更不离开页面。未变化的页面继续拥有原来的代次与挂载。 */
-  commitThemes(current: BrowserCatalogSession): boolean {
+  commitAppearance(current: BrowserCatalogSession): boolean {
     if (!this.retained) return false;
     current.requireOpen();
     current.themesApplied = false;
+    for (const [owner, { module, style }] of this.replacements) {
+      style.apply();
+      owner.style!.close();
+      owner.style = style;
+      owner.module = module;
+    }
+    this.replacements.clear();
     for (const owner of [...current.activations].reverse()) {
       if (this.retained.includes(owner)) continue;
       current.errors.delete(owner.module.pluginId);
@@ -334,6 +372,7 @@ class BrowserCatalogSession implements WebHostSession {
       activation.disposed = true;
       disposeReverse(activation.effects);
     }
+    this.discardStyles();
     this.retained = null;
     if (activeThemeOwner === this.themeOwnerToken && !options.keepThemes) {
       activeThemeOwner = null;
@@ -363,8 +402,8 @@ class BrowserCatalogSession implements WebHostSession {
         activation.effects.push(installStyle(module));
       }
       if (module.bundleSha256) {
-        activation.style = prepareBundleStyle(module.bundleSha256);
-        activation.effects.push(activation.style.close);
+        activation.style = prepareBundleStyle(module);
+        activation.effects.push(() => activation.style?.close());
       }
       const [exports] = await Promise.all([imported, activation.style?.ready]);
       if (typeof exports.activate !== "function") {
@@ -877,6 +916,7 @@ export async function startWebHost(host: HTMLElement): Promise<WebHostSession> {
     try {
       const state = await session.checkCurrent();
       if (state === "current") { if (sawChange || unauthorized) { unauthorized = false; clearFastPoll(); notice.remove(); } return; }
+      if (state === "updating") return;
       sawChange = true;
       const next = await open(false);
       if (closed) { next.close(); return; }
@@ -887,7 +927,7 @@ export async function startWebHost(host: HTMLElement): Promise<WebHostSession> {
         if (!available) { window.setTimeout(() => void check(), 0); return; }
         applied = true;
         branding.set(next.bootstrap.assistantName);
-        if (!next.commitThemes(session)) {
+        if (!next.commitAppearance(session)) {
           session.close({ keepThemes: true });
           session = next;
           session.applyThemes();
@@ -898,7 +938,7 @@ export async function startWebHost(host: HTMLElement): Promise<WebHostSession> {
       };
       // 仅在正式目录稳定后更换宿主；保留路由与非敏感回执，不重载浏览器。
       // 拦下换代的一方调 wait() 表示自己会在就绪后调 go()（如安装进行中的引导），这时不弹“暂时阻止切换”。
-      if (next.themesOnly) { go(); return; }
+      if (next.appearanceOnly) { go(); return; }
       const outcome = navigation.request("catalog", go);
       if (!applied) { available = false; next.close(); if (outcome !== "deferred") show("界面已更新，当前页面暂时阻止切换。请等待原操作结果或处理页面提示，再重新核对。"); }
     } catch (error) {

@@ -159,11 +159,11 @@ export function styleScopeId(module: WebModulePayload): string {
 }
 
 /** 候选模块先下载，正式提交时才启用已按包根选择器限定的共享样式。 */
-export function prepareBundleStyle(digest: string) {
+export function prepareBundleStyle(module: WebModulePayload) {
   const link = document.createElement("link");
   link.rel = "stylesheet";
   link.media = "not all";
-  link.href = `/dashboard/modules/${digest}/static/web/style.css`;
+  link.href = `/dashboard/modules/${module.bundleSha256}/static/web/style-${module.bundleStyleSha256}.css`;
   const ready = new Promise<void>((resolve, reject) => {
     link.onload = () => resolve();
     link.onerror = () => reject(new Error(`界面样式加载失败 ${link.href}`));

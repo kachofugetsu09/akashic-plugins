@@ -55,6 +55,7 @@ export function createWebUiBootstrap(repoRoot) {
       digest.update("web_module.js\0").update(createHash("sha256").update(module).digest());
       const directory = resolve(repoRoot, "static/chat");
       for (const name of readdirSync(directory).sort()) {
+        if (name === "style.css") continue;
         digest.update(`static/web/${name}\0`).update(createHash("sha256").update(readFileSync(resolve(directory, name))).digest());
       }
       bundle.bundleSha256 = digest.digest("hex");
@@ -67,6 +68,7 @@ export function createWebUiBootstrap(repoRoot) {
     });
     return {
       ...descriptor,
+      ...(bundle.bundleSha256 ? { bundleStyleSha256: sha256(readFileSync(resolve(repoRoot, "static/chat/style.css"))) } : {}),
       ...bundle,
       generationId: "fixture-generation",
       module,

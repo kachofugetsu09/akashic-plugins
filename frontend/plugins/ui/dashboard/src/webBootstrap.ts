@@ -6,6 +6,7 @@ export interface WebModulePayload {
   generationId: string;
   themeOnly?: boolean;
   bundleSha256?: string | null;
+  bundleStyleSha256?: string | null;
   module: string;
   moduleSha256: string;
   moduleBytes: number;
@@ -113,7 +114,8 @@ export async function verifyAssetAsync(content: string, bytes: number, digest: s
 }
 
 export function verifyModuleDescriptor(module: WebModulePayload): void {
-  if (module.bundleSha256 != null && !/^[0-9a-f]{64}$/.test(module.bundleSha256)) {
+  if ((module.bundleSha256 != null || module.bundleStyleSha256 != null)
+    && (!/^[0-9a-f]{64}$/.test(module.bundleSha256 ?? "") || !/^[0-9a-f]{64}$/.test(module.bundleStyleSha256 ?? ""))) {
     throw new Error("Web UI bundle digest is invalid");
   }
   if (module.stylesheetSha256 !== null) {

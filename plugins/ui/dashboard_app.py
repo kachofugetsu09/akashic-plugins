@@ -127,7 +127,7 @@ def create_dashboard_app(static_dir: Path, *, catalog: Callable[[], WebUiCatalog
             # import map 必须先于 modulepreload，避免分块的裸 SDK 名称提前解析失败。
             links = "".join(
                 f'<link rel="modulepreload" href="{bundle.base}web_module.js">'
-                f'<link rel="preload" as="style" href="{bundle.base}static/web/style.css">'
+                f'<link rel="preload" as="style" href="{bundle.base}static/web/style-{bundle.style_digest}.css">'
                 for item in catalog().modules if (bundle := cast(BrowserAsset, item.asset).bundle)
             )
             html = html.replace("</head>", links + "</head>", 1)

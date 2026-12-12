@@ -46,6 +46,7 @@ _WEB_MODULE_IMPORTS = frozenset(
 @dataclass(frozen=True)
 class WebBundle:
     digest: str
+    style_digest: str
     files: Mapping[str, bytes]
 
     @property
@@ -96,10 +97,14 @@ def _read_bundle(root: Path, module: str) -> WebBundle:
         files[f"static/web/{path.name}"] = data
     if "static/web/style.css" not in files:
         raise RuntimeError("分块缺少共享样式 static/web/style.css")
+    # 独立样式有自己的内容地址。只换样式不使旧 JS 的懒加载路径失效。
+    style = files.pop("static/web/style.css")
+    style_digest = hashlib.sha256(style).hexdigest()
     digest = hashlib.sha256()
     for name, content in files.items():
         digest.update(name.encode() + b"\0" + hashlib.sha256(content).digest())
-    return WebBundle(digest.hexdigest(), MappingProxyType(files))
+    files[f"static/web/style-{style_digest}.css"] = style
+    return WebBundle(digest.hexdigest(), style_digest, MappingProxyType(files))
 
 
 _IMPORTS = Query(_JAVASCRIPT, """
@@ -250,8 +255,10 @@ def build_web_ui_catalog(modules: tuple[WebModuleDescriptor, ...]) -> WebUiCatal
                 item.asset.module_sha256,
                 item.asset.stylesheet_sha256 or "",
                 item.asset.contract_sha256,
+                asset.bundle.style_digest if asset.bundle else "",
             )
             for item in modules
+            for asset in (cast(BrowserAsset, item.asset),)
         ],
         ensure_ascii=False,
         separators=(",", ":"),
@@ -274,6 +281,7 @@ def encode_web_ui_bootstrap(catalog: WebUiCatalog, snapshot_id: str, *, assistan
                 "pluginId": item.plugin_id,
                 "generationId": item.generation_id,
                 "themeOnly": asset.theme_only,
+                "bundleStyleSha256": asset.bundle.style_digest if asset.bundle else None,
                 "bundleSha256": asset.bundle.digest if asset.bundle else None,
                 "module": item.asset.module,
                 "moduleSha256": item.asset.module_sha256,

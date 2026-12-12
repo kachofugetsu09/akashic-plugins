@@ -209,6 +209,7 @@ export async function startDesktopFixtureServer(root, { port = 0, historyCount =
       if (!bundle[2].startsWith("static/web/")) return response.writeHead(404).end();
       assetRoot = chatAppRoot ?? root;
       requested = bundle[2].slice("static/web/".length);
+      if (requested === `style-${item.bundleStyleSha256}.css`) requested = "style.css";
     }
     const file = resolve(assetRoot, requested);
     if (!file.startsWith(`${assetRoot}${sep}`) || !existsSync(file) || !statSync(file).isFile()) {

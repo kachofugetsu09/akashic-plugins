@@ -149,7 +149,7 @@ try {
         }
       }
     });
-    assert.equal(await page.locator("link[rel=stylesheet][href*='/static/web/style.css']").count(), 1);
+    assert.equal(await page.locator("link[rel=stylesheet][href*='/static/web/style-']").count(), 1);
     assert.deepEqual(errors, []);
     await page.close();
     console.log(width, "Chat / Models / Herdr / 亮暗配色通过");
@@ -201,7 +201,7 @@ try {
     webUi.bootstrap.catalogId);
   await page.locator(".model-picker__trigger").first().waitFor();
   assert.equal(await page.locator("#custom-picker").count(), 0);
-  assert.equal(await page.locator("link[rel=stylesheet][href*='/static/web/style.css']").count(), 1);
+  assert.equal(await page.locator("link[rel=stylesheet][href*='/static/web/style-']").count(), 1);
   assert.equal(await page.locator("[data-custom-toolbar]").count(), 0);
   console.log("双空间替换与撤销侧栏、模型组件通过");
 } finally {
