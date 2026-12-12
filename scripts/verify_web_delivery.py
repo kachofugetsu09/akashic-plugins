@@ -19,7 +19,7 @@ async def verify_delivery() -> None:
     catalog = build_web_ui_catalog((WebModuleDescriptor("conversation-ui", "install", "v1", asset),))
     bootstrap = json.loads(encode_web_ui_bootstrap(catalog, "snapshot"))
     module, = bootstrap["modules"]
-    assert module["module"] is None and module["bundleSha256"] == bundle.digest
+    assert module["module"] == "" and module["bundleSha256"] == bundle.digest
     app = create_dashboard_app(Path("plugins/ui/static/dashboard"), catalog=lambda: catalog)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         html = await client.get("/")

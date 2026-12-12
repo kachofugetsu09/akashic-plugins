@@ -315,7 +315,8 @@ def encode_web_ui_bootstrap(catalog: WebUiCatalog, snapshot_id: str, *, assistan
                 "themeOnly": asset.theme_only,
                 "bundleStyleSha256": asset.bundle.style_digest if asset.bundle else None,
                 "bundleSha256": asset.bundle.digest if asset.bundle else None,
-                "module": None if asset.bundle else asset.module,
+                # v3 在判断协议版本并刷新前先验证字段类型。分块的入口字节只从摘要路径获取。
+                "module": "" if asset.bundle else asset.module,
                 "moduleSha256": item.asset.module_sha256,
                 "moduleBytes": item.asset.module_bytes,
                 "stylesheet": item.asset.stylesheet,

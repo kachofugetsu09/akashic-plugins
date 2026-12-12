@@ -71,7 +71,7 @@ export function createWebUiBootstrap(repoRoot) {
       ...(bundle.bundleSha256 ? { bundleStyleSha256: sha256(readFileSync(resolve(repoRoot, "static/chat/style.css"))) } : {}),
       ...bundle,
       generationId: "fixture-generation",
-      module: bundle.bundleSha256 ? null : module,
+      module: bundle.bundleSha256 ? "" : module,
       moduleSha256: sha256(module),
       moduleBytes: Buffer.byteLength(module),
       stylesheet,

@@ -7,7 +7,7 @@ export interface WebModulePayload {
   themeOnly?: boolean;
   bundleSha256?: string | null;
   bundleStyleSha256?: string | null;
-  module: string | null;
+  module: string;
   moduleSha256: string;
   moduleBytes: number;
   stylesheet: string;
@@ -64,7 +64,7 @@ export function parseBootstrap(value: unknown): WebUiBootstrap {
     if (!isRecord(raw)
       || typeof raw.pluginId !== "string" || !raw.pluginId
       || typeof raw.generationId !== "string" || !raw.generationId
-      || (raw.bundleSha256 != null ? raw.module !== null : typeof raw.module !== "string")
+      || typeof raw.module !== "string" || (raw.bundleSha256 != null && raw.module !== "")
       || typeof raw.moduleSha256 !== "string" || !/^[0-9a-f]{64}$/.test(raw.moduleSha256)
       || typeof raw.moduleBytes !== "number" || !Number.isSafeInteger(raw.moduleBytes) || raw.moduleBytes < 1
       || typeof raw.stylesheet !== "string"
