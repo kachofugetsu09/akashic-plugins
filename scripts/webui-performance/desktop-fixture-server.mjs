@@ -177,6 +177,7 @@ export async function startDesktopFixtureServer(root, { port = 0, historyCount =
 
     if (request.method === "POST" && url.pathname === "/api/chat/plugin-ui/query") {
       const { method } = await readJson(request);
+      if (method === "usage.status") return sendJson(response, { status: null });
       return sendJson(response, method === "chat.models" ? desktopModels() : method === "call.latest" ? { call: null } : {});
     }
     if (url.pathname === "/api/chat/plugin-ui/asset") {
@@ -297,6 +298,12 @@ function fixtureApiResponse(url, messageCount) {
   if (pathname === "/api/shell/state") return { status: "ready", configured: true, chatReady: true };
   if (pathname === "/api/chat/sessions") return desktopSessions(messageCount);
   if (pathname === "/api/chat/navigation/pins") return { pins: [], sessions: [] };
+  // 通过真实设置路由嵌入模型页，允许窄屏验收从设置重新进入引导。
+  if (pathname === "/api/dashboard/onboarding/catalog") return {
+    groups: [{ key: "models", title: "模型", required: true, pitch: "选择对话模型", benefit: "开始对话", preview: [] }],
+    steps: [{ id: "models", title: "模型", group: "models", group_title: "模型", route: "models" }],
+  };
+  if (pathname === "/api/dashboard/onboarding/status/models") return { enabled: true, ready: true };
   if (pathname === "/api/dashboard/models/catalog") return desktopModelCatalog();
   if (pathname === "/api/chat/plugin-ui/catalog") return pluginUiCatalog;
   if (pathname === "/api/runtime/host-bridge") return { state: "healthy" };

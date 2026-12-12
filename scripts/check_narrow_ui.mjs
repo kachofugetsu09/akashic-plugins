@@ -10,6 +10,7 @@ import { chromium } from "playwright-core";
 const { values } = parseArgs({
   options: {
     url: { type: "string" },
+    fixture: { type: "boolean", default: false },
     output: { type: "string", default: "/tmp/akashic-narrow-ui" },
     browser: {
       type: "string",
@@ -28,7 +29,7 @@ const { values } = parseArgs({
     bundles: { type: "string", default: "" },
   },
 });
-assert(values.url, "请显式提供 --url，选择本次验收的服务");
+assert(Boolean(values.url) !== values.fixture, "请用 --url 或 --fixture 选择一个验收服务");
 assert(["all", "models"].includes(values.page), "page 只接受 all 或 models");
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const output = resolve(values.output);
@@ -40,7 +41,20 @@ const bundles = new Map(
 );
 await mkdir(output, { recursive: true, mode: 0o700 });
 await chmod(output, 0o700);
+// 夹具由当前进程启动，不能把外部 URL 当成夹具来跳过真实服务的写入检查。
+async function openFixture() {
+  const { startDesktopFixtureServer } = await import("./webui-performance/desktop-fixture-server.mjs");
+  const { createWebUiBootstrap } = await import("./webui-performance/web-ui-fixtures.mjs");
+  const chat = resolve(root, "static/chat");
+  return startDesktopFixtureServer(chat, {
+    dashboardRoot: resolve(root, "static/dashboard"), chatAppRoot: chat, webUi: createWebUiBootstrap(root),
+  });
+}
+
+const fixture = values.fixture ? await openFixture() : null;
+if (fixture) values.url = fixture.origin;
 const report = {
+  fixture: values.fixture,
   url: values.url,
   candidate: values.candidate,
   screens: [],
@@ -512,7 +526,11 @@ try {
       const read =
         req.method() === "POST" &&
         url.pathname === "/api/chat/plugin-ui/query" &&
-        readQuery(q);
+        (readQuery(q) || (
+          // 真实 models.usage 会更新统计检查点，仅向本地夹具读取用量。
+          fixture && url.origin === fixture.origin && q?.plugin_id === "models" && q.method === "usage.status"
+          && typeof q.session_id === "string" && q.session_id && q.payload && Object.keys(q.payload).length === 0
+        ));
       if (!["GET", "HEAD"].includes(req.method()) && !read) {
         report.blockedRequests.push({
           method: req.method(),
@@ -606,6 +624,7 @@ try {
     JSON.stringify(report, null, 2),
   );
   await browser.close();
+  await fixture?.close();
 }
 console.log(
   JSON.stringify({

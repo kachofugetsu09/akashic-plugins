@@ -46,6 +46,18 @@ try {
     await page.goto(server.origin);
     await page.locator(".akashic-chat textarea").first().waitFor();
     await page.locator(".model-picker__trigger").first().waitFor();
+    if (width > 900) {
+      await page.locator(".chat-sidebar__search-trigger").first().click();
+      const search = page.locator(".chat-sidebar__search input").first();
+      await search.fill("查找一个会话");
+      await search.press("Escape");
+      assert.equal(await search.inputValue(), "");
+      await search.press("Escape");
+      await page.locator(".chat-sidebar__search-trigger").first().waitFor();
+      await page.locator(".model-picker__trigger").first().click();
+      await page.locator(".model-picker__panel").first().waitFor();
+      await page.keyboard.press("Escape");
+    }
     const draft = page.locator(".akashic-chat textarea").first();
     await draft.fill("保留这份草稿");
     await draft.evaluate((node) => { window.originalDraft = node; });
@@ -68,6 +80,23 @@ try {
     assert.equal(await color(), "#8b2842");
     await update([...base, themes]);
     assert.equal(await color(), original);
+    // 第三方完整配色可与单角色覆盖同时存在。卸载时保留用户的配色选择。
+    const template = await page.evaluate(async () => (await import("@akashic/web-ui-v1")).themeFamilies()[0]);
+    const face = (mode, primary) => ({
+      ...template[mode], id: "forest-" + mode, family: "forest", material: { ...template[mode].material, primary },
+    });
+    const forest = { id: "forest", label: "松林", light: face("light", "#265c44"), dark: face("dark", "#83d1a5") };
+    const provider = descriptor("forest", `
+      export const themeOnly = true;
+      export function activate(ctx) { return ctx.themes.register(${JSON.stringify(forest)}); }`);
+    await update([...base, themes, provider, override]);
+    assert.equal(await color(), "#8b2842");
+    await page.evaluate(async () => (await import("@akashic/web-ui-v1")).setThemePreference("forest", "dark"));
+    assert.equal((await color()).toLowerCase(), "#83d1a5");
+    await update([...base, themes]);
+    assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), "dark");
+    await update([...base, themes, provider]);
+    assert.equal((await color()).toLowerCase(), "#83d1a5");
     await page.evaluate(async () => (await import("@akashic/web-ui-v1")).setThemePreference("parchment", "dark"));
     await update(base);
     assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), "dark");
