@@ -5,8 +5,8 @@ import { MarqueeText } from "./marquee-text";
 import { NavigationRowMenu } from "./navigation-row-menu";
 import { SessionStatusMark } from "./session-status-mark";
 import { ModelCapsulePicker, ModelPickerBody } from "./model-capsule-picker";
+import { ChatSpaceShell } from "./space-shell";
 import {
-  ChatSpaceShell,
   SidebarBrandCard,
   SidebarDisclosure,
   SidebarFooter,
@@ -14,8 +14,8 @@ import {
   SidebarSearchBar,
   SidebarSpaceDock,
   SidebarToolbar,
-  SpaceHeaderActions,
-} from "./space-shell";
+} from "./sidebar-primitives";
+import { SpaceHeaderActions } from "./space-header";
 import { useWorkbenchSplitter } from "./workbench-splitter";
 
 import { acquireStyles } from "./styles";
