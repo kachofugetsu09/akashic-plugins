@@ -83,7 +83,8 @@ export function ReplyActivityView({ activity, committed, onError, onStop, proces
   const flow = timelineFlow(processMessages, undefined, toolResults, activity.active);
   const text = draft?.text ?? "";
   // 重试中的整次尝试都显示一行进度；退避等待仍由状态卡负责。
-  const attemptLine = activity.active && draft?.attempt && !draft.retry_status
+  const statusText = draft?.compaction_status || draft?.retry_status;
+  const attemptLine = activity.active && draft?.attempt && !statusText
     ? <AttemptStatus attempt={draft.attempt} onStop={onStop} /> : null;
   const beforeReasoning = (message: TimelineMessage) => !standalone && needsBeforeReasoningFallback(message, inputStarts)
     ? <PluginUiSlot name="turn.before_reasoning" sessionId={message.session_id} messageId={message.id}
@@ -93,8 +94,8 @@ export function ReplyActivityView({ activity, committed, onError, onStop, proces
     <div className="agent-content" data-akashic-private="container">
       <TimelineProcess flow={flow} draftThinking={draft?.thinking} draftThinkingActive={activity.active && !text}
         draftLead={attemptLine} beforeReasoning={beforeReasoning} />
-      {activity.active && draft?.retry_status ? <RetryStatus text={draft.retry_status} attempt={draft.attempt} onStop={onStop} /> : null}
-      {activity.active && !draft?.retry_status && !text && !draft?.thinking && !flow.length ? <ThinkingPlaceholder /> : null}
+      {activity.active && statusText ? <RetryStatus text={statusText} attempt={draft?.attempt} onStop={onStop} /> : null}
+      {activity.active && !statusText && !text && !draft?.thinking && !flow.length ? <ThinkingPlaceholder /> : null}
       {text ? <PacedMessageBody content={text} streaming={Boolean(draft?.text) && activity.active} onError={onError} />
         : activity.active ? <RichMarkdownWarmup /> : null}
     </div>

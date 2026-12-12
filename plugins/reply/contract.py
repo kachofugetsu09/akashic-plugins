@@ -49,6 +49,7 @@ class ReplyPreview:
     # 从首段增量到本次增量到达的解码时长（毫秒），由 status 用单调时钟测量；
     # 尚未出字时为空。与 output_deltas 一起给出生成中的估算速度。
     decode_ms: float | None = None
+    compaction_status: str = ""
 
 
 @dataclass(frozen=True, slots=True)

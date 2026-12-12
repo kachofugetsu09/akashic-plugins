@@ -28,6 +28,12 @@ const KEEP_PRESETS: readonly { value: number; label: string }[] = [
   { value: 40_000, label: "40k 充裕" },
 ];
 
+const SUMMARY_PRESETS = [
+  { value: 4096, label: "4k 精简" },
+  { value: 8192, label: "8k 默认" },
+  { value: 16384, label: "16k 充裕" },
+];
+
 const MINUTES_PRESETS: readonly { value: number; label: string }[] = [
   { value: 30, label: "30 分钟" },
   { value: 60, label: "1 小时推荐" },
@@ -96,6 +102,7 @@ function PresetNumberField({
   unit,
   min,
   step,
+  max,
   value,
   fallback,
   presets,
@@ -107,6 +114,7 @@ function PresetNumberField({
   unit: string;
   min: number;
   step: number;
+  max?: number;
   value: unknown;
   fallback: number;
   presets: readonly { value: number; label: string }[];
@@ -138,6 +146,7 @@ function PresetNumberField({
             type="number"
             inputMode="numeric"
             min={min}
+            max={max}
             step={step}
             value={inputText}
             placeholder={String(fallback)}
@@ -243,13 +252,27 @@ function CompactionFields({ values, change, status }: FormProps) {
       <PresetNumberField
         label="保留最近原文"
         name="keep_recent_tokens"
-        hint="每次压缩后末尾至少留下的原文容量；当前输入和进行中的工具调用始终完整保留"
+        hint="尽量保留最近的原文，空间不足时可能更少。当前输入和进行中的工具调用始终完整保留"
         unit="tokens"
         min={1}
         step={1000}
         value={values.keep_recent_tokens}
         fallback={fallbackKeep}
         presets={KEEP_PRESETS}
+        change={change}
+      />
+
+      <PresetNumberField
+        label="摘要输出预算"
+        name="max_summary_tokens"
+        hint="最多 16,384 tokens。正文目标约为预算的一半，给推理留出空间。Codex 仅通过提示控制长度，实际输出可能更长。"
+        unit="tokens"
+        min={1}
+        max={16384}
+        step={1}
+        value={values.max_summary_tokens}
+        fallback={readNumber(defaults.max_summary_tokens, 8192)}
+        presets={SUMMARY_PRESETS}
         change={change}
       />
 

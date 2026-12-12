@@ -658,7 +658,7 @@ async def _complete(
                 if retain:
                     notices.append(text)
                 if callback is not None:
-                    await callback({"retry_status": text})
+                    await callback({"compaction_status": text})
 
             mark("context.reduce.begin")
             reducer = reduce if required else partial(reduce, required=False)

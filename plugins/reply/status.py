@@ -148,6 +148,7 @@ class ReplyState:
                     thinking=draft.thinking + value.get("thinking_delta", ""),
                     call_record_id=call_id,
                     retry_status=value.get("retry_status", draft.retry_status),
+                    compaction_status=value.get("compaction_status", draft.compaction_status),
                     attempt=attempt,
                     first_token_ms=first_token_ms,
                     output_deltas=output_deltas,

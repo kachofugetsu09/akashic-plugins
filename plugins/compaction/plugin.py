@@ -68,6 +68,7 @@ SETTINGS = ServiceKey[Configuration]("compaction.settings.v1")
 SETTING_FIELDS = (
     "model",
     "keep_recent_tokens",
+    "max_summary_tokens",
     "idle_scope",
     "idle_sessions",
     "idle_trigger_minutes",
@@ -182,6 +183,7 @@ class _IdleAttempts:
 class Config(BaseModel):
     model_config = ConfigDict(extra="forbid")
     keep_recent_tokens: int = Field(default=20_000, gt=0, strict=True)
+    max_summary_tokens: int = Field(default=8192, gt=0, le=OUTPUT_RESERVE_TOKENS, strict=True)
     idle_scope: Literal["selected", "all", "off"] = Field(default="selected")
     idle_sessions: tuple[str, ...] = Field(default=())
     idle_trigger_minutes: int = Field(default=IDLE_COMPACT_MINUTES, ge=0, strict=True)
@@ -882,7 +884,7 @@ async def apply(ctx: Context) -> None:
                     raise
                 raise ModelTimeoutError(f"摘要超过 {seconds:g} 秒总期限").exception() from failure
 
-        limit = max(1, min(room, OUTPUT_RESERVE_TOKENS))
+        limit = max(1, min(room, config.max_summary_tokens))
         # 只有阻断回合的摘要才值得等重试；可选压缩和下面的缩写失败都有退路，不挡在回合前退避。
         text, calls, summarized = await generate(inputs, "" if parent is None else parent.content, limit,
                                                  BLOCKING_SUMMARY if hard_limit else OPTIONAL_SUMMARY)
@@ -997,6 +999,9 @@ async def apply(ctx: Context) -> None:
                 if hard_limit:
                     raise SummaryError(state.detail + budget + "。" + paused + "本次请求被阻断，未继续业务生成。" + state.recovery)
                 return None
+            # 工具结果会让同一输入再次越过软水位，失败后只在触顶或显式要求时重试。
+            if state.count and not force and not hard_limit:
+                return None
             if on_status is not None:
                 await on_status("正在压缩上下文：" + budget, False)
             notices: list[str] = []
@@ -1028,6 +1033,8 @@ async def apply(ctx: Context) -> None:
                 if on_status is not None:
                     outcome = ("本次压缩没有缩小请求，保留原文继续生成。" if isinstance(error, SummaryCapacityError)
                                else detail + "原请求仍满足硬容量，本次继续生成。")
+                    if not force and state.count < MAX_SUMMARY_FAILURES:
+                        outcome += "本轮不再因软水位重复压缩，触顶时仍会尝试。"
                     await on_status(outcome
                                     + (paused if state.count >= MAX_SUMMARY_FAILURES else ""), True)
                 return None

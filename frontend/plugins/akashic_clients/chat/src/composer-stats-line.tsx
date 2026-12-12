@@ -14,7 +14,7 @@ const PHASE_SETTLE_MS = 1000;
 type StatsPhase = "active" | "settled" | "fading" | "gone";
 
 /** 回复阶段只读服务端推来的事实：回复活动、草稿与已提交的工具调用。 */
-type ReplyPhaseKind = "queued" | "preparing" | "waiting" | "thinking" | "output" | "tool" | "retry";
+type ReplyPhaseKind = "queued" | "preparing" | "waiting" | "thinking" | "output" | "tool" | "retry" | "compaction";
 
 interface ReplyPhase {
   kind: ReplyPhaseKind;
@@ -73,6 +73,7 @@ function replyPhase(activities: readonly ReplyActivity[], messages: readonly Tim
       firstTokenMs: preview.first_token_ms ?? null,
     };
     // 1. 退避等待由重试卡讲原因和倒计时，这里只报阶段。
+    if (preview.compaction_status) return phaseOf("compaction", facts);
     if (preview.retry_status) return phaseOf("retry", facts);
     if (preview.text) return phaseOf("output", facts);
     if (preview.thinking) return phaseOf("thinking", facts);
@@ -117,6 +118,7 @@ function phaseLabel(phase: ReplyPhase): string {
     case "thinking": return "思考中";
     case "output": return "输出中";
     case "tool": return phase.tool ? `调用工具 ${phase.tool}` : "调用工具";
+    case "compaction": return "压缩上下文";
     case "retry": return "重试中";
   }
 }

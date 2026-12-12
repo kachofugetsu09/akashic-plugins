@@ -242,18 +242,23 @@ def summary_groups(groups: tuple[tuple[Message, ...], ...],
 
 def _request(model: BoundChatModel, summary: str, groups: Sequence[tuple[Message, ...]],
              limit: int, excerpt: int) -> ModelRequest:
-    text = PROMPT + f"摘要正文不超过约 {limit:,} tokens。\n"
+    # 主选、回退和再次缩写分别按实际摘要模型计算。给推理和估算误差留余量。
+    caps = model.descriptor.capabilities
+    window = caps.context_window
+    if window is None:
+        raise SummaryError("摘要模型缺少已确认的 context_window")
+    maximum = min(limit, caps.max_output_tokens or limit)
+    target = max(1, min(maximum // 2, window // 4))
+    text = PROMPT + f"把旧摘要和新增进展合并为一份约 {target:,} tokens 以内的摘要。"
+    text += "优先保留未完成任务和继续工作必需的事实，合并已完成步骤，不逐条抄录旧摘要。\n"
     text += "\n[Previous summary]\n" + summary + "\n[Source messages]\n"
     text += source_text(tuple(message for group in groups for message in group), excerpt=excerpt)
     rows = ({"role": "user", "content": text},)
-    window = model.descriptor.capabilities.context_window
-    if window is None:
-        raise SummaryError("摘要模型缺少已确认的 context_window")
     estimated = model.estimate_context_tokens(rows)
     if estimated > int(window * 0.74):
         raise SummaryError("单个摘要请求超出模型软水位")
-    # 复用 provider 默认输出长度，不以旧摘要上限截断长任务资料。
-    return ModelRequest(rows, max_output_tokens=0, disable_reasoning=True)
+    # Codex 通道不发送上限，仍通过同一提示控制长度。
+    return ModelRequest(rows, max_output_tokens=min(maximum, window - estimated), disable_reasoning=True)
 
 
 def _fits(model: BoundChatModel, summary: str, groups: Sequence[tuple[Message, ...]],

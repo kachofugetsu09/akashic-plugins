@@ -32,7 +32,7 @@ export interface ReplyActivity {
   source: string;
   handle: string;
   active: boolean;
-  preview: { message_id: string; text: string; thinking: string; call_record_id?: string | null; retry_status?: string;
+  preview: { message_id: string; text: string; thinking: string; call_record_id?: string | null; retry_status?: string; compaction_status?: string;
     attempt?: ModelAttempt | null; truncated?: boolean;
     /** 本次尝试的首字耗时（毫秒），服务端在首段增量时给出；未出字时为空。 */
     first_token_ms?: number | null;
@@ -86,6 +86,7 @@ export function readMessageLogFrame(value: unknown): MessageLogFrame | null {
       handles.add(item.handle);
       if (item.preview !== null) {
         const preview = object(item.preview);
+        if (preview?.compaction_status !== undefined && typeof preview.compaction_status !== "string") throw new Error("上下文压缩状态无效");
         if (preview?.retry_status !== undefined && typeof preview.retry_status !== "string") throw new Error("模型重试状态无效");
         if (preview?.attempt !== undefined && preview.attempt !== null && !validAttempt(preview.attempt)) throw new Error("模型尝试进度无效");
         if (preview?.first_token_ms !== undefined && preview.first_token_ms !== null
