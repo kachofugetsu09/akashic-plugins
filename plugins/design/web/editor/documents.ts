@@ -22,8 +22,10 @@ export async function loadDocumentFonts(editor: Editor): Promise<void> {
 
 // 回退字体要在逐个节点加载字体之前按全部文字一次取齐：逐节点取时每段文字各得一份同名子集，后到的会盖掉先到的字形。
 export async function ensureFallback(text: string): Promise<void> {
-  const characters = [...new Set(text)].join("");
-  if (/[^\u0000-\u024f]/u.test(characters)) await fontManager.ensureFallbackPack(["cjk"], characters);
+  const unique = [...new Set(text)];
+  if (unique.some((ch) => (ch.codePointAt(0) ?? 0) > 0x024f)) {
+    await fontManager.ensureFallbackPack(["cjk"], unique.join(""));
+  }
 }
 
 // 编辑器对外只需要这三件事：同源请求、改标签标题、在标签上亮“正在保存”。

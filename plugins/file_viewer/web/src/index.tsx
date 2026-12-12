@@ -204,6 +204,13 @@ function writePins(pins: readonly string[]): void {
   }
 }
 
+function hasAsciiControl(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    if (value.charCodeAt(i) < 0x20) return true;
+  }
+  return false;
+}
+
 function readViewMode(): "list" | "grid" {
   try {
     return window.localStorage.getItem(VIEW_MODE_KEY) === "grid" ? "grid" : "list";
@@ -964,7 +971,7 @@ function FileManagerApp({
         typeof payload.path !== "string" ||
         !payload.path ||
         payload.path.length > 4096 ||
-        /[\x00-\x1f]/.test(payload.path) ||
+        hasAsciiControl(payload.path) ||
         /^[a-z][a-z0-9+.-]*:/i.test(payload.path) ||
         payload.path.startsWith("//")
       ) {

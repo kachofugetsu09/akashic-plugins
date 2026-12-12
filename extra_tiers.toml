@@ -1,1 +1,2 @@
+# 仅追加固定门禁尚未登记的目录；基础层和已迁出的层级沿用 CORE_REF 的 [tiers]。
 extra = ["feed", "herdr", "kubai_icons", "phone_assist", "phone_use", "qq_channel", "qq_sender", "screenshot", "sidebar_ergonomics", "themes", "weixin_channel", "weixin_sender"]

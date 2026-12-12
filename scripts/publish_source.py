@@ -2,7 +2,7 @@
 """把「插件已构建好、直接提交在仓库里」的插件源发布成与官方源同形的分支：每个插件一条 release/<名>，外加 index。
 
 私有源（例如用子模块聚合各插件仓库的 fleet）用它发布后，就能在 Akashic 里 `pkg source add`。
-官方源要合成 Core 构建前端，走 extra_ci.py；这里不构建，只按 git 已跟踪的文件原样发布。
+官方源自行构建前端，走 extra_ci.py；这里不构建，只按 git 已跟踪的文件原样发布。
 """
 
 from __future__ import annotations

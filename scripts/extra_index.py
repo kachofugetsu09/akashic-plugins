@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+from graphlib import CycleError, TopologicalSorter
 import json
 import re
 import subprocess
@@ -27,9 +28,9 @@ class PluginInfo:
 def _literals(path: Path) -> tuple[str, str, tuple[str, ...]]:
     found: dict[str, object] = {}
     for statement in ast.parse(path.read_text(encoding="utf-8")).body:
-        if isinstance(statement, ast.Assign) and len(statement.targets) == 1 and isinstance(statement.targets[0], ast.Name):
-            if statement.targets[0].id in ("name", "desc", "images"):
-                found[statement.targets[0].id] = ast.literal_eval(statement.value)
+        if (isinstance(statement, ast.Assign) and len(statement.targets) == 1
+                and isinstance(statement.targets[0], ast.Name) and statement.targets[0].id in ("name", "desc", "images")):
+            found[statement.targets[0].id] = ast.literal_eval(statement.value)
     return str(found.get("name", "")), str(found.get("desc", "")), tuple(str(item) for item in found.get("images", ()))  # type: ignore[arg-type]
 
 
@@ -37,8 +38,13 @@ def _literals(path: Path) -> tuple[str, str, tuple[str, ...]]:
 def _imports(directory: Path) -> frozenset[str]:
     found: set[str] = set()
     for path in directory.rglob("*.py"):
+        parts = path.relative_to(directory).parts
+        if parts[0] == "web" or "node_modules" in parts:
+            continue
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("plugins."):
+            if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "plugins":
+                found.update(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module and node.module.startswith("plugins."):
                 found.add(node.module.split(".")[1])
             elif isinstance(node, ast.Import):
                 found.update(alias.name.split(".")[1] for alias in node.names if alias.name.startswith("plugins."))
@@ -49,6 +55,8 @@ def scan_plugins(root: Path) -> dict[str, PluginInfo]:
     plugins: dict[str, PluginInfo] = {}
     for directory in sorted(path for path in (root / "plugins").iterdir() if path.is_dir() and not path.name.startswith((".", "_"))):
         name, desc, images = _literals(directory / "plugin.py")
+        if not name or name in plugins:
+            raise ValueError(f"插件名缺失或重复：{name!r} ({directory})")
         plugins[name] = PluginInfo(directory.name, name, desc, images, _imports(directory))
     return plugins
 
@@ -96,15 +104,10 @@ def _requires(plugins: dict[str, PluginInfo]) -> dict[str, list[str]]:
     by_directory = {info.directory: name for name, info in plugins.items()}
     requires = {name: sorted(by_directory[item] for item in info.imports if item in by_directory and item != info.directory)
                 for name, info in plugins.items()}
-    for start in requires:
-        seen, stack = set(), list(requires[start])
-        while stack:
-            current = stack.pop()
-            if current == start:
-                raise SystemExit(f"插件依赖成环: {start}")
-            if current not in seen:
-                seen.add(current)
-                stack.extend(requires[current])
+    try:
+        TopologicalSorter(requires).prepare()
+    except CycleError as error:
+        raise SystemExit("插件依赖成环: " + " -> ".join(error.args[1])) from error
     return requires
 
 
@@ -126,7 +129,7 @@ def build_index(root: Path, bare: Path) -> str:
                    for group_id, group in groups.items()},
         "packages": {name: {"desc": info.desc, "group": group_of[name], "requires": requires[name],
                             "needs": sorted(packages.get(name, {}).get("needs", [])), "images": list(info.images),
-                            "size_bytes": tree_size(bare, name), "resources": resource_sizes(root, name)}
+                            "size_bytes": tree_size(bare, name), "resources": resource_sizes(root, info.directory)}
                      for name, info in plugins.items()},
     }
     return json.dumps(index, ensure_ascii=False, indent=1, sort_keys=True) + "\n"
