@@ -21,15 +21,14 @@ import { MachineManagerDialog, NewProjectDialog } from "./machine-dialog";
 import { HERDR_ICON_SVG, HerdrSidebar } from "./sidebar";
 import {
   defaultWorkbenchLayout,
-  HerdrWorkbench,
   isWorkbenchToolVisible,
   openWorkbenchTool,
   readWorkbenchLayout,
   saveWorkbenchLayout,
-  WORKBENCH_TOGGLE_SVG,
   type CoreWorkbenchTabId,
   type WorkbenchLayout,
-} from "./workbench";
+} from "./workbench-layout";
+import { HerdrWorkbench, WORKBENCH_TOGGLE_SVG } from "./workbench";
 import type {
   ArchivedSessionItem,
   BlockedApproval,
