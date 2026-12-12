@@ -1,5 +1,5 @@
-import type { NavigationRowMenuProps } from "@akashic/web-ui-v1";
-export type { NavigationRowAction } from "@akashic/web-ui-v1";
+import type { NavigationRowMenuProps } from "@akashic/space-ui-v1";
+export type { NavigationRowAction } from "@akashic/space-ui-v1";
 import { useEffect, useRef, useState } from "react";
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger,

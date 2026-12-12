@@ -1,5 +1,5 @@
-import type { TimelineAttachment, TimelinePart, TimelineMessage } from "@akashic/web-ui-v1";
-export type { TimelineAttachment, TimelinePart, OwnerPart, TimelineBody, TimelineMessage, TimelineActor } from "@akashic/web-ui-v1";
+import type { TimelineAttachment, TimelinePart, TimelineMessage } from "@akashic/conversation-ui-v1";
+export type { TimelineAttachment, TimelinePart, OwnerPart, TimelineBody, TimelineMessage, TimelineActor } from "@akashic/conversation-ui-v1";
 import type { ToolIconSpec } from "@akashic/chat-ui-v1";
 import { toolDataText } from "./message-rendering-policy";
 import { markdownPlainText } from "./static-markdown";

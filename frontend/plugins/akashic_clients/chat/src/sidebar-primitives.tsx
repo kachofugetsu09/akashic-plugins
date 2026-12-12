@@ -1,14 +1,6 @@
 import "./space-dock.css";
 import type { ShellSpaceRect } from "./shell-spaces";
-import type {
-  SidebarBrandCardProps,
-  SidebarDisclosureProps,
-  SidebarFooterProps,
-  SidebarScrollAreaProps,
-  SidebarSearchBarProps,
-  SidebarSpaceDockProps,
-  SidebarToolbarProps,
-} from "@akashic/web-ui-v1";
+import type { SidebarBrandCardProps, SidebarDisclosureProps, SidebarFooterProps, SidebarScrollAreaProps, SidebarSearchBarProps, SidebarSpaceDockProps, SidebarToolbarProps } from "@akashic/space-ui-v1";
 import { Search, X } from "lucide-react";
 import { NewChatIcon } from "./new-chat-icon";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";

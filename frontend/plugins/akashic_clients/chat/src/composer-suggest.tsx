@@ -1,5 +1,5 @@
-import type { SuggestSigil, SurfaceSuggestProvider } from "@akashic/web-ui-v1";
-export type { SuggestSigil, SurfaceSuggestProvider } from "@akashic/web-ui-v1";
+import type { SuggestSigil, SurfaceSuggestProvider } from "@akashic/conversation-ui-v1";
+export type { SuggestSigil, SurfaceSuggestProvider } from "@akashic/conversation-ui-v1";
 import { FileText } from "lucide-react";
 import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type RefObject } from "react";
 import { composerSuggestSources, type ComposerSuggestSource, type ComposerSuggestion } from "./plugin-ui-runtime";

@@ -17,6 +17,7 @@
     "header-marker.css"
   ],
   "peerDependencies": {
+    "@akashic/web-ui-v1": "^1.0.0",
     "react": "^19.0.0"
   },
   "license": "MIT",

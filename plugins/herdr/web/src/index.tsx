@@ -5,7 +5,8 @@ import type { WebHostContextV1, WebUiDisposer } from "@akashic/web-ui-v1";
 import "./style.css";
 import { HerdrApi } from "./api";
 import { bindSpaceFactories, SpaceFactories, useSpaceFactories } from "./factories";
-import type { ConversationSurfaceState, SpaceHeaderActionItem, SurfaceSuggestProvider } from "@akashic/web-ui-v1";
+import type { ConversationSurfaceState, SurfaceSuggestProvider } from "@akashic/conversation-ui-v1";
+import type { SpaceHeaderActionItem } from "@akashic/space-ui-v1";
 import { ApprovalCard, ChangedFilesBar, HerdrImage, HerdrVisualCard, PendingModelBanner, PendingPermissionBanner } from "./chat-view";
 import { extractChangedFiles, extractTurnAnchors, toTimeline } from "./timeline";
 import {

@@ -1,6 +1,9 @@
 import { createElement } from "react";
 import { ChatFactoryScope } from "./chat-factories";
-import type { WebFactoryRegistry, WebFactoryReader, SpaceFactories, ModelFactories, ConversationFactories } from "@akashic/web-ui-v1";
+import type { WebFactoryRegistry, WebFactoryReader } from "@akashic/web-ui-v1";
+import type { SpaceFactories } from "@akashic/space-ui-v1";
+import type { ModelFactories } from "@akashic/models-ui-v1";
+import type { ConversationFactories } from "@akashic/conversation-ui-v1";
 import { mountChat } from "./mount";
 import { ConversationContentView } from "./conversation-surface";
 import { MarqueeText } from "./marquee-text";

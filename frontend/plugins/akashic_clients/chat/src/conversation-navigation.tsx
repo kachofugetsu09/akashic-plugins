@@ -3,7 +3,7 @@ import { ChevronRight, PenLine, Pin, Trash2 } from "lucide-react";
 import { Fragment, memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import "./conversation-navigation.css";
 import type { SessionStatus } from "./session-status-mark";
-import type { NavigationRowAction } from "@akashic/web-ui-v1";
+import type { NavigationRowAction } from "@akashic/space-ui-v1";
 import { SESSION_DRAG_TYPE } from "./composer-references";
 
 export interface ConversationDestination {

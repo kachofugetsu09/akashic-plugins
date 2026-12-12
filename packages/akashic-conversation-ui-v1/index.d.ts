@@ -1,5 +1,6 @@
+import type {} from "@akashic/web-ui-v1";
 import type { ReactNode } from "react";
-import type { ComposerSuggestion, ToolIconSpec, ToolTaskSummary } from "@akashic/chat-ui-v1";
+import type { ComposerSuggestion, ToolIconSpec, ToolTaskSummary, WorkbenchIntentStatus } from "@akashic/chat-ui-v1";
 
 export interface TimelineAttachment {
   artifact_id: string;
@@ -104,8 +105,6 @@ export interface ConversationSurfaceState {
   readonly stop?: () => void;
 }
 
-export type WorkbenchIntentStatus = "handled" | "unhandled" | "invalid" | "failed";
-
 /** 聊天到宿主：会话、遮罩、底栏与标题行动作激活、工具区意图。 */
 export interface ChatHostLink {
   activateRailAction(id: string): void;
@@ -136,4 +135,8 @@ export interface MountedChat extends ChatHandle {
 export interface ConversationFactories {
   "chat.page.v1": (host: HTMLElement, link: ChatHostLink) => MountedChat;
   "conversation.content.v1": React.ComponentType<{ state: ConversationSurfaceState }>;
+}
+
+declare module "@akashic/web-ui-v1" {
+  interface WebFactories extends ConversationFactories {}
 }

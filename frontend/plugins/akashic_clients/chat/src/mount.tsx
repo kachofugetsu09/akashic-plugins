@@ -16,7 +16,8 @@ import { receiveWorkbenchQuote, setWorkbenchIntents } from "./shell-workbench";
 import { setPageBuild } from "./chat-version";
 import { WebUiErrorBoundary } from "./webui-error-boundary";
 
-import type { MountedChat, WebFactoryReader } from "@akashic/web-ui-v1";
+import type { MountedChat } from "@akashic/conversation-ui-v1";
+import type { WebFactoryReader } from "@akashic/web-ui-v1";
 import { ChatFactoryScope } from "./chat-factories";
 
 // 发布构建时替换为本次产物的版本（vite.config.ts 的 stampChatBuild），用来发现服务端已换了前端；夹具页面不替换，不做版本核对。

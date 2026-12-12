@@ -1,5 +1,5 @@
-import type { ChatHostLink } from "@akashic/web-ui-v1";
-export type { ChatHostLink, ChatHandle } from "@akashic/web-ui-v1";
+import type { ChatHostLink } from "@akashic/conversation-ui-v1";
+export type { ChatHostLink, ChatHandle } from "@akashic/conversation-ui-v1";
 // 聊天与所在宿主之间的接口：conversation_ui 在外壳页面里挂载聊天时实现（ADR 0126）；夹具页面给空实现。
 
 let link: ChatHostLink | null = null;

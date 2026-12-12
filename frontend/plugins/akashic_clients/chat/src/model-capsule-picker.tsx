@@ -1,13 +1,5 @@
-export type {
-  ChatModelRuntime,
-  ModelCapsulePickerProps,
-  ModelPickerBodyProps,
-} from "@akashic/web-ui-v1";
-import type {
-  ChatModelRuntime,
-  ModelCapsulePickerProps,
-  ModelPickerBodyProps,
-} from "@akashic/web-ui-v1";
+export type { ChatModelRuntime, ModelCapsulePickerProps, ModelPickerBodyProps } from "@akashic/models-ui-v1";
+import type { ChatModelRuntime, ModelCapsulePickerProps, ModelPickerBodyProps } from "@akashic/models-ui-v1";
 /** 共享模型与思考强度胶囊选择器：供全装 Akashic Chat（models 插件）与 Herdr 共用同一实现与样式。 */
 import { Check, Eye, LayoutGrid, Search, Sparkles, Star } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react";

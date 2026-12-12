@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { useSpaceFactories } from "./factories";
-import type { ChatModelRuntime } from "@akashic/web-ui-v1";
+import type { ChatModelRuntime } from "@akashic/models-ui-v1";
 import type {
   FleetSnapshot,
   HarnessDescriptor,

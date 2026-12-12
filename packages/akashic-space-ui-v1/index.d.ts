@@ -1,3 +1,4 @@
+import type {} from "@akashic/web-ui-v1";
 import type { ComponentType, KeyboardEvent, PointerEvent, ReactNode, RefObject } from "react";
 
 export interface ShellSpaceItem {
@@ -152,3 +153,7 @@ export type SidebarDisclosureProps = React.ComponentProps<SpaceFactories["sideba
 export type SidebarToolbarProps = React.ComponentProps<SpaceFactories["sidebar.toolbar.v1"]>;
 export type SidebarFooterProps = React.ComponentProps<SpaceFactories["sidebar.footer.v1"]>;
 export type SpaceHeaderActionsProps = React.ComponentProps<SpaceFactories["space.actions.v1"]>;
+
+declare module "@akashic/web-ui-v1" {
+  interface WebFactories extends SpaceFactories {}
+}

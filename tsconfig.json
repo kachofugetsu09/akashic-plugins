@@ -12,6 +12,9 @@
     "noUnusedParameters": true,
     "noImplicitReturns": true,
     "paths": {
+      "@akashic/space-ui-v1": ["./packages/akashic-space-ui-v1/index.d.ts"],
+      "@akashic/conversation-ui-v1": ["./packages/akashic-conversation-ui-v1/index.d.ts"],
+      "@akashic/models-ui-v1": ["./packages/akashic-models-ui-v1/index.d.ts"],
       "@akashic/web-ui-v1": ["./packages/akashic-web-ui-v1/index.d.ts"],
       "@akashic/chat-ui-v1": ["./packages/akashic-chat-ui-v1/index.d.ts"],
       "@akashic/shell-ui-v1": ["./packages/akashic-shell-ui-v1/index.d.ts"],

@@ -1,4 +1,4 @@
-import type { ChatSpaceShellProps } from "@akashic/web-ui-v1";
+import type { ChatSpaceShellProps } from "@akashic/space-ui-v1";
 import {
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,

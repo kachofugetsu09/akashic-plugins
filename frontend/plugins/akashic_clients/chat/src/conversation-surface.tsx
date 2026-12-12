@@ -1,5 +1,5 @@
-import type { ConversationSurfaceState } from "@akashic/web-ui-v1";
-export type { SurfaceTurnAnchor, ConversationSurfaceState } from "@akashic/web-ui-v1";
+import type { ConversationSurfaceState } from "@akashic/conversation-ui-v1";
+export type { SurfaceTurnAnchor, ConversationSurfaceState } from "@akashic/conversation-ui-v1";
 import { Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { Conversation, ConversationContent } from "@/components/ai-elements/conversation";

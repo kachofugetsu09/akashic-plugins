@@ -1,5 +1,5 @@
-import type { ShellSpaceItem, ShellSpaceRect } from "@akashic/web-ui-v1";
-export type { ShellSpaceItem, ShellSpaceRect } from "@akashic/web-ui-v1";
+import type { ShellSpaceItem, ShellSpaceRect } from "@akashic/space-ui-v1";
+export type { ShellSpaceItem, ShellSpaceRect } from "@akashic/space-ui-v1";
 import { useSyncExternalStore } from "react";
 
 import { hostLink } from "./chat-host";

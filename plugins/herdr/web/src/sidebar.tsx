@@ -2,7 +2,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
 import { useSpaceFactories } from "./factories";
-import type { NavigationRowAction } from "@akashic/web-ui-v1";
+import type { NavigationRowAction } from "@akashic/space-ui-v1";
 import type {
   ArchivedSessionItem,
   FleetSnapshot,

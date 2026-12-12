@@ -5,7 +5,7 @@ import { createPortal } from "react-dom";
 import type { NavigationControls, NavigationForm, NavigationFormControls, NavigationGroup, NavigationGroupView } from "@akashic/chat-ui-v1";
 import { foregroundOverlay } from "@akashic/web-ui-v1";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import type { NavigationRowAction } from "@akashic/web-ui-v1";
+import type { NavigationRowAction } from "@akashic/space-ui-v1";
 import { IconSwap } from "./icon-swap";
 import { SessionStatusLabel, summarizeStatus, type SessionStatus } from "./session-status-mark";
 import { NavigationGroupMount, PluginUiSlot, navigationGroupSources, navigationGroupsPending, type NavigationGroupSource } from "./plugin-ui-runtime";

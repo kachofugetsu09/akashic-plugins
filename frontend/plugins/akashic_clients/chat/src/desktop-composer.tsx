@@ -15,7 +15,7 @@ import {
 } from "react";
 import { isGeneratingChatStatus, type ChatStatus } from "./web-chat-status";
 import type { TimelineReply } from "./message-timeline";
-import type { ComposerFile } from "@akashic/web-ui-v1";
+import type { ComposerFile } from "@akashic/conversation-ui-v1";
 import { setComposerBusy, type ComposerInputPart } from "./composer-contributions";
 import { type SurfaceSuggestProvider, useComposerSuggest } from "./composer-suggest";
 import { nextComposerExpanded } from "./composer-layout";
@@ -39,7 +39,7 @@ import { ComposerReply } from "./message-actions";
 import { ComposerSubmit } from "./composer-submit";
 import { PluginUiSlot } from "./plugin-ui-runtime";
 
-export type { ComposerFile } from "@akashic/web-ui-v1";
+export type { ComposerFile } from "@akashic/conversation-ui-v1";
 
 
 

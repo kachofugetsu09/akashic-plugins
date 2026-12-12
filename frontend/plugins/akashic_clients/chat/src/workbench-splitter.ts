@@ -1,5 +1,5 @@
 import { RAIL_ERGO, RAIL_SNAP_DEFAULTS, favouriteRailWidth, mapErgonomicRailPx, recordRailSample, type RailSample } from "./use-sidebar-rail";
-import type { WorkbenchSplitterOptions } from "@akashic/web-ui-v1";
+import type { WorkbenchSplitterOptions } from "@akashic/space-ui-v1";
 import { type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, useCallback, useEffect, useRef } from "react";
 
 function prefersReducedMotion(): boolean {

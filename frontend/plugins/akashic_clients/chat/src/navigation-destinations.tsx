@@ -4,7 +4,7 @@ import type { DestinationControls, DestinationForm, NavigationDestination, Navig
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { InvokePluginRender, SafePluginBoundary } from "./chat-kernel-react";
 import { DestinationMount, destinationsPending, identityDestinationSource, type DestinationSource } from "./plugin-ui-runtime";
-import type { NavigationRowAction } from "@akashic/web-ui-v1";
+import type { NavigationRowAction } from "@akashic/space-ui-v1";
 import type { SessionStatus } from "./session-status-mark";
 import { markdownPlainText } from "./static-markdown";
 import "./navigation-destinations.css";

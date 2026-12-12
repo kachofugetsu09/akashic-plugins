@@ -1,5 +1,5 @@
-import type { ChatModelRuntime } from "@akashic/web-ui-v1";
-export type { ChatModelRuntime } from "@akashic/web-ui-v1";
+import type { ChatModelRuntime } from "@akashic/models-ui-v1";
+export type { ChatModelRuntime } from "@akashic/models-ui-v1";
 
 export interface ChatModelState {
   generationId: number;

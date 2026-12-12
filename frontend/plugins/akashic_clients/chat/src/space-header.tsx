@@ -1,4 +1,4 @@
-import type { SpaceHeaderActionsProps } from "@akashic/web-ui-v1";
+import type { SpaceHeaderActionsProps } from "@akashic/space-ui-v1";
 import { useRef, useState } from "react";
 import { NewChatIcon } from "./new-chat-icon";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";

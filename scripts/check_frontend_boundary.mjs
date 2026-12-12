@@ -13,7 +13,7 @@ import postcss from "postcss";
 
 const repoRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 const EXEMPT = /boundary-ok:\s*\S/;
-const CODE = /\.(ts|tsx|js|mjs|jsx|html)$/;
+const CODE = /\.(ts|mts|cts|tsx|js|mjs|jsx|html)$/;
 const SKIP_DIR = new Set(["node_modules", "dist", "static", "assets", "release", "tests", "test", "__snapshots__", "fixtures", ".generated"]);
 const TEST_FILE = /\.(test|spec|e2e|stories)\.[cm]?[jt]sx?$/;
 // 状态修饰类（is-*/has-*）是通用约定，各单元各自写在自己的组件类后面，不算借用。
@@ -70,7 +70,7 @@ function load(unitList) {
   for (const unit of unitList) {
     const files = [];
     for (const root of unit.roots) walk(resolve(repoRoot, root), files, claimed);
-    unit.code = files.filter((f) => CODE.test(f) && !TEST_FILE.test(basename(f)) && !(f.endsWith(".d.ts") && !f.endsWith("index.d.ts")))
+    unit.code = files.filter((f) => CODE.test(f) && !TEST_FILE.test(basename(f)))
       .map((f) => ({ path: f, text: readFileSync(f, "utf8") }));
     unit.css = files.filter((f) => f.endsWith(".css")).map((f) => ({ path: f, text: readFileSync(f, "utf8") }));
     unit.docs = files.filter((f) => f.endsWith(".md")).map((f) => readFileSync(f, "utf8"));
@@ -202,8 +202,13 @@ function checkImports(unit, file, report) {
       const target = resolve(dirname(file.path), id);
       const peer = relative(join(repoRoot, "plugins"), target);
       const privateSource = relative(join(repoRoot, "frontend/plugins"), target);
+      const hostSdk = unit.name === "sdk:akashic-web-ui-v1";
+      if (hostSdk && (id.startsWith("@akashic/") ||
+        (id.startsWith(".") && relative(join(repoRoot, "packages/akashic-web-ui-v1"), target).startsWith("..")))) {
+        report("host-names-plugin", file, path.getStart(source), id);
+      }
       if (id.startsWith("@/") || id.startsWith("@akashic/chat-app-")
-        || (id.startsWith(".") && (!privateSource.startsWith("..")
+        || (id.startsWith(".") && (!privateSource.startsWith("..") && !((unit.name === "root" || unit.name === "sdk:web-ui") && privateSource.startsWith("ui/dashboard/"))
           || (!peer.startsWith("..") && peer.split("/")[0] !== unit.name)))) {
         report("plugin-import", file, path.getStart(source), id);
       }
@@ -242,7 +247,7 @@ function check(unitList) {
   for (const unit of unitList) {
     for (const file of unit.code) {
       const text = file.clean;
-      if (!unit.host) checkImports(unit, file, report);
+      if (!unit.host || unit.public || unit.name === "root") checkImports(unit, file, report);
       // host-names-plugin：宿主与 SDK 的字符串字面量不该是插件拥有的名字。
       if (unit.host) {
         for (const m of text.matchAll(/["'`]([^"'`\n]{2,80})["'`]/g)) {

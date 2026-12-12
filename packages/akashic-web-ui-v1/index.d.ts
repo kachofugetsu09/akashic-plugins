@@ -1,12 +1,5 @@
-import type { SpaceFactories } from "./space";
-import type { ConversationFactories } from "./conversation";
-import type { ModelFactories } from "./models";
-export type * from "./space";
-export type * from "./conversation";
-export type * from "./models";
-
-/** 插件可通过声明合并扩展。每个名字包含接口版本，调用时只传本实例的数据和动作。 */
-export interface WebFactories extends SpaceFactories, ConversationFactories, ModelFactories {}
+/** 领域合同包在此声明可注入的有版本组件。宿主不依赖具体应用。 */
+export interface WebFactories {}
 
 import type { ComponentType, MouseEvent, ReactNode } from "react";
 
