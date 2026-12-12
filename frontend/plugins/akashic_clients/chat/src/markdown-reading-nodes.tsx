@@ -1,7 +1,8 @@
 import { getOrCreateWorkerPoolSingleton, type WorkerPoolManager } from "@pierre/diffs/worker";
 import { CheckIcon, CopyIcon } from "lucide-react";
 import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
-import { CodeBlockNode, FootnoteNode as FootnoteRenderer, InlineCodeNode, LinkNode as LinkRenderer, PreCodeNode, languageMap, normalizeLanguageIdentifier, resolveLanguageId, type CodeBlockOptions, type NodeComponentProps } from "markstream-react";
+import { loadMarkdownImage, MarkdownImageSource } from "./markdown-images";
+import { ImageNode, CodeBlockNode, FootnoteNode as FootnoteRenderer, InlineCodeNode, LinkNode as LinkRenderer, PreCodeNode, languageMap, normalizeLanguageIdentifier, resolveLanguageId, type CodeBlockOptions, type NodeComponentProps } from "markstream-react";
 import type { CodeBlockNode as CodeData, FootnoteAnchorNode as FootnoteAnchorData, FootnoteNode as FootnoteData, FootnoteReferenceNode as FootnoteReferenceData, LinkNode as LinkData, ParsedNode, TableNode as TableData } from "stream-markdown-parser";
 import { copiedCodeLineLabel, copyReadingCode, highlightCopiedBlock, isNumericColumn, isPlainTextLanguage, watchOverflowEdges, readOverflowEdges, applyOverflowEdges, scheduleOverflowJob, cancelOverflowJob, type OverflowJob, type OverflowEdges } from "./markdown-reading";
 import { renderStaticMarkdown } from "./static-markdown";
@@ -76,6 +77,22 @@ function nodeText(node: ParsedNode): string {
 
 // 链接里的行内代码不做成文件按钮：<a> 里不能嵌交互控件。
 const InsideLink = createContext(false);
+
+/** 机器图片由所在会话读取，普通图片继续使用 markstream 的懒加载。 */
+export function ReadingImage(props: React.ComponentProps<typeof ImageNode>) {
+  const images = useContext(MarkdownImageSource);
+  const linked = useContext(InsideLink);
+  const ref = useRef<HTMLImageElement>(null);
+  const { src, alt, title } = props.node;
+  const path = images?.resolve(src);
+  useEffect(() => {
+    if (!images || !path || !ref.current) return;
+    return loadMarkdownImage(ref.current, images, path);
+  }, [images, path, linked]);
+  if (!path) return <ImageNode {...props} />;
+  const image = <img key={path} ref={ref} alt={alt || "图片"} title={title ?? undefined} />;
+  return linked ? image : <a href={src}>{image}</a>;
+}
 
 /** 行内代码是文件路径、且工作台有工具接受文件意图时，点一下在工作台里打开（“改动”会定位到该文件）。静态路径见 StaticMessageResponse。 */
 export function ReadingInlineCode(props: NodeComponentProps<{ type: "inline_code"; code: string }>) {

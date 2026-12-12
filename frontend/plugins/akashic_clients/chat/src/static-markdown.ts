@@ -1,3 +1,4 @@
+import type { MarkdownImages } from "./markdown-images";
 import { gfm, gfmHtml } from "micromark-extension-gfm";
 import { micromark } from "micromark";
 import { cjkFriendlyExtension as cjkFriendly } from "micromark-extension-cjk-friendly";
@@ -55,7 +56,7 @@ export function markdownPlainText(markdown: string): string {
 }
 
 /** Render settled GFM while keeping raw HTML and unsafe protocols inert. */
-export function renderStaticMarkdown(markdown: string) {
+export function renderStaticMarkdown(markdown: string, images?: MarkdownImages) {
   const html = micromark(markdown, {
     extensions: [gfm(), cjkFriendly(), kaomojiLiteralExtension(markdown)],
     // 脚注区的隐藏标题与返回链接读屏名默认是英文（Footnotes / Back to reference 1）：与富渲染路径同说"返回引用 1"。
@@ -68,6 +69,21 @@ export function renderStaticMarkdown(markdown: string) {
   const template = document.createElement("template");
   template.innerHTML = html;
   const root = template.content;
+
+  // 模板尚未入页，在浏览器发起同源请求前移走机器路径。已有外层链接的缩略图保留原目标。
+  if (images) for (const image of root.querySelectorAll("img[src]")) {
+    const source = image.getAttribute("src")!;
+    const path = images.resolve(source);
+    if (!path) continue;
+    image.removeAttribute("src");
+    image.setAttribute("data-markdown-image", path);
+    if (!image.closest("a")) {
+      const link = document.createElement("a");
+      link.setAttribute("href", source);
+      image.replaceWith(link);
+      link.append(image);
+    }
+  }
 
   // 与流式正文一致，网页链接在新标签页打开，不离开当前页面。
   for (const link of root.querySelectorAll<HTMLAnchorElement>("a[href]")) {

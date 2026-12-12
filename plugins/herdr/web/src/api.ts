@@ -19,6 +19,19 @@ import type {
   WorkspaceTreeResponse,
 } from "./types";
 
+/** 仅识别机器上的图片路径。网站根路径、网络地址和内嵌图片仍按原来的 Markdown 语义处理。 */
+export function machineImagePath(source: string): string | null {
+  if (!/^(?:~|\/(?:tmp|home|Users|root))\//u.test(source)) return null;
+  let path: string;
+  try {
+    path = decodeURIComponent(source.split(/[?#]/u, 1)[0]);
+  } catch (error) {
+    if (error instanceof URIError) return null;
+    throw error;
+  }
+  return /\.(?:png|jpe?g|webp|gif|bmp)$/iu.test(path) ? path : null;
+}
+
 const BASE = "/api/dashboard/herdr";
 
 export interface CreateSessionPayload {

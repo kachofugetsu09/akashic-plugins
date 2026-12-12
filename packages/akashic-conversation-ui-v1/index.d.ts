@@ -99,6 +99,12 @@ export interface ConversationSurfaceState {
   /** 外部对话面的补全源（如 Codex `$skill`、`/` 命令、`@file`），复用宿主原生建议浮层。 */
   readonly suggestProviders?: readonly SurfaceSuggestProvider[];
   readonly attachmentAccept?: string;
+  /** 只接管当前会话认可的 Markdown 图片和图片链接。其余地址交给浏览器，URL 由提供方管理。 */
+  readonly markdownImages?: {
+    readonly resolve: (source: string) => string | null;
+    readonly load: (path: string) => Promise<string>;
+    readonly open: (url: string) => void;
+  };
   readonly renderAttachment?: (attachment: TimelineAttachment) => ReactNode;
   readonly send: (text: string, files: ComposerFile[]) => Promise<string | undefined>;
   readonly onSteer?: (text: string) => Promise<boolean>;

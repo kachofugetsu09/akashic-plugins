@@ -18,6 +18,66 @@ function descriptor(pluginId, module, requires = [], stylesheet = "", themeOnly 
   };
 }
 
+/** 静态正文和富文本均从会话所属机器取图，切换机器时不把旧页路径交给新机器。 */
+async function verifyHerdrImages(browser, origin) {
+  const page = await browser.newPage({ reducedMotion: "reduce" });
+  page.setDefaultTimeout(8000);
+  const reads = [];
+  const raw = [];
+  const machines = ["remote", "local"].map((id) => ({
+    id, label: id, transport: id === "local" ? "local" : "ssh", online: true, session: "demo",
+    projects: [{ workspace_id: "w1", label: "images", cwd: "/home/dev", branch: "main", active: true,
+      sessions: [{ pane_id: "p1", workspace_id: "w1", title: `图片会话 ${id}`, agent: "codex",
+        agent_name: "codex-test", agent_status: "idle", exited: false }] }],
+  }));
+  const png = Buffer.from(await page.evaluate(() => document.createElement("canvas").toDataURL().split(",")[1]), "base64");
+  page.on("request", (request) => {
+    const path = new URL(request.url()).pathname;
+    if (path.startsWith("/tmp/")) raw.push(path);
+  });
+  await page.routeWebSocket("**/api/dashboard/herdr/**", () => {});
+  await page.route("**/api/dashboard/herdr/**", (route) => {
+    const url = new URL(route.request().url());
+    const id = url.searchParams.get("machine_id");
+    if (url.pathname.endsWith("/fleet")) {
+      return route.fulfill({ json: { machines, harnesses: [], blocked_count: 0, working_count: 0 } });
+    }
+    if (url.pathname.endsWith("/chat")) {
+      const code = id === "local" ? "~~~js\n1\n~~~\n\n" : "";
+      const text = code + `![预览](/tmp/${id}%20image.png)\n\n[查看原图](/tmp/all.png)\n\n\`/tmp/code.png\``;
+      const items = [{ kind: "user", id: "q", text: "看图" }, { kind: "assistant", id: "a", text }];
+      return route.fulfill({ json: { items, status: "idle", offset: 2, size: 2, approval: null } });
+    }
+    if (url.pathname.endsWith("/file")) {
+      reads.push([route.request().headers()["x-akashic-web-module"], id, url.searchParams.get("path")]);
+      return route.fulfill({ body: png, contentType: "image/png" });
+    }
+    return route.fulfill({ json: { commands: [], models: [], items: [], files: [] } });
+  });
+  await page.goto(origin + "/#herdr");
+  const preview = page.getByRole("dialog", { name: "图片预览" }).locator("img");
+  for (const { id } of machines) {
+    await page.getByText(`图片会话 ${id}`, { exact: true }).first().click();
+    const renderer = id === "local" ? ".message-response-markstream" : ".static-message-response";
+    const image = page.locator(renderer).getByRole("img", { name: "预览" });
+    await image.evaluate((node) => node.decode());
+    const desktop = page.viewportSize();
+    await page.setViewportSize({ width: 390, height: 844 });
+    for (const target of [image, page.getByText("查看原图", { exact: true })]) {
+      await target.click();
+      await preview.evaluate((node) => node.decode());
+      await preview.click();
+    }
+    await image.evaluate((node) => node.decode());
+    await page.setViewportSize(desktop);
+  }
+  assert.deepEqual(raw, []);
+  assert.deepEqual(reads, machines.flatMap(({ id }) => [
+    ["herdr", id, `/tmp/${id} image.png`], ["herdr", id, "/tmp/all.png"],
+  ]));
+  await page.close();
+}
+
 const webUi = createWebUiBootstrap(process.cwd());
 const probe = descriptor("probe", `
   export function activate(ctx) {
@@ -47,6 +107,7 @@ postcss.parse(readFileSync(resolve(chat, "style.css"))).walkRules((rule) => {
 const server = await startDesktopFixtureServer(chat, { dashboardRoot: resolve("static/dashboard"), chatAppRoot: chat, webUi });
 const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
 try {
+  await verifyHerdrImages(browser, server.origin);
   for (const width of [1440, 390]) {
     const page = await browser.newPage({ viewport: { width, height: 844 }, reducedMotion: "reduce" });
     const errors = [];
