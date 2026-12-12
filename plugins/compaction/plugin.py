@@ -81,7 +81,7 @@ MAX_SUMMARY_FAILURES = 3
 IDLE_DEADLINE_SECONDS = 120.0
 # 软水位摘要挡在业务生成之前，但失败只是保留原文继续，真超窗还有硬路径兜底：
 # 期限取能容纳一次正常摘要、又不让用户空等一小时的折中，比阻断回合的硬路径短。
-SOFT_DEADLINE_SECONDS = 300.0
+SOFT_DEADLINE_SECONDS = 600.0
 # 按计划节省不到请求估算的这一比例时不值得花钱（新摘要按父摘要原长估算）。
 IDLE_MIN_SAVING = 0.2
 IDLE_SWEEP_SECONDS = 60.0
