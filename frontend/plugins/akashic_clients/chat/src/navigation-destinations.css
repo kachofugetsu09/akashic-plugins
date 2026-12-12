@@ -68,7 +68,7 @@
 .destination-row[data-menu-open] :is(time, .session-status-slot),
 .destination-row__open:focus-visible :is(time, .session-status-slot) { visibility: hidden; }
 .destination-row__open:focus-visible + .navigation-menu-trigger { opacity: 1; pointer-events: auto; }
-:where([data-chat-width~="820"], [data-chat-touch]) .destination-row { --destination-menu-inset: 50px; }
+:where([data-chat-width~="820"]:not([data-chat-floating-rail]), [data-chat-touch]) .destination-row { --destination-menu-inset: 50px; }
 
 @media (hover: hover) and (pointer: fine) {
   .navigation-menu-row:hover > .destination-row__open:not([data-active]) {

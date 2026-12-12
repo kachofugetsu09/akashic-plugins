@@ -269,7 +269,7 @@ input {
     background: var(--ak-rule-focus);
   }
 }
-:where([data-chat-width~="820"], [data-chat-touch]) .chat-sidebar__edge-pull {
+:where([data-chat-width~="820"]:not([data-chat-floating-rail]), [data-chat-touch]) .chat-sidebar__edge-pull {
   display: none;
 }
 
@@ -873,7 +873,7 @@ input {
   .navigation-menu-row > .conversation-session:focus-visible { padding-inline-end: 36px; }
 }
 
-:where([data-chat-width~="820"], [data-chat-touch]) {
+:where([data-chat-width~="820"]:not([data-chat-floating-rail]), [data-chat-touch]) {
   .navigation-menu-trigger { width: 44px; height: 44px; }
   .chat-sidebar__brand-row,
   .chat-sidebar__search,
@@ -1207,7 +1207,7 @@ input {
   background: color-mix(in oklab, var(--ak-ink-primary) 7.5%, transparent);
 }
 
-:where([data-chat-width~="820"], [data-chat-touch]) {
+:where([data-chat-width~="820"]:not([data-chat-floating-rail]), [data-chat-touch]) {
   /* 触屏没有悬停：项目行的新建对话常驻在流内右侧，一次点按就在项目里开新会话。 */
   .navigation-group__new-chat {
     position: static;
@@ -1263,7 +1263,7 @@ input {
   background: color-mix(in oklab, var(--md-sys-color-on-surface) 6%, transparent);
 }
 .new-chat-scope .new-chat-scope__option { gap: 6px; }
-:where([data-chat-width~="820"], [data-chat-touch]) {
+:where([data-chat-width~="820"]:not([data-chat-floating-rail]), [data-chat-touch]) {
   .new-chat-scope { height: 44px; min-width: 44px; justify-content: center; }
 }
 
@@ -2579,6 +2579,23 @@ form.composer:focus-within [data-slot="input-group"] {
 .conversation-heading__rail:focus-visible { background: color-mix(in oklab, var(--md-sys-color-on-surface) 6%, transparent); }
 @media (hover: hover) {
   .conversation-heading__rail:hover { background: color-mix(in oklab, var(--md-sys-color-on-surface) 6%, transparent); }
+}
+
+/* 桌面分屏：只浮出原有侧栏，保留宽度、搜索和滚动位置。 */
+[data-chat-floating-rail] .chat-shell-body {
+  position: relative;
+  .compact-navigation-trigger { width: 36px; height: 36px; }
+  .chat-sidebar__resizer, .chat-sidebar__edge-pull { display: none; }
+  &:has(.compact-navigation-trigger[aria-expanded="true"]) > .chat-sidebar {
+    display: flex;
+    position: absolute;
+    inset-block: 0;
+    inset-inline-start: 0;
+    width: min(var(--chat-rail-width), 100% - 3rem);
+    z-index: 20;
+    background: var(--ak-paper-canvas);
+    box-shadow: var(--ak-elevation-overlay);
+  }
 }
 
 /* 紧凑外壳（抽屉导航）：窄屏，或手机横屏——触屏且高度不足 30rem 时宽度虽超过 820px，常驻侧栏也会把对话挤窄。

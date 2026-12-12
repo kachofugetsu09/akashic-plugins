@@ -162,7 +162,7 @@ function useProgressiveRows(total: number, searching: boolean, initialRows?: num
   if (searching && Number.isFinite(mounted)) setMounted(Number.POSITIVE_INFINITY);
   useEffect(() => {
     if (mounted >= total) return;
-    // 抽屉通常只用来点首屏或切换空间。靠近尾部才追加，避免动画期间补挂整个目录。
+    // 靠近尾部才追加，避免打开导航或切换分屏时对整个目录重新布局。
     const marker = tail.current;
     if (initialRows && marker && typeof IntersectionObserver !== "undefined") {
       const observer = new IntersectionObserver(([entry]) => {
@@ -485,8 +485,8 @@ export const DesktopSidebar = memo(function DesktopSidebar({
       .map((session) => sessionViews.get(session.id) ?? session),
     [sortedSessions, pinnedSessions, groupOf, sessionViews, groups?.ready]);
   // 保留桌面侧栏自身的表单、搜索和弹层状态，不在紧凑模式再挂一份隐藏的最近会话。
-  const compact = useSyncExternalStore(subscribeChatLayout, () => chatLayout().compact);
-  const recentCount = rail && compact ? 0 : recentSessions.length;
+  const drawer = useSyncExternalStore(subscribeChatLayout, () => chatLayout().compact && !chatLayout().floatingRail);
+  const recentCount = rail && drawer ? 0 : recentSessions.length;
   const { tail, count: mountedRecent, completeNow: completeRecentRows } = useProgressiveRows(recentCount, searching, initialSessionRows);
   const focusEndRef = useRef(false);
   const completeRowsForEnd = useCallback(() => {
