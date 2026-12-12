@@ -15,8 +15,8 @@ import { useSidebarPanelAlert } from "./sidebar-panels";
 
 const shown = (element: HTMLElement | null): element is HTMLElement => element !== null && element.isConnected && element.getClientRects().length > 0;
 
-// 窄屏抽屉首帧只同步挂载首屏可见范围及少量余量，其余会话由宏任务分批补齐（#2239）。
-const COMPACT_INITIAL_SESSION_ROWS = 28;
+// 窄屏抽屉首帧只同步挂载首屏可见范围及少量余量，其余会话接近尾部再追加（#2239）。
+const COMPACT_INITIAL_SESSION_ROWS = 20;
 
 /** Expose the desktop navigation contract as a modal drawer on narrow viewports. */
 export const CompactNavigation = memo(function CompactNavigation(props: DesktopSidebarProps) {

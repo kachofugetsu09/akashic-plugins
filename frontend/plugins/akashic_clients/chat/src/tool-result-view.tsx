@@ -298,11 +298,13 @@ export function ToolDataValue({ value }: { value: unknown }) {
 
 function NestedDataDisclosure({ value }: { value: unknown }) {
   const [open, setOpen] = useState(false);
+  // 隐藏的数据树不参与首次展开和尺寸测量；看过后保留子项状态。
+  const [mounted, setMounted] = useState(false);
   return <div className="tool-result-nested" data-disclosure-root="">
-    <button type="button" className="tool-result-nested__trigger" data-disclosure-trigger="" aria-expanded={open} onClick={() => setOpen((current) => !current)}>
+    <button type="button" className="tool-result-nested__trigger" data-disclosure-trigger="" aria-expanded={open} onClick={() => { setMounted(true); setOpen((current) => !current); }}>
       <ChevronDown className={`tool-result-nested__chevron${open ? " open" : ""}`} size={12} aria-hidden="true" />
       <span>展开数据</span>
     </button>
-    <Disclosure open={open}><ToolDataValue value={value} /></Disclosure>
+    <Disclosure open={open}>{mounted ? <ToolDataValue value={value} /> : null}</Disclosure>
   </div>;
 }
