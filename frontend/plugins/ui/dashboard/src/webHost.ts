@@ -9,7 +9,7 @@ import {
   verifyModuleDescriptor,
 } from "./webBootstrap";
 import { disposeReverse, once, type Disposer } from "./webDisposal";
-import { WebThemes } from "./webThemes";
+import { resolveThemes, WebThemes } from "./webThemes";
 import { WebFactoryTable, pageProviders } from "./webFactories";
 import { WebDataRegistry } from "./webData";
 import { WebNavigation } from "./webNavigation";
@@ -82,7 +82,6 @@ interface Injection {
 
 interface ModuleActivation {
   readonly themes: WebThemes;
-  themeOnly: boolean;
   readonly module: WebModulePayload;
   readonly effects: Disposer[];
   admitting: boolean;
@@ -180,67 +179,41 @@ class BrowserCatalogSession implements WebHostSession {
     }
   }
 
-  /** 只装卸纯配色时，不启动第二批页面、订阅与请求。其它模块沿用正常激活路径。 */
-  private async prepareThemes(
-    current: BrowserCatalogSession,
-    ordered: WebModulePayload[],
-    cached: Map<string, string>,
-    preimported: Map<string, Promise<WebModuleExports>>,
-  ): Promise<boolean> {
-    if (current.errors.size || current.bootstrap.snapshotId !== this.bootstrap.snapshotId) return false;
-    const modules = new Map(ordered.map((module) => [module.pluginId, module]));
+  /** 只替换纯配色模块。失败的模块也有目录身份，卸载它时无需重建页面。 */
+  private prepareThemes(current: BrowserCatalogSession, ordered: WebModulePayload[]): WebModulePayload[] | null {
+    if (current.bootstrap.snapshotId !== this.bootstrap.snapshotId) return null;
+    const added = new Map(ordered.map((item) => [item.pluginId, item]));
     const retained: ModuleActivation[] = [];
     for (const owner of current.activations) {
       const previous = owner.module;
-      const next = modules.get(previous.pluginId);
+      const next = added.get(previous.pluginId);
       if (next && previous.generationId === next.generationId && previous.moduleSha256 === next.moduleSha256
         && previous.stylesheetSha256 === next.stylesheetSha256 && previous.contractSha256 === next.contractSha256) {
         retained.push(owner);
-        modules.delete(previous.pluginId);
-      } else if (!owner.themeOnly) return false;
+        added.delete(previous.pluginId);
+      } else if (!previous.themeOnly) return null;
     }
-    const added = [...modules.values()];
-    if (!added.length && retained.length === current.activations.length) return false;
-    if (!added.every(isThemeCandidate)) return false;
-    for (const module of added) {
-      verifyModuleDescriptor(module);
-      const imported = importModule(module, cached);
-      preimported.set(module.pluginId, imported);
-      if ((await imported).themeOnly !== true) return false;
-    }
+    if (![...added.values()].every((item) => item.themeOnly === true)) return null;
     this.retained = retained;
-    for (const module of added) await this.activateModule(module, preimported.get(module.pluginId)!);
-    if (this.errors.size) throw new Error([...this.errors.values()].map((error) => error.message).join("；"));
-    this.admissionOpen = false;
-    return true;
+    return [...added.values()];
   }
 
-  async activateModules(
-    cached: Map<string, string>,
-    current?: BrowserCatalogSession,
-  ): Promise<void> {
-    const ordered = activationOrder(this.bootstrap.modules);
-    // 描述符完整性校验先行、import 并行预取：下载与编译在浏览器后台线程重叠，
-    // activate 调用仍按挂载依赖顺序串行。校验失败的模块不进 import，单模块失败不影响其余。
-    // 内联模块字节的整段哈希推迟到真正执行它的回落路径,URL import 由服务端摘要围栏。
+  get themesOnly(): boolean { return this.retained !== null; }
+
+  async activateModules(cached: Map<string, string>, current?: BrowserCatalogSession): Promise<void> {
+    const all = activationOrder(this.bootstrap.modules);
+    const ordered = (current && this.prepareThemes(current, all)) ?? all;
+    // 两条提交路径共享校验和激活，预取失败也交给对应模块的错误边界。
     const preimported = new Map<string, Promise<WebModuleExports>>();
-    if (current && await this.prepareThemes(current, ordered, cached, preimported)) return;
     for (const module of ordered) {
-      if (preimported.has(module.pluginId)) continue;
-      try {
+      const imported = (async () => {
         verifyModuleDescriptor(module);
-      } catch (reason) {
-        const error = asError(reason);
-        console.error(`[web-host] failed to activate ${module.pluginId}`, error);
-        this.errors.set(module.pluginId, error);
-        continue;
-      }
-      const imported = importModule(module, cached);
-      // 拒绝在轮到该模块 activate 前可能先落地；统一由 activateModule 的 catch 记账。
+        return importModule(module, cached);
+      })();
       imported.catch(() => undefined);
       preimported.set(module.pluginId, imported);
     }
-    for (const provider of this.providers) {
+    for (const provider of this.themesOnly ? [] : this.providers) {
       const effects: Disposer[] = [];
       let admitting = true;
       try {
@@ -260,6 +233,7 @@ class BrowserCatalogSession implements WebHostSession {
       const imported = preimported.get(module.pluginId);
       if (imported) await this.activateModule(module, imported);
     }
+    if (this.themesOnly) { this.admissionOpen = false; return; }
     this.flushInjections();
     this.rejectUnresolvedInjections();
     this.verifyContractUse();
@@ -291,39 +265,47 @@ class BrowserCatalogSession implements WebHostSession {
       return () => host.replaceChildren();
     }
     const dispose = this.renderEntry(entry, host);
-    const notice = document.createElement("div");
-    if (this.errors.size) {
-      notice.className = "web-host-partial-error";
-      notice.setAttribute("role", "alert");
-      const text = document.createElement("p");
-      text.className = "web-host-partial-error-text";
-      text.textContent = `部分插件界面加载失败：${[...this.errors]
-        .map(([id, error]) => `${id}：${error.message}`).join("；")}`;
-      const dismiss = document.createElement("button");
-      dismiss.type = "button";
-      dismiss.className = "web-host-stale-action";
-      dismiss.textContent = "知道了";
-      dismiss.onclick = () => notice.remove();
-      notice.append(text, dismiss);
-      // 根插件拥有 host 的内容；错误提示用浮动层，不占据 body 文档流挤走 100dvh 壳层。
-      document.body.appendChild(notice);
-    }
-    const close = once(() => { notice.remove(); dispose(); });
+    this.showErrors();
+    const close = once(() => { this.partialNotice?.remove(); dispose(); });
     this.renderEffects.push(close);
     return close;
+  }
+
+  private partialNotice?: HTMLElement;
+  private themeConflicts: string[] = [];
+  private showErrors(): void {
+    this.partialNotice?.remove();
+    const messages = [...this.errors].map(([id, error]) => `${id}：${error.message}`);
+    messages.push(...this.themeConflicts);
+    if (!messages.length) return;
+    const notice = document.createElement("div");
+    this.partialNotice = notice;
+    notice.className = "web-host-partial-error";
+    notice.setAttribute("role", "alert");
+    const text = document.createElement("p");
+    text.className = "web-host-partial-error-text";
+    text.textContent = `部分插件界面加载失败：${messages.join("；")}`;
+    const dismiss = document.createElement("button");
+    dismiss.type = "button";
+    dismiss.className = "web-host-stale-action";
+    dismiss.textContent = "知道了";
+    dismiss.onclick = () => notice.remove();
+    notice.append(text, dismiss);
+    document.body.appendChild(notice);
   }
 
   themes(): WebThemes[] {
     return [...(this.retained ?? []), ...this.activations].filter((owner) => !owner.disposed).map((owner) => owner.themes);
   }
 
-  /** 导航守卫放行后才移交配色。未变化的页面继续拥有原来的代次与挂载。 */
+  /** 纯配色变更不离开页面。未变化的页面继续拥有原来的代次与挂载。 */
   commitThemes(current: BrowserCatalogSession): boolean {
     if (!this.retained) return false;
     current.requireOpen();
     current.themesApplied = false;
     for (const owner of [...current.activations].reverse()) {
       if (this.retained.includes(owner)) continue;
+      current.errors.delete(owner.module.pluginId);
       owner.disposed = true;
       disposeReverse(owner.effects);
       current.activations.splice(current.activations.indexOf(owner), 1);
@@ -334,9 +316,11 @@ class BrowserCatalogSession implements WebHostSession {
     }
     this.activations.length = 0;
     this.close();
+    for (const [id, error] of this.errors) current.errors.set(id, error);
     current.bootstrap = this.bootstrap;
     current.clearStale();
     current.applyThemes();
+    current.showErrors();
     return true;
   }
 
@@ -349,10 +333,9 @@ class BrowserCatalogSession implements WebHostSession {
 
   syncThemes(): void {
     if (!this.themesApplied || activeThemeOwner !== this.themeOwnerToken) return;
-    const scopes = this.themes();
-    setExternalThemeFamilies(scopes.flatMap((scope) => [...scope.families]), {
-      overrides: scopes.flatMap((scope) => [...scope.patches]), settled: true,
-    });
+    const { families, overrides, conflicts } = resolveThemes(this.themes());
+    this.themeConflicts = conflicts;
+    setExternalThemeFamilies(families, { overrides, settled: true });
   }
 
   close(options: { keepThemes?: boolean } = {}): void {
@@ -382,8 +365,7 @@ class BrowserCatalogSession implements WebHostSession {
   private async activateModule(module: WebModulePayload, imported: Promise<WebModuleExports>): Promise<void> {
     const activation: ModuleActivation = {
       module,
-      themes: new WebThemes(this),
-      themeOnly: false,
+      themes: new WebThemes(module.pluginId, () => activation.admitting && this.admissionOpen, this),
       effects: [],
       admitting: false,
       disposed: false,
@@ -400,9 +382,8 @@ class BrowserCatalogSession implements WebHostSession {
         throw new Error("web module does not export activate(ctx)");
       }
       activation.admitting = true;
-      activation.themeOnly = exports.themeOnly === true;
-      if (activation.themeOnly && !isThemeCandidate(module)) throw new Error("纯配色模块不能声明挂载点和独立样式");
-      const disposer = exports.themeOnly
+      if (module.themeOnly && !isThemeCandidate(module)) throw new Error("纯配色模块不能声明挂载点和独立样式");
+      const disposer = module.themeOnly
         ? exports.activate({ themes: activation.themes.registry })
         : exports.activate(this.contextFor(activation));
       activation.admitting = false;
@@ -929,6 +910,7 @@ export async function startWebHost(host: HTMLElement): Promise<WebHostSession> {
       };
       // 仅在正式目录稳定后更换宿主；保留路由与非敏感回执，不重载浏览器。
       // 拦下换代的一方调 wait() 表示自己会在就绪后调 go()（如安装进行中的引导），这时不弹“暂时阻止切换”。
+      if (next.themesOnly) { go(); return; }
       const outcome = navigation.request("catalog", go);
       if (!applied) { available = false; next.close(); if (outcome !== "deferred") show("界面已更新，当前页面暂时阻止切换。请等待原操作结果或处理页面提示，再重新核对。"); }
     } catch (error) {

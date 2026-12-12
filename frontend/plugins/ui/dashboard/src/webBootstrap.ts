@@ -4,6 +4,7 @@ import { sha256 } from "@noble/hashes/sha2.js";
 export interface WebModulePayload {
   pluginId: string;
   generationId: string;
+  themeOnly?: boolean;
   module: string;
   moduleSha256: string;
   moduleBytes: number;
@@ -120,6 +121,7 @@ export function verifyModuleDescriptor(module: WebModulePayload): void {
     contractDigests: module.contractDigests,
     provides: module.provides,
     requires: module.requires,
+    ...(module.themeOnly === true ? { themeOnly: true } : {}),
   });
   verifyAsset(contract, new TextEncoder().encode(contract).byteLength, module.contractSha256);
 }

@@ -187,6 +187,8 @@ export async function startDesktopFixtureServer(root, { port = 0, historyCount =
     }
     if (webUi && url.pathname === "/api/chat/web-ui/bootstrap") return sendJson(response, webUi.bootstrap);
     if (webUi && url.pathname === "/api/chat/web-ui/state") return sendJson(response, webUi.state);
+    if (webUi && url.pathname === "/api/dashboard/plugins/install") return sendJson(response, { task: null });
+    if (webUi && url.pathname === "/api/dashboard/plugins") return sendJson(response, { plugins: [] });
     const api = fixtureApiResponse(url, messageCount);
     if (api !== undefined) return sendJson(response, api);
     let assetRoot = root;

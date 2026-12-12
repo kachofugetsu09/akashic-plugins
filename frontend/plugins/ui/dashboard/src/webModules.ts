@@ -2,9 +2,9 @@ import type { WebHostContextV1 } from "@akashic/web-ui-v1";
 import { once, type Disposer } from "./webDisposal";
 import { isRecord, type WebModulePayload, type WebUiBootstrap, verifyAssetAsync } from "./webBootstrap";
 
-export type WebModuleExports =
-  | { readonly themeOnly: true; activate(ctx: Pick<WebHostContextV1, "themes">): Disposer }
-  | { readonly themeOnly?: false; activate(ctx: WebHostContextV1): Disposer };
+export interface WebModuleExports {
+  activate(ctx: WebHostContextV1 | Pick<WebHostContextV1, "themes">): Disposer;
+}
 
 /** 提前下载 Host SDK；modulepreload 不执行读取共享 runtime 的模块正文。 */
 export function preloadHostModules(): HTMLLinkElement[] {

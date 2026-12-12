@@ -43,6 +43,7 @@ def resolve_web_module(
     requires: tuple[str, ...] = (),
     provides: tuple[str, ...] = (),
     contract_digests: tuple[tuple[str, str], ...] = (),
+    theme_only: bool = False,
     fact_root: Path | None = None,
 ) -> WebModuleAsset | None:
     """Freeze one browser module and its Host SDK imports inside the artifact."""
@@ -69,6 +70,8 @@ def resolve_web_module(
     stylesheet_sha256: str | None = None
     stylesheet_bytes = 0
     if stylesheet_path.exists():
+        if theme_only:
+            raise RuntimeError("纯配色模块不能携带样式表")
         resolved_stylesheet = stylesheet_path.resolve(strict=False)
         if not resolved_stylesheet.is_relative_to(root) or not resolved_stylesheet.is_file():
             raise RuntimeError(f"插件 web stylesheet 无效: {stylesheet_path.name}")
@@ -91,6 +94,7 @@ def resolve_web_module(
     module_bytes = len(module.encode("utf-8"))
     contract = json.dumps(
         {
+            **({"themeOnly": True} if theme_only else {}),
             "contractDigests": dict(contract_digests),
             "provides": provides,
             "requires": requires,
@@ -109,6 +113,7 @@ def resolve_web_module(
         provides=provides,
         contract_digests=contract_digests,
         contract_sha256=_sha256_text(contract),
+        theme_only=theme_only,
     )
 
 
@@ -156,6 +161,7 @@ def encode_web_ui_bootstrap(catalog: WebUiCatalog, snapshot_id: str, *, assistan
             {
                 "pluginId": item.plugin_id,
                 "generationId": item.generation_id,
+                "themeOnly": item.asset.theme_only,
                 "module": item.asset.module,
                 "moduleSha256": item.asset.module_sha256,
                 "moduleBytes": item.asset.module_bytes,

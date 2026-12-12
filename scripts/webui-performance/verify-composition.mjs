@@ -8,8 +8,8 @@ import { startDesktopFixtureServer } from "./desktop-fixture-server.mjs";
 import { createWebUiBootstrap } from "./web-ui-fixtures.mjs";
 
 const sha = (data) => createHash("sha256").update(data).digest("hex");
-function descriptor(pluginId, module, requires = [], stylesheet = "") {
-  const contract = { contractDigests: {}, provides: [], requires };
+function descriptor(pluginId, module, requires = [], stylesheet = "", themeOnly = false) {
+  const contract = { contractDigests: {}, provides: [], requires, ...(themeOnly ? {themeOnly: true} : {}) };
   return {
     pluginId, ...contract, contractSha256: sha(JSON.stringify(contract)), generationId: sha(module),
     module, moduleBytes: Buffer.byteLength(module), moduleSha256: sha(module),
@@ -18,9 +18,16 @@ function descriptor(pluginId, module, requires = [], stylesheet = "") {
 }
 
 const webUi = createWebUiBootstrap(process.cwd());
-const base = [...webUi.bootstrap.modules, descriptor("herdr", readFileSync("plugins/herdr/web_module.js", "utf8"),
+const probe = descriptor("probe", `
+  export function activate(ctx) {
+    window.write = () => ctx.http.request("/api/dashboard/probe/remove", {method:"POST"}).then(r => r.text());
+    window.late = () => ctx.themes.override({themeId:"light", priority:8, material:{primary:"#aec320"}});
+    return () => {};
+  }`);
+const base = [...webUi.bootstrap.modules, probe, descriptor("herdr", readFileSync("plugins/herdr/web_module.js", "utf8"),
   ["shell.pages.v1"], readFileSync("plugins/herdr/web_module.css", "utf8"))];
-const themes = descriptor("themes", readFileSync("plugins/themes/web_module.js", "utf8"));
+const palette = (id, source) => descriptor(id, source, [], "", true);
+const themes = palette("themes", readFileSync("plugins/themes/web_module.js", "utf8"));
 function publish(modules) {
   const catalogId = sha(JSON.stringify(modules));
   Object.assign(webUi.bootstrap, { hostProtocolVersion: 4, modules, catalogId });
@@ -34,9 +41,14 @@ try {
   for (const width of [1440, 390]) {
     const page = await browser.newPage({ viewport: { width, height: 844 }, reducedMotion: "reduce" });
     const errors = [];
+    await page.route("**/api/dashboard/probe/remove", (route) => {
+      const request = route.request();
+      assert.equal(request.method(), "POST");
+      return route.fulfill({ body: request.headers()["x-akashic-web-catalog"] });
+    });
     page.on("pageerror", (error) => errors.push(error.message));
     page.on("console", (msg) => {
-      if (msg.type() === "error" && !msg.text().startsWith("Failed to load resource:")) errors.push(msg.text());
+      if (msg.type() === "error") errors.push(msg.text() + " " + msg.location().url);
     });
     page.setDefaultTimeout(8000);
     await page.route("**/api/dashboard/herdr/**", (route) => route.fulfill({ json: {
@@ -61,8 +73,7 @@ try {
     const draft = page.locator(".akashic-chat textarea").first();
     await draft.fill("保留这份草稿");
     await draft.evaluate((node) => { window.originalDraft = node; });
-    const override = descriptor("accent", `
-      export const themeOnly = true;
+    const override = palette("accent", `
       export function activate(ctx) {
         return ctx.themes.override({themeId:"light", priority:1, material:{primary:"#8b2842"}});
       }`);
@@ -78,6 +89,23 @@ try {
     const original = await color();
     await update([...base, themes, override]);
     assert.equal(await color(), "#8b2842");
+    await assert.rejects(page.evaluate(() => window.late()), /激活期间/);
+    const conflict = palette("other", override.module.replace("#8b2842", "#372101"));
+    for (const pair of [[override, conflict], [conflict, override]]) {
+      await update([...base, themes, ...pair]);
+      assert.equal(await color(), original);
+      const warning = await page.locator(".web-host-partial-error").textContent();
+      assert.match(warning, /accent、other/);
+      assert.equal(await page.evaluate(() => window.write()), webUi.bootstrap.catalogId);
+    }
+    for (const broken of [palette("broken", "export {"), {...override, pluginId: "broken", contractSha256: "0".repeat(64)}]) {
+      await update([...base, themes, broken]);
+      assert.match(await page.locator(".web-host-partial-error").textContent(), /broken/);
+      assert.equal(await page.evaluate(() => window.write()), webUi.bootstrap.catalogId);
+      const i = errors.findIndex((message) => message.startsWith("[web-host] failed to activate broken"));
+      assert.ok(i >= 0);
+      errors.splice(i, 1);
+    }
     await update([...base, themes]);
     assert.equal(await color(), original);
     // 第三方完整配色可与单角色覆盖同时存在。卸载时保留用户的配色选择。
@@ -86,8 +114,7 @@ try {
       ...template[mode], id: "forest-" + mode, family: "forest", material: { ...template[mode].material, primary },
     });
     const forest = { id: "forest", label: "松林", light: face("light", "#265c44"), dark: face("dark", "#83d1a5") };
-    const provider = descriptor("forest", `
-      export const themeOnly = true;
+    const provider = palette("forest", `
       export function activate(ctx) { return ctx.themes.register(${JSON.stringify(forest)}); }`);
     await update([...base, themes, provider, override]);
     assert.equal(await color(), "#8b2842");

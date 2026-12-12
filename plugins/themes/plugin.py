@@ -14,4 +14,4 @@ inject = (UI,)
 
 
 async def apply(ctx: Context) -> None:
-    _ = await ctx.require(UI).register(ctx, web="web_module.js")
+    _ = await ctx.require(UI).register(ctx, web="web_module.js", theme_only=True)

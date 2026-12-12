@@ -63,6 +63,7 @@ class WebModuleAsset:
     provides: tuple[str, ...] = ()
     contract_digests: tuple[tuple[str, str], ...] = ()
     contract_sha256: str = ""
+    theme_only: bool = False
 
 @dataclass(frozen=True)
 class WebModuleDescriptor:
@@ -104,6 +105,7 @@ class UiRegistry(Protocol):
     async def register(
         self, ctx: Context, *, web: str | None = None, dashboard: Callable[[], ModuleType] | None = None,
         requires: tuple[str, ...] = (), provides: tuple[str, ...] = (),
+        theme_only: bool = False,
         contract_digests: Mapping[str, str] | None = None,
         navigation_paths: tuple[str, ...] = (),
         configuration_key: ServiceKey[Configuration] | None = None,
