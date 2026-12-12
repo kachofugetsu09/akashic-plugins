@@ -1,12 +1,12 @@
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
 const MODULES = [
   {
     pluginId: "shell-ui",
     directory: "shell_ui",
-    requires: ["web.root.v1", "shell.rail-actions.v1"],
+    requires: ["web.root.v1", "shell.rail-actions.v1", "shell.settings.v1"],
     provides: ["shell.pages.v1", "shell.rail-actions.v1", "shell.settings.v1", "shell.settings-plugins.v1"],
     contractDigests: {
       "shell.rail-actions.v1": "911133603ab7d50f616775e0352f90506345d61ee12d1865a63d18a656bb045c",
@@ -49,15 +49,29 @@ export function createWebUiBootstrap(repoRoot) {
     const root = resolve(repoRoot, "plugins", descriptor.directory);
     const module = readFileSync(resolve(root, "web_module.js"), "utf8");
     const stylesheet = readFileSync(resolve(root, "web_module.css"), "utf8");
+    const bundle = {};
+    if (descriptor.directory === "conversation_ui") {
+      const digest = createHash("sha256");
+      digest.update("web_module.js\0").update(createHash("sha256").update(module).digest());
+      const directory = resolve(repoRoot, "static/chat");
+      for (const name of readdirSync(directory).sort()) {
+        if (name === "style.css") continue;
+        digest.update(`static/web/${name}\0`).update(createHash("sha256").update(readFileSync(resolve(directory, name))).digest());
+      }
+      bundle.bundleSha256 = digest.digest("hex");
+    }
     const contract = JSON.stringify({
+      ...bundle,
       contractDigests: descriptor.contractDigests,
       provides: descriptor.provides,
       requires: descriptor.requires,
     });
     return {
       ...descriptor,
+      ...(bundle.bundleSha256 ? { bundleStyleSha256: sha256(readFileSync(resolve(repoRoot, "static/chat/style.css"))) } : {}),
+      ...bundle,
       generationId: "fixture-generation",
-      module,
+      module: bundle.bundleSha256 ? "" : module,
       moduleSha256: sha256(module),
       moduleBytes: Buffer.byteLength(module),
       stylesheet,

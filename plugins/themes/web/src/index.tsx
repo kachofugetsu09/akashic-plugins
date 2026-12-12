@@ -3,7 +3,8 @@ import palettes from "./palettes.json";
 
 const FAMILIES = palettes as readonly ThemeFamilyRegistration[];
 
-export function activate(ctx: WebHostContextV1): WebUiDisposer {
+
+export function activate(ctx: Pick<WebHostContextV1, "themes">): WebUiDisposer {
   const disposers = FAMILIES.map((family) => ctx.themes.register(family));
   return () => {
     for (const dispose of [...disposers].reverse()) dispose();

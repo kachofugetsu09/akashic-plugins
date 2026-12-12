@@ -4,7 +4,8 @@ import { AlertCircle, X } from "lucide-react";
 
 import type { HeaderMetaControls, HeaderMetaItem } from "@akashic/chat-ui-v1";
 import { chatLayout, chatPortalRoot, subscribeChatLayout } from "./chat-layout";
-import { HeaderMetaSourceMount, headerMetaSources, usePluginUiCatalogVersion, type HeaderMetaSource } from "./plugin-ui-runtime";
+import { HeaderMetaSourceMount, headerMetaSources, type HeaderMetaSource } from "./plugin-ui-runtime";
+import { usePluginUiCatalogVersion } from "./plugin-ui-catalog";
 import { useExitPresence } from "./presence";
 import "./header-meta.css";
 

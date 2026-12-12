@@ -1,19 +1,8 @@
-/** Herdr 侧栏：直接组合 Core @akashic/chat-app-v1 侧栏原语（品牌卡、空间格阵、搜索行、24px 渐隐滚动面、FLIP 项目树展开、NavigationRowMenu 防误触行菜单、MarqueeText 跑马灯、呼吸状态点阵与底栏），内置待确认置顶、双视角、全文搜索、PR 徽标、行内重命名与归档抽屉。 */
+/** Herdr 侧栏：通过插件目录组合 侧栏原语（品牌卡、空间格阵、搜索行、24px 渐隐滚动面、FLIP 项目树展开、NavigationRowMenu 防误触行菜单、MarqueeText 跑马灯、呼吸状态点阵与底栏），内置待确认置顶、双视角、全文搜索、PR 徽标、行内重命名与归档抽屉。 */
 import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
-import {
-  MarqueeText,
-  NavigationRowMenu,
-  SessionStatusMark,
-  SidebarBrandCard,
-  SidebarDisclosure,
-  SidebarFooter,
-  SidebarScrollArea,
-  SidebarSearchBar,
-  SidebarSpaceDock,
-  SidebarToolbar,
-  type NavigationRowAction,
-} from "@akashic/chat-app-v1";
+import { useSpaceFactories } from "./factories";
+import type { NavigationRowAction } from "@akashic/space-ui-v1";
 import type {
   ArchivedSessionItem,
   FleetSnapshot,
@@ -146,6 +135,8 @@ function ServerGlyph() {
 
 /** 复用 Core SessionStatusMark：空闲完全静默，运行中是 Core 原生 3×3 呼吸旋涡，等待确认用警示点。 */
 function SessionStatusTail({ status }: { status: string }) {
+  const { SessionStatusMark } = useSpaceFactories();
+
   if (status === "working") {
     return <SessionStatusMark status="running" />;
   }
@@ -210,6 +201,8 @@ export interface SidebarProps {
 }
 
 export const HerdrSidebar = memo(function HerdrSidebar(props: SidebarProps) {
+  const { MarqueeText, NavigationRowMenu, SidebarBrandCard, SidebarDisclosure, SidebarFooter, SidebarScrollArea, SidebarSearchBar, SidebarSpaceDock, SidebarToolbar } = useSpaceFactories();
+
   const {
     fleet,
     spaces,

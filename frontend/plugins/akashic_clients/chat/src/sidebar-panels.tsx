@@ -6,7 +6,9 @@ import type { SidebarPanelControls, SidebarPanelStatus } from "@akashic/chat-ui-
 
 import { chatPortalRoot } from "./chat-layout";
 import { IconSwap } from "./icon-swap";
-import { onPageShown, SidebarPanelMount, sidebarPanelSources, usePluginUiCatalogVersion, type SidebarPanelSource } from "./plugin-ui-runtime";
+import { onPageShown } from "./plugin-ui-visibility";
+import { SidebarPanelMount, sidebarPanelSources, type SidebarPanelSource } from "./plugin-ui-runtime";
+import { usePluginUiCatalogVersion } from "./plugin-ui-catalog";
 import { useExitPresence } from "./presence";
 import { reportShellOverlay } from "./shell-rail-actions";
 import "./sidebar-panels.css";

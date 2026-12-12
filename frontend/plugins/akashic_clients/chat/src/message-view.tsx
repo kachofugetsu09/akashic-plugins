@@ -1,115 +1,66 @@
-import { chatPortalRoot } from "./chat-layout";
-import { readToolIcon } from "./message-timeline";
-import { PluginUiSlot, pluginSlotAccepts, pluginToolSummary, slotFallbackDeferred, usePluginUiCatalogVersion } from "./plugin-ui-runtime";
-import { ToolStepIcon } from "./tool-icon";
-import type { ToolSummaryFacts, ToolTaskSummary } from "@akashic/chat-ui-v1";
-import { ThinkingPlaceholder } from "./thinking-placeholder";
-import { MentionText } from "./composer-suggest";
-import { usePacedText } from "./stream-pace";
-import { SentAttachments, type SentAttachmentItem } from "./attachment-card";
 import {
-  Message,
-  MessageContent,
-} from "@/components/ai-elements/message";
-import { detectMessageRenderingFeatures, messageNeedsMarkdown, readToolData, toolDataText } from "@/message-rendering-policy";
+  historyTranscript,
+  isPartOnlyMessage,
+  isTimelinePartVisible,
+  needsBeforeReasoningFallback,
+  timelineReply,
+  timelineText,
+  timelineTruncated,
+  type OwnerPart,
+  type ReplyActivity,
+  type TimelineAttachment,
+  type TimelineMessage,
+  type TimelinePart,
+  userInput,
+} from "./message-timeline";
 import {
-  Reasoning,
-  ReasoningTrigger,
-  useReasoning,
-} from "@/components/ai-elements/reasoning";
-import { AlertCircle, Bot, Brain, Check, ChevronDown, Copy, Download, Gauge, Minimize2, Wrench } from "lucide-react";
-import { createPortal } from "react-dom";
-import {
-  createContext,
   Fragment,
-  lazy,
+  createContext,
   memo,
   startTransition,
-  Suspense,
-  type ComponentType,
   type MouseEvent,
-  type PointerEvent as ReactPointerEvent,
   type ReactNode,
   type TransitionEvent,
-  useEffect,
-  useId,
-  useLayoutEffect,
-  useRef,
   useCallback,
   useContext,
+  useEffect,
+  useLayoutEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
-import type {
-  AgentBlock,
-  ChatMessage,
-  MessageAttachment,
-  ToolBlock,
-} from "./chat-message";
-import type { ModelAttempt, OwnerPart, ReplyActivity, TimelineAttachment, TimelineMessage, TimelinePart } from "./message-timeline";
-import { userInput, timelineText, timelineReply, timelineTruncated, timelineToolOutput, historyTranscript, isPartOnlyMessage, isTimelinePartVisible, needsBeforeReasoningFallback } from "./message-timeline";
-import { MessageReplyReference } from "./message-actions";
-import { StaticMessageResponse, richRendererFallback } from "./static-message-response";
-import type { MessageResponseProps } from "@/components/ai-elements/message-response";
-import { Disclosure, formatToolDuration, keepAt, prefersReducedMotion, SeparatorDisclosure, ToolResultContent, useStickyDisclosure } from "./tool-result-view";
+import { flowItemFindText, flowRank, historyBlocks, outcomeLabels, timelineAttachmentItem, timelineFlow, type FlowItem } from "./message-flow";
+import { AttemptStatus, MessageBody, PacedMessageBody, RetryStatus, RichMarkdownWarmup, ThinkingRow } from "./message-text";
+import { PluginUiSlot, pluginSlotAccepts } from "./plugin-ui-runtime";
+import { ThinkingPlaceholder } from "./thinking-placeholder";
+import type { AgentBlock, ChatMessage, ToolBlock } from "./chat-message";
+import { MessageAttachmentFigure, MessageAttachments, UserPlainText, attachmentOrigin } from "./message-attachments";
+import { Message, MessageContent } from "@/components/ai-elements/message";
+import { messageNeedsMarkdown } from "@/message-rendering-policy";
+import { slotFallbackDeferred, usePluginUiCatalogVersion } from "./plugin-ui-catalog";
+import {
+  Disclosure,
+  SeparatorDisclosure,
+  ToolResultContent,
+  formatToolDuration,
+  keepAt,
+  prefersReducedMotion,
+  useStickyDisclosure,
+} from "./tool-result-view";
+import { Brain, ChevronDown, Gauge, Minimize2, Wrench } from "lucide-react";
+import { TaskBatchCard, TaskCard, groupTaskBatches, toolTaskSummary } from "./task-cards";
 import { FindRegionCount, useFindRegion } from "./thread-find";
-import { IconSwap } from "./icon-swap";
-
-const LazyMessageResponse = lazy<ComponentType<MessageResponseProps>>(() =>
-  import("@/components/ai-elements/message-response").then(({ MessageResponse }) => ({ default: MessageResponse }), richRendererFallback),
-);
-
-// 富文本渲染器是懒加载分块(950KB / 307KB gzip):首个含代码或数学的消息出现时才取,
-// 慢链路上打开或切入富会话要在关键路径上付这笔传输与求值。挂载后空闲预热一次;
-// 省流模式不预热；其他会话会在空闲时下载这份分块。
-export function warmMessageRenderer(): void {
-  const connection = (navigator as { connection?: { saveData?: boolean } }).connection;
-  if (connection?.saveData) return;
-  void import("@/components/ai-elements/message-response").catch((error: unknown) => {
-    console.warn("Message renderer preload failed; rendering will report any loading failure.", error);
-  });
-}
-
-const MessageBody = memo(function MessageBody({
-  content,
-  streaming,
-  paced = false,
-  deferRichContent,
-  onError,
-}: {
-  content: string;
-  streaming: boolean;
-  /** 外层已按节奏放字：渲染器只做贴身的淡入，不再叠一层延迟。 */
-  paced?: boolean;
-  deferRichContent: boolean;
-  onError?: (error: unknown) => void;
-}) {
-  if (!messageNeedsMarkdown(content)) {
-    return <p className="plain-message-response">{content}</p>;
-  }
-  const features = detectMessageRenderingFeatures(content);
-  // 打开历史会话时富文本分块可能还在下载：先用主包里的静态渲染排好标题、列表与代码块，不把 ##、``` 原文露给读者。
-  // 含公式的仍放原文（静态渲染不保护公式，$a*b*c$ 会被当成强调改写）；流式也放原文（出字前已预热分块，
-  // 静态的流式分段按空行切，会把围栏里的空行后半段切出代码块）。
-  const fallback = streaming || features.math
-    ? <p className="plain-message-response">{content}</p>
-    : <StaticMessageResponse onError={onError}>{content}</StaticMessageResponse>;
-  if (deferRichContent) {
-    if (features.math || features.code) {
-      return (
-        <Suspense fallback={fallback}>
-          <LazyMessageResponse isAnimating={streaming} paced={paced}>{content}</LazyMessageResponse>
-        </Suspense>
-      );
-    }
-    return <StaticMessageResponse streaming={streaming} onError={onError}>{content}</StaticMessageResponse>;
-  }
-  return (
-    <Suspense fallback={fallback}>
-      <LazyMessageResponse isAnimating={streaming} paced={paced}>{content}</LazyMessageResponse>
-    </Suspense>
-  );
-});
+import { SentAttachments } from "./attachment-card";
+import { MessageReplyReference } from "./message-actions";
+import {
+  ToolDetailSurface,
+  ToolStepSummary,
+  agentBlockFindText,
+  toolDescription,
+  toolDetailFindText,
+  toolErrorHeadline,
+  toolHasDetails,
+} from "./tool-details";
 
 /** 草稿复用聊天的等待和思考组件，提交后由相同样式的历史行接替。 */
 export function ReplyActivityView({ activity, committed, onError, onStop, processMessages = [], toolResults = new Map(), inputStarts = new Map(), refreshToken, standalone = false }: {
@@ -148,75 +99,6 @@ export function ReplyActivityView({ activity, committed, onError, onStop, proces
         : activity.active ? <RichMarkdownWarmup /> : null}
     </div>
   </div>;
-}
-
-/** 正文出字前先把富文本渲染器加载好：否则首段先以纯文本占位显示，渲染器就绪后又从头重打一遍。 */
-function RichMarkdownWarmup() {
-  return <div hidden><Suspense fallback={null}><LazyMessageResponse>{""}</LazyMessageResponse></Suspense></div>;
-}
-
-/** 草稿正文按到达节奏放字，结束时由 usePacedText 一次刷出剩余。 */
-function PacedMessageBody({ content, streaming, onError }: { content: string; streaming: boolean; onError?: (error: unknown) => void }) {
-  const paced = usePacedText(content, streaming);
-  return <MessageBody content={paced} streaming={streaming} paced deferRichContent onError={onError} />;
-}
-
-/** 重试与压缩进度共用一张状态卡：首行是状态，其余是原始原因，停止就在旁边。 */
-function RetryStatus({ text, attempt, onStop }: { text: string; attempt?: ModelAttempt | null; onStop?: () => void }) {
-  const [serverHeadline, ...detail] = text.split("\n");
-  const now = useClock(attempt ? 1000 : null);
-  // 退避等待按服务端允许时间自己倒数，断线重连后也不显示过期的秒数。
-  const remaining = attempt?.next_attempt_at ? Math.max(0, Math.ceil(attempt.next_attempt_at - now / 1000)) : null;
-  const headline = attempt && remaining !== null
-    ? `模型暂时不可用，${remaining ? `约 ${remaining} 秒后` : "即将"}进行第 ${attemptLabel(attempt)} 次尝试`
-    : serverHeadline;
-  return <div className="retry-status" role="status">
-    <div className="retry-status__text">
-      <strong>{headline}</strong>
-      {attempt ? <span>{elapsedLabel(now / 1000 - attempt.failing_since)} · 上次：{attempt.last_failure}</span> : null}
-      {detail.length ? <code>{detail.join("\n")}</code> : null}
-    </div>
-    {onStop ? <button type="button" onClick={onStop}>停止</button> : null}
-  </div>;
-}
-
-/** 重试中的尝试：草稿上方一行小字，持续到这次尝试结束；原始错误折叠起来。 */
-function AttemptStatus({ attempt, onStop }: { attempt: ModelAttempt; onStop?: () => void }) {
-  const [open, setOpen] = useState(false);
-  const now = useClock(15000);
-  const summary = `上游不稳定 · 第 ${attemptLabel(attempt)} 次尝试 · ${elapsedLabel(now / 1000 - attempt.failing_since)} · 上次：${attempt.last_failure}`;
-  return <div className="attempt-status" role="status">
-    <div className="attempt-status__details">
-      {attempt.detail ? <>
-        <button type="button" className="attempt-status__trigger" aria-expanded={open} onClick={() => setOpen((value) => !value)}>{summary}</button>
-        <Disclosure open={open}><code>{attempt.detail}</code></Disclosure>
-      </> : <span>{summary}</span>}
-    </div>
-    {onStop ? <button type="button" onClick={onStop}>停止</button> : null}
-  </div>;
-}
-
-function attemptLabel(attempt: ModelAttempt): string {
-  return attempt.limit === null ? String(attempt.attempt) : `${attempt.attempt}/${attempt.limit}`;
-}
-
-// 面向用户的持续时长只精确到分钟，避免每秒改写状态文字。
-function elapsedLabel(seconds: number): string {
-  const minutes = Math.floor(Math.max(0, seconds) / 60);
-  if (minutes < 1) return "已持续不到 1 分钟";
-  if (minutes < 60) return `已持续 ${minutes} 分钟`;
-  return `已持续 ${Math.floor(minutes / 60)} 小时${minutes % 60 ? ` ${minutes % 60} 分钟` : ""}`;
-}
-
-// 按给定间隔刷新的当前时间；间隔为 null 时不挂定时器。
-function useClock(intervalMs: number | null): number {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (intervalMs === null) return;
-    const timer = window.setInterval(() => setNow(Date.now()), intervalMs);
-    return () => window.clearInterval(timer);
-  }, [intervalMs]);
-  return now;
 }
 
 export function ChatMessageView({
@@ -303,71 +185,6 @@ export function ChatMessageView({
       </MessageContent>
     </Message>
   );
-}
-
-type FlowItem =
-  | { kind: "thinking"; key: string; origin: TimelineMessage; index: number; part: TimelinePart; content: string }
-  | { kind: "tool"; key: string; origin: TimelineMessage; index: number; part: TimelinePart; block: ToolBlock }
-  | { kind: "narration"; key: string; origin: TimelineMessage; index: number; part: TimelinePart; text: string }
-  | { kind: "notice"; key: string; origin: TimelineMessage; index: number; part: TimelinePart; text: string }
-  | { kind: "owner-part"; key: string; origin: TimelineMessage; index: number; part: OwnerPart }
-  | { kind: "part"; key: string; origin: TimelineMessage; index: number; part: TimelinePart };
-
-/** 组内全部成员按 part 顺序展开成独立流项：思考、工具、中途正文、末条正文各归原位。 */
-function timelineFlow(messages: TimelineMessage[], finalId: string | undefined, toolResults: ReadonlyMap<string, TimelineMessage>, active = false): FlowItem[] {
-  return messages.flatMap((origin) => origin.body.kind !== "output" ? [] :
-    origin.body.parts.map((part, index) => ({ part, index }))
-    // 上下文提示发生在生成之前，排在思考之前；思考再排在正文之前。
-    .sort((left, right) => flowRank(right.part) - flowRank(left.part))
-    .flatMap(({ part, index }): FlowItem[] => {
-      const key = `${origin.id}:${index}`;
-      if ("display" in part) {
-        return part.display === "thinking" && part.text ? [{ kind: "thinking", key, origin, index, part, content: part.text }]
-          : part.display === "part" ? [{ kind: "owner-part", key, origin, index, part }] : [];
-      }
-      if ("archive" in part) {
-        return part.kind === "history.transcript"
-          ? historyBlocks(part.archive).flatMap((block, blockIndex): FlowItem[] => block.kind === "thinking"
-            ? [{ kind: "thinking", key: `${key}:h${blockIndex}`, origin, index, part, content: block.content }]
-            : block.kind === "text"
-            ? [{ kind: "narration", key: `${key}:h${blockIndex}`, origin, index, part, text: block.content }]
-            : [{ kind: "tool", key: `${key}:h${blockIndex}`, origin, index, part, block }])
-          : [];
-      }
-      if (part.kind === "tool_call") {
-        const result = toolResults.get(key);
-        const outcome = result?.body.kind === "tool_result" ? result.body.outcome : null;
-        return [{ kind: "tool", key, origin, index, part, block: {
-          kind: "tool", callId: key, name: part.name, owner: part.owner, icon: readToolIcon(part.icon),
-          label: typeof part.label === "string" && part.label.trim() ? part.label.trim() : undefined,
-          taskSummary: part.task_summary,
-          input: part.arguments,
-          output: result ? timelineToolOutput(result) : undefined,
-          attachments: toolImages(result),
-          status: outcome === null ? active ? "input-available" : "output-unknown" : outcome === "success" ? "output-available" : "output-error",
-          errorText: outcome === null && !active ? "未收到工具回执；外部效果可能已经发生，请先检查状态。"
-            : outcome && outcome !== "success" ? outcomeLabels[outcome] : undefined } }];
-      }
-      if (part.kind === "context.notice") return [{ kind: "notice", key, origin, index, part, text: part.value.text }];
-      if (origin.id === finalId) {
-        return isTimelinePartVisible(part) ? [{ kind: "part", key, origin, index, part }] : [];
-      }
-      if (part.kind === "text" && isTimelinePartVisible(part)) {
-        return [{ kind: "narration", key, origin, index, part, text: part.value }];
-      }
-      return [];
-    }));
-}
-
-// 只有图片观察进调用卡片；文件附件仍作为回复插图展示，不在卡片里重复。
-function toolImages(result: TimelineMessage | undefined): SentAttachmentItem[] | undefined {
-  const images = result?.attachments.filter((ref) => ref.kind === "image") ?? [];
-  return images.length ? images.map(timelineAttachmentItem) : undefined;
-}
-
-function flowRank(part: TimelinePart): number {
-  if ("display" in part) return part.display === "thinking" ? 1 : 0;
-  return part.kind === "context.notice" ? 2 : 0;
 }
 
 // owner 部件交给认领该 kind 的 message.part 插槽；插件还在加载时先留空，确实没人认领才写“无法展示”。
@@ -543,36 +360,6 @@ function CollapsedToolGroup({ count, durationMs, findText, children }: {
       </Disclosure>
     </div>
   );
-}
-
-type ToolFlowItem = Extract<FlowItem, { kind: "tool" }>;
-type TaskFlowMember = { item: ToolFlowItem; task: ToolTaskSummary };
-type TaskBatchItem = { kind: "task-batch"; key: string; origin: TimelineMessage; members: TaskFlowMember[] };
-type RenderFlowItem = FlowItem | TaskBatchItem;
-
-/** 连续 2 个及以上的委派任务收成一组；单个任务仍是普通流项，照常参与"更早步骤"折叠。 */
-function groupTaskBatches(flow: FlowItem[], version: number): RenderFlowItem[] {
-  const result: RenderFlowItem[] = [];
-  let batch: TaskFlowMember[] = [];
-  const flush = () => {
-    if (batch.length >= 2) {
-      result.push({ kind: "task-batch", key: `task-batch-${batch[0].item.key}`, origin: batch[0].item.origin, members: batch });
-    } else {
-      result.push(...batch.map(({ item }) => item));
-    }
-    batch = [];
-  };
-  for (const item of flow) {
-    const task = item.kind === "tool" ? toolTaskSummary(item.block, version) : null;
-    if (item.kind === "tool" && task) {
-      batch.push({ item, task });
-    } else {
-      flush();
-      result.push(item);
-    }
-  }
-  flush();
-  return result;
 }
 
 /** 历史与实时回复共用一条流，过程项继续引用原消息和 part。 */
@@ -912,11 +699,6 @@ export function TimelineMessageView({ message, lookupMessage, toolResults, onNav
   </div>;
 }
 
-function timelineAttachmentItem(ref: TimelineAttachment): SentAttachmentItem {
-  return { id: ref.artifact_id, name: ref.filename ?? "附件", mediaType: ref.media_type ?? undefined,
-    url: `/api/chat/artifacts/${encodeURIComponent(ref.artifact_id)}`, sizeBytes: ref.size_bytes };
-}
-
 // 长输入（粘贴的日志、整段代码）收成约 12 行，下面一行安静的"展开全部"；短输入不受影响。
 // 是否溢出取决于当前宽度，只在收起时测量，宽度变化时重测。
 // 按最窄阅读宽度（约 12 个汉字一行）粗估行数；含图片、代码块、表格时高度无法从字数推断，一律测量。
@@ -1046,60 +828,6 @@ function UserTextClamp({ enabled, children }: { enabled: boolean; children: Reac
   </>;
 }
 
-export interface TimelineAttachmentOrigin {
-  kind: TimelineMessage["body"]["kind"];
-  author: string;
-  tool: string | null;
-  /** 附件所在消息的时间（ISO 8601）。 */
-  at: string;
-}
-
-// 插件按来源决定是否认领附件；工具结果附带产生它的工具名，缺少调用记录时为 null。
-function attachmentOrigin(message: TimelineMessage, lookupMessage: (id: string) => TimelineMessage | undefined): TimelineAttachmentOrigin {
-  const body = message.body;
-  if (body.kind !== "tool_result") return { kind: body.kind, author: message.author, tool: null, at: message.timestamp };
-  const call = lookupMessage(body.call_ref.message_id);
-  const part = call?.body.kind === "control" ? undefined : call?.body.parts[body.call_ref.part_index];
-  return { kind: body.kind, author: message.author, tool: part?.kind === "tool_call" && !("display" in part) ? part.name : null, at: message.timestamp };
-}
-
-/** 保留一个稳定的插图容器；插件退出后用原消息文字降级，平滑收起高度。 */
-function MessageAttachmentFigure({ attachment, origin, sessionId, messageId, fallback }: {
-  attachment: TimelineAttachment; origin: TimelineAttachmentOrigin;
-  sessionId: string; messageId: string; fallback: ReactNode;
-}) {
-  const box = useRef<HTMLElement>(null);
-  const content = useRef<HTMLDivElement>(null);
-  useLayoutEffect(() => {
-    const outer = box.current!, inner = content.current!;
-    // 内容到达撑开时直接到位，只有插件退出降级变矮才过渡：切回会话时附件异步长高，
-    // 若也动画，整页会在 300ms 里每帧跟着追滚动。
-    const measure = () => {
-      const next = inner.getBoundingClientRect().height;
-      outer.style.transition = next >= outer.getBoundingClientRect().height ? "none" : "";
-      outer.style.height = `${next}px`;
-    };
-    measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(inner);
-    return () => observer.disconnect();
-  }, []);
-  return <section ref={box} className="message-figure" aria-label="回复附件">
-    <div ref={content}>
-      <PluginUiSlot name="message.attachment" quiet sessionId={sessionId} messageId={messageId}
-        block={{ ...attachment, origin }} fallback={fallback}
-        errorFallback={<SentAttachments items={[timelineAttachmentItem(attachment)]} />} />
-      <a className="message-figure-download" href={`/api/chat/artifacts/${encodeURIComponent(attachment.artifact_id)}`}
-        download={attachment.filename ?? "附件"} aria-label={`下载源文件 ${attachment.filename ?? "附件"}`}><Download size={16} aria-hidden="true" /></a>
-    </div>
-  </section>;
-}
-
-// 用户的纯文本输入：已知技能的 /名称 显示成提及。
-function UserPlainText({ text }: { text: string }) {
-  return <p className="plain-message-response"><MentionText text={text} /></p>;
-}
-
 function TimelinePartView({ part, origin, toolResult = false, userInput = false, attachment, lookupMessage, onNavigate, onError, processStartContent, canLoadReferences, hideTranscriptProcess = false }: {
   canLoadReferences: boolean;
   toolResult?: boolean;
@@ -1167,18 +895,6 @@ function TimelineToolCallRow({ name, arguments: args }: { name: string; argument
   </div>;
 }
 
-/** 将归档转换成既有过程组件的展示块，原日志不变。 */
-function historyBlocks(archive: unknown): AgentBlock[] {
-  const groups = historyTranscript(archive);
-  return groups?.flatMap((group, index): AgentBlock[] => [
-    ...(group.thinking ? [{ kind: "thinking" as const, content: group.thinking }] : []),
-    ...(group.text ? [{ kind: "text" as const, content: group.text }] : []),
-    ...group.calls.map((call, callIndex) => ({ kind: "tool" as const,
-      callId: `history-${index}-${callIndex}`, name: call.name, input: call.arguments,
-      output: call.result, status: "output-available" as const, errorText: undefined })),
-  ]) ?? [];
-}
-
 function TimelineTranscript({ archive, hideProcess = false }: { archive: unknown; hideProcess?: boolean }) {
   if (historyTranscript(archive) === null) return <p>这段历史过程暂无法展示。</p>;
   const blocks = historyBlocks(archive).filter((block) => !hideProcess || block.kind === "text");
@@ -1186,13 +902,6 @@ function TimelineTranscript({ archive, hideProcess = false }: { archive: unknown
 }
 
 const controlLabels = { pause: "已暂停", resume: "已恢复", abandon: "已放弃", failure: "执行失败" };
-const outcomeLabels = { success: "成功", denied: "已拒绝", error: "失败", interrupted: "已中断" };
-
-const MessageAttachments = memo(function MessageAttachments({ attachments, pending }: { attachments: MessageAttachment[]; pending: boolean }) {
-  // 发送中的附件还是本地 Blob：骨架闪烁到上传完成换成服务端附件。
-  return <SentAttachments pending={pending && attachments.some((item) => item.url.startsWith("blob:"))}
-    items={attachments.map((item) => ({ id: item.id, name: item.filename ?? "附件", mediaType: item.mediaType, url: item.url, sizeBytes: item.sizeBytes }))} />;
-});
 
 /** 每个过程项独立成行：思考、工具各自折叠，不共用外框。 */
 const ProcessTrace = memo(function ProcessTrace({
@@ -1259,98 +968,6 @@ const ProcessTrace = memo(function ProcessTrace({
     </div>
   );
 });
-
-const ThinkingRow = memo(function ThinkingRow({
-  content,
-  streaming,
-  duration,
-}: {
-  content: string;
-  streaming: boolean;
-  duration?: number;
-}) {
-  const { open, sticky, rowRef, setOpen } = useStickyDisclosure(false);
-  const [mounted, setMounted] = useState(false);
-  const prefetch = () => setMounted(true);
-  const features = streaming ? null : detectMessageRenderingFeatures(content);
-  const needsRichContent = streaming || features?.math || features?.code;
-  const setFindOpen = useCallback((next: boolean) => {
-    setMounted(true);
-    setOpen(next);
-  }, [setOpen]);
-  return (
-    // 流式时只在标题行滚动最新一句，不自动展开：展开会与标题行重复同一句，结束时行重挂载又会瞬间收起。
-    // Render ordinary Markdown right away; math and code still need the rich renderer.
-    // defaultOpen={false} 不能省：Reasoning 只凭它判断“显式关闭”，省了流式时会在渲染期自动展开。
-    <Reasoning className="thinking-row" isStreaming={streaming} defaultOpen={false} open={open}
-      onOpenChange={(next) => { setMounted(true); setOpen(next); }}
-      data-sticky={sticky ? "true" : undefined} duration={duration}>
-      <ThinkingRowTrigger content={streaming ? content : ""} findText={content} rowRef={rowRef}
-        onPrefetch={prefetch} onFindOpen={setFindOpen} />
-      <Disclosure open={open}>
-        {mounted ? <div className="process-content" data-state={open ? "open" : "closed"}>
-          <div className="process-text process-markdown">
-            {needsRichContent ? <Suspense fallback={<span className="process-markdown-fallback">{content}</span>}>
-              <LazyMessageResponse isAnimating={streaming}>{content}</LazyMessageResponse>
-            </Suspense> : <StaticMessageResponse>{content}</StaticMessageResponse>}
-          </div>
-        </div> : null}
-      </Disclosure>
-    </Reasoning>
-  );
-});
-
-function ThinkingRowTrigger({ content, findText, rowRef, onPrefetch, onFindOpen }: {
-  content: string;
-  findText: string;
-  rowRef: React.RefObject<HTMLDivElement | null>;
-  onPrefetch: () => void;
-  onFindOpen: (open: boolean) => void;
-}) {
-  const { isOpen, isStreaming, duration } = useReasoning();
-  const text = useCallback(() => findText, [findText]);
-  const matches = useFindRegion(rowRef, isOpen, text, onFindOpen);
-  return (
-    <div ref={rowRef} className="process-trigger-sticky">
-      <ReasoningTrigger className={`process-trigger ${isStreaming ? "is-streaming" : ""}`}
-        onPointerEnter={onPrefetch} onFocus={onPrefetch}>
-        <Brain className="process-trigger-icon" size={14} aria-hidden="true" />
-        <span className="process-trigger-label">
-          {isStreaming ? "正在思考" : duration ? `已思考 ${duration}s` : "已思考"}
-        </span>
-        {content ? <ThinkingTail content={content} /> : null}
-        <FindRegionCount count={matches} />
-        <ChevronDown className={`process-chevron ${isOpen ? "open" : ""}`} size={14} aria-hidden="true" />
-      </ReasoningTrigger>
-    </div>
-  );
-}
-
-/** 流式思考只显示最新一行的末尾：长行写满一屏后仍能看到它在往前走，换行时接着从新行开始。 */
-function ThinkingTail({ content }: { content: string }) {
-  const paced = usePacedText(content, true);
-  const line = latestLine(paced);
-  const frame = useRef<HTMLSpanElement>(null);
-  // 必要 effect：只有排版后才知道这一行是否超出槽位，超出时左缘淡出、右端贴齐最新文字。
-  useLayoutEffect(() => {
-    const element = frame.current;
-    const text = element?.firstElementChild;
-    if (element && text) element.classList.toggle("is-clipped", text.scrollWidth > element.clientWidth);
-  }, [line]);
-  return <span ref={frame} className="process-trigger-summary is-tail"><span>{line}</span></span>;
-}
-
-// 从末尾往前找最后一个非空行，避免每帧把整段思考切成行数组。
-function latestLine(text: string): string {
-  let end = text.length;
-  while (end > 0) {
-    const start = text.lastIndexOf("\n", end - 1) + 1;
-    const line = text.slice(start, end).trim();
-    if (line) return line;
-    end = start - 1;
-  }
-  return "";
-}
 
 const ToolStep = memo(function ToolStep({
   block,
@@ -1430,547 +1047,3 @@ const ToolStep = memo(function ToolStep({
     </div>
   );
 });
-
-function toolHasDetails(block: ToolBlock): boolean {
-  const resultValue = block.output === undefined ? block.errorText : block.output;
-  return toolHasParameters(block.input) || toolHasValue(resultValue) || Boolean(block.attachments?.length);
-}
-
-// 展开后的参数与结果：工具行与任务卡共用；收起时不计算参数与结果文字。
-// 标题行写过的参数只在它够短、且省掉后参数区还在时省略：长值要有处看全文，唯一参数也要留住复制入口。
-function omitRepeated(parameters: [string, string][], omit: string | undefined): [string, string][] {
-  const repeated = parameters.find(([name]) => name === omit);
-  if (!repeated || parameters.length < 2 || repeated[1].length > 80) return parameters;
-  return parameters.filter(([name]) => name !== omit);
-}
-
-function ToolDetailSurface({ block, open, onCopyDetail, className = "", omit, named = false }: {
-  block: ToolBlock;
-  open: boolean;
-  onCopyDetail?: (text: string) => void;
-  className?: string;
-  /** 标题行已经完整写出的参数，展开后不再重复；复制仍给全部参数。 */
-  omit?: string;
-  /** 工具行显示的是动作短语时，在第一节小标题后补上工具原名。 */
-  named?: boolean;
-}) {
-  const resultValue = block.output === undefined ? block.errorText : block.output;
-  const hasResult = toolHasValue(resultValue) || Boolean(block.attachments?.length);
-  const parameters = useMemo(() => open ? omitRepeated(toolParameters(block.input), omit) : [], [block.input, open, omit]);
-  const errorMessage = useMemo(() => open && block.status === "output-error" ? toolErrorMessage(resultValue) : null, [block.status, open, resultValue]);
-  const toolName = named ? block.name : undefined;
-  const result = useMemo(() => open ? toolDataText(resultValue) : "", [open, resultValue]);
-  const parameterCopyText = useMemo(() => open ? toolParameterCopyText(block.input) : "", [block.input, open]);
-  const [copiedDetail, setCopiedDetail] = useState<{ section: "parameters" | "result"; text: string } | null>(null);
-  useEffect(() => {
-    if (copiedDetail === null) return;
-    const timer = window.setTimeout(() => setCopiedDetail(null), 1600);
-    return () => window.clearTimeout(timer);
-  }, [copiedDetail]);
-  const copy = (section: "parameters" | "result", text: string) => onCopyDetail ? () => {
-    onCopyDetail(text);
-    setCopiedDetail({ section, text });
-  } : undefined;
-  const error = block.status === "output-error";
-  return (
-    <div className={`tool-detail-surface${className ? ` ${className}` : ""}`}>
-      {parameters.length > 0 ? (
-        <section
-          className="tool-detail-section"
-          data-copied-highlight={copiedDetail?.section === "parameters" && copiedDetail.text === parameterCopyText ? "true" : undefined}
-          aria-label="工具参数"
-        >
-          <ToolDetailHeading label="参数" meta={toolName} onCopy={copy("parameters", parameterCopyText)}
-            copied={copiedDetail?.section === "parameters" && copiedDetail.text === parameterCopyText} />
-          <dl className="tool-parameter-list">
-            {parameters.map(([name, value]) => (
-              <div className="tool-parameter" key={name}>
-                <dt>{name}</dt>
-                <dd>{value}</dd>
-              </div>
-            ))}
-          </dl>
-        </section>
-      ) : null}
-      {open && hasResult ? (
-        <section
-          className={`tool-detail-section${error ? " is-error" : ""}`}
-          data-copied-highlight={copiedDetail?.section === "result" && copiedDetail.text === result ? "true" : undefined}
-          aria-label={error ? "工具错误" : "工具结果"}
-        >
-          <ToolDetailHeading label={error ? "错误" : "结果"} meta={parameters.length ? undefined : toolName}
-            onCopy={copy("result", result)}
-            copied={copiedDetail?.section === "result" && copiedDetail.text === result} />
-          {errorMessage !== null ? <ToolResultContent value={errorMessage} error />
-            : toolHasValue(resultValue) ? <ToolResultContent value={resultValue} error={error}
-              tool={{ owner: block.owner, name: block.name, arguments: block.input }} /> : null}
-          {block.attachments?.length ? <SentAttachments items={block.attachments} /> : null}
-        </section>
-      ) : null}
-    </div>
-  );
-}
-
-function ToolDetailHeading({
-  label,
-  meta,
-  copied,
-  onCopy,
-}: {
-  label: string;
-  meta?: string;
-  copied: boolean;
-  onCopy?: () => void;
-}) {
-  return (
-    <div className="tool-detail-heading">
-      <h4>{label}{meta ? <span className="tool-detail-meta"> · {meta}</span> : null}</h4>
-      {onCopy ? (
-        <button
-          className={copied ? "tool-detail-copy copied" : "tool-detail-copy"}
-          type="button"
-          aria-label={copied ? `${label}已复制` : `复制工具${label}`}
-          onClick={onCopy}
-        >
-          <IconSwap state={copied} a={<Copy size={14} aria-hidden="true" />} b={<Check size={14} aria-hidden="true" />} />
-          <span aria-live="polite">{copied ? "已复制" : "复制"}</span>
-        </button>
-      ) : null}
-    </div>
-  );
-}
-
-function ToolStepSummary({
-  block,
-  description,
-  stateLabel,
-  quietState = false,
-  expandable,
-  open,
-  matches = 0,
-}: {
-  block: ToolBlock;
-  description: ToolDescription;
-  stateLabel: ReactNode;
-  /** 只有耗时：悬停或展开时才出现，静止的过程行只留动作与对象。 */
-  quietState?: boolean;
-  expandable: boolean;
-  open: boolean;
-  matches?: number;
-}) {
-  return (
-    <span className="tool-step-heading">
-      <span className="tool-step-title">
-        <ToolStepIcon block={block} className="tool-step-icon" size={14} />
-        <span title={block.label ? block.name : undefined}>{block.label ?? block.name}</span>
-      </span>
-      <ToolDescriptionText description={description} />
-      <span className={`tool-step-state${quietState ? " is-quiet" : ""}`}><FindRegionCount count={matches} />{stateLabel}</span>
-      {expandable ? <ChevronDown className={`tool-step-chevron ${open ? "open" : ""}`} size={14} /> : null}
-    </span>
-  );
-}
-
-// 路径摘要放不下时先收目录、保住文件名："plugins/runtime_di…/profiling.py"，而不是把文件名截成"profilin…"。
-// 路径保持一个文本节点（拆成多个 flex 子项时，选中复制会在目录与文件名之间插入换行）；
-// 放不下时从左侧省略，离文件最近的目录与文件名留到最后。title 是工具参数里的原始路径。
-function ToolDescriptionText({ description }: { description: ToolDescription }) {
-  if (description.kind !== "path") return <span className="tool-step-description">{description.text}</span>;
-  return (
-    <span className="tool-step-description tool-step-description--path" title={description.full}>
-      <bdi>{description.text}</bdi>
-    </span>
-  );
-}
-
-/** repeats：行里已经完整写出的参数名，展开后的参数表不再重复它。 */
-type ToolDescription = ({ kind: "text"; text: string } | { kind: "path"; text: string; full: string }) & { repeats?: string };
-
-// 工具行摘要：优先模型写的 description；没有时取调用目标（文件、网址、检索词、命令），
-// 不展开也知道读了哪个文件、搜了什么——只有工具名的一行等于没说。
-function toolDescription(input: unknown): ToolDescription {
-  if (typeof input !== "object" || input === null || Array.isArray(input)) {
-    return { kind: "text", text: "" };
-  }
-  const args = input as Record<string, unknown>;
-  const text = (name: string) => typeof args[name] === "string" ? (args[name] as string).trim() : "";
-  if (text("description")) return { kind: "text", text: text("description") };
-  // 路径行只写末三段，完整路径在悬停提示里；网址只去掉协议。两者都算已写出。
-  if (text("path")) return { kind: "path", text: text("path").split(/[\\/]/u).filter(Boolean).slice(-3).join("/"), full: text("path"), repeats: "path" };
-  if (text("url")) return { kind: "text", text: text("url").replace(/^https?:\/\//u, ""), repeats: "url" };
-  for (const name of ["query", "label", "title"]) if (text(name)) return { kind: "text", text: text(name), repeats: name };
-  // 任务与命令只取首行：多行时展开后仍要看全文。
-  const multiline = (name: string) => text(name).includes("\n") ? undefined : name;
-  if (text("task")) return { kind: "text", text: firstLine(text("task")), repeats: multiline("task") };
-  return { kind: "text", text: text("command").split("\n")[0] ?? "", repeats: text("command") ? multiline("command") : undefined };
-}
-
-const SUMMARY_STATUS: Record<ToolBlock["status"], ToolSummaryFacts["status"]> = {
-  "input-available": "running",
-  "output-available": "done",
-  "output-error": "error",
-  "output-unknown": "unknown",
-};
-
-// 同一次调用只在状态、结果或插件目录变化时重新询问 owner；参数对象来自消息，渲染之间保持同一引用。
-const taskSummaryCache = new WeakMap<object, { status: ToolBlock["status"]; raw: unknown; version: number; task: ToolTaskSummary | null }>();
-
-/** 工具 owner 把这次调用描述成委派任务时返回摘要；其他调用（含没有 owner 的归档调用）返回 null。 */
-function toolTaskSummary(block: ToolBlock, version: number): ToolTaskSummary | null {
-  if (block.taskSummary) return block.taskSummary;
-  if (!block.owner || typeof block.input !== "object" || block.input === null) return null;
-  const raw = block.output === undefined ? block.errorText : block.output;
-  const hit = taskSummaryCache.get(block.input);
-  if (hit && hit.status === block.status && hit.raw === raw && hit.version === version) return hit.task;
-  const task = pluginToolSummary({
-    name: block.name, arguments: block.input, status: SUMMARY_STATUS[block.status], value: readToolData(raw),
-  }, block.owner);
-  taskSummaryCache.set(block.input, { status: block.status, raw, version, task });
-  return task;
-}
-
-type TaskTone = "live" | "done" | "error" | "idle";
-
-interface TaskView {
-  title: string;
-  tags: readonly string[];
-  detail: string;
-  cwd: string;
-  preview: string;
-  tone: TaskTone;
-  stateLabel: string;
-}
-
-// 插件只给文字；状态缺省按调用回执，预览缺省取结果首行。
-function taskView(block: ToolBlock, task: ToolTaskSummary): TaskView {
-  const tone: TaskTone = task.state?.tone ?? (block.status === "input-available" ? "live"
-    : block.status === "output-error" ? "error"
-    : block.status === "output-available" ? "done"
-    : "idle");
-  const stateLabel = task.state?.label ?? (block.status === "input-available" ? "运行中"
-    : block.status === "output-error" ? "失败"
-    : block.status === "output-available" ? (block.durationMs !== undefined ? formatToolDuration(block.durationMs) : "完成")
-    : "状态未知");
-  // 插件给了预览就不再读结果：长结果在流式期间每帧都会重新渲染。
-  const preview = task.preview?.trim() || (block.status === "input-available" ? "正在执行…"
-    : firstLine(toolDataText(block.output === undefined ? block.errorText : block.output))
-      || (block.status === "output-error" ? "执行失败" : ""));
-  return {
-    title: task.title.trim(),
-    tags: task.tags ?? [],
-    detail: task.detail?.trim() ?? "",
-    cwd: task.cwd?.trim() ?? "",
-    preview: preview.slice(0, 140),
-    tone,
-    stateLabel,
-  };
-}
-
-function firstLine(text: string): string {
-  for (let start = 0; start < text.length;) {
-    const end = text.indexOf("\n", start);
-    const line = text.slice(start, end < 0 ? text.length : end).trim();
-    if (line) return line;
-    if (end < 0) break;
-    start = end + 1;
-  }
-  return "";
-}
-
-function TaskGlyph({ tone }: { tone: TaskTone }) {
-  return (
-    <span className={`delegated-glyph is-${tone}`} aria-hidden="true">
-      {tone === "error" ? <AlertCircle size={12} /> : tone === "done" ? <Check size={12} /> : <Bot size={12} />}
-    </span>
-  );
-}
-
-// 同一时刻只留一张浮卡：鼠标停在一行、键盘焦点在另一行时，后出现的替换先出现的。
-let activeHoverCard: ((anchor: DOMRect | null) => void) | null = null;
-const HOVER_OPEN_MS = 280;
-const HOVER_CLOSE_MS = 120;
-
-// 悬停或键盘聚焦一段时间后浮出详情；指针可以移进浮卡，Esc、滚动、缩放窗口与离开都会收起。
-function useTaskHoverCard() {
-  const [anchor, setAnchor] = useState<DOMRect | null>(null);
-  const timer = useRef<number | null>(null);
-  const cancel = useCallback(() => {
-    if (timer.current !== null) window.clearTimeout(timer.current);
-    timer.current = null;
-  }, []);
-  const hide = useCallback(() => {
-    cancel();
-    if (activeHoverCard === setAnchor) activeHoverCard = null;
-    setAnchor(null);
-  }, [cancel]);
-  const show = useCallback((el: HTMLElement) => {
-    cancel();
-    timer.current = window.setTimeout(() => {
-      timer.current = null;
-      if (!el.isConnected) return;
-      if (activeHoverCard !== setAnchor) activeHoverCard?.(null);
-      activeHoverCard = setAnchor;
-      // 1. 在出现的这一刻量锚点：等待期间的滚动或布局变化不留下过期坐标
-      setAnchor(el.getBoundingClientRect());
-    }, HOVER_OPEN_MS);
-  }, [cancel]);
-  const leave = useCallback(() => {
-    cancel();
-    timer.current = window.setTimeout(hide, HOVER_CLOSE_MS);
-  }, [cancel, hide]);
-  useEffect(() => hide, [hide]);
-  useEffect(() => {
-    if (!anchor) return;
-    const onKeyDown = (event: KeyboardEvent) => { if (event.key === "Escape") hide(); };
-    window.addEventListener("scroll", hide, true);
-    window.addEventListener("resize", hide);
-    document.addEventListener("keydown", onKeyDown, true);
-    return () => {
-      window.removeEventListener("scroll", hide, true);
-      window.removeEventListener("resize", hide);
-      document.removeEventListener("keydown", onKeyDown, true);
-    };
-  }, [anchor, hide]);
-  return { anchor, show, hide, leave, cancel };
-}
-
-function TaskHoverCard({ id, view, anchor, onPointerEnter, onPointerLeave }: {
-  id: string;
-  view: TaskView;
-  anchor: DOMRect;
-  onPointerEnter: () => void;
-  onPointerLeave: () => void;
-}) {
-  const cardRef = useRef<HTMLDivElement | null>(null);
-  const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
-  useLayoutEffect(() => {
-    const el = cardRef.current;
-    if (!el) return;
-    // 1. 优先放在行上方；放不下时放到下方，并整体压回视口内
-    const box = el.getBoundingClientRect();
-    const edge = 8;
-    const above = anchor.top - box.height - edge;
-    const below = Math.min(window.innerHeight - box.height - edge, anchor.bottom + edge);
-    const left = Math.min(Math.max(12, anchor.left + 16), Math.max(12, window.innerWidth - box.width - 12));
-    setPos({ top: above >= edge ? above : Math.max(edge, below), left });
-  }, [anchor]);
-  return createPortal(
-    <div ref={cardRef} id={id} className="delegated-hover-card" role="tooltip"
-      onPointerEnter={onPointerEnter} onPointerLeave={onPointerLeave}
-      style={pos ? { top: pos.top, left: pos.left } : { top: 0, left: 0, visibility: "hidden" }}>
-      <div className="delegated-hover-card__head">
-        <TaskGlyph tone={view.tone} />
-        <span className="delegated-hover-card__title">{view.title}</span>
-        <span className={`delegated-hover-card__status is-${view.tone}`}>{view.stateLabel}</span>
-      </div>
-      {view.detail || view.cwd || view.tags.length ? (
-        <div className="delegated-hover-card__meta">
-          {view.tags.map((tag) => <span key={tag} className="delegated-tag">{tag}</span>)}
-          {view.detail ? <span>{view.detail}</span> : null}
-          {view.cwd ? <code className="delegated-hover-card__cwd">{view.cwd}</code> : null}
-        </div>
-      ) : null}
-      {view.preview ? <p className="delegated-hover-card__preview">{view.preview}</p> : null}
-    </div>,
-    chatPortalRoot(),
-  );
-}
-
-function TaskRowContent({ view, open, expandable, matches }: { view: TaskView; open: boolean; expandable: boolean; matches: number }) {
-  return (
-    <span className="delegated-row-inner">
-      <TaskGlyph tone={view.tone} />
-      <span className="delegated-row-main">
-        <span className="delegated-row-top">
-          <span className="delegated-row-title">{view.title}</span>
-          {view.tags.map((tag) => <span key={tag} className="delegated-tag">{tag}</span>)}
-          {view.detail ? <span className="delegated-model">{view.detail}</span> : null}
-        </span>
-        {view.preview ? <span className={`delegated-row-preview is-${view.tone}`}>{view.preview}</span> : null}
-      </span>
-      <span className="delegated-row-meta">
-        <FindRegionCount count={matches} />
-        <span className={`delegated-state-label is-${view.tone}`}>{view.stateLabel}</span>
-        {expandable ? <ChevronDown className={`tool-step-chevron ${open ? "open" : ""}`} size={14} aria-hidden="true" /> : null}
-      </span>
-    </span>
-  );
-}
-
-const TaskCard = memo(function TaskCard({ block, task, member = false, onCopyDetail }: {
-  block: ToolBlock;
-  task: ToolTaskSummary;
-  member?: boolean;
-  onCopyDetail?: (text: string) => void;
-}) {
-  const view = taskView(block, task);
-  const hasDetails = toolHasDetails(block);
-  const { open, sticky, rowRef, toggle, setOpen } = useStickyDisclosure(block.status === "output-error");
-  const findText = useCallback(() => toolDetailFindText(block), [block]);
-  const matches = useFindRegion(rowRef, open, findText, setOpen);
-  const tooltipId = useId();
-  const hover = useTaskHoverCard();
-  // 展开后详情已经在眼前，不再浮出摘要。
-  const hoverProps = {
-    onPointerEnter: (event: ReactPointerEvent<HTMLElement>) => { if (event.pointerType === "mouse" && !open) hover.show(event.currentTarget); },
-    onPointerLeave: hover.leave,
-  };
-  const settled = view.tone === "done" && !open;
-  const content = <TaskRowContent view={view} open={open} expandable={hasDetails} matches={matches} />;
-  return (
-    <div className={`delegated-card${member ? " is-member" : " is-single"}${view.tone === "error" ? " is-error" : ""}${settled ? " is-settled" : ""}`}>
-      {hasDetails ? (
-        <div ref={rowRef} className={`tool-step-sticky${sticky ? " is-open" : ""}`}>
-          <button type="button" className="delegated-row-trigger" aria-expanded={open}
-            aria-describedby={hover.anchor ? tooltipId : undefined} {...hoverProps}
-            onFocus={(event) => { if (!open && event.currentTarget.matches(":focus-visible")) hover.show(event.currentTarget); }}
-            onBlur={hover.hide}
-            onClick={() => { hover.hide(); toggle(); }}>
-            {content}
-          </button>
-        </div>
-      ) : <div className="delegated-row-trigger is-static" {...hoverProps}>{content}</div>}
-      {hover.anchor ? <TaskHoverCard id={tooltipId} view={view} anchor={hover.anchor}
-        onPointerEnter={hover.cancel} onPointerLeave={hover.leave} /> : null}
-      {hasDetails ? (
-        <Disclosure open={open}>
-          <ToolDetailSurface block={block} open={open || sticky} onCopyDetail={onCopyDetail} className="delegated-detail-surface" />
-        </Disclosure>
-      ) : null}
-    </div>
-  );
-});
-
-// 组头的计数按运行中、失败、完成、其他排列；运行中与完成用固定说法，失败与其他按卡片上的状态文字（如"已取消"）分别计数。
-function taskBatchCounts(views: TaskView[]): { summary: string; live: number; failed: number } {
-  const counts = new Map<string, number>();
-  for (const tone of ["live", "error", "done", "idle"] as const) {
-    for (const view of views.filter((item) => item.tone === tone)) {
-      const label = tone === "live" ? "运行中" : tone === "done" ? "完成" : view.stateLabel;
-      counts.set(label, (counts.get(label) ?? 0) + 1);
-    }
-  }
-  return {
-    summary: [...counts].map(([label, count]) => `${count} ${label}`).join(" · "),
-    live: views.filter((view) => view.tone === "live").length,
-    failed: views.filter((view) => view.tone === "error").length,
-  };
-}
-
-function TaskBatchCard({ members, onCopyToolDetail }: {
-  members: TaskFlowMember[];
-  onCopyToolDetail?: (text: string) => void;
-}) {
-  const views = members.map(({ item, task }) => taskView(item.block, task));
-  const counts = taskBatchCounts(views);
-  // 有任务在跑或失败时默认展开；之后的开合只由读者决定，状态变化不把组弹开或收起。
-  const { open, sticky, rowRef, toggle, setOpen } = useStickyDisclosure(counts.live > 0 || counts.failed > 0);
-  const [mounted, setMounted] = useState(open);
-  const prefetch = () => setMounted(true);
-  const findText = useCallback(() => members.map(({ item }) => flowItemFindText(item)).join("\n"), [members]);
-  const matches = useFindRegion(rowRef, open, findText, (next) => { setMounted(true); setOpen(next); });
-  const settled = counts.live === 0 && counts.failed === 0 && !open;
-  return (
-    <div className={`delegated-group${sticky ? " is-open" : ""}${counts.failed ? " has-error" : ""}${settled ? " is-settled" : ""}`}>
-      <div ref={rowRef} className={`tool-step-sticky${sticky ? " is-open" : ""}`}>
-        <button type="button" className="delegated-group-summary" aria-expanded={open}
-          onPointerEnter={prefetch} onFocus={prefetch} onClick={() => { setMounted(true); toggle(); }}>
-          <span className="delegated-dot-stack" aria-hidden="true">
-            {views.slice(0, 3).map((view, index) => <span key={members[index].item.key} className={`delegated-dot is-${view.tone}`} />)}
-            {members.length > 3 ? <span className="delegated-dot-more">+{members.length - 3}</span> : null}
-          </span>
-          <span className="delegated-group-title">{members.length} 个委派任务</span>
-          <span className={`delegated-group-counts${counts.live ? " is-live" : counts.failed ? " is-error" : ""}`}>{counts.summary}</span>
-          <span className="delegated-group-right">
-            <FindRegionCount count={matches} />
-            <ChevronDown className={`tool-group-caret ${open ? "open" : ""}`} size={14} aria-hidden="true" />
-          </span>
-        </button>
-      </div>
-      <Disclosure open={open}>
-        {mounted ? (
-          <div className="delegated-group-members">
-            {members.map(({ item, task }) => (
-              <TaskCard key={item.key} block={item.block} task={task} member onCopyDetail={onCopyToolDetail} />
-            ))}
-          </div>
-        ) : null}
-      </Disclosure>
-    </div>
-  );
-}
-
-// 收起时查找要计数的文字：展开后会看到的参数与结果；整组收起时再加上每一步的摘要行。
-function toolDetailFindText(block: ToolBlock): string {
-  const parameters = toolParameters(block.input).map(([name, value]) => `${name} ${value}`);
-  return [...parameters, toolDataText(block.output === undefined ? block.errorText : block.output)].join("\n");
-}
-
-function agentBlockFindText(block: AgentBlock): string {
-  return block.kind === "tool"
-    ? `${block.name} ${toolDescription(block.input).text}\n${toolDetailFindText(block)}` : block.content;
-}
-
-function flowItemFindText(item: FlowItem): string {
-  return item.kind === "thinking" ? item.content
-    : item.kind === "tool" ? agentBlockFindText(item.block)
-    : item.kind === "narration" || item.kind === "notice" ? item.text : "";
-}
-
-function toolParameters(input: unknown): [string, string][] {
-  if (typeof input !== "object" || input === null || Array.isArray(input)) return [];
-  return Object.entries(input as Record<string, unknown>)
-    .filter(([name]) => name !== "description")
-    .map(([name, value]) => [name, toolValue(value)]);
-}
-
-function toolParameterCopyText(input: unknown): string {
-  if (typeof input !== "object" || input === null || Array.isArray(input)) return "";
-  const parameters = Object.fromEntries(
-    Object.entries(input as Record<string, unknown>).filter(([name]) => name !== "description"),
-  );
-  return JSON.stringify(parameters, null, 2);
-}
-
-function toolHasParameters(input: unknown): boolean {
-  return typeof input === "object"
-    && input !== null
-    && !Array.isArray(input)
-    && Object.keys(input).some((name) => name !== "description");
-}
-
-// 报错常包在 JSON 里（{"error": "..."}）：取出给人读的那句；取不到时返回 null，照原样显示。
-function toolErrorMessage(value: unknown): string | null {
-  const data = readToolData(value);
-  if (typeof data === "string") return data;
-  if (data === null || typeof data !== "object" || Array.isArray(data)) return null;
-  const record = data as Record<string, unknown>;
-  for (const key of ["error", "message", "detail"]) {
-    const item = record[key];
-    if (typeof item === "string" && item.trim()) return item;
-    if (item !== null && typeof item === "object" && typeof (item as Record<string, unknown>).message === "string") {
-      return (item as Record<string, string>).message;
-    }
-  }
-  return null;
-}
-
-// 失败行尾的一句原因：报错的首个非空行，长度交给样式省略。
-function toolErrorHeadline(block: ToolBlock): string {
-  const value = block.output === undefined ? block.errorText : block.output;
-  const text = toolErrorMessage(value) ?? toolDataText(value);
-  return text.split("\n").map((line) => line.trim()).find(Boolean)?.slice(0, 160) ?? "";
-}
-
-function toolHasValue(value: unknown): boolean {
-  return value !== undefined;
-}
-
-function toolValue(value: unknown): string {
-  if (value === undefined) return "";
-  if (value === null) return "null";
-  if (typeof value === "string") return value;
-  if (typeof value === "number" || typeof value === "boolean") return String(value);
-  return JSON.stringify(value, null, 2) ?? String(value);
-}
-

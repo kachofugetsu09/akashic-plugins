@@ -1,3 +1,5 @@
+import { reportMissingRenderer } from "./render-assets";
+import { retryChunk } from "@akashic/chat-ui-v1/loader";
 import { memo, useEffect, useLayoutEffect, useRef, useSyncExternalStore } from "react";
 import type { KatexOptions } from "katex";
 import katexAssetUrl from "katex/dist/katex.mjs?url";
@@ -33,6 +35,7 @@ export function preloadMath(): Promise<void> {
     for (const listener of listeners) listener();
     await Promise.allSettled(["KaTeX_Main", "KaTeX_Math", "KaTeX_Size1", "KaTeX_Size2"].map((family) => document.fonts.load(`1em ${family}`)));
   }, () => {
+    reportMissingRenderer();
     katexLoad = null;
     if (listeners.size) window.setTimeout(() => void preloadMath(), retryDelay);
     retryDelay = Math.min(retryDelay * 2, 60_000);
@@ -51,7 +54,7 @@ export async function loadKatex(): Promise<Katex | null> {
 function importKatex(): Promise<typeof import("katex")> {
   katexAttempts += 1;
   if (katexAttempts === 1) return import("katex");
-  return import(/* @vite-ignore */ `${katexAssetUrl}?retry=${katexAttempts}`) as Promise<typeof import("katex")>;
+  return retryChunk(katexAssetUrl, katexAttempts) as Promise<typeof import("katex")>;
 }
 
 // 样式自己挂 link，加载成功才算就绪：Vite 的 CSS 预载失败后仍把那个地址记成已加载，再次导入直接放行，

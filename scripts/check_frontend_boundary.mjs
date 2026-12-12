@@ -8,11 +8,12 @@
 import { readFileSync, readdirSync, statSync, existsSync } from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import ts from "typescript";
 import postcss from "postcss";
 
 const repoRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 const EXEMPT = /boundary-ok:\s*\S/;
-const CODE = /\.(ts|tsx|js|mjs|jsx|html)$/;
+const CODE = /\.(ts|mts|cts|tsx|js|mjs|jsx|html)$/;
 const SKIP_DIR = new Set(["node_modules", "dist", "static", "assets", "release", "tests", "test", "__snapshots__", "fixtures", ".generated"]);
 const TEST_FILE = /\.(test|spec|e2e|stories)\.[cm]?[jt]sx?$/;
 // 状态修饰类（is-*/has-*）是通用约定，各单元各自写在自己的组件类后面，不算借用。
@@ -21,6 +22,7 @@ const STATE_CLASS = /^(is|has)-[a-z0-9-]+$/;
 const LIBRARY_CLASS = /^lucide(-[a-z0-9-]+)?$/;
 const OVERLAY = /role=\\?["']?(dialog|alertdialog|menu)\b|aria-modal|dialog\[open\]/;
 const RULES = {
+  "plugin-import": "插件之间禁止直接依赖源码，类型走 SDK，组件由宿主注入",
   "window-event": "跨单元 window/document 自定义事件：约定没有属主，改为宿主上下文上的类型化接口",
   "overlay-selector": "自写整页浮层选择器：改用 @akashic/web-ui-v1 的 foregroundOverlay()",
   "foreign-class": "输出了别的单元私有 CSS 定义的类：样式应归输出方，或由 SDK 公开组件提供",
@@ -45,7 +47,7 @@ function units(pluginDirs) {
       if (!statSync(base).isDirectory()) continue;
       // 有 web/ 源码目录时，插件根下的 web_module.* 是构建产物；没有时它就是手写源码。
       const roots = existsSync(join(base, "web")) ? [join(base, "web")]
-        : readdirSync(base).filter((f) => /^web_module\.(js|css)$/.test(f)).map((f) => join(base, f));
+        : readdirSync(base).filter((f) => /^web_module(?:_v3)?\.(js|css)$/.test(f)).map((f) => join(base, f));
       out.push({ name: plugin, host: false, public: false, roots: roots.filter(existsSync), pythonRoot: base });
     }
   }
@@ -68,7 +70,7 @@ function load(unitList) {
   for (const unit of unitList) {
     const files = [];
     for (const root of unit.roots) walk(resolve(repoRoot, root), files, claimed);
-    unit.code = files.filter((f) => CODE.test(f) && !TEST_FILE.test(basename(f)) && !(f.endsWith(".d.ts") && !f.endsWith("index.d.ts")))
+    unit.code = files.filter((f) => CODE.test(f) && !TEST_FILE.test(basename(f)))
       .map((f) => ({ path: f, text: readFileSync(f, "utf8") }));
     unit.css = files.filter((f) => f.endsWith(".css")).map((f) => ({ path: f, text: readFileSync(f, "utf8") }));
     unit.docs = files.filter((f) => f.endsWith(".md")).map((f) => readFileSync(f, "utf8"));
@@ -185,6 +187,39 @@ function pythonFiles(dir) {
   return out;
 }
 
+// 直接检查源码，包括类型、再导出、动态导入和 import() 类型。打包后这些依赖可能已消失。
+function checkImports(unit, file, report) {
+  if (file.path.endsWith(".html")) return;
+  const source = ts.createSourceFile(file.path, file.text, ts.ScriptTarget.Latest);
+  function visit(node) {
+    let path;
+    if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) path = node.moduleSpecifier;
+    if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument)) path = node.argument.literal;
+    if (ts.isCallExpression(node) && (node.expression.kind === ts.SyntaxKind.ImportKeyword
+      || (ts.isIdentifier(node.expression) && node.expression.text === "require"))) path = node.arguments[0];
+    if (path && ts.isStringLiteralLike(path)) {
+      const id = path.text;
+      const target = resolve(dirname(file.path), id);
+      const peer = relative(join(repoRoot, "plugins"), target);
+      const privateSource = relative(join(repoRoot, "frontend/plugins"), target);
+      const hostSdk = unit.name === "sdk:akashic-web-ui-v1";
+      if (hostSdk && (id.startsWith("@akashic/") ||
+        (id.startsWith(".") && relative(join(repoRoot, "packages/akashic-web-ui-v1"), target).startsWith("..")))) {
+        report("host-names-plugin", file, path.getStart(source), id);
+      }
+      // COMPAT_V3_BRIDGE 只有上一版聊天入口可使用旧 SDK，禁止增加消费者。
+      if (id === "@akashic/chat-app-v1" && file.path === join(repoRoot, "plugins/conversation_ui/web_module_v3.js")) return;
+      if (id.startsWith("@/") || id.startsWith("@akashic/chat-app-")
+        || (id.startsWith(".") && (!privateSource.startsWith("..") && !((unit.name === "root" || unit.name === "sdk:web-ui") && privateSource.startsWith("ui/dashboard/"))
+          || (!peer.startsWith("..") && peer.split("/")[0] !== unit.name)))) {
+        report("plugin-import", file, path.getStart(source), id);
+      }
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(source);
+}
+
 function check(unitList) {
   const findings = [];
   const { emit, style, attrs, declared } = index(unitList);
@@ -214,6 +249,7 @@ function check(unitList) {
   for (const unit of unitList) {
     for (const file of unit.code) {
       const text = file.clean;
+      if (!unit.host || unit.public || unit.name === "root") checkImports(unit, file, report);
       // host-names-plugin：宿主与 SDK 的字符串字面量不该是插件拥有的名字。
       if (unit.host) {
         for (const m of text.matchAll(/["'`]([^"'`\n]{2,80})["'`]/g)) {

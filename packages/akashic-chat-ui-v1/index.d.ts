@@ -37,6 +37,7 @@ export interface PluginUiQueryOptions {
 
 /** 每次挂载都有的宿主能力，与插槽无关。 */
 export interface PluginUiHostContext {
+  readonly factories: import("@akashic/web-ui-v1").WebFactoryReader;
   /** 挂载内的事实失效提示；不改变挂载身份。 */
   onInvalidate(callback: () => void): () => void;
   /** 异步展示失败时交还宿主降级内容；不改变消息。 */

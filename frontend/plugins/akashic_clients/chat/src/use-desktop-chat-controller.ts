@@ -1,115 +1,56 @@
-import { useHistoryWindow } from "./history-window";
-import { mergeTimelineMessages, readMessageLogFrame, type ReplyActivity, type TimelineMessage, type TimelineReply } from "./message-timeline";
-import { startTransition, useCallback, useEffect, useMemo, useRef, useState, type SetStateAction } from "react";
+import { useMissingRenderer } from "./render-assets";
 import { createUuid, createUuidV7 } from "./browser-uuid.ts";
-import type { ChatMessage } from "./chat-message";
-import type { ComposerFile } from "./desktop-composer";
-import { invalidatePluginUiSession, loadWebPluginCatalogPatiently, onPageShown, receivePluginUiEvent, receivePluginUiSlotInvalidated, recheckWebPluginCatalog, resetPluginUiEvents, usePluginUiCatalogVersion } from "./plugin-ui-runtime";
-import { groupKey, useNavigationGroupSections, type GroupRef, type NavigationGroupsState } from "./navigation-groups";
-import { useIdentityDestination, type IdentityDestinationState } from "./navigation-destinations";
-import type { DestinationSource } from "./plugin-ui-runtime";
-import { useNavigationPins } from "./use-navigation-pins";
-import { readSessionActivityFrame, useSessionActivity, type SessionHead } from "./use-session-activity";
-import { StreamProjectionStore } from "./stream-projection";
-import { canProjectWebStreamWithoutRoot, publishWebStreamChanges } from "./web-stream-projection";
-import { isGeneratingChatStatus, replyChatStatus, type ChatStatus } from "./web-chat-status";
-import { reportShellSession } from "./shell-rail-actions";
+import { startTransition, type SetStateAction, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ChatRequestError,
+  appendTailSnapshot,
   chatHistoryPage,
   errorMessage,
   fetchChatJson,
   isAbortError,
-  appendTailSnapshot, mergeRecentSessions, readSessionsSnapshot, readTailSnapshot, sessionPage, snapshotChanges, writeSessionsSnapshot,
-  writeTailSnapshot,
-  type SessionsRefresh, type SessionsRefreshTrigger,
+  mergeRecentSessions,
+  readSessionsSnapshot,
   renameChatSession,
+  sessionPage,
   setChatSessionDeleted,
+  snapshotChanges,
+  type SessionRow,
+  type SessionsRefresh,
+  type SessionsRefreshTrigger,
+  type WebShellState,
   uploadFiles,
   webShellState,
-  type SessionRow,
-  type WebShellState,
+  writeSessionsSnapshot,
+  writeTailSnapshot,
 } from "./web-chat-data";
-import {
-  sessionLabel,
-  uploadedFileToAttachment,
-} from "./web-chat-message-data";
-import { parseChatFrame, sendWhenOpen } from "./web-chat-transport";
-import type { DesktopSidebarSession } from "./desktop-sidebar";
-import { useSteers, type SteerResult } from "./use-steers";
+import { groupKey, type GroupRef, type NavigationGroupsState, useNavigationGroupSections } from "./navigation-groups";
+import { loadWebPluginCatalogPatiently, recheckWebPluginCatalog, usePluginUiCatalogVersion } from "./plugin-ui-catalog";
+import { StreamProjectionStore } from "./stream-projection";
+import type { ChatMessage } from "./chat-message";
+import { mergeTimelineMessages, readMessageLogFrame, type ReplyActivity, type TimelineMessage, type TimelineReply } from "./message-timeline";
+import { canProjectWebStreamWithoutRoot, publishWebStreamChanges } from "./web-stream-projection";
 import { webTurnTrace } from "./web-turn-trace";
-import { composerContributions, notifyComposerSent, useComposerContributions, type ComposerInputPart } from "./composer-contributions";
+import { isGeneratingChatStatus, replyChatStatus, type ChatStatus } from "./web-chat-status";
+import { type SteerResult, useSteers } from "./use-steers";
+import { SESSION_TAIL_CACHE_LIMIT, SESSION_TAIL_FRESH_MS, seedTailCache, type SessionTail } from "./session-tail";
+import { useNavigationPins } from "./use-navigation-pins";
+import { reportShellSession } from "./shell-rail-actions";
+import { useHistoryWindow } from "./history-window";
+import { readSessionActivityFrame, type SessionHead, useSessionActivity } from "./use-session-activity";
+import { composerContributions, notifyComposerSent, type ComposerInputPart, useComposerContributions } from "./composer-contributions";
+import { invalidatePluginUiSession, receivePluginUiEvent, receivePluginUiSlotInvalidated, resetPluginUiEvents } from "./plugin-ui-events";
+import { CONNECTION_ABORTED, runConnection, sleepInterruptible } from "./chat-connection";
+import { parseChatFrame, sendWhenOpen } from "./web-chat-transport";
+import { checkRuntimeState } from "./chat-version";
+import { onPageShown } from "./plugin-ui-visibility";
+import { type IdentityDestinationState, useIdentityDestination } from "./navigation-destinations";
+import type { DestinationSource } from "./plugin-ui-runtime";
+import type { ComposerFile } from "./desktop-composer";
+import { sessionLabel, uploadedFileToAttachment } from "./web-chat-message-data";
+import { shareSidebarRows } from "./sidebar-rows";
 
-/** 回访会话时先展示的尾页快照；只做展示缓存，事实仍以服务端分页与实时帧为准。 */
-interface SessionTail {
-  items: TimelineMessage[];
-  throughSeq: number;
-  beforeSeq: number | null;
-  hasMore: boolean;
-  deleted: boolean;
-  fetchedAt: number;
-}
-
-const SESSION_TAIL_CACHE_LIMIT = 8;
-
-// 本机快照放进尾页缓存但不算新鲜：激活会话时先显示，再照常读最新尾页替换。
-function seedTailCache(): Map<string, SessionTail> {
-  const snapshot = readTailSnapshot();
-  if (!snapshot) return new Map();
-  try {
-    const page = chatHistoryPage(snapshot.payload, "本机会话快照");
-    if (page.items.some((row) => row.session_id !== snapshot.sessionId)) return new Map();
-    return new Map([[snapshot.sessionId, { items: page.items, throughSeq: page.throughSeq, beforeSeq: page.beforeSeq,
-      hasMore: page.hasMore, deleted: page.deleted, fetchedAt: 0 }]]);
-  } catch { return new Map(); }
-}
-const RECONNECT_MAX_DELAY_MS = 30_000;
-// 新鲜快照激活时不再重复拉尾页；超过窗口或实时跟随断档仍回到权威分页。
-const SESSION_TAIL_FRESH_MS = 30_000;
-// 弱网下连接可能半开：socket.send 成功也不代表服务端收到。心跳发现死连接，发送以服务端确认为准，
-// 超时换新连接用同一 request_id 重发（服务端按 provider message id 去重）。
-const HEARTBEAT_INTERVAL_MS = 25_000;
-const HEARTBEAT_TIMEOUT_MS = 10_000;
 const SEND_ACK_TIMEOUT_MS = 10_000;
 const SEND_ATTEMPTS = 3;
-
-/** 连接任务被中断时等待/sleep 抛出的记号；外层 catch 识别后直接退出，不提示连接错误。 */
-const CONNECTION_ABORTED = Symbol("connection-aborted");
-
-/** 可被 AbortSignal 中断的睡眠；中断时 reject 出 CONNECTION_ABORTED 记号。 */
-function sleepInterruptible(ms: number, signal: AbortSignal | undefined): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) { reject(CONNECTION_ABORTED); return; }
-    const onAbort = () => {
-      window.clearTimeout(timer);
-      reject(CONNECTION_ABORTED);
-    };
-    const timer = window.setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
-}
-
-/**
- * 原生重连退避驱动，等价原 Schedule.exponential(1s) 封顶 30s、jitteredWith(0..1)、
- * intersect(recurs(12))：第 n 次基础延迟 min(1000*2^n, 封顶) 再乘 [0,1) 随机抖动；
- * 成功 12 次后第 13 次立即 reject；reset 把计数归零。
- */
-function createReconnectScheduler(maxDelayMs: number, signal: AbortSignal): { reset(): void; next(): Promise<void> } {
-  let attempts = 0;
-  return {
-    reset(): void { attempts = 0; },
-    next(): Promise<void> {
-      const attempt = attempts;
-      if (attempt >= 12) return Promise.reject(new Error("重连次数已用尽"));
-      attempts = attempt + 1;
-      const base = Math.min(1000 * 2 ** attempt, maxDelayMs);
-      return sleepInterruptible(base * Math.random(), signal);
-    },
-  };
-}
 
 // 服务端明确拒绝的发送不重试，直接把原因交给用户。
 class SendRejected extends Error {}
@@ -141,54 +82,6 @@ class SendFailed extends Error {}
 class HistoryUnavailable extends Error {}
 
 const RECONNECTING_NOTICE = "连接已断开，正在重新连接…";
-
-function sameScope(a: Readonly<Record<string, string>> | undefined, b: Readonly<Record<string, string>> | undefined): boolean {
-  if (a === b) return true;
-  const aEntries = Object.entries(a ?? {});
-  const bRecord = b ?? {};
-  const bEntries = Object.entries(bRecord);
-  return aEntries.length === bEntries.length && aEntries.every(([key, value]) => bRecord[key] === value);
-}
-
-/** 目录行的结构共享缓存：字段全等的会话跨渲染复用同一对象，侧栏行 memo 才能命中。 */
-const sidebarRowCache = new Map<string, DesktopSidebarSession>();
-
-function shareSidebarRows(rows: DesktopSidebarSession[]): DesktopSidebarSession[] {
-  const shared = rows.map((row) => {
-    const kept = sidebarRowCache.get(row.id);
-    const reusable = kept && kept.title === row.title && kept.preview === row.preview
-      && kept.updatedAt === row.updatedAt && kept.createdAt === row.createdAt
-      && kept.active === row.active && kept.status === row.status && kept.scoped === row.scoped
-      && sameScope(kept.scope, row.scope);
-    return reusable ? kept : row;
-  });
-  sidebarRowCache.clear();
-  for (const row of shared) sidebarRowCache.set(row.id, row);
-  return shared;
-}
-// 页面版本：挂载入口给出构建时写入的版本；夹具页面没有，不做版本核对。
-let pageBuild: string | null = null;
-
-export function setPageBuild(build: string): void {
-  pageBuild = build;
-}
-
-const PAGE_BUILD_RETRY_MS = [2_000, 5_000, 15_000];
-
-function pageBuildOutdated(state: WebShellState): boolean {
-  return Boolean(pageBuild && state.build && state.build !== pageBuild);
-}
-
-// 服务端升级后旧页面的展示合同或后端代码可能已更新：每次连上都对照页面自带的版本与首次见到的 commit。
-// 读取失败（重启中的短暂 503 等）按退避有限重试；live 为假时本次连接已结束，不再重试。
-function checkRuntimeState(onState: (state: WebShellState) => void, live: () => boolean, attempt = 0) {
-  void fetchChatJson<unknown>("/api/shell/state").then(webShellState).then((state) => {
-    onState(state);
-  }).catch(() => {
-    const delay = PAGE_BUILD_RETRY_MS[attempt];
-    if (delay !== undefined) window.setTimeout(() => { if (live()) checkRuntimeState(onState, live, attempt + 1); }, delay);
-  });
-}
 
 export function useDesktopChatController() {
   const [surface, setSurface] = useState<"chat" | "runtime">(
@@ -283,8 +176,7 @@ export function useDesktopChatController() {
   const [error, setError] = useState("");
   const [errorFromSend, setErrorFromSend] = useState(false);
   const [connectionError, setConnectionError] = useState("");
-  const [pageOutdated, setPageOutdated] = useState(false);
-  const [updatedCommit, setUpdatedCommit] = useState<string | null>(null);
+  const pageOutdated = useMissingRenderer();
   const [backendUpdatedCommit, setBackendUpdatedCommit] = useState<string | null>(null);
   const [shellState, setShellState] = useState<WebShellState | null>(null);
   // 就绪轮询是否已见到 chatReady、最近一次拿到 shell state 的时刻（onopen 据此去重 build 核对，见下）。
@@ -655,213 +547,152 @@ export function useDesktopChatController() {
     socketRef.current = first;
     const controller = new AbortController();
     connectionTaskRef.current = controller;
-    // 退避驱动绑定这一代连接的固定信号：不复读 connectionTaskRef,abort 与 ref 置空之间没有可乘的间隙。
-    const reconnect = createReconnectScheduler(RECONNECT_MAX_DELAY_MS, controller.signal);
-    const run = async (): Promise<void> => {
-      let socket = first;
-      try {
-        while (true) {
-          const current = socket;
-          let openedAt: number | null = null;
-          let heartbeat: number | undefined;
-          let probeTimer: number | undefined;
-          let probe: (() => void) | null = null;
-          let event: CloseEvent;
-          try {
-            // 等待关闭事件：正常 close、心跳超时合成事件或被中断，三者只有一个兑现。
-            event = await new Promise<CloseEvent>((resolve, reject) => {
-              const onAbort = () => reject(CONNECTION_ABORTED);
-              controller.signal.addEventListener("abort", onAbort, { once: true });
-              const finish = (closeEvent: CloseEvent) => {
-                controller.signal.removeEventListener("abort", onAbort);
-                resolve(closeEvent);
-              };
-              // 任何入站帧都证明连接活着；ping 超时不等浏览器的关闭握手，直接按断线进入重连。
-              probe = () => {
-                if (current.readyState !== WebSocket.OPEN || probeTimer !== undefined) return;
-                current.send(JSON.stringify({ type: "ping", request_id: createUuid() }));
-                probeTimer = window.setTimeout(() => {
-                  console.warn("[chat-ui] ws heartbeat timeout");
-                  finish(new CloseEvent("close", { code: 4000, reason: "heartbeat timeout" }));
-                }, HEARTBEAT_TIMEOUT_MS);
-              };
-              current.onmessage = (event) => {
-                if (socketRef.current !== current) return;
-                window.clearTimeout(probeTimer);
-                probeTimer = undefined;
-                console.debug("[chat-ui] ws message", typeof event.data);
-                try {
-                  const value: unknown = JSON.parse(String(event.data));
-                  const activity = readSessionActivityFrame(value);
-                  if (activity) {
-                    receiveSessionActivity(activity);
-                    return;
-                  }
-                  if (receivePluginUiEvent(value, activeSessionRef.current)) return;
-                  if (receivePluginUiSlotInvalidated(value)) return;
-                  const frame = readMessageLogFrame(value);
-                  if (frame) {
-                    if (frame.session_id !== activeSessionRef.current) return;
-                    if (frame.type === "session.following") {
-                      followRequestsRef.current.delete(frame.request_id);
-                      if (typeof frame.deleted === "boolean") {
-                        setActiveSessionDeleted(frame.deleted);
-                        const cached = tailCacheRef.current.get(frame.session_id);
-                        if (cached && cached.deleted !== frame.deleted) {
-                          cacheSessionTail(frame.session_id, { ...cached, deleted: frame.deleted });
-                        }
-                      }
-                      setTimelineRefresh((revision) => revision + 1);
-                    } else if (frame.type === "messages.appended") {
-                      // 历史重载、切换会话和重连都会让同一条会话的旧帧晚到：落后游标的帧已经读过了，
-                      // 直接丢弃；领先说明中间漏了消息，按当前游标重新订阅补齐，不把用户丢进报错。
-                      const cursor = followAfterRef.current;
-                      if (cursor === null || frame.after_seq < cursor) return;
-                      if (frame.after_seq > cursor) {
-                        console.warn("[chat-ui] follow cursor gap", { after: frame.after_seq, cursor });
-                        followSession(current, frame.session_id, cursor);
-                        return;
-                      }
-                      const merged = mergeTimelineMessages(timelineRef.current, frame.items);
-                      setTimelineMessages(merged);
-                      const cached = tailCacheRef.current.get(frame.session_id);
-                      if (cached) cacheSessionTail(frame.session_id, { ...cached, items: merged, throughSeq: frame.next_after_seq, fetchedAt: Date.now() });
-                      appendTailSnapshot(frame.session_id, (value as { items: unknown[] }).items, frame.next_after_seq);
-                      setFollowAfter(frame.next_after_seq);
-                      const saved = new Set(frame.items.map((item) => item.id));
-                      for (const id of saved) ackWaitersRef.current.get(id)?.();
-                      setMessages((currentMessages) => currentMessages.filter((item) => !saved.has(item.id)));
-                      if (statusLiveRef.current !== "uploading") setStatusLive(replyChatStatus(replyActivitiesRef.current, messagesRef.current.length + Number(sendRequestRef.current !== null), timelineRef.current, replyAvailableRef.current));
-                      scheduleSessionsRefresh([frame.session_id]);
-                    } else if (frame.type === "reply.status") {
-                      // 这一轮可能装了带界面的插件：回复结束时核对目录，附件随后换成插件卡片。
-                      const settled = replyActivitiesRef.current.length > 0 && frame.items.length === 0;
-                      replyActivitiesRef.current = frame.items;
-                      cacheReplySnapshot(frame.session_id, frame.items, frame.available);
-                      if (settled) recheckWebPluginCatalog();
-                      setReplyActivities(frame.items);
-                      setReplyAvailable(frame.available);
-                      if (statusLiveRef.current !== "uploading") setStatusLive(replyChatStatus(frame.items, messagesRef.current.length + Number(sendRequestRef.current !== null), timelineRef.current, frame.available));
-                    }
-                    return;
-                  }
-                  const other = parseChatFrame(value);
-                  if (other.type === "sessions.changed") {
-                    const baseline = current === firstCatalogSocketRef.current && firstCatalogFrameRef.current
-                      ? other.catalog_epoch : undefined;
-                    firstCatalogFrameRef.current = false;
-                    if (baseline) sessionsRefreshEpochsRef.current.add(baseline);
-                    scheduleSessionsRefresh(baseline ? [] : "full");
-                    // 首个连接的第一帧只是对账基线，置顶列表启动时已在读；之后的变化与重连才重读。
-                    if (!baseline) void reloadPinsRef.current();
-                  } else if (other.type === "message.accepted") {
-                    ackWaitersRef.current.get(other.request_id)?.();
-                  } else if (other.type === "message.steer.result") {
-                    steerResultRef.current(other.request_id, other);
-                  } else if (other.type === "error") {
-                    const rejectedFollowSession = other.request_id ? followRequestsRef.current.get(other.request_id) : undefined;
-                    if (rejectedFollowSession && other.request_id) {
-                      followRequestsRef.current.delete(other.request_id);
-                      if (activeSessionRef.current === rejectedFollowSession) {
-                        // 缓存游标落后或超前被服务端拒绝时，淘汰旧缓存并自动回退权威 HTTP 尾页拉取。
-                        tailCacheRef.current.delete(rejectedFollowSession);
-                        setFollowAfter(null);
-                        void loadMessagesSafely(rejectedFollowSession);
-                      }
-                      return;
-                    }
-                    const waiter = ackWaitersRef.current.get(other.request_id);
-                    if (waiter) {
-                      waiter(new SendRejected(other.message));
-                      return;
-                    }
-                    setMessages((currentMessages) => currentMessages.filter((item) => item.id !== other.request_id));
-                    reportError(new Error(other.message), "error");
-                  }
-                } catch (error) {
-                  reportError(error, "error");
-                }
-              };
-              current.onopen = () => {
-                if (socketRef.current !== current) return;
-                openedAt = performance.now();
-                heartbeat = window.setInterval(() => probe?.(), HEARTBEAT_INTERVAL_MS);
-                probeRef.current = probe;
-                setConnectionError("");
-                if (deliveryErrorRef.current) {
-                  deliveryErrorRef.current = false;
-                  setError("");
-                }
-                console.info("[chat-ui] ws connected", current.url);
-                // 就绪前轮询仍在跑（每轮已核对 build），或几秒内刚核对过且这是首个连接：跳过这次重复取证（#1556）。
-                // 重连时不论间隔长短都核对版本，免得容器快速重启换代后漏检前后端更新。
-                const shellStateStale = Date.now() - shellStateFreshAtRef.current > 5000;
-                const isReconnect = current !== firstCatalogSocketRef.current;
-                if (isReconnect) reloadGroupsRef.current();
-                if (chatReadyRef.current && (pageBuild || initialCommitRef.current) && (isReconnect || shellStateStale)) {
-                  checkRuntimeState((state) => {
-                    if (initialCommitRef.current === null && state.commit) initialCommitRef.current = state.commit;
-                    if (pageBuildOutdated(state)) {
-                      setPageOutdated(true);
-                      setUpdatedCommit(state.commit);
-                      setBackendUpdatedCommit(null);
-                    } else if (initialCommitRef.current && state.commit && state.commit !== initialCommitRef.current) {
-                      setBackendUpdatedCommit(state.commit);
-                    }
-                  }, () => socketRef.current === current);
-                }
-                const sessionId = activeSessionRef.current;
-                if (sessionId) {
-                  if (followAfterRef.current === null) void loadMessagesSafely(sessionId);
-                  else {
-                    const requestId = followSession(current, sessionId, followAfterRef.current);
-                    if (requestId) followRequestsRef.current.set(requestId, sessionId);
-                  }
-                }
-              };
-              current.onerror = () => current.close();
-              current.onclose = (closeEvent) => {
-                // 短连仍属于同一次中断，不能凭握手成功刷新退避和预算。
-                if (openedAt !== null && performance.now() - openedAt >= RECONNECT_MAX_DELAY_MS) {
-                  reconnect.reset();
-                }
-                finish(closeEvent);
-              };
-            });
-          } finally {
-            // 对应原 Effect.ensuring：关闭事件返回与连接任务被中断，两种结束都执行且只执行一次。
-            current.onmessage = current.onopen = current.onerror = current.onclose = null;
-            window.clearInterval(heartbeat);
-            window.clearTimeout(probeTimer);
-            if (probeRef.current === probe) probeRef.current = null;
-            if (socketRef.current === current) socketRef.current = null;
-            current.close(1000, "connection released");
+    void runConnection(first, controller.signal, {
+      socket(next) { socketRef.current = next; },
+      release(current, probe) {
+        if (probeRef.current === probe) probeRef.current = null;
+        if (socketRef.current === current) socketRef.current = null;
+      },
+      message(current, event) {
+        console.debug("[chat-ui] ws message", typeof event.data);
+        try {
+          const value: unknown = JSON.parse(String(event.data));
+          const activity = readSessionActivityFrame(value);
+          if (activity) {
+            receiveSessionActivity(activity);
+            return;
           }
-          console.warn("[chat-ui] ws close", { code: event.code, reason: event.reason });
-          // 弱网短暂断线时保留当前界面的回复活动、草稿与停止按钮，重连后的 reply.status 基线帧再对账替换；
-          // 插件推送仍按连接失效，避免重连后无注册插件时残留旧值。
-          disconnectSessionActivity();
-          resetPluginUiEvents();
-          if (event.code !== 1000 && event.code !== 1013) setConnectionError(RECONNECTING_NOTICE);
-          await reconnect.next();
-          // 退避结束后 abort 可能刚好落在微任务间隙：建 socket 前再核一次,避免给已撤销的一代接出活连接。
-          if (controller.signal.aborted) return;
-          socket = new WebSocket(url);
-          socketRef.current = socket;
+          if (receivePluginUiEvent(value, activeSessionRef.current)) return;
+          if (receivePluginUiSlotInvalidated(value)) return;
+          const frame = readMessageLogFrame(value);
+          if (frame) {
+            if (frame.session_id !== activeSessionRef.current) return;
+            if (frame.type === "session.following") {
+              followRequestsRef.current.delete(frame.request_id);
+              if (typeof frame.deleted === "boolean") {
+                setActiveSessionDeleted(frame.deleted);
+                const cached = tailCacheRef.current.get(frame.session_id);
+                if (cached && cached.deleted !== frame.deleted) {
+                  cacheSessionTail(frame.session_id, { ...cached, deleted: frame.deleted });
+                }
+              }
+              setTimelineRefresh((revision) => revision + 1);
+            } else if (frame.type === "messages.appended") {
+              // 历史重载、切换会话和重连都会让同一条会话的旧帧晚到：落后游标的帧已经读过了，
+              // 直接丢弃；领先说明中间漏了消息，按当前游标重新订阅补齐，不把用户丢进报错。
+              const cursor = followAfterRef.current;
+              if (cursor === null || frame.after_seq < cursor) return;
+              if (frame.after_seq > cursor) {
+                console.warn("[chat-ui] follow cursor gap", { after: frame.after_seq, cursor });
+                followSession(current, frame.session_id, cursor);
+                return;
+              }
+              const merged = mergeTimelineMessages(timelineRef.current, frame.items);
+              setTimelineMessages(merged);
+              const cached = tailCacheRef.current.get(frame.session_id);
+              if (cached) cacheSessionTail(frame.session_id, { ...cached, items: merged, throughSeq: frame.next_after_seq, fetchedAt: Date.now() });
+              appendTailSnapshot(frame.session_id, (value as { items: unknown[] }).items, frame.next_after_seq);
+              setFollowAfter(frame.next_after_seq);
+              const saved = new Set(frame.items.map((item) => item.id));
+              for (const id of saved) ackWaitersRef.current.get(id)?.();
+              setMessages((currentMessages) => currentMessages.filter((item) => !saved.has(item.id)));
+              if (statusLiveRef.current !== "uploading") setStatusLive(replyChatStatus(replyActivitiesRef.current, messagesRef.current.length + Number(sendRequestRef.current !== null), timelineRef.current, replyAvailableRef.current));
+              scheduleSessionsRefresh([frame.session_id]);
+            } else if (frame.type === "reply.status") {
+              // 这一轮可能装了带界面的插件：回复结束时核对目录，附件随后换成插件卡片。
+              const settled = replyActivitiesRef.current.length > 0 && frame.items.length === 0;
+              replyActivitiesRef.current = frame.items;
+              cacheReplySnapshot(frame.session_id, frame.items, frame.available);
+              if (settled) recheckWebPluginCatalog();
+              setReplyActivities(frame.items);
+              setReplyAvailable(frame.available);
+              if (statusLiveRef.current !== "uploading") setStatusLive(replyChatStatus(frame.items, messagesRef.current.length + Number(sendRequestRef.current !== null), timelineRef.current, frame.available));
+            }
+            return;
+          }
+          const other = parseChatFrame(value);
+          if (other.type === "sessions.changed") {
+            const baseline = current === firstCatalogSocketRef.current && firstCatalogFrameRef.current
+              ? other.catalog_epoch : undefined;
+            firstCatalogFrameRef.current = false;
+            if (baseline) sessionsRefreshEpochsRef.current.add(baseline);
+            scheduleSessionsRefresh(baseline ? [] : "full");
+            // 首个连接的第一帧只是对账基线，置顶列表启动时已在读；之后的变化与重连才重读。
+            if (!baseline) void reloadPinsRef.current();
+          } else if (other.type === "message.accepted") {
+            ackWaitersRef.current.get(other.request_id)?.();
+          } else if (other.type === "message.steer.result") {
+            steerResultRef.current(other.request_id, other);
+          } else if (other.type === "error") {
+            const rejectedFollowSession = other.request_id ? followRequestsRef.current.get(other.request_id) : undefined;
+            if (rejectedFollowSession && other.request_id) {
+              followRequestsRef.current.delete(other.request_id);
+              if (activeSessionRef.current === rejectedFollowSession) {
+                // 缓存游标落后或超前被服务端拒绝时，淘汰旧缓存并自动回退权威 HTTP 尾页拉取。
+                tailCacheRef.current.delete(rejectedFollowSession);
+                setFollowAfter(null);
+                void loadMessagesSafely(rejectedFollowSession);
+              }
+              return;
+            }
+            const waiter = ackWaitersRef.current.get(other.request_id);
+            if (waiter) {
+              waiter(new SendRejected(other.message));
+              return;
+            }
+            setMessages((currentMessages) => currentMessages.filter((item) => item.id !== other.request_id));
+            reportError(new Error(other.message), "error");
+          }
+        } catch (error) {
+          reportError(error, "error");
         }
-      } catch (error) {
-        // 中断记号：连接已被 closeConnection 撤销，对应原 Fiber.interrupt——不走 catchAll，不提示错误。
-        if (error === CONNECTION_ABORTED) return;
+      },
+      open(current, probe) {
+        probeRef.current = probe;
+        setConnectionError("");
+        if (deliveryErrorRef.current) {
+          deliveryErrorRef.current = false;
+          setError("");
+        }
+        console.info("[chat-ui] ws connected", current.url);
+        // 就绪前轮询仍在跑，或几秒内刚核对过且这是首个连接：跳过这次重复取证（#1556）。
+        // 重连时不论间隔长短都核对版本，免得容器快速重启换代后漏检前后端更新。
+        const shellStateStale = Date.now() - shellStateFreshAtRef.current > 5000;
+        const isReconnect = current !== firstCatalogSocketRef.current;
+        if (isReconnect) reloadGroupsRef.current();
+        if (chatReadyRef.current && (isReconnect || shellStateStale)) {
+          checkRuntimeState((state) => {
+            if (initialCommitRef.current === null && state.commit) initialCommitRef.current = state.commit;
+            if (initialCommitRef.current && state.commit && state.commit !== initialCommitRef.current) {
+              setBackendUpdatedCommit(state.commit);
+            }
+          }, () => socketRef.current === current);
+        }
+        const sessionId = activeSessionRef.current;
+        if (sessionId) {
+          if (followAfterRef.current === null) void loadMessagesSafely(sessionId);
+          else {
+            const requestId = followSession(current, sessionId, followAfterRef.current);
+            if (requestId) followRequestsRef.current.set(requestId, sessionId);
+          }
+        }
+      },
+      close(event) {
+        // 弱网短暂断线时保留当前界面的回复活动、草稿与停止按钮，重连后的 reply.status 基线帧再对账替换；
+        // 插件推送仍按连接失效，避免重连后无注册插件时残留旧值。
+        disconnectSessionActivity();
+        resetPluginUiEvents();
+        if (event.code !== 1000 && event.code !== 1013) setConnectionError(RECONNECTING_NOTICE);
+      },
+      exhausted() {
         // 对应原 Effect.catchAll：退避预算耗尽后退出陈旧的活动态，不再长期保留失效的停止按钮与草稿。
         replyActivitiesRef.current = [];
         setReplyActivities([]);
         setReplyAvailable(null);
         setStatusLive(replyChatStatus([], messagesRef.current.length, timelineRef.current, false));
         setConnectionError("暂时无法连接，请重试");
-      }
-    };
-    // 兜底:finally/catch 内部一旦抛错(如组件已卸载后的 setState 边界),不外泄成 unhandled rejection。
-    void run().catch((error) => console.error("[chat-ui] connection loop escaped", error));
+      },
+    }).catch((error) => console.error("[chat-ui] connection loop escaped", error));
     return first;
   }, [cacheReplySnapshot, cacheSessionTail, closeConnection, disconnectSessionActivity, loadMessagesSafely, scheduleSessionsRefresh,
     receiveSessionActivity, reportError, setFollowAfter, setMessages, setReplyAvailable, setStatusLive, setTimelineMessages]);
@@ -897,11 +728,7 @@ export function useDesktopChatController() {
           setShellState(next);
           shellStateFreshAtRef.current = Date.now();
           if (initialCommitRef.current === null && next.commit) initialCommitRef.current = next.commit;
-          if (pageBuildOutdated(next)) {
-            setPageOutdated(true);
-            setUpdatedCommit(next.commit);
-            setBackendUpdatedCommit(null);
-          } else if (initialCommitRef.current && next.commit && next.commit !== initialCommitRef.current) {
+          if (initialCommitRef.current && next.commit && next.commit !== initialCommitRef.current) {
             setBackendUpdatedCommit(next.commit);
           }
           if (next?.chatReady === true) {
@@ -1488,7 +1315,7 @@ export function useDesktopChatController() {
     activeSessionDeleted, restoringSessionIds, deleteSession, restoreSession, renameSession,
     // 自动重连是会自己恢复的临时状态，单独给视图一个安静的状态行；重连失败等才走错误行。
     reconnecting: !error && connectionError === RECONNECTING_NOTICE,
-    connectionLost: connectionError !== "", pageOutdated, updatedCommit, backendUpdatedCommit,
+    connectionLost: connectionError !== "", pageOutdated, backendUpdatedCommit,
     dismissBackendUpdate: useCallback(() => {
       if (backendUpdatedCommit) initialCommitRef.current = backendUpdatedCommit;
       setBackendUpdatedCommit(null);

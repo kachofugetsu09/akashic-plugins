@@ -1,4 +1,4 @@
-/* 模型不可用或目录读取失败时，工具位里留一个去处理的入口；胶囊与面板主体样式已统一收归 @akashic/chat-app-v1。 */
+/* 模型不可用或目录读取失败时，工具位里留一个去处理的入口；胶囊与面板主体样式已统一收归 模型组件提供方。 */
 .models-capsule-settings,
 .models-capsule-retry {
   display: inline-flex;

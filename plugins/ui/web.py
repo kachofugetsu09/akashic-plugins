@@ -1,20 +1,26 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import json
 import os
 import re
 import sys
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import cast
 from functools import lru_cache
 from importlib import metadata as importlib_metadata
 from pathlib import Path
+from types import MappingProxyType
 
 import tree_sitter_javascript
-from tree_sitter import Language, Node, Parser
+from tree_sitter import Language, Node, Parser, Query, QueryCursor
 
 from plugins.ui.contract import WebModuleAsset, WebModuleDescriptor, WebUiCatalog
 
 
+HOST_PROTOCOL_VERSION = 4
 WEB_MODULE_MAX_BYTES = 4 * 1024 * 1024
 WEB_STYLESHEET_MAX_BYTES = 1024 * 1024
 WEB_CATALOG_MAX_BYTES = 16 * 1024 * 1024
@@ -32,20 +38,151 @@ _WEB_MODULE_IMPORTS = frozenset(
         "react/jsx-runtime",
         "react-dom/client",
         "@akashic/web-ui-v1",
-        "@akashic/chat-app-v1",
+        "@akashic/chat-app-v1",  # 过渡期只供尚未升级的模块使用。
     }
 )
+
+
+@dataclass(frozen=True)
+class WebBundle:
+    digest: str
+    style_digest: str | None
+    files: Mapping[str, bytes]
+
+    @property
+    def base(self) -> str:
+        return f"/dashboard/modules/{self.digest}/"
+
+
+@dataclass(frozen=True)
+class BrowserAsset(WebModuleAsset):
+    """仅供浏览器目录读取。保持进程级 UI 服务合同与旧版相同。"""
+
+    theme_only: bool = False
+    bundle: WebBundle | None = None
+
+
+def _module_kind(entry: Path) -> str:
+    config = entry.with_suffix(".json")
+    if not config.exists():
+        return "module"
+    if config.is_symlink() or not config.is_file():
+        raise RuntimeError("界面模块声明必须为同目录普通文件")
+    raw = json.loads(_read_text(config, 1024, "web module metadata"))
+    if raw not in ({"kind": "theme"}, {"kind": "bundle"}):
+        raise RuntimeError("界面模块声明只支持 theme 和 bundle")
+    return raw["kind"]
+
+
+MEDIA_TYPES = {
+    ".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css",
+    ".woff": "font/woff", ".woff2": "font/woff2", ".ttf": "font/ttf",
+    ".svg": "image/svg+xml", ".png": "image/png", ".webp": "image/webp",
+    ".json": "application/json", ".txt": "text/plain", ".wasm": "application/wasm",
+}
+_FILE_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
+_MAX_BUNDLE_BYTES = 64 * 1024 * 1024
+
+
+def _validate_bundle_styles(files: Mapping[str, bytes]) -> None:
+    """共享样式可引用本包资源和宿主字体，禁止导入其他样式或跨包取文件。"""
+    for name, body in files.items():
+        if not name.endswith(".css"):
+            continue
+        css = _CSS_COMMENT.sub("", body.decode("utf-8"))
+        # 先还原 CSS 标识符中的转义，否则 @\69mport 和 u\72l 可绕开资源检查。
+        css = re.sub(r"\\([0-9a-fA-F]{1,6})\s?|\\([^\r\n\f])",
+                     lambda m: chr(min(int(m[1], 16), 0x10FFFF)) if m[1] else m[2], css)
+        if re.search(r"@import\b|(?:image-set|src)\s*\(", css, re.IGNORECASE):
+            raise RuntimeError(f"分块样式不能导入外部资源: {name}")
+        for _, raw in _CSS_URL.findall(css):
+            url = raw.strip()
+            if url.startswith(("data:", "#")):
+                continue
+            if re.fullmatch(r"/dashboard/assets/[\w.-]+\.(?:woff2?|ttf)", url):
+                continue
+            if not url.startswith("./") or "static/web/" + url[2:] not in files:
+                raise RuntimeError(f"分块样式引用越界或缺失: {name} -> {url[:100]}")
+
+
+def _read_bundle(root: Path, module: str) -> WebBundle:
+    """冻结同包分块。路由只查这份字节表，不拼接请求路径或重读磁盘。"""
+    folder = root / "static/web"
+    if folder.is_symlink() or folder.parent.is_symlink() or not folder.is_dir():
+        raise RuntimeError("插件 web 分块目录无效")
+    files = {"web_module.js": module.encode()}
+    remaining = _MAX_BUNDLE_BYTES
+    for path in sorted(folder.iterdir()):
+        if (not _FILE_NAME.fullmatch(path.name) or path.suffix not in MEDIA_TYPES
+                or path.is_symlink() or not path.is_file()):
+            raise RuntimeError(f"插件 web 分块无效: {path.name}")
+        if path.stat().st_size > remaining or len(files) > 1024:
+            raise RuntimeError("插件 web 分块超过预算")
+        data = path.read_bytes()
+        remaining -= len(data)
+        if remaining < 0:
+            raise RuntimeError("插件 web 分块超过预算")
+        files[f"static/web/{path.name}"] = data
+    _validate_bundle_styles(files)
+    # 独立样式有自己的内容地址。只换样式不使旧 JS 的懒加载路径失效。
+    style = files.pop("static/web/style.css", None)
+    style_digest = hashlib.sha256(style).hexdigest() if style is not None else None
+    digest = hashlib.sha256()
+    for name, content in files.items():
+        digest.update(name.encode() + b"\0" + hashlib.sha256(content).digest())
+    if style is not None:
+        path_key = f"static/web/style-{style_digest}.css"
+        if path_key in files:
+            raise RuntimeError("分块占用了共享样式地址")
+        files[path_key] = style
+    return WebBundle(digest.hexdigest(), style_digest, MappingProxyType(files))
+
+
+_IMPORTS = Query(_JAVASCRIPT, """
+    (import_statement source: (string) @source)
+    (export_statement source: (string) @source)
+    (call_expression function: (import) arguments: (arguments) @dynamic)
+""")
+
+
+def _validate_chunks(bundle: WebBundle, fact_root: Path | None) -> None:
+    """按整包摘要复用校验。懒加载与静态引用都只能指向本包文件或公开 SDK。"""
+    key = b"bundle:" + bundle.digest.encode()
+    if _validation_fact_verified(key, fact_root):
+        return
+    parser = Parser(_JAVASCRIPT)
+    for name, body in bundle.files.items():
+        if not name.startswith("static/web/") or not name.endswith((".js", ".mjs")):
+            continue
+        tree = parser.parse(body)
+        if tree.root_node.has_error:
+            raise RuntimeError(f"无效的 Web 分块: {name}")
+        refs = QueryCursor(_IMPORTS).captures(tree.root_node)
+        sources = refs.get("source", [])
+        for args in refs.get("dynamic", []):
+            if args.named_child_count != 1 or args.named_children[0].type != "string":
+                raise RuntimeError(f"Web 分块动态导入必须使用字面量: {name}")
+            sources.append(args.named_children[0])
+        for node in sources:
+            path = body[node.start_byte + 1:node.end_byte - 1].decode()
+            if path in _WEB_MODULE_IMPORTS or path in ("react-dom", "@akashic/chat-ui-v1/loader"):
+                continue
+            if not (path.startswith("./") and path.endswith((".js", ".mjs"))
+                    and f"static/web/{path[2:]}" in bundle.files):
+                raise RuntimeError(f"Web 分块导入越界或缺失: {name} -> {path}")
+    _record_validation_fact(key, fact_root)
 
 
 def resolve_web_module(
     plugin_dir: Path,
     declared: str | None,
     *,
+    plugin_id: str | None = None,
     requires: tuple[str, ...] = (),
     provides: tuple[str, ...] = (),
     contract_digests: tuple[tuple[str, str], ...] = (),
     fact_root: Path | None = None,
-) -> WebModuleAsset | None:
+) -> BrowserAsset | None:
     """Freeze one browser module and its Host SDK imports inside the artifact."""
 
     if declared is None:
@@ -63,13 +200,25 @@ def resolve_web_module(
     ):
         raise RuntimeError(f"插件 web module 无效: {declared}")
     module = _read_text(module_path, WEB_MODULE_MAX_BYTES, "web module")
-    _validate_javascript_module(module, fact_root=fact_root)
+    # COMPAT_V3_BRIDGE 保留一个发布周期。记录仍使用旧入口的已安装插件。
+    if plugin_id and "@akashic/chat-app-v1" in module:
+        logging.getLogger(__name__).warning("deprecated_web_sdk sdk=chat-app-v1 plugin=%s", plugin_id)
+    kind = _module_kind(raw_module)
+    theme_only = kind == "theme"
+    bundle = _read_bundle(root, module) if kind == "bundle" else None
+    if bundle and declared != "web_module.js":
+        raise RuntimeError("分块只能属于普通 web_module.js")
+    _validate_javascript_module(module, fact_root=fact_root, bundle=bundle)
+    if bundle:
+        _validate_chunks(bundle, fact_root)
 
     stylesheet_path = raw_module.with_suffix(".css")
     stylesheet = ""
     stylesheet_sha256: str | None = None
     stylesheet_bytes = 0
     if stylesheet_path.exists():
+        if theme_only:
+            raise RuntimeError("纯配色模块不能携带样式表")
         resolved_stylesheet = stylesheet_path.resolve(strict=False)
         if not resolved_stylesheet.is_relative_to(root) or not resolved_stylesheet.is_file():
             raise RuntimeError(f"插件 web stylesheet 无效: {stylesheet_path.name}")
@@ -92,6 +241,8 @@ def resolve_web_module(
     module_bytes = len(module.encode("utf-8"))
     contract = json.dumps(
         {
+            **({"bundleSha256": bundle.digest} if bundle else {}),
+            **({"themeOnly": True} if theme_only else {}),
             "contractDigests": dict(contract_digests),
             "provides": provides,
             "requires": requires,
@@ -99,7 +250,7 @@ def resolve_web_module(
         separators=(",", ":"),
         sort_keys=True,
     )
-    return WebModuleAsset(
+    return BrowserAsset(
         module=module,
         module_sha256=_sha256_text(module),
         module_bytes=module_bytes,
@@ -110,6 +261,8 @@ def resolve_web_module(
         provides=provides,
         contract_digests=contract_digests,
         contract_sha256=_sha256_text(contract),
+        theme_only=theme_only,
+        bundle=bundle,
     )
 
 
@@ -134,8 +287,10 @@ def build_web_ui_catalog(modules: tuple[WebModuleDescriptor, ...]) -> WebUiCatal
                 item.asset.module_sha256,
                 item.asset.stylesheet_sha256 or "",
                 item.asset.contract_sha256,
+                asset.bundle.style_digest if asset.bundle else "",
             )
             for item in modules
+            for asset in (cast(BrowserAsset, item.asset),)
         ],
         ensure_ascii=False,
         separators=(",", ":"),
@@ -145,11 +300,11 @@ def build_web_ui_catalog(modules: tuple[WebModuleDescriptor, ...]) -> WebUiCatal
 
 
 def encode_web_ui_bootstrap(catalog: WebUiCatalog, snapshot_id: str, *, assistant_name: str = "Akashic") -> bytes:
-    """Encode one exact catalog together with every executable byte."""
+    """内联单文件入口，分块由已批准的地址提供。"""
 
     payload = {
         "schemaVersion": 1,
-        "hostProtocolVersion": 3,
+        "hostProtocolVersion": HOST_PROTOCOL_VERSION,
         "snapshotId": snapshot_id,
         "catalogId": catalog.identity,
         "assistantName": assistant_name,
@@ -157,7 +312,11 @@ def encode_web_ui_bootstrap(catalog: WebUiCatalog, snapshot_id: str, *, assistan
             {
                 "pluginId": item.plugin_id,
                 "generationId": item.generation_id,
-                "module": item.asset.module,
+                "themeOnly": asset.theme_only,
+                "bundleStyleSha256": asset.bundle.style_digest if asset.bundle else None,
+                "bundleSha256": asset.bundle.digest if asset.bundle else None,
+                # v3 在判断协议版本并刷新前先验证字段类型。分块的入口字节只从摘要路径获取。
+                "module": "" if asset.bundle else asset.module,
                 "moduleSha256": item.asset.module_sha256,
                 "moduleBytes": item.asset.module_bytes,
                 "stylesheet": item.asset.stylesheet,
@@ -169,6 +328,7 @@ def encode_web_ui_bootstrap(catalog: WebUiCatalog, snapshot_id: str, *, assistan
                 "contractSha256": item.asset.contract_sha256,
             }
             for item in catalog.modules
+            for asset in (cast(BrowserAsset, item.asset),)
         ],
     }
     return json.dumps(
@@ -283,10 +443,12 @@ def _record_validation_fact(source: bytes, fact_root: Path | None) -> None:
             pass
 
 
-def _validate_javascript_module(source: str, *, fact_root: Path | None = None) -> None:
+def _validate_javascript_module(source: str, *, fact_root: Path | None = None, bundle: WebBundle | None = None) -> None:
     """Require one synchronous activate export and only Host SDK imports."""
 
     source_bytes = source.encode("utf-8")
+    if bundle is not None:
+        fact_root = None  # 分块存在性取决于整包，不得复用仅按入口字节索引的结论。
     if _validation_fact_verified(source_bytes, fact_root):
         return
     tree = Parser(_JAVASCRIPT).parse(source_bytes)
@@ -311,7 +473,11 @@ def _validate_javascript_module(source: str, *, fact_root: Path | None = None) -
                 len(raw_module) < 2
                 or raw_module[0] not in "\"'"
                 or raw_module[-1] != raw_module[0]
-                or raw_module[1:-1] not in _WEB_MODULE_IMPORTS
+                or (raw_module[1:-1] not in _WEB_MODULE_IMPORTS and not (
+                    bundle and raw_module.startswith(('"./static/web/', "'./static/web/"))
+                    and raw_module[3:-1].endswith((".js", ".mjs"))
+                    and raw_module[3:-1] in bundle.files
+                ))
             ):
                 raise RuntimeError("插件 web module 只能 import Host SDK")
         if node.type == "export_statement":

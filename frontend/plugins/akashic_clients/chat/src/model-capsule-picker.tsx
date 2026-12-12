@@ -1,21 +1,11 @@
+export type { ChatModelRuntime, ModelCapsulePickerProps, ModelPickerBodyProps } from "@akashic/models-ui-v1";
+import type { ChatModelRuntime, ModelCapsulePickerProps, ModelPickerBodyProps } from "@akashic/models-ui-v1";
 /** 共享模型与思考强度胶囊选择器：供全装 Akashic Chat（models 插件）与 Herdr 共用同一实现与样式。 */
 import { Check, Eye, LayoutGrid, Search, Sparkles, Star } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react";
 import "./model-capsule-picker.css";
 
-export interface ChatModelRuntime {
-  id: string;
-  provider: string;
-  model: string;
-  sourceId: string;
-  sourceName: string;
-  icon: string;
-  reasoningEffort: string;
-  supportedReasoningEfforts: string[];
-  roles: string[];
-  contextWindow: number;
-  inputModalities: string[];
-}
+
 
 export const EFFORT_LABELS: Record<string, string> = {
   none: "关闭",
@@ -42,22 +32,7 @@ const PANEL_MARGIN = 12;
 const PANEL_MAX_HEIGHT = 380;
 const FAVORITES_KEY = "akashic.chat.model-favorites";
 
-export interface ModelCapsulePickerProps {
-  defaultRuntime: string;
-  runtimes: ChatModelRuntime[];
-  selectedRuntimeId: string;
-  selectedEffort: string;
-  disabled: boolean;
-  onChange: (runtimeId: string, effort: string) => void;
-  /** 省略时保持 Akashic 默认「跟随默认模型」首行；传 null 则隐藏跟随行。 */
-  follow?: { label: string; detail: string } | null;
-  /** 可选触发按钮前置图标（例如 Herdr 的运行器标识）。 */
-  triggerPrefix?: ReactNode;
-  /** 可选面板底部动作（例如 Compact context）。 */
-  footerAction?: { label: string; hint?: string; onClick: () => void; disabled?: boolean };
-  /** 面板中状态提示（例如正在排队切换模型）。 */
-  statusHint?: string;
-}
+
 
 function CapabilityMarks({ runtime }: { runtime: ChatModelRuntime }) {
   const vision = runtime.inputModalities.some((modality) => modality === "image" || modality === "video");
@@ -220,12 +195,7 @@ interface PickerSource {
   models: ChatModelRuntime[];
 }
 
-export interface ModelPickerBodyProps {
-  runtimes: ChatModelRuntime[];
-  selectedId: string;
-  follow: { label: string; detail: string } | null;
-  onChoose: (runtimeId: string) => void;
-}
+
 
 function pickerSources(runtimes: ChatModelRuntime[], selectedId: string): PickerSource[] {
   const sources = new Map<string, PickerSource>();
@@ -549,6 +519,7 @@ function triggerLabel(model: string, hasSelection: boolean, pinned: boolean): st
 }
 
 export function ModelCapsulePicker({
+  Picker,
   defaultRuntime,
   runtimes,
   selectedRuntimeId,
@@ -559,7 +530,7 @@ export function ModelCapsulePicker({
   triggerPrefix,
   footerAction,
   statusHint,
-}: ModelCapsulePickerProps) {
+}: ModelCapsulePickerProps & { Picker: React.ComponentType<ModelPickerBodyProps> }) {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -612,7 +583,7 @@ export function ModelCapsulePicker({
       </button>
       {open && panelStyle ? (
         <div className="model-picker__panel" role="dialog" aria-label="选择模型" style={panelStyle}>
-          <ModelPickerBody runtimes={runtimes} selectedId={selectedRuntimeId} onChoose={choose} follow={resolvedFollow} />
+          <Picker runtimes={runtimes} selectedId={selectedRuntimeId} onChoose={choose} follow={resolvedFollow} />
           {effort ? <EffortRow runtime={visibleModel} effort={effort} explicit={Boolean(explicitModel)} onChange={onChange} /> : null}
           {statusHint ? <p className="model-picker__effort-hint" style={{ padding: "0 10px 6px" }}>{statusHint}</p> : null}
           {footerAction ? (

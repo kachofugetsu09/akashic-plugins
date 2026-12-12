@@ -55,6 +55,7 @@ export default defineConfig({
   resolve: {
     dedupe: ["@pierre/diffs"],
     alias: {
+      "@akashic/chat-ui-v1/loader": resolve(here, "harness/loader.ts"),
       "@": resolve(here, "src"),
       mermaid: resolve(here, "src", "mermaid-stub.ts"),
       // 夹具没有外壳运行时（WebUi）；聊天在夹具里只用到浮层判断，直接打包同一份实现。

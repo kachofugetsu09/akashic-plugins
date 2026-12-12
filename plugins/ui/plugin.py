@@ -41,7 +41,7 @@ from .plugin_ui import PluginUiSlots
 from .queries import LivePluginUiProvider
 from plugins.ui.contract import PLUGIN_UI, MESSAGE_DISPLAY
 from .message_display import project_message_rows
-from .web import build_web_ui_catalog, encode_web_ui_bootstrap, resolve_web_module
+from .web import HOST_PROTOCOL_VERSION, build_web_ui_catalog, encode_web_ui_bootstrap, resolve_web_module
 
 api_version = 3
 name = "ui"
@@ -73,6 +73,8 @@ class ConfigRequest(BaseModel):
 class Ui:
     """一个 Root 的唯一 UI 注册表；关闭不删除代码或插件数据。"""
 
+    host_protocol_version = HOST_PROTOCOL_VERSION
+
     def __init__(self, ctx: Context, routes: tuple[object, ...]) -> None:
         self._ctx = ctx
         self._routes = routes
@@ -80,6 +82,7 @@ class Ui:
         self._brandings: dict[str, tuple[Context, UiBranding]] = {}
         self._last_branding: UiBranding | None = None
         # bootstrap 字节只随目录或 generation 变化；每次请求重编码 1MB JSON 会占住事件循环。
+        self._catalog_cache: tuple[tuple[str, ...], WebUiCatalog] | None = None
         self._bootstrap_cache: tuple[tuple[str, str, str], bytes] | None = None
 
     def _is_updating(self) -> bool:
@@ -189,10 +192,12 @@ class Ui:
         module = None
         if web is not None:
             _path(root, web, ".js")
-            asset = resolve_web_module(root, web, requires=requires, provides=provides,
+            asset = resolve_web_module(root, web, plugin_id=owner, requires=requires, provides=provides,
                                        contract_digests=tuple(sorted(digests.items())),
                                        fact_root=ctx.runtime.data_dir / "web-module-facts")
             assert asset is not None
+            if asset.theme_only and (dashboard or configuration_key or requires or provides):
+                raise ValueError("纯配色模块只能登记 Web 入口")
             module = WebModuleDescriptor(
                 owner, registration_uuid, ctx.runtime.generation_id, asset,
             )
@@ -260,11 +265,16 @@ class Ui:
         return registration.effect
 
     def catalog(self) -> WebUiCatalog:
-        return build_web_ui_catalog(tuple(
+        active = tuple(
             entry.web for _, entry in sorted(self._entries.items())
             if entry.web is not None and entry.initialized
             and entry.ctx.fiber.state is FiberState.ACTIVE
-        ))
+        )
+        # 注册项冻结，激活集合可以在初始化/停用之间变化。按注册身份复用摘要与契约校验。
+        key = tuple(item.registration_uuid for item in active)
+        if self._catalog_cache is None or self._catalog_cache[0] != key:
+            self._catalog_cache = (key, build_web_ui_catalog(active))
+        return self._catalog_cache[1]
 
     def bindings(self) -> tuple[DashboardBinding, ...]:
         return tuple(
@@ -337,6 +347,7 @@ async def apply(ctx: Context) -> None:
     registry_ref: list[Ui] = []
     app = create_dashboard_app(
         ctx.runtime.plugin_dir / "static/dashboard",
+        catalog=lambda: registry_ref[0].catalog(),
         branding=lambda: registry_ref[0].branding() if registry_ref else UiBranding(),
     )
     registry = Ui(ctx, tuple(app.routes))

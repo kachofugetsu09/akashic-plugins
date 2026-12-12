@@ -1,23 +1,8 @@
+import type { ShellSpaceItem, ShellSpaceRect } from "@akashic/space-ui-v1";
+export type { ShellSpaceItem, ShellSpaceRect } from "@akashic/space-ui-v1";
 import { useSyncExternalStore } from "react";
 
 import { hostLink } from "./chat-host";
-
-export interface ShellSpaceItem {
-  readonly id: string;
-  readonly label: string;
-  readonly route: string;
-  readonly iconSvg: string;
-  readonly alert?: boolean;
-  readonly live?: boolean;
-  readonly summary?: string;
-}
-
-export interface ShellSpaceRect {
-  readonly left: number;
-  readonly top: number;
-  readonly width: number;
-  readonly height: number;
-}
 
 export interface ShellSpaceGeometry {
   readonly heroRect?: ShellSpaceRect;

@@ -1,7 +1,8 @@
 import { type ReactNode, type RefObject, type TransitionEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown } from "lucide-react";
 import { readToolData } from "@/message-rendering-policy";
-import { PluginUiSlot, pluginSlotAccepts, usePluginUiCatalogVersion } from "./plugin-ui-runtime";
+import { PluginUiSlot, pluginSlotAccepts } from "./plugin-ui-runtime";
+import { usePluginUiCatalogVersion } from "./plugin-ui-catalog";
 
 const PREVIEW_LINES = 12;
 // 只多出几行时直接全显，避免“显示全部”只换来两三行。

@@ -1,3 +1,6 @@
+/** 领域合同包在此声明可注入的有版本组件。宿主不依赖具体应用。 */
+export interface WebFactories {}
+
 import type { ComponentType, MouseEvent, ReactNode } from "react";
 
 export type WebUiDisposer = () => void;
@@ -194,12 +197,34 @@ export interface WebBranding {
   subscribe(listener: () => void): WebUiDisposer;
 }
 
+/** 只覆盖已有主题的公开颜色角色。目标未安装时休眠，优先级高的同名角色胜出。 */
+export interface ThemeOverride {
+  readonly themeId: string;
+  readonly priority: number;
+  readonly material?: Readonly<Record<string, string>>;
+  readonly domain?: Readonly<Record<string, string>>;
+  readonly chart?: Readonly<Record<string, string>>;
+}
+
 export interface WebThemeRegistry {
+  override(patch: ThemeOverride): WebUiDisposer;
   /** Register one paired light/dark theme family for the lifetime of this web module. */
   register(family: ThemeFamilyRegistration): WebUiDisposer;
 }
 
+export interface WebFactoryReader {
+  has(name: keyof WebFactories): boolean;
+  /** 目录激活结束后按版本取实现。缺失时抛出含调用方和组件名的错误。 */
+  get<K extends keyof WebFactories>(name: K): WebFactories[K];
+}
+
+export interface WebFactoryRegistry extends WebFactoryReader {
+  /** 仅在 activate 内登记，随模块卸载。0 为默认，正整数越大越优先。最高分并列时报告冲突并退回唯一默认值。 */
+  provide<K extends keyof WebFactories>(name: K, value: WebFactories[K], priority?: number): void;
+}
+
 export interface WebHostContextV1 {
+  readonly factories: WebFactoryRegistry;
   readonly branding: WebBranding;
   readonly themes: WebThemeRegistry;
   readonly navigation: {

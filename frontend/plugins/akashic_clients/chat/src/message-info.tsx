@@ -5,7 +5,8 @@ import type { MessageMenuItem, MessageMetaItem } from "@akashic/chat-ui-v1";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { chatPortalRoot } from "./chat-layout";
 import { CheckGlyph, IconSwap } from "./icon-swap";
-import { PluginUiSlot, type PluginMountExtra } from "./plugin-ui-runtime";
+import { PluginUiSlot } from "./plugin-ui-runtime";
+import type { PluginMountExtra } from "./plugin-ui-contract";
 
 interface MenuEntry {
   id: string;

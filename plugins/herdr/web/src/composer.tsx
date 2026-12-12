@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { ModelCapsulePicker, type ChatModelRuntime } from "@akashic/chat-app-v1";
+import { useSpaceFactories } from "./factories";
+import type { ChatModelRuntime } from "@akashic/models-ui-v1";
 import type {
   FleetSnapshot,
   HarnessDescriptor,
@@ -465,6 +466,7 @@ export function HerdrTools({
   openMachines(): void;
   refresh(): void;
 }) {
+  const { ModelCapsulePicker } = useSpaceFactories();
   const [scopeOpen, setScopeOpen] = useState(false);
   const [runnerOpen, setRunnerOpen] = useState(false);
   const scopeBtnRef = useRef<HTMLButtonElement>(null);
@@ -752,6 +754,7 @@ export function HerdrPaneModel({
   onChangePermission?: (mode: string) => Promise<void>;
   onCompact?: () => Promise<void>;
 }) {
+  const { ModelCapsulePicker } = useSpaceFactories();
   const normalizedRunner = runner.trim().toLowerCase();
   const canSwitch = normalizedRunner === "codex" || normalizedRunner === "agy" || normalizedRunner === "claude";
 

@@ -1,17 +1,12 @@
 /** Herdr 空间页面入口：尾优先零跳变会话缓存、逐窗格 WS 增量流、原生 $/\/@ 补全、共享全装模型胶囊与 ⌘F 查找。 */
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import type { WebHostContextV1, WebUiDisposer } from "@akashic/web-ui-v1";
 import "./style.css";
 import { HerdrApi } from "./api";
-import * as chatApp from "@akashic/chat-app-v1";
-import {
-  ChatSpaceShell,
-  SpaceHeaderActions,
-  type ConversationSurfaceState,
-  type SpaceHeaderActionItem,
-  type SurfaceSuggestProvider,
-} from "@akashic/chat-app-v1";
+import { bindSpaceFactories, SpaceFactories, useSpaceFactories } from "./factories";
+import type { ConversationSurfaceState, SurfaceSuggestProvider } from "@akashic/conversation-ui-v1";
+import type { SpaceHeaderActionItem } from "@akashic/space-ui-v1";
 import { ApprovalCard, ChangedFilesBar, HerdrImage, HerdrVisualCard, PendingModelBanner, PendingPermissionBanner } from "./chat-view";
 import { extractChangedFiles, extractTurnAnchors, toTimeline } from "./timeline";
 import {
@@ -27,15 +22,14 @@ import { MachineManagerDialog, NewProjectDialog } from "./machine-dialog";
 import { HERDR_ICON_SVG, HerdrSidebar } from "./sidebar";
 import {
   defaultWorkbenchLayout,
-  HerdrWorkbench,
   isWorkbenchToolVisible,
   openWorkbenchTool,
   readWorkbenchLayout,
   saveWorkbenchLayout,
-  WORKBENCH_TOGGLE_SVG,
   type CoreWorkbenchTabId,
   type WorkbenchLayout,
-} from "./workbench";
+} from "./workbench-layout";
+import { HerdrWorkbench, WORKBENCH_TOGGLE_SVG } from "./workbench";
 import type {
   ArchivedSessionItem,
   BlockedApproval,
@@ -89,8 +83,7 @@ const SharedConversation = memo(function SharedConversation({
   navigation?: ReactNode;
   headerActions?: ReactNode;
 }) {
-  const host = useRef<HTMLDivElement>(null);
-  const mounted = useRef<ReturnType<typeof chatApp.mountConversationSurface> | null>(null);
+  const { ConversationContent } = useSpaceFactories();
   const mergedState = useMemo(
     () => ({
       ...state,
@@ -99,145 +92,9 @@ const SharedConversation = memo(function SharedConversation({
     }),
     [state, navigation, headerActions],
   );
-  const latestStateRef = useRef(mergedState);
-  latestStateRef.current = mergedState;
-  const lastAppliedRef = useRef<ConversationSurfaceState | null>(null);
-
-  useLayoutEffect(() => {
-    const root = host.current;
-    if (!root || typeof chatApp.mountConversationSurface !== "function") return;
-    const view = chatApp.mountConversationSurface(root);
-    mounted.current = view;
-    lastAppliedRef.current = latestStateRef.current;
-    view.update(latestStateRef.current);
-    return () => {
-      mounted.current = null;
-      lastAppliedRef.current = null;
-      queueMicrotask(() => view.dispose());
-    };
-  }, []);
-
-  // 后续更新放在 commit 后异步调度，避免在 useLayoutEffect 里同步阻塞主线程帧绘制。
-  useEffect(() => {
-    if (!mounted.current || lastAppliedRef.current === mergedState) return;
-    lastAppliedRef.current = mergedState;
-    mounted.current.update(mergedState);
-  }, [mergedState]);
-
-  // 对齐 Akashic 主聊天的窄屏阅读态：向下阅读收起浮动顶栏、向上回翻恢复，并把吸顶工具栏的 --heading-cover 同步到顶栏实测高度，消除缝隙。
-  useEffect(() => {
-    const root = host.current;
-    if (!root) return;
-    let disposed = false;
-    let boundScroller: HTMLElement | null = null;
-    let detach: (() => void) | null = null;
-
-    const isNarrow = (el: HTMLElement): boolean => {
-      // boundary-ok: 读取宿主窄屏断点以与主聊天保持一致的顶栏收起与吸顶偏移
-      const frame = el.closest("[data-chat-width]");
-      const tokens = frame?.getAttribute("data-chat-width") ?? "";
-      return tokens.split(/\s+/).includes("36rem");
-    };
-
-    const bind = () => {
-      if (disposed) return;
-      // boundary-ok: ConversationSurface 暂未暴露阅读态钩子，需同步其顶栏与滚动容器
-      const main = root.querySelector<HTMLElement>(".chat-main");
-      // boundary-ok: 读取 ConversationSurface 顶栏实测高度以对齐 --heading-cover
-      const heading = main?.querySelector<HTMLElement>(".conversation-heading") ?? null;
-      // boundary-ok: 订阅 ConversationSurface 滚动容器的手势滚动方向
-      const scroller = main?.querySelector<HTMLElement>(".conversation > div") ?? main?.querySelector<HTMLElement>(".conversation") ?? null;
-      if (!main || !heading || !scroller || scroller === boundScroller) return;
-      if (main.dataset.readingChrome === "core") {
-        detach?.();
-        return;
-      }
-
-      detach?.();
-      boundScroller = scroller;
-
-      const syncCover = () => {
-        if (!isNarrow(main) || main.classList.contains("is-reading")) {
-          main.style.removeProperty("--heading-cover");
-          return;
-        }
-        const h = Math.round(heading.getBoundingClientRect().height);
-        if (h > 0) main.style.setProperty("--heading-cover", `${h}px`);
-      };
-
-      let last = scroller.scrollTop;
-      let touchedAt = Number.NEGATIVE_INFINITY;
-      const onInput = () => {
-        touchedAt = performance.now();
-      };
-      const onScroll = () => {
-        const top = scroller.scrollTop;
-        const delta = top - last;
-        last = top;
-        if (!isNarrow(main) || top < 64) {
-          if (main.classList.contains("is-reading")) {
-            main.classList.remove("is-reading");
-            syncCover();
-          }
-        } else if (performance.now() - touchedAt > 1200) {
-          return;
-        } else if (delta > 8) {
-          if (!main.classList.contains("is-reading")) {
-            main.classList.add("is-reading");
-            main.style.removeProperty("--heading-cover");
-          }
-        } else if (delta < -8) {
-          if (main.classList.contains("is-reading")) {
-            main.classList.remove("is-reading");
-            syncCover();
-          }
-        }
-      };
-
-      const inputs = ["touchmove", "wheel"] as const;
-      inputs.forEach((type) => scroller.addEventListener(type, onInput, { passive: true }));
-      scroller.addEventListener("scroll", onScroll, { passive: true });
-
-      const ro = typeof ResizeObserver === "function" ? new ResizeObserver(syncCover) : null;
-      ro?.observe(heading);
-      ro?.observe(main);
-      syncCover();
-
-      detach = () => {
-        inputs.forEach((type) => scroller.removeEventListener(type, onInput));
-        scroller.removeEventListener("scroll", onScroll);
-        ro?.disconnect();
-        main.classList.remove("is-reading");
-        main.style.removeProperty("--heading-cover");
-        boundScroller = null;
-      };
-    };
-
-    bind();
-    // ConversationSurface 内部使用独立 React root 异步提交，切会话后下一帧补绑新滚动容器。
-    const raf1 = window.requestAnimationFrame(() => {
-      bind();
-      if (!boundScroller && !disposed) {
-        raf2 = window.requestAnimationFrame(bind);
-      }
-    });
-    let raf2 = 0;
-
-    return () => {
-      disposed = true;
-      window.cancelAnimationFrame(raf1);
-      if (raf2) window.cancelAnimationFrame(raf2);
-      detach?.();
-    };
-  }, [state.id]);
-
-  return (
-    <div className="herdr-stage" data-space-region="main" ref={host}>
-      {typeof chatApp.mountConversationSurface !== "function" ? (
-        <p role="status">此版本需要更新 Akashic Core 才能显示对话。</p>
-      ) : null}
-    </div>
-  );
+  return <div className="herdr-stage" data-space-region="main">
+    <ConversationContent state={mergedState} />
+  </div>;
 });
 
 interface ShellPropsLike {
@@ -325,6 +182,7 @@ function HerdrSpaceApp({
   railActions: readonly RailActionLike[];
   spaces?: SpacesControl;
 }) {
+  const { ChatSpaceShell, SpaceHeaderActions } = useSpaceFactories();
   const [fleet, setFleet] = useState<FleetSnapshot | null>(null);
   const [active, setActive] = useState<ActivePaneRef | null>(null);
   const [items, setItems] = useState<ChatItem[]>([]);
@@ -1508,6 +1366,7 @@ function HerdrSpaceApp({
       );
     },
     [
+      SpaceHeaderActions,
       active,
       activeMeta?.machine.id,
       activeMeta?.project,
@@ -1950,14 +1809,22 @@ export function activate(ctx: WebHostContextV1): WebUiDisposer {
       subscribeStatus: statusBus.subscribe,
       render(host: HTMLElement, _view?: unknown, rawProps?: unknown) {
         const props = (rawProps ?? {}) as ShellPropsLike;
+        // COMPAT_V3_BRIDGE
+        if (!ctx.factories || !ctx.factories.has("space.sidebar.v1")) {
+          host.textContent = "Herdr 需要更新界面插件，请运行 pkg upgrade ui conversation-ui。";
+          return () => host.replaceChildren();
+        }
+        const factories = bindSpaceFactories(ctx.factories);
         const root = createRoot(host);
         root.render(
+          <SpaceFactories.Provider value={factories}>
           <HerdrSpaceApp
             api={api}
             statusBus={statusBus}
             railActions={props.railActions ?? []}
             spaces={props.spaces}
-          />,
+          />
+          </SpaceFactories.Provider>,
         );
         return () => root.unmount();
       },

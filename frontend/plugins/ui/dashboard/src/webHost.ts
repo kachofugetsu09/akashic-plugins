@@ -1,52 +1,39 @@
-import type {
-  ThemeFamilyRegistration,
-  WebChildRenderOptions,
-  WebEntry,
-  WebEntryView,
-  WebHostContextV1,
-  WebMountCardinality,
-  WebMountRegistration,
-  WebUiDisposer,
-} from "@akashic/web-ui-v1";
-import { sha256 } from "@noble/hashes/sha2.js";
-import { bytesToHex } from "@noble/hashes/utils.js";
+import type { WebChildRenderOptions, WebEntry, WebEntryView, WebHostContextV1, WebMountCardinality, WebMountRegistration } from "@akashic/web-ui-v1";
 import {
-  setExternalThemeFamilies,
-  validateThemeFamilyRegistration,
-  type ThemeFamily,
-} from "../../../../../packages/akashic-theme/src/theme-runtime";
+  activationOrder,
+  isRecord,
+  parseBootstrap,
+  sameStrings,
+  type WebModulePayload,
+  type WebUiBootstrap,
+  verifyModuleDescriptor,
+} from "./webBootstrap";
+import { disposeReverse, once, type Disposer } from "./webDisposal";
+import { resolveThemes, WebThemes } from "./webThemes";
+import { WebFactoryTable } from "./webFactories";
 import { WebDataRegistry } from "./webData";
 import { WebNavigation } from "./webNavigation";
+import {
+  importModule,
+  installStyle,
+  prepareBundleStyle,
+  loadCachedDigests,
+  preloadHostModules,
+  rememberCatalogDigests,
+  styleScopeId,
+  type WebModuleExports,
+  warmModuleCache,
+} from "./webModules";
+import { setExternalThemeFamilies } from "../../../../../packages/akashic-theme/src/theme-runtime";
 
-type Disposer = WebUiDisposer;
 type MountCardinality = WebMountCardinality;
 let activeThemeOwner: symbol | null = null;
 
-interface WebModulePayload {
-  pluginId: string;
-  generationId: string;
-  module: string;
-  moduleSha256: string;
-  moduleBytes: number;
-  stylesheet: string;
-  stylesheetSha256: string | null;
-  stylesheetBytes: number;
-  requires: string[];
-  provides: string[];
-  contractDigests: Record<string, string>;
-  contractSha256: string;
-}
-
 /** 当前宿主运行时支持的最高 WebHostContext 能力版本；服务端要求更高版本时整页刷新而非原地注入不兼容模块。 */
-const SUPPORTED_HOST_PROTOCOL_VERSION = 3;
+const SUPPORTED_HOST_PROTOCOL_VERSION = 4;
 
-interface WebUiBootstrap {
-  schemaVersion: 1;
-  hostProtocolVersion: number;
-  snapshotId: string;
-  catalogId: string;
-  assistantName: string;
-  modules: WebModulePayload[];
+function isThemeCandidate(module: WebModulePayload): boolean {
+  return !module.requires.length && !module.provides.length && module.stylesheetSha256 === null;
 }
 
 class BrandingStore {
@@ -74,10 +61,6 @@ class BrandingStore {
   }
 }
 
-interface WebModuleExports {
-  activate(ctx: WebHostContextV1): Disposer;
-}
-
 interface MountedEntry {
   readonly entry: WebEntry;
   readonly owner: ModuleActivation;
@@ -99,7 +82,9 @@ interface Injection {
 }
 
 interface ModuleActivation {
-  readonly module: WebModulePayload;
+  readonly themes: WebThemes;
+  style?: ReturnType<typeof prepareBundleStyle>;
+  module: WebModulePayload;
   readonly effects: Disposer[];
   admitting: boolean;
   disposed: boolean;
@@ -126,7 +111,10 @@ class BrowserCatalogSession implements WebHostSession {
   private readonly mounts = new Map<string, MountNode>();
   private readonly injections: Injection[] = [];
   private readonly activations: ModuleActivation[] = [];
-  private readonly registeredThemes: Array<{ owner: ModuleActivation; family: ThemeFamily }> = [];
+  private retained: ModuleActivation[] | null = null;
+  private readonly replacements = new Map<ModuleActivation, {
+    module: WebModulePayload; style: ReturnType<typeof prepareBundleStyle>;
+  }>();
   private readonly renderEffects: Disposer[] = [];
   private readonly themeOwnerToken = Symbol("web-theme-session");
   private themesApplied = false;
@@ -135,10 +123,11 @@ class BrowserCatalogSession implements WebHostSession {
   private closed = false;
   private staleCatalog = false;
   private staleNotice: HTMLElement | null = null;
+  private readonly factories = new WebFactoryTable();
   private readonly data = new WebDataRegistry();
 
   constructor(
-    readonly bootstrap: WebUiBootstrap,
+    public bootstrap: WebUiBootstrap,
     private readonly navigation: WebNavigation,
     private readonly branding: BrandingStore,
   ) {
@@ -150,7 +139,7 @@ class BrowserCatalogSession implements WebHostSession {
     });
   }
 
-  async checkCurrent(): Promise<"current" | "stale"> {
+  async checkCurrent(): Promise<"current" | "stale" | "updating"> {
     this.requireOpen();
     const response = await fetch("/api/chat/web-ui/state", {
       headers: { Accept: "application/json" },
@@ -168,10 +157,17 @@ class BrowserCatalogSession implements WebHostSession {
       if (!state.updating && typeof state.assistantName === "string") {
         this.branding.set(state.assistantName);
       }
+      this.clearStale();
       return "current";
     }
     this.markStale();
-    return "stale";
+    return state.updating ? "updating" : "stale";
+  }
+
+  private clearStale(): void {
+    this.staleCatalog = false;
+    this.staleNotice?.remove();
+    this.staleNotice = null;
   }
 
   private markStale(): void {
@@ -186,25 +182,66 @@ class BrowserCatalogSession implements WebHostSession {
     }
   }
 
-  async activateModules(
-    cached: Map<string, string>,
-  ): Promise<void> {
-    const ordered = activationOrder(this.bootstrap.modules);
-    // 描述符完整性校验先行、import 并行预取：下载与编译在浏览器后台线程重叠，
-    // activate 调用仍按挂载依赖顺序串行。校验失败的模块不进 import，单模块失败不影响其余。
-    // 内联模块字节的整段哈希推迟到真正执行它的回落路径,URL import 由服务端摘要围栏。
-    const preimported = new Map<string, Promise<WebModuleExports>>();
-    for (const module of ordered) {
-      try {
-        verifyModuleDescriptor(module);
-      } catch (reason) {
-        const error = asError(reason);
-        console.error(`[web-host] failed to activate ${module.pluginId}`, error);
-        this.errors.set(module.pluginId, error);
+  /** 配色和外部样式不重建页面。只有代码、挂载契约及作用域样式均未变化时才能移交。 */
+  private async prepareAppearance(current: BrowserCatalogSession, ordered: WebModulePayload[]): Promise<WebModulePayload[] | null> {
+    if (current.bootstrap.snapshotId !== this.bootstrap.snapshotId) return null;
+    const added = new Map(ordered.map((item) => [item.pluginId, item]));
+    const retained: ModuleActivation[] = [];
+    const changed = new Map<ModuleActivation, WebModulePayload>();
+    for (const owner of current.activations) {
+      const previous = owner.module;
+      const next = added.get(previous.pluginId);
+      const unchanged = next && previous.moduleSha256 === next.moduleSha256
+        && previous.stylesheetSha256 === next.stylesheetSha256 && previous.contractSha256 === next.contractSha256;
+      if (!unchanged || !next) {
+        if (!previous.themeOnly) return null;
         continue;
       }
-      const imported = importModule(module, cached);
-      // 拒绝在轮到该模块 activate 前可能先落地；统一由 activateModule 的 catch 记账。
+      if (previous.bundleStyleSha256 !== next.bundleStyleSha256) {
+        if (!next.bundleStyleSha256 || !owner.style || owner.disposed) return null;
+        changed.set(owner, next);
+      } else if (previous.generationId !== next.generationId) {
+        if (!previous.themeOnly) return null;
+        continue;
+      }
+      retained.push(owner);
+      added.delete(previous.pluginId);
+    }
+    if (![...added.values()].every((item) => item.themeOnly === true)) return null;
+    // 任一新样式不可用时，让普通模块错误边界处理；候选链接不污染当前页面。
+    try {
+      for (const [owner, module] of changed) {
+        verifyModuleDescriptor(module);
+        const style = prepareBundleStyle(module);
+        this.replacements.set(owner, { module, style });
+        await style.ready;
+      }
+    } catch (error) {
+      console.warn("[web-host] cannot update styles in place", error);
+      this.discardStyles();
+      return null;
+    }
+    this.retained = retained;
+    return [...added.values()];
+  }
+
+  private discardStyles(): void {
+    for (const { style } of this.replacements.values()) style.close();
+    this.replacements.clear();
+  }
+
+  get appearanceOnly(): boolean { return this.retained !== null; }
+
+  async activateModules(cached: Map<string, string>, current?: BrowserCatalogSession): Promise<void> {
+    const all = activationOrder(this.bootstrap.modules);
+    const ordered = (current && await this.prepareAppearance(current, all)) ?? all;
+    // 两条提交路径共享校验和激活，预取失败也交给对应模块的错误边界。
+    const preimported = new Map<string, Promise<WebModuleExports>>();
+    for (const module of ordered) {
+      const imported = (async () => {
+        verifyModuleDescriptor(module);
+        return importModule(module, cached);
+      })();
       imported.catch(() => undefined);
       preimported.set(module.pluginId, imported);
     }
@@ -212,9 +249,11 @@ class BrowserCatalogSession implements WebHostSession {
       const imported = preimported.get(module.pluginId);
       if (imported) await this.activateModule(module, imported);
     }
+    if (this.appearanceOnly) { this.admissionOpen = false; return; }
     this.flushInjections();
     this.rejectUnresolvedInjections();
     this.verifyContractUse();
+    this.factoryConflicts = this.factories.seal();
     this.admissionOpen = false;
     this.data.warmWhenIdle();
   }
@@ -222,6 +261,7 @@ class BrowserCatalogSession implements WebHostSession {
   renderRoot(host: HTMLElement): Disposer {
     this.requireOpen();
     disposeReverse(this.renderEffects);
+    for (const owner of this.activations) if (!owner.disposed) owner.style?.apply();
     const root = this.mounts.get("web.root.v1");
     const entry = root ? this.sortedEntries(root)[0] : undefined;
     host.replaceChildren();
@@ -242,38 +282,85 @@ class BrowserCatalogSession implements WebHostSession {
       return () => host.replaceChildren();
     }
     const dispose = this.renderEntry(entry, host);
-    const notice = document.createElement("div");
-    if (this.errors.size) {
-      notice.className = "web-host-partial-error";
-      notice.setAttribute("role", "alert");
-      const text = document.createElement("p");
-      text.className = "web-host-partial-error-text";
-      text.textContent = `部分插件界面加载失败：${[...this.errors]
-        .map(([id, error]) => `${id}：${error.message}`).join("；")}`;
-      const dismiss = document.createElement("button");
-      dismiss.type = "button";
-      dismiss.className = "web-host-stale-action";
-      dismiss.textContent = "知道了";
-      dismiss.onclick = () => notice.remove();
-      notice.append(text, dismiss);
-      // 根插件拥有 host 的内容；错误提示用浮动层，不占据 body 文档流挤走 100dvh 壳层。
-      document.body.appendChild(notice);
-    }
-    const close = once(() => { notice.remove(); dispose(); });
+    this.showErrors();
+    const close = once(() => { this.partialNotice?.remove(); dispose(); });
     this.renderEffects.push(close);
     return close;
+  }
+
+  private partialNotice?: HTMLElement;
+  private factoryConflicts: string[] = [];
+  private themeConflicts: string[] = [];
+  private showErrors(): void {
+    this.partialNotice?.remove();
+    const messages = [...this.errors].map(([id, error]) => `${id}：${error.message}`);
+    messages.push(...this.factoryConflicts, ...this.themeConflicts);
+    if (!messages.length) return;
+    const notice = document.createElement("div");
+    this.partialNotice = notice;
+    notice.className = "web-host-partial-error";
+    notice.setAttribute("role", "alert");
+    const text = document.createElement("p");
+    text.className = "web-host-partial-error-text";
+    text.textContent = `部分插件界面加载失败：${messages.join("；")}`;
+    const dismiss = document.createElement("button");
+    dismiss.type = "button";
+    dismiss.className = "web-host-stale-action";
+    dismiss.textContent = "知道了";
+    dismiss.onclick = () => notice.remove();
+    notice.append(text, dismiss);
+    document.body.appendChild(notice);
+  }
+
+  themes(): WebThemes[] {
+    return [...(this.retained ?? []), ...this.activations].filter((owner) => !owner.disposed).map((owner) => owner.themes);
+  }
+
+  /** 纯配色变更不离开页面。未变化的页面继续拥有原来的代次与挂载。 */
+  commitAppearance(current: BrowserCatalogSession): boolean {
+    if (!this.retained) return false;
+    current.requireOpen();
+    current.themesApplied = false;
+    for (const [owner, { module, style }] of this.replacements) {
+      style.apply();
+      owner.style!.close();
+      owner.style = style;
+      owner.module = module;
+    }
+    this.replacements.clear();
+    for (const owner of [...current.activations].reverse()) {
+      if (this.retained.includes(owner)) continue;
+      current.errors.delete(owner.module.pluginId);
+      owner.disposed = true;
+      disposeReverse(owner.effects);
+      current.activations.splice(current.activations.indexOf(owner), 1);
+    }
+    for (const owner of this.activations) {
+      owner.themes.catalog = current;
+      current.activations.push(owner);
+    }
+    this.activations.length = 0;
+    this.close();
+    for (const [id, error] of this.errors) current.errors.set(id, error);
+    current.bootstrap = this.bootstrap;
+    current.clearStale();
+    current.applyThemes();
+    current.showErrors();
+    return true;
   }
 
   applyThemes(): void {
     this.requireOpen();
     activeThemeOwner = this.themeOwnerToken;
     this.themesApplied = true;
-    setExternalThemeFamilies(this.registeredThemes.map((item) => item.family), { settled: true });
+    this.syncThemes();
   }
 
-  private syncThemes(): void {
+  syncThemes(): void {
     if (!this.themesApplied || activeThemeOwner !== this.themeOwnerToken) return;
-    setExternalThemeFamilies(this.registeredThemes.map((item) => item.family), { settled: true });
+    const { families, overrides, conflicts } = resolveThemes(this.themes());
+    this.themeConflicts = conflicts;
+    setExternalThemeFamilies(families, { overrides, settled: true });
   }
 
   close(options: { keepThemes?: boolean } = {}): void {
@@ -286,7 +373,8 @@ class BrowserCatalogSession implements WebHostSession {
       activation.disposed = true;
       disposeReverse(activation.effects);
     }
-    this.registeredThemes.length = 0;
+    this.discardStyles();
+    this.retained = null;
     if (activeThemeOwner === this.themeOwnerToken && !options.keepThemes) {
       activeThemeOwner = null;
       // 页面卸载（pagehide）关闭会话不是卸载插件，不改写或删除首屏缓存（避免旧标签页清掉新标签页缓存）。
@@ -294,8 +382,7 @@ class BrowserCatalogSession implements WebHostSession {
     }
     this.injections.length = 0;
     this.mounts.clear();
-    this.staleNotice?.remove();
-    this.staleNotice = null;
+    this.clearStale();
     this.closed = true;
     this.closing = false;
   }
@@ -303,22 +390,31 @@ class BrowserCatalogSession implements WebHostSession {
   private async activateModule(module: WebModulePayload, imported: Promise<WebModuleExports>): Promise<void> {
     const activation: ModuleActivation = {
       module,
+      themes: new WebThemes(module.pluginId, () => activation.admitting && this.admissionOpen, this),
       effects: [],
       admitting: false,
       disposed: false,
     };
+    activation.effects.push(() => activation.themes.close());
     this.activations.push(activation);
     try {
       // 字节已在 activateModules 里统一校验过；这里不重复。
       if (module.stylesheetSha256 !== null) {
         activation.effects.push(installStyle(module));
       }
-      const exports = await imported;
+      if (module.bundleStyleSha256) {
+        activation.style = prepareBundleStyle(module);
+        activation.effects.push(() => activation.style?.close());
+      }
+      const [exports] = await Promise.all([imported, activation.style?.ready]);
       if (typeof exports.activate !== "function") {
         throw new Error("web module does not export activate(ctx)");
       }
       activation.admitting = true;
-      const disposer = exports.activate(this.contextFor(activation));
+      if (module.themeOnly && !isThemeCandidate(module)) throw new Error("纯配色模块不能声明挂载点和独立样式");
+      const disposer = module.themeOnly
+        ? exports.activate({ themes: activation.themes.registry })
+        : exports.activate(this.contextFor(activation));
       activation.admitting = false;
       if (typeof disposer !== "function") {
         throw new Error("web module activate(ctx) must return a disposer");
@@ -340,13 +436,12 @@ class BrowserCatalogSession implements WebHostSession {
     const keys = new Set<string>();
     const branding = this.branding;
     return {
+      factories: this.factories.scope(owner.module.pluginId, () => owner.admitting, () => owner.disposed, owner.effects),
       branding: {
         get assistantName() { return branding.current; },
         subscribe: (listener) => this.ownEffect(owner, branding.subscribe(listener)),
       },
-      themes: {
-        register: (family) => this.registerTheme(owner, family),
-      },
+      themes: owner.themes.registry,
       data: {
         resource: (key, load, options) => {
           if (owner.disposed) throw new Error("web module is disposed");
@@ -373,29 +468,6 @@ class BrowserCatalogSession implements WebHostSession {
         onReveal: (listener) => this.ownEffect(owner, this.navigation.onReveal(listener)),
       },
     };
-  }
-
-  private registerTheme(owner: ModuleActivation, raw: ThemeFamilyRegistration): Disposer {
-    this.requireOpen();
-    if (owner.disposed) throw new Error("web module is disposed");
-    const family = validateThemeFamilyRegistration(raw);
-    const conflict = this.registeredThemes.some((entry) =>
-      entry.family.id === family.id
-      || entry.family.light.id === family.light.id
-      || entry.family.dark.id === family.light.id
-      || entry.family.light.id === family.dark.id
-      || entry.family.dark.id === family.dark.id,
-    );
-    if (conflict) throw new Error(`主题配色冲突，重复注册: ${family.id}`);
-    const record = { owner, family };
-    this.registeredThemes.push(record);
-    const disposer = this.ownEffect(owner, () => {
-      const index = this.registeredThemes.indexOf(record);
-      if (index >= 0) this.registeredThemes.splice(index, 1);
-      this.syncThemes();
-    });
-    this.syncThemes();
-    return disposer;
   }
 
   // 模块登记的守卫与监听随模块注销一起撤掉；模块自己先撤也只执行一次。
@@ -747,32 +819,6 @@ function installEntryStyle(mounted: MountedEntry, host: HTMLElement): Disposer {
   });
 }
 
-/** Load providers before consumers so inherited CSS follows the mount tree. */
-function activationOrder(modules: WebModulePayload[]): WebModulePayload[] {
-  const provider = new Map<string, WebModulePayload>();
-  for (const module of modules) {
-    for (const mountId of module.provides) {
-      if (provider.has(mountId)) throw new Error(`duplicate Web mount provider: ${mountId}`);
-      provider.set(mountId, module);
-    }
-  }
-  const pending = new Set(modules);
-  const ordered: WebModulePayload[] = [];
-  while (pending.size) {
-    const ready = modules.filter((module) => pending.has(module) && module.requires.every((mountId) => {
-      const dependency = provider.get(mountId);
-      // 模块先声明再使用自己的子挂载点，不构成跨模块依赖。
-      return dependency === module || dependency === undefined || !pending.has(dependency);
-    }));
-    if (!ready.length) throw new Error("Web UI mount dependencies contain a cycle");
-    for (const module of ready) {
-      pending.delete(module);
-      ordered.push(module);
-    }
-  }
-  return ordered;
-}
-
 export async function startWebHost(host: HTMLElement): Promise<WebHostSession> {
   const preloads = preloadHostModules();
   // 运行时下载与目录读取彼此独立；插件执行仍等共享运行时发布完成。
@@ -817,7 +863,7 @@ export async function startWebHost(host: HTMLElement): Promise<WebHostSession> {
     if (applyBranding) branding.set(bootstrap.assistantName);
     const next = new BrowserCatalogSession(bootstrap, navigation, branding);
     try {
-      await next.activateModules(cached);
+      await next.activateModules(cached, applyBranding ? undefined : session);
       rememberCatalogDigests(next.bootstrap);
       // 经内联字节激活的模块还没有 URL 缓存;空闲时补齐,不占用启动关键路径。
       const missed = next.bootstrap.modules.filter(
@@ -871,6 +917,7 @@ export async function startWebHost(host: HTMLElement): Promise<WebHostSession> {
     try {
       const state = await session.checkCurrent();
       if (state === "current") { if (sawChange || unauthorized) { unauthorized = false; clearFastPoll(); notice.remove(); } return; }
+      if (state === "updating") return;
       sawChange = true;
       const next = await open(false);
       if (closed) { next.close(); return; }
@@ -881,14 +928,18 @@ export async function startWebHost(host: HTMLElement): Promise<WebHostSession> {
         if (!available) { window.setTimeout(() => void check(), 0); return; }
         applied = true;
         branding.set(next.bootstrap.assistantName);
-        session.close({ keepThemes: true }); session = next;
-        session.applyThemes();
-        session.renderRoot(host);
+        if (!next.commitAppearance(session)) {
+          session.close({ keepThemes: true });
+          session = next;
+          session.applyThemes();
+          session.renderRoot(host);
+        }
         host.dataset.akashicCatalog = session.bootstrap.catalogId;
         clearFastPoll(); notice.remove();
       };
       // 仅在正式目录稳定后更换宿主；保留路由与非敏感回执，不重载浏览器。
       // 拦下换代的一方调 wait() 表示自己会在就绪后调 go()（如安装进行中的引导），这时不弹“暂时阻止切换”。
+      if (next.appearanceOnly) { go(); return; }
       const outcome = navigation.request("catalog", go);
       if (!applied) { available = false; next.close(); if (outcome !== "deferred") show("界面已更新，当前页面暂时阻止切换。请等待原操作结果或处理页面提示，再重新核对。"); }
     } catch (error) {
@@ -943,249 +994,6 @@ export async function startWebHost(host: HTMLElement): Promise<WebHostSession> {
   })};
 }
 
-/** 提前下载 Host SDK；modulepreload 不执行读取共享 runtime 的模块正文。 */
-function preloadHostModules(): HTMLLinkElement[] {
-  // URL 只由页面的 import map 拥有，避免再维护一份 SDK 路径表。
-  const map = document.querySelector<HTMLScriptElement>('script[type="importmap"]');
-  if (!map) throw new Error("Web Host import map is missing");
-  const { imports } = JSON.parse(map.text) as { imports: Record<string, string> };
-  return Object.values(imports).map((href) => {
-    const link = document.createElement("link");
-    link.rel = "modulepreload";
-    link.href = href;
-    document.head.appendChild(link);
-    return link;
-  });
-}
-
-function parseBootstrap(value: unknown): WebUiBootstrap {
-  if (!isRecord(value) || value.schemaVersion !== 1 || typeof value.snapshotId !== "string"
-    || !value.snapshotId || typeof value.catalogId !== "string" || !/^[0-9a-f]{64}$/.test(value.catalogId)
-    || !Array.isArray(value.modules)) {
-    throw new Error("Web UI bootstrap is invalid");
-  }
-  const modules = value.modules.map((raw, index): WebModulePayload => {
-    if (!isRecord(raw)
-      || typeof raw.pluginId !== "string" || !raw.pluginId
-      || typeof raw.generationId !== "string" || !raw.generationId
-      || typeof raw.module !== "string"
-      || typeof raw.moduleSha256 !== "string" || !/^[0-9a-f]{64}$/.test(raw.moduleSha256)
-      || typeof raw.moduleBytes !== "number" || !Number.isSafeInteger(raw.moduleBytes) || raw.moduleBytes < 1
-      || typeof raw.stylesheet !== "string"
-      || (raw.stylesheetSha256 !== null
-        && (typeof raw.stylesheetSha256 !== "string" || !/^[0-9a-f]{64}$/.test(raw.stylesheetSha256)))
-      || typeof raw.stylesheetBytes !== "number"
-      || !Number.isSafeInteger(raw.stylesheetBytes)
-      || raw.stylesheetBytes < 0
-      || !stringList(raw.requires) || !stringList(raw.provides)
-      || !digestRecord(raw.contractDigests)
-      || typeof raw.contractSha256 !== "string"
-      || !/^[0-9a-f]{64}$/.test(raw.contractSha256)) {
-      throw new Error(`Web UI module ${index} is invalid`);
-    }
-    return raw as unknown as WebModulePayload;
-  });
-  if (new Set(modules.map((item) => item.pluginId)).size !== modules.length) {
-    throw new Error("Web UI bootstrap contains duplicate modules");
-  }
-  const assistantName = typeof value.assistantName === "string" && value.assistantName.trim()
-    ? value.assistantName.trim()
-    : "Akashic";
-  const hostProtocolVersion = typeof value.hostProtocolVersion === "number" && Number.isSafeInteger(value.hostProtocolVersion) && value.hostProtocolVersion >= 1
-    ? value.hostProtocolVersion
-    : 1;
-  return { schemaVersion: 1, hostProtocolVersion, snapshotId: value.snapshotId, catalogId: value.catalogId, assistantName, modules };
-}
-
-function verifyAsset(content: string, bytes: number, digest: string): void {
-  const encoded = new TextEncoder().encode(content);
-  if (encoded.byteLength !== bytes) throw new Error("Web UI asset byte count mismatch");
-  const actual = bytesToHex(sha256(encoded));
-  if (actual !== digest) throw new Error("Web UI asset digest mismatch");
-}
-
-// 大字节校验优先用原生 SubtleCrypto：纯 JS noble 在降速设备上哈希整段模块要花
-// 数百毫秒主线程；subtle 在浏览器内部线程算且不阻塞激活链。非安全上下文
-// （如局域网裸 HTTP 入口）没有 subtle，回落 noble，校验语义不变。
-async function verifyAssetAsync(content: string, bytes: number, digest: string): Promise<void> {
-  const encoded = new TextEncoder().encode(content);
-  if (encoded.byteLength !== bytes) throw new Error("Web UI asset byte count mismatch");
-  const subtle = globalThis.crypto?.subtle;
-  const actual = subtle
-    ? bytesToHex(new Uint8Array(await subtle.digest("SHA-256", encoded)))
-    : bytesToHex(sha256(encoded));
-  if (actual !== digest) throw new Error("Web UI asset digest mismatch");
-}
-
-function verifyModuleDescriptor(module: WebModulePayload): void {
-  if (module.stylesheetSha256 !== null) {
-    verifyAsset(module.stylesheet, module.stylesheetBytes, module.stylesheetSha256);
-  } else if (module.stylesheet || module.stylesheetBytes !== 0) {
-    throw new Error("stylesheet descriptor is inconsistent");
-  }
-  const contract = JSON.stringify({
-    contractDigests: module.contractDigests,
-    provides: module.provides,
-    requires: module.requires,
-  });
-  verifyAsset(contract, new TextEncoder().encode(contract).byteLength, module.contractSha256);
-}
-
-function digestRecord(value: unknown): value is Record<string, string> {
-  return isRecord(value) && Object.entries(value).every(([contract, digest]) => (
-    contract.length > 0 && contract === contract.trim()
-      && typeof digest === "string" && /^[0-9a-f]{64}$/.test(digest)
-  ));
-}
-
-// 模块 import 双通道:暖启动按内容寻址 URL import,V8 code cache 以 URL 为身份
-// 跨重启复用编译结果;首访、目录换代或缓存失效时回落到 bootstrap 内联字节的
-// blob import,冷启动网络量与字节围栏不变。
-const cachedCatalogKey = "akashic.webui.modules.v1";
-// A URL module is evaluated once per document; later catalogs need fresh instances.
-const importedModuleUrls = new Set<string>();
-
-function moduleUrl(pluginId: string, sha256: string): string {
-  return `/api/chat/web-ui/module?plugin_id=${encodeURIComponent(pluginId)}&sha256=${sha256}`;
-}
-
-async function importModuleFromBytes(module: WebModulePayload): Promise<WebModuleExports> {
-  // 只有真正执行内联字节时才支付整模块哈希;URL import 的字节由服务端按摘要围栏。
-  await verifyAssetAsync(module.module, module.moduleBytes, module.moduleSha256);
-  const url = URL.createObjectURL(new Blob([module.module], { type: "text/javascript" }));
-  try {
-    return await import(/* @vite-ignore */ url) as WebModuleExports;
-  } finally {
-    URL.revokeObjectURL(url);
-  }
-}
-
-/** Load cache hints without executing code from an old catalog. */
-function loadCachedDigests(): Map<string, string> {
-  const digests = new Map<string, string>();
-  try {
-    const stored = JSON.parse(localStorage.getItem(cachedCatalogKey) ?? "null") as unknown;
-    if (!isRecord(stored) || !isRecord(stored.modules)) return digests;
-    for (const [pluginId, sha256] of Object.entries(stored.modules)) {
-      if (typeof sha256 === "string" && /^[0-9a-f]{64}$/.test(sha256)) digests.set(pluginId, sha256);
-    }
-  } catch (error) {
-    if (!(error instanceof SyntaxError) && !(error instanceof DOMException)) throw error;
-    // Unavailable or damaged cache hints leave the inline path available.
-  }
-  return digests;
-}
-
-function rememberCatalogDigests(bootstrap: WebUiBootstrap): void {
-  try {
-    const modules: Record<string, string> = {};
-    for (const module of bootstrap.modules) modules[module.pluginId] = module.moduleSha256;
-    localStorage.setItem(cachedCatalogKey, JSON.stringify({ modules }));
-  } catch (error) {
-    if (!(error instanceof DOMException)) throw error;
-    // 存储不可写时下一次启动退回内联字节路径。
-  }
-}
-
-// 首屏读取（会话、目录、历史、插件资源）都在挂载后几秒内发出；补缓存再等一会儿，不在弱网上和它们抢连接与带宽。
-const MODULE_WARM_DELAY_MS = 20_000;
-
-/** 内联字节路径启动后,首屏读取过后空闲时把内容寻址 URL 写入 HTTP 缓存,下一次暖启动才能命中。 */
-function warmModuleCache(modules: WebModulePayload[]): void {
-  const idle = (callback: () => void) => window.setTimeout(() => window.requestIdleCallback
-    ? window.requestIdleCallback(callback) : callback(), MODULE_WARM_DELAY_MS);
-  idle(() => {
-    const connection = (navigator as { connection?: { saveData?: boolean } }).connection;
-    if (connection?.saveData) return;
-    for (const module of modules) {
-      // 预热只为下次打开，低优先级，不和当前页面的请求抢连接。
-      void fetch(moduleUrl(module.pluginId, module.moduleSha256), { priority: "low" })
-        .then((response) => response.blob())
-        .catch(() => undefined);
-    }
-  });
-}
-
-/** 按实际 HTTP 缓存选择导入路径，缺失时校验并执行当前目录的内联字节。 */
-async function importModule(
-  module: WebModulePayload,
-  cached: Map<string, string>,
-): Promise<WebModuleExports> {
-  const url = moduleUrl(module.pluginId, module.moduleSha256);
-  if (cached.get(module.pluginId) === module.moduleSha256 && !importedModuleUrls.has(url)) {
-    // 1. 本机摘要只说明执行过，不证明 HTTP 缓存仍在；提前刷新、缓存逐出和省流量都会缺缓存。
-    // 只查缓存，不为启动响应里已经携带的模块再等一次网络下载；未命中撤回提示，让空闲预热补缓存。
-    let response: Response;
-    try {
-      response = await fetch(url, { cache: "only-if-cached", mode: "same-origin" });
-    } catch (error) {
-      // Chromium 的缓存未命中返回 TypeError，而不是规范中的 504 响应。
-      if (!(error instanceof TypeError)) throw error;
-      cached.delete(module.pluginId);
-      return importModuleFromBytes(module);
-    }
-    await response.body?.cancel();
-    if (!response.ok) {
-      cached.delete(module.pluginId);
-      return importModuleFromBytes(module);
-    }
-    // 2. 当前目录已批准该模块；跨页面复用编译缓存，同一页面换目录仍创建新模块实例。
-    if (importedModuleUrls.has(url)) return importModuleFromBytes(module);
-    importedModuleUrls.add(url);
-    return (import(/* @vite-ignore */ url) as Promise<WebModuleExports>)
-      .catch(() => importModuleFromBytes(module));
-  }
-  return importModuleFromBytes(module);
-}
-
-// 不同模块常携带字节相同的样式表（共享底包分别打包）：按样式哈希引用计数共享同一个
-// <style>，最后一个使用者释放才移除。@scope 锚点是内容哈希，宿主元素本就各自带同一哈希。
-const installedStyles = new Map<string, { element: HTMLStyleElement; users: number }>();
-
-function installStyle(module: WebModulePayload): Disposer {
-  const scope = styleScopeId(module);
-  const existing = installedStyles.get(scope);
-  if (existing && existing.element.isConnected) {
-    existing.users += 1;
-    return once(() => releaseStyle(scope));
-  }
-  const style = document.createElement("style");
-  style.dataset.akashicModuleStyle = module.pluginId;
-  style.textContent = `@scope ([data-akashic-style="${scope}"]) {\n${module.stylesheet}\n}`;
-  document.head.appendChild(style);
-  installedStyles.set(scope, { element: style, users: 1 });
-  return once(() => releaseStyle(scope));
-}
-
-function releaseStyle(scope: string): void {
-  const installed = installedStyles.get(scope);
-  if (!installed) return;
-  installed.users -= 1;
-  if (installed.users > 0) return;
-  installedStyles.delete(scope);
-  installed.element.remove();
-}
-
-function styleScopeId(module: WebModulePayload): string {
-  return module.stylesheetSha256 ?? module.moduleSha256;
-}
-
-function disposeReverse(disposers: Disposer[]): void {
-  for (const dispose of [...disposers].reverse()) {
-    try { dispose(); } catch (error) { console.error("[web-host] cleanup failed", error); }
-  }
-  disposers.length = 0;
-}
-
-function once(dispose: Disposer): Disposer {
-  let active = true;
-  return () => {
-    if (!active) return;
-    active = false;
-    dispose();
-  };
-}
-
 function requireMountId(value: string, label: string): void {
   if (typeof value !== "string" || !/^[a-z][a-z0-9.-]*\.v[1-9][0-9]*$/.test(value)) {
     throw new Error(`${label} id is invalid: ${String(value)}`);
@@ -1200,19 +1008,4 @@ function requireEntryId(value: string): void {
 
 function asError(reason: unknown): Error {
   return reason instanceof Error ? reason : new Error(String(reason));
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function stringList(value: unknown): value is string[] {
-  return Array.isArray(value)
-    && new Set(value).size === value.length
-    && value.every((item) => typeof item === "string"
-      && /^[a-z][a-z0-9.-]*\.v[1-9][0-9]*$/.test(item));
-}
-
-function sameStrings(left: string[], right: string[]): boolean {
-  return left.length === right.length && left.every((item, index) => item === right[index]);
 }

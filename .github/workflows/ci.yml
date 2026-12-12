@@ -269,6 +269,14 @@ jobs:
           for path in modules:
               resolve_web_module(path.parent, path.name)
           PY
+          PYTHONPATH=. .venv/bin/python scripts/verify_web_delivery.py
+
+      - name: Verify shared components, theme updates and responsive layout
+        working-directory: synth
+        run: |
+          export CHROMIUM_PATH="$(command -v google-chrome)"
+          node scripts/webui-performance/verify-composition.mjs
+          CHROME_BIN="$CHROMIUM_PATH" npm run check:narrow-ui -- --fixture --widths 390,1365
 
       - name: Verify chat reconnect with Chromium and real HTTP/WS
         working-directory: synth

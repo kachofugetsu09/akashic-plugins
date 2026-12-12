@@ -49,7 +49,8 @@ import {
 } from "lucide-react";
 import type { ToolBlock } from "./chat-message";
 import { readToolIcon } from "./message-timeline";
-import { pluginToolIcon, usePluginUiCatalogVersion } from "./plugin-ui-runtime";
+import { pluginToolIcon } from "./plugin-ui-runtime";
+import { usePluginUiCatalogVersion } from "./plugin-ui-catalog";
 
 const LUCIDE_TOOL_ICONS: Record<string, LucideIcon> = {
   "activity": Activity,

@@ -1,12 +1,14 @@
 import { createRoot } from "react-dom/client";
-import { ensureStylesheet } from "@akashic/chat-app-v1";
-import { ModelPickerBody, type ChatModelRuntime, type ModelPickerBodyProps } from "./capsule-picker";
+import type { ModelPickerBodyProps } from "@akashic/models-ui-v1";
+import type { WebFactoryReader } from "@akashic/web-ui-v1";
 
-export type { ChatModelRuntime };
-
-// 设置页是原生 DOM：在浮层里挂载与聊天胶囊同一个选择器主体，返回卸载函数。
-export function mountModelPicker(host: HTMLElement, props: ModelPickerBodyProps): () => void {
-  ensureStylesheet();
+export function mountModelPicker(factories: WebFactoryReader, host: HTMLElement, props: ModelPickerBodyProps): () => void {
+  // COMPAT_V3_BRIDGE
+  if (!factories || !factories.has("model.picker.v1")) {
+    host.textContent = "选择模型需要更新界面插件，请运行 pkg upgrade ui conversation-ui。";
+    return () => host.replaceChildren();
+  }
+  const ModelPickerBody = factories.get("model.picker.v1");
   const root = createRoot(host);
   root.render(<ModelPickerBody {...props} />);
   return () => root.unmount();

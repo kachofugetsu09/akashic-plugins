@@ -177,6 +177,7 @@ export async function startDesktopFixtureServer(root, { port = 0, historyCount =
 
     if (request.method === "POST" && url.pathname === "/api/chat/plugin-ui/query") {
       const { method } = await readJson(request);
+      if (method === "usage.status") return sendJson(response, { status: null });
       return sendJson(response, method === "chat.models" ? desktopModels() : method === "call.latest" ? { call: null } : {});
     }
     if (url.pathname === "/api/chat/plugin-ui/asset") {
@@ -186,6 +187,8 @@ export async function startDesktopFixtureServer(root, { port = 0, historyCount =
     }
     if (webUi && url.pathname === "/api/chat/web-ui/bootstrap") return sendJson(response, webUi.bootstrap);
     if (webUi && url.pathname === "/api/chat/web-ui/state") return sendJson(response, webUi.state);
+    if (webUi && url.pathname === "/api/dashboard/plugins/install") return sendJson(response, { task: null });
+    if (webUi && url.pathname === "/api/dashboard/plugins") return sendJson(response, { plugins: [] });
     const api = fixtureApiResponse(url, messageCount);
     if (api !== undefined) return sendJson(response, api);
     let assetRoot = root;
@@ -195,9 +198,18 @@ export async function startDesktopFixtureServer(root, { port = 0, historyCount =
       assetRoot = dashboardRoot;
       requested = url.pathname.slice("/dashboard/assets/".length);
     } else requested = requested.replace(/^assets\//u, "");
-    if (chatAppRoot && url.pathname.startsWith("/assets/chat-app")) {
-      assetRoot = chatAppRoot;
-      requested = url.pathname.slice("/assets/".length);
+    const bundle = /^\/dashboard\/modules\/([a-f0-9]{64})\/(.*)$/u.exec(url.pathname);
+    if (webUi && bundle) {
+      const item = webUi.bootstrap.modules.find((entry) => entry.bundleSha256 === bundle[1]);
+      if (!item) return response.writeHead(404).end();
+      if (bundle[2] === "web_module.js") {
+        response.writeHead(200, { "content-type": "text/javascript" });
+        return response.end(readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), "../../plugins", item.directory, "web_module.js")));
+      }
+      if (!bundle[2].startsWith("static/web/")) return response.writeHead(404).end();
+      assetRoot = chatAppRoot ?? root;
+      requested = bundle[2].slice("static/web/".length);
+      if (requested === `style-${item.bundleStyleSha256}.css`) requested = "style.css";
     }
     const file = resolve(assetRoot, requested);
     if (!file.startsWith(`${assetRoot}${sep}`) || !existsSync(file) || !statSync(file).isFile()) {
@@ -297,6 +309,12 @@ function fixtureApiResponse(url, messageCount) {
   if (pathname === "/api/shell/state") return { status: "ready", configured: true, chatReady: true };
   if (pathname === "/api/chat/sessions") return desktopSessions(messageCount);
   if (pathname === "/api/chat/navigation/pins") return { pins: [], sessions: [] };
+  // 通过真实设置路由嵌入模型页，允许窄屏验收从设置重新进入引导。
+  if (pathname === "/api/dashboard/onboarding/catalog") return {
+    groups: [{ key: "models", title: "模型", required: true, pitch: "选择对话模型", benefit: "开始对话", preview: [] }],
+    steps: [{ id: "models", title: "模型", group: "models", group_title: "模型", route: "models" }],
+  };
+  if (pathname === "/api/dashboard/onboarding/status/models") return { enabled: true, ready: true };
   if (pathname === "/api/dashboard/models/catalog") return desktopModelCatalog();
   if (pathname === "/api/chat/plugin-ui/catalog") return pluginUiCatalog;
   if (pathname === "/api/runtime/host-bridge") return { state: "healthy" };

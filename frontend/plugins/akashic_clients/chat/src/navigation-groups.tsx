@@ -1,16 +1,17 @@
+import { useChatFactories } from "./chat-factories";
 import { ChevronDown, Folder, FolderOpen, FolderPlus, Plus, SlidersHorizontal, Sparkles } from "lucide-react";
-import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import type { NavigationControls, NavigationForm, NavigationFormControls, NavigationGroup, NavigationGroupView } from "@akashic/chat-ui-v1";
 import { foregroundOverlay } from "@akashic/web-ui-v1";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { NavigationRowMenu, type NavigationRowAction } from "./navigation-row-menu";
+import type { NavigationRowAction } from "@akashic/space-ui-v1";
 import { IconSwap } from "./icon-swap";
-import { SessionStatusLabel, SessionStatusMark, summarizeStatus, type SessionStatus } from "./session-status-mark";
-import { MarqueeText } from "./marquee-text";
-import { followingInView, motionTiming, settle, slideClose, slideOpen } from "./motion";
-import { keepAt } from "./tool-result-view";
-import { NavigationGroupMount, PluginUiSlot, navigationGroupSources, navigationGroupsPending, onPageShown, onPluginUiSlotInvalidated, usePluginUiCatalogVersion, type NavigationGroupSource } from "./plugin-ui-runtime";
+import { SessionStatusLabel, summarizeStatus, type SessionStatus } from "./session-status-mark";
+import { NavigationGroupMount, PluginUiSlot, navigationGroupSources, navigationGroupsPending, type NavigationGroupSource } from "./plugin-ui-runtime";
+import { usePluginUiCatalogVersion } from "./plugin-ui-catalog";
+import { onPageShown } from "./plugin-ui-visibility";
+import { onPluginUiSlotInvalidated } from "./plugin-ui-events";
 import { InvokePluginRender, SafePluginBoundary } from "./chat-kernel-react";
 import { createScopeFields } from "./scope-fields";
 import { useScopeMeta } from "./scope-meta-store";
@@ -371,86 +372,12 @@ export function GroupNavigationRow({
   searching?: boolean;
   renderSession?: (item: GroupSessionItem) => ReactNode;
 }) {
+  const { MarqueeText, NavigationRowMenu, SessionStatusMark, SidebarDisclosure } = useChatFactories();
   // 折叠时分组行汇总会话状态，展开后状态回到各自的会话前。
   const collapsedStatus = open ? undefined : summarizeStatus(items.map((item) => item.status));
   // 状态消失时图标还要淡出：退场期间 b 槽沿用上一个状态，不立刻变空。
   const [lastStatus, setLastStatus] = useState<SessionStatus | undefined>(collapsedStatus);
   if (collapsedStatus && collapsedStatus !== lastStatus) setLastStatus(collapsedStatus);
-  // 只有用户显式点按开合（非初始挂载、非搜索驱动）才播展开 / 收起动画；
-  // 搜索打开或离开搜索时 instant 置位，开合直接落位，下一帧恢复。
-  const [wasOpen, setWasOpen] = useState(open);
-  const [wasSearching, setWasSearching] = useState(searching);
-  const [closing, setClosing] = useState(false);
-  const [instant, setInstant] = useState(open || searching);
-  if (open !== wasOpen || searching !== wasSearching) {
-    const searchChanged = searching !== wasSearching;
-    setWasOpen(open);
-    setWasSearching(searching);
-    if (searching || searchChanged) {
-      if (closing) setClosing(false);
-      if (!instant) setInstant(true);
-    } else {
-      if (instant) setInstant(false);
-      if (!open) setClosing(true);
-      else if (closing) setClosing(false);
-    }
-  }
-  useEffect(() => {
-    if (!instant || searching) return;
-    const frame = window.requestAnimationFrame(() => setInstant(false));
-    return () => window.cancelAnimationFrame(frame);
-  }, [instant, searching]);
-  // 开合走合成线程（design.md §2.3）：展开在内容挂上之后、收起在卸载之前，都在绘制前起步；
-  // 收起时下方项目用 transform 盖上来，动画结束才卸载，卸载的同一次提交里撤掉 transform，位置与终点重合。
-  const hostRef = useRef<HTMLDivElement>(null);
-  const disclosureRef = useRef<HTMLDivElement>(null);
-  const collapseAnchorRef = useRef<number | null>(null);
-  const motionRef = useRef<Animation[]>([]);
-  const previousOpen = useRef(open);
-  useLayoutEffect(() => {
-    const before = previousOpen.current;
-    previousOpen.current = open;
-    // 1. 搜索驱动（instant）时无论 open 变没变都先结算在途动画：开合途中进入搜索，遮盖、透明度、位移都不能留。
-    if (instant) {
-      settle(motionRef.current);
-      motionRef.current = [];
-      return;
-    }
-    if (before === open) return;
-    settle(motionRef.current);
-    motionRef.current = [];
-    const host = hostRef.current;
-    const disclosure = disclosureRef.current;
-    const content = disclosure?.firstElementChild;
-    if (!host || !disclosure || !(content instanceof HTMLElement)) return;
-    const height = disclosure.getBoundingClientRect().height;
-    const boundary = host.closest(".chat-sidebar__navigation") ?? document.body;
-    const followers = followingInView(host, boundary, height);
-    if (open) {
-      collapseAnchorRef.current = null;
-      motionRef.current = slideOpen(host, followers, content, height, motionTiming(host, "open"));
-      return;
-    }
-    // 2. 滚到底或从吸顶行收起时，直接落位并由 keepAt 把标题行留在点击处，不做整段超长列表的位移覆盖。
-    const clamped = collapseAnchorRef.current !== null
-      || boundary.scrollTop > Math.max(0, boundary.scrollHeight - height - boundary.clientHeight) + 1;
-    const animations = clamped ? [] : slideClose(host, followers, content, height, motionTiming(host, "close"));
-    motionRef.current = animations;
-    if (!animations.length) setClosing(false);
-    else void animations[0].finished.then(() => { if (motionRef.current === animations) setClosing(false); }, () => undefined);
-  }, [open, instant]);
-  useLayoutEffect(() => {
-    if (open || closing) return;
-    settle(motionRef.current);
-    motionRef.current = [];
-    const anchor = collapseAnchorRef.current;
-    collapseAnchorRef.current = null;
-    if (anchor !== null) {
-      const row = hostRef.current?.querySelector<HTMLElement>(":scope > .navigation-group__row") ?? null;
-      keepAt(row, anchor);
-    }
-  }, [open, closing]);
-  useEffect(() => () => settle(motionRef.current), []);
   // 项目内默认只铺前几条：一个项目攒下几十支会话时，全铺会把侧栏占满。
   // 搜索不做截断——匹配到的行都该在结果里；离开搜索后回到折叠态。
   const [allShown, setAllShown] = useState(false);
@@ -514,7 +441,7 @@ export function GroupNavigationRow({
   }, [hoverCard, clearHoverCard]);
   useEffect(() => () => clearHoverCard(), [clearHoverCard]);
 
-  return <div ref={hostRef} className={`navigation-group${active ? " active" : ""}${open || closing ? " is-open" : ""}`} data-group-key={groupKey(groupRef)}>
+  const header = (
     <NavigationRowMenu title={group.label} className="navigation-group__row" actions={[
       { label: "新建对话", icon: <Plus size={18} aria-hidden="true" />, onSelect: onNewChat },
       ...(actions ?? []),
@@ -523,14 +450,6 @@ export function GroupNavigationRow({
       <button ref={openButtonRef} type="button" className="navigation-group__open" data-row-primary=""
         onClick={searching ? undefined : () => {
           clearHoverCard();
-          if (open) {
-            const host = hostRef.current;
-            const row = host?.querySelector<HTMLElement>(":scope > .navigation-group__row") ?? null;
-            const stuck = Boolean(host && row && row.getBoundingClientRect().top - host.getBoundingClientRect().top > 1);
-            collapseAnchorRef.current = stuck && row ? row.getBoundingClientRect().top : null;
-          } else {
-            collapseAnchorRef.current = null;
-          }
           onToggle();
         }}
         onPointerEnter={(event) => scheduleHoverCard(event.pointerType)}
@@ -560,35 +479,31 @@ export function GroupNavigationRow({
         <Plus size={14} aria-hidden="true" />
       </button>
     </NavigationRowMenu>
-    {open || closing ? <div ref={disclosureRef}
-      className={`navigation-group__disclosure${open ? " open" : ""}`}
-      aria-hidden={!open}
-      inert={!open ? true : undefined}>
-      <div className="navigation-group__disclosure-inner">
-        <nav className="navigation-group__sessions" aria-label={`${group.label} 的对话`}>
-          {searching && !items.some((item) => !item.hidden) ? <small className="navigation-group__hint">没有匹配的对话</small> : null}
-          {visibleItems.map((session) => renderSession ? <Fragment key={session.id}>{renderSession(session)}</Fragment> : <button key={session.id} type="button"
-            className={`group-session ${session.active ? "active" : ""}`}
-            hidden={session.hidden || undefined}
-            aria-current={session.active ? "true" : undefined}
-            aria-busy={pendingSessionId === session.id || undefined}
-            title={session.title}
-            onClick={() => onSelectSession(session.id)}
-            onPointerEnter={() => onPrefetchSession?.(session.id)}
-            onFocus={() => onPrefetchSession?.(session.id)}>
-            <span className="group-session__title" data-akashic-private="title"><MarqueeText>{session.title}</MarqueeText></span>
-            <SessionStatusMark status={session.status} />
-          </button>)}
-          {/* 截断行跟在最后一条会话后面；展开后原地换成“收起”，位置不动。 */}
-          {truncated ? <button type="button" className="group-session group-session--more" aria-expanded={allShown}
-            onClick={() => setAllShown((value) => !value)}>
-            <ChevronDown size={14} aria-hidden="true" />
-            <span>{allShown ? "收起" : `展开更多（${items.length - GROUP_SESSION_LIMIT}）`}</span>
-          </button> : null}
-        </nav>
-      </div>
-    </div> : null}
-  </div>;
+  );
+  return <SidebarDisclosure open={open} instant={searching} header={header}
+    groupKey={groupKey(groupRef)} className={active ? "active" : undefined}>
+    <nav className="navigation-group__sessions" aria-label={`${group.label} 的对话`}>
+      {searching && !items.some((item) => !item.hidden) ? <small className="navigation-group__hint">没有匹配的对话</small> : null}
+      {visibleItems.map((session) => renderSession ? <Fragment key={session.id}>{renderSession(session)}</Fragment> : <button key={session.id} type="button"
+        className={`group-session ${session.active ? "active" : ""}`}
+        hidden={session.hidden || undefined}
+        aria-current={session.active ? "true" : undefined}
+        aria-busy={pendingSessionId === session.id || undefined}
+        title={session.title}
+        onClick={() => onSelectSession(session.id)}
+        onPointerEnter={() => onPrefetchSession?.(session.id)}
+        onFocus={() => onPrefetchSession?.(session.id)}>
+        <span className="group-session__title" data-akashic-private="title"><MarqueeText>{session.title}</MarqueeText></span>
+        <SessionStatusMark status={session.status} />
+      </button>)}
+      {/* 截断行跟在最后一条会话后面；展开后原地换成“收起”，位置不动。 */}
+      {truncated ? <button type="button" className="group-session group-session--more" aria-expanded={allShown}
+        onClick={() => setAllShown((value) => !value)}>
+        <ChevronDown size={14} aria-hidden="true" />
+        <span>{allShown ? "收起" : `展开更多（${items.length - GROUP_SESSION_LIMIT}）`}</span>
+      </button> : null}
+    </nav>
+  </SidebarDisclosure>;
 }
 
 type Submit = Parameters<NavigationFormControls["onSubmit"]>[0];
