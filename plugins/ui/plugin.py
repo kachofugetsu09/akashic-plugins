@@ -158,7 +158,6 @@ class Ui:
     async def register(
         self, ctx: Context, *, web: str | None = None, dashboard: Callable[[], ModuleType] | None = None,
         requires: tuple[str, ...] = (), provides: tuple[str, ...] = (),
-        theme_only: bool = False,
         contract_digests: Mapping[str, str] | None = None,
         navigation_paths: tuple[str, ...] = (),
         configuration_key: ServiceKey[Configuration] | None = None,
@@ -184,8 +183,6 @@ class Ui:
             raise ValueError("Web contract digest 必须是 SHA-256")
         if set(digests) - (set(requires) | set(provides)):
             raise ValueError("Web contract digest 没有对应声明")
-        if theme_only and (web is None or dashboard or configuration_key or requires or provides):
-            raise ValueError("纯配色模块只能登记 Web 入口")
         if web is None and (requires or provides or digests):
             raise ValueError("Web contract 必须属于 Web 模块")
 
@@ -194,10 +191,12 @@ class Ui:
         module = None
         if web is not None:
             _path(root, web, ".js")
-            asset = resolve_web_module(root, web, theme_only=theme_only, requires=requires, provides=provides,
+            asset = resolve_web_module(root, web, requires=requires, provides=provides,
                                        contract_digests=tuple(sorted(digests.items())),
                                        fact_root=ctx.runtime.data_dir / "web-module-facts")
             assert asset is not None
+            if asset.theme_only and (dashboard or configuration_key or requires or provides):
+                raise ValueError("纯配色模块只能登记 Web 入口")
             module = WebModuleDescriptor(
                 owner, registration_uuid, ctx.runtime.generation_id, asset,
             )

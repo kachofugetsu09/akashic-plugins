@@ -161,7 +161,7 @@ try {
       ctx.factories.provide("model.capsule.v1", () => createElement("button", {id:"custom-picker"}, "自定义模型"), 10);
       const Box = ({children}) => createElement("div", null, children);
       ctx.factories.provide("space.sidebar.v1", {
-        SidebarToolbar: ({children}) => createElement("div", {"data-custom-toolbar":""}, children),
+        SidebarToolbar: ({children}) => createElement("div", {"data-custom-toolbar":""}, "自定义侧栏", children),
         SidebarBrandCard: Box, SidebarSearchBar: Box, SidebarSpaceDock: Box,
         SidebarDisclosure: Box, SidebarScrollArea: Box, SidebarFooter: Box,
         NavigationRowMenu: Box, SessionStatusMark: Box,

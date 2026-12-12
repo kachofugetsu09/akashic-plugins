@@ -6,6 +6,9 @@ import json
 import os
 import re
 import sys
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import cast
 from functools import lru_cache
 from importlib import metadata as importlib_metadata
 from pathlib import Path
@@ -14,7 +17,7 @@ from types import MappingProxyType
 import tree_sitter_javascript
 from tree_sitter import Language, Node, Parser, Query, QueryCursor
 
-from plugins.ui.contract import WebBundle, WebModuleAsset, WebModuleDescriptor, WebUiCatalog
+from plugins.ui.contract import WebModuleAsset, WebModuleDescriptor, WebUiCatalog
 
 
 HOST_PROTOCOL_VERSION = 4
@@ -40,15 +43,43 @@ _WEB_MODULE_IMPORTS = frozenset(
 )
 
 
+@dataclass(frozen=True)
+class WebBundle:
+    digest: str
+    files: Mapping[str, bytes]
+
+    @property
+    def base(self) -> str:
+        return f"/dashboard/modules/{self.digest}/"
+
+
+@dataclass(frozen=True)
+class BrowserAsset(WebModuleAsset):
+    """仅供浏览器目录读取。保持进程级 UI 服务合同与旧版相同。"""
+
+    theme_only: bool = False
+    bundle: WebBundle | None = None
+
+
+def _module_kind(entry: Path) -> str:
+    config = entry.with_suffix(".json")
+    if not config.exists():
+        return "module"
+    if config.is_symlink() or not config.is_file():
+        raise RuntimeError("界面模块声明必须为同目录普通文件")
+    raw = json.loads(_read_text(config, 1024, "web module metadata"))
+    if raw not in ({"kind": "theme"}, {"kind": "bundle"}):
+        raise RuntimeError("界面模块声明只支持 theme 和 bundle")
+    return raw["kind"]
+
+
 _FILE_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*\.(?:m?js|css|woff2?|ttf|svg|png|webp|json|txt|wasm)")
 _MAX_BUNDLE_BYTES = 64 * 1024 * 1024
 
 
-def _read_bundle(root: Path, module: str) -> WebBundle | None:
+def _read_bundle(root: Path, module: str) -> WebBundle:
     """冻结同包分块。路由只查这份字节表，不拼接请求路径或重读磁盘。"""
     folder = root / "static/web"
-    if not folder.exists():
-        return None
     if folder.is_symlink() or folder.parent.is_symlink() or not folder.is_dir():
         raise RuntimeError("插件 web 分块目录无效")
     files = {"web_module.js": module.encode()}
@@ -113,9 +144,8 @@ def resolve_web_module(
     requires: tuple[str, ...] = (),
     provides: tuple[str, ...] = (),
     contract_digests: tuple[tuple[str, str], ...] = (),
-    theme_only: bool = False,
     fact_root: Path | None = None,
-) -> WebModuleAsset | None:
+) -> BrowserAsset | None:
     """Freeze one browser module and its Host SDK imports inside the artifact."""
 
     if declared is None:
@@ -136,8 +166,10 @@ def resolve_web_module(
     # COMPAT_V3_BRIDGE 保留一个发布周期。记录仍使用旧入口的已安装插件。
     if "@akashic/chat-app-v1" in module:
         logging.getLogger(__name__).warning("deprecated_web_sdk sdk=chat-app-v1 plugin=%s", root.name)
-    bundle = _read_bundle(root, module)
-    if bundle and (theme_only or declared != "web_module.js"):
+    kind = _module_kind(raw_module)
+    theme_only = kind == "theme"
+    bundle = _read_bundle(root, module) if kind == "bundle" else None
+    if bundle and declared != "web_module.js":
         raise RuntimeError("分块只能属于普通 web_module.js")
     _validate_javascript_module(module, fact_root=fact_root, bundle=bundle)
     if bundle:
@@ -181,7 +213,7 @@ def resolve_web_module(
         separators=(",", ":"),
         sort_keys=True,
     )
-    return WebModuleAsset(
+    return BrowserAsset(
         module=module,
         module_sha256=_sha256_text(module),
         module_bytes=module_bytes,
@@ -241,8 +273,8 @@ def encode_web_ui_bootstrap(catalog: WebUiCatalog, snapshot_id: str, *, assistan
             {
                 "pluginId": item.plugin_id,
                 "generationId": item.generation_id,
-                "themeOnly": item.asset.theme_only,
-                "bundleSha256": item.asset.bundle.digest if item.asset.bundle else None,
+                "themeOnly": asset.theme_only,
+                "bundleSha256": asset.bundle.digest if asset.bundle else None,
                 "module": item.asset.module,
                 "moduleSha256": item.asset.module_sha256,
                 "moduleBytes": item.asset.module_bytes,
@@ -255,6 +287,7 @@ def encode_web_ui_bootstrap(catalog: WebUiCatalog, snapshot_id: str, *, assistan
                 "contractSha256": item.asset.contract_sha256,
             }
             for item in catalog.modules
+            for asset in (cast(BrowserAsset, item.asset),)
         ],
     }
     return json.dumps(

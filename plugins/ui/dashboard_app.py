@@ -3,6 +3,7 @@ from __future__ import annotations
 import html as html_escape
 import logging
 import mimetypes
+from typing import cast
 from collections.abc import Callable
 from pathlib import Path
 import re
@@ -11,6 +12,8 @@ from fastapi import FastAPI, Request
 from fastapi.responses import Response
 from core.common.file_io import run_file_io
 from plugins.ui.contract import CompressedStaticFiles, UiBranding, WebUiCatalog
+
+from .web import BrowserAsset
 
 logger = logging.getLogger(__name__)
 
@@ -51,7 +54,9 @@ class _DashboardAccessLogFilter(logging.Filter):
 
 
 def _install_dashboard_access_log_filter() -> None:
-    access_logger = logging.getLogger("uvicorn.access")
+    access_from .web import BrowserAsset
+
+logger = logging.getLogger("uvicorn.access")
     if any(
         isinstance(filter_, _DashboardAccessLogFilter)
         for filter_ in access_logger.filters
@@ -83,7 +88,7 @@ def create_dashboard_app(static_dir: Path, *, catalog: Callable[[], WebUiCatalog
         """只提供活动目录批准的完整构建，旧版本不能命中新版同名文件。"""
         if catalog is not None:
             for item in catalog().modules:
-                bundle = item.asset.bundle
+                bundle = cast(BrowserAsset, item.asset).bundle
                 if bundle and bundle.digest == digest and name in bundle.files:
                     return Response(bundle.files[name], media_type=mimetypes.guess_type(name)[0] or "application/octet-stream",
                                     headers={"Cache-Control": "public, max-age=31536000, immutable",
@@ -125,7 +130,7 @@ def create_dashboard_app(static_dir: Path, *, catalog: Callable[[], WebUiCatalog
             links = "".join(
                 f'<link rel="modulepreload" href="{bundle.base}web_module.js">'
                 f'<link rel="preload" as="style" href="{bundle.base}static/web/style.css">'
-                for item in catalog().modules if (bundle := item.asset.bundle)
+                for item in catalog().modules if (bundle := cast(BrowserAsset, item.asset).bundle)
             )
             html = html.replace("</head>", links + "</head>", 1)
         return Response(content=html, media_type="text/html", headers={"Cache-Control": "no-store"})
