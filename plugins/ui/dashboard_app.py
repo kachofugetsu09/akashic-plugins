@@ -54,9 +54,7 @@ class _DashboardAccessLogFilter(logging.Filter):
 
 
 def _install_dashboard_access_log_filter() -> None:
-    access_from .web import BrowserAsset
-
-logger = logging.getLogger("uvicorn.access")
+    access_logger = logging.getLogger("uvicorn.access")
     if any(
         isinstance(filter_, _DashboardAccessLogFilter)
         for filter_ in access_logger.filters
