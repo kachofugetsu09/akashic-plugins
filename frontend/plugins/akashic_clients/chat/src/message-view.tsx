@@ -47,7 +47,7 @@ import type {
   ToolBlock,
 } from "./chat-message";
 import type { ModelAttempt, OwnerPart, ReplyActivity, TimelineAttachment, TimelineMessage, TimelinePart } from "./message-timeline";
-import { userInput, timelineReply, timelineTruncated, timelineToolOutput, historyTranscript, isPartOnlyMessage, isTimelinePartVisible, needsBeforeReasoningFallback } from "./message-timeline";
+import { userInput, timelineText, timelineReply, timelineTruncated, timelineToolOutput, historyTranscript, isPartOnlyMessage, isTimelinePartVisible, needsBeforeReasoningFallback } from "./message-timeline";
 import { MessageReplyReference } from "./message-actions";
 import { StaticMessageResponse, richRendererFallback } from "./static-message-response";
 import type { MessageResponseProps } from "@/components/ai-elements/message-response";
@@ -864,6 +864,13 @@ export function TimelineMessageView({ message, lookupMessage, toolResults, onNav
       : <SentAttachments items={strip.map(timelineAttachmentItem)} /> : null}
     {figures.map((ref, index) => <Fragment key={`${ref.artifact_id}:${index}`}>{attachment(ref.artifact_id)}</Fragment>)}
   </>;
+  const parts = body.kind === "control" || hasFlow ? null : <UserTextClamp enabled={body.kind === "input"}>{body.parts.map((part, index) => ({ part, index })).sort((left, right) =>
+          flowRank(right.part) + Number(right.part.kind === "history.transcript")
+          - flowRank(left.part) - Number(left.part.kind === "history.transcript"))
+          .map(({ part, index }) => isTimelinePartVisible(part) && !(input && part.kind === "artifact_ref") && !((hideBody || (attachmentResult && !renderAttachment)) && part.kind === "text") && !((hideProcess || inlineReply) && (("display" in part && part.display === "thinking") || part.kind === "tool_call")) && !(hideProcess && part.kind === "history.transcript") ? <div key={index} data-part-index={index} tabIndex={-1}>
+          <TimelinePartView part={part} origin={message} toolResult={body.kind === "tool_result" && !attachmentResult} userInput={input} attachment={attachment} lookupMessage={lookupMessage} canLoadReferences={canLoadReferences}
+            onNavigate={onNavigate} onError={onError} processStartContent={leadingContent} hideTranscriptProcess={inlineReply} />
+        </div> : null)}</UserTextClamp>;
   const emptyBubble = input && !leadingContent && !leadingProcess && !afterBody && body.parts.every((part) => !isTimelinePartVisible(part)
     || (!("display" in part) && (part.kind === "artifact_ref" || (part.kind === "text" && !part.value.trim()))));
   // 不是用户写下的输入（定时任务、唤醒、子代理等任何插件发起）靠左显示成一条事件行。
@@ -887,21 +894,16 @@ export function TimelineMessageView({ message, lookupMessage, toolResults, onNav
       </p> : <p className="timeline-control-note">
         {/* 暂停、恢复、放弃是轮次里的一个事件，不是一段回复：一行次级小字即可。 */}
         {controlLabels[body.action]}{body.reason ? ` · ${body.reason}` : ""}
-      </p> : hasFlow ? null : <>
+      </p> : body.kind === "tool_result" && !attachmentResult && !lookupMessage(body.call_ref.message_id)
+        ? <UnpairedResult message={message} label={outcomeLabels[body.outcome]}>{parts}</UnpairedResult>
+        : hasFlow ? null : <>
         {body.kind === "tool_result" && !attachmentResult ? <div className="timeline-result-heading">
           <strong>工具结果 · {outcomeLabels[body.outcome]}</strong>
-          <button type="button" onClick={() => onNavigate(body.call_ref.message_id, body.call_ref.part_index)}
-            disabled={!lookupMessage(body.call_ref.message_id)}>
-            {lookupMessage(body.call_ref.message_id) ? "查看调用" : "调用不在当前记录中"}
+          <button type="button" onClick={() => onNavigate(body.call_ref.message_id, body.call_ref.part_index)}>
+            查看调用
           </button>
         </div> : null}
-        <UserTextClamp enabled={body.kind === "input"}>{body.parts.map((part, index) => ({ part, index })).sort((left, right) =>
-          flowRank(right.part) + Number(right.part.kind === "history.transcript")
-          - flowRank(left.part) - Number(left.part.kind === "history.transcript"))
-          .map(({ part, index }) => isTimelinePartVisible(part) && !(input && part.kind === "artifact_ref") && !((hideBody || (attachmentResult && !renderAttachment)) && part.kind === "text") && !((hideProcess || inlineReply) && (("display" in part && part.display === "thinking") || part.kind === "tool_call")) && !(hideProcess && part.kind === "history.transcript") ? <div key={index} data-part-index={index} tabIndex={-1}>
-          <TimelinePartView part={part} origin={message} toolResult={body.kind === "tool_result" && !attachmentResult} userInput={input} attachment={attachment} lookupMessage={lookupMessage} canLoadReferences={canLoadReferences}
-            onNavigate={onNavigate} onError={onError} processStartContent={leadingContent} hideTranscriptProcess={inlineReply} />
-        </div> : null)}</UserTextClamp>
+        {parts}
       </>}
       {timelineTruncated(message) ? <p className="timeline-control-note">回答达到长度上限，已在此中断</p> : null}
       {afterBody}
@@ -1133,6 +1135,22 @@ function TimelinePartView({ part, origin, toolResult = false, userInput = false,
     }
     case "tool_call": return <TimelineToolCallRow name={part.name} arguments={part.arguments} />;
   }
+}
+
+// 已无前页或独立查看记录时仍可查阅缺少调用的结果，但绝不自动展开原始日志。
+function UnpairedResult({ message, label, children }: { message: TimelineMessage; label: string; children: ReactNode }) {
+  const [open, setOpen] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const findText = useCallback(() => timelineText(message), [message]);
+  const matches = useFindRegion(trigger, open, findText, setOpen);
+  return <div className="timeline-details" data-disclosure-root="" data-open={open || undefined}>
+    <button ref={trigger} type="button" className="timeline-details__trigger" data-disclosure-trigger="" aria-expanded={open}
+      onClick={() => setOpen(current => !current)}>
+      <ChevronDown className={`timeline-details__chevron${open ? " open" : ""}`} size={14} aria-hidden="true" />
+      <span>工具结果 · {label}</span><FindRegionCount count={matches} />
+    </button>
+    <Disclosure open={open}>{open ? children : null}</Disclosure>
+  </div>;
 }
 
 function TimelineToolCallRow({ name, arguments: args }: { name: string; arguments: unknown }) {

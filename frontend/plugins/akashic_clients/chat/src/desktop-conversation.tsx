@@ -1,7 +1,7 @@
 import { focusMessagePart } from "./message-actions";
 import { registerFindNavigation } from "./thread-find";
 import { copyText } from "./copy-text";
-import { timelineVisibleMessages, timelineFailureRetries, timelineToolResults, timelineReplyGroups, timelineAnchorIndexes, timelineInputStarts, timelineSourceKey, timelineSourceRefreshTokens, needsBeforeReasoningFallback, isPartOnlyMessage, type ReplyActivity } from "./message-timeline";
+import { timelineDeliversAttachment, timelineVisibleMessages, timelineFailureRetries, timelineToolResults, timelineReplyGroups, timelineAnchorIndexes, timelineInputStarts, timelineSourceKey, timelineSourceRefreshTokens, needsBeforeReasoningFallback, isPartOnlyMessage, type ReplyActivity } from "./message-timeline";
 import { userInput, timelineReply, timelineReplyText, timelineText, type TimelineMessage, type TimelineReply } from "./message-timeline";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useStickToBottomContext } from "use-stick-to-bottom";
@@ -297,13 +297,14 @@ export function messageDayKey(value: string | undefined): string {
   return Number.isNaN(date.getTime()) ? "" : `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`;
 }
 
-/** 分页可能恰好切在工具调用与结果之间：窗口开头的结果找不到调用，只能孤零零显示成"调用不在当前记录中"。
- * 还有更早历史时先不画，等上一页载入后它会并回所属调用；已到对话开头才按原样显示。 */
-export function withoutLeadingOrphanResults(messages: TimelineMessage[], hasMore: boolean): TimelineMessage[] {
+/** 缓存或分段历史里，结果前面还可能有提问或控制消息。按引用判断，不依赖它是否排在第一行。
+ * 等更早的调用载入后由时间线正常配对；交付给用户的文件不能随过程隐藏。 */
+export function withoutOrphanResults(messages: TimelineMessage[], hasMore: boolean): TimelineMessage[] {
   if (!hasMore) return messages;
-  let start = 0;
-  while (start < messages.length && messages[start].body.kind === "tool_result") start += 1;
-  return start ? messages.slice(start) : messages;
+  const ids = new Set(messages.map(message => message.id));
+  const kept = messages.filter(message => message.body.kind !== "tool_result"
+    || timelineDeliversAttachment(message) || ids.has(message.body.call_ref.message_id));
+  return kept.length === messages.length ? messages : kept;
 }
 
 /** 今天、昨天直接说；同年写"10月14日周二"，跨年补全年份。"10/14" 这类斜杠日期在中文里读起来像分数。 */

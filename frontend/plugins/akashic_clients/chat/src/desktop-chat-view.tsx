@@ -14,7 +14,7 @@ import { ComposerStatsLine } from "./composer-stats-line";
 import { ThinkingPlaceholder } from "./thinking-placeholder";
 import { DesktopComposer, type ComposerApi } from "./desktop-composer";
 import { onWorkbenchQuote } from "./shell-workbench";
-import { DesktopConversationMessages, DesktopTimelineMessages, messageDayKey, withoutLeadingOrphanResults } from "./desktop-conversation";
+import { DesktopConversationMessages, DesktopTimelineMessages, messageDayKey, withoutOrphanResults } from "./desktop-conversation";
 import { ReplyActivityView } from "./message-view";
 import { useReplyImagePopup } from "./media-popup";
 import { NewChatIcon } from "./new-chat-icon";
@@ -100,7 +100,7 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
     return () => window.clearTimeout(timer);
   }, [generating, steers.length, returnSteers]);
   const shownHasMore = historyWindow ? historyWindow.olderSeq !== null : historyHasMore;
-  const pagedTimeline = useMemo(() => withoutLeadingOrphanResults(shownTimeline, shownHasMore),
+  const pagedTimeline = useMemo(() => withoutOrphanResults(shownTimeline, shownHasMore),
     [shownHasMore, shownTimeline]);
   // 选了回复引用就是要开始写：焦点直接进输入框（触屏会弹出键盘），不必再点一次。
   const replyTo = useCallback((reply: TimelineReply) => {
