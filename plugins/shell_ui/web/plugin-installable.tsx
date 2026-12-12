@@ -7,7 +7,7 @@ export interface Package { id: string; name: string; desc: string; requires: str
 export interface Group { id: string; title: string; description: string; packages: Package[]; source: string | null; private: boolean }
 export interface Outcome { name: string; result: string; detail: string }
 export interface Task {
-  name: string; names: string[]; state: "running" | "succeeded" | "failed" | "unknown"; exit_code: number | null; first_install: boolean;
+  name: string; names: string[]; state: "running" | "succeeded" | "failed" | "unknown"; exit_code: number | null;
   outcomes: Outcome[]; progress: { done: number; total: number; current: string } | null; tail: string[];
 }
 export type Http = WebHostContextV1["http"];

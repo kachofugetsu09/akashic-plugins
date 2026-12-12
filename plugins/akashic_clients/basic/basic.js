@@ -328,13 +328,13 @@ async function boot() {
   };
   $("menu").onclick = (event) => { event.stopPropagation(); $("app").classList.toggle("drawer"); };
   document.querySelector("main").addEventListener("click", () => $("app").classList.remove("drawer"));
-  installSettings({ loadModels, connectModel, refresh: () => renderTimeline(false), synced: syncOverlays });
+  installSettings({ loadModels, connectModel, synced: syncOverlays });
   // 包登记或卸载后重画会话列表、标题和时间线；首屏数据读完之前、会话历史还在读时不画时间线，
-  // 用户正在填的连模型卡和首装卡也不重画，免得清掉输入。
+  // 用户正在填的连模型卡也不重画，免得清掉输入。
   const refreshViews = () => {
     if (!state.ready) return;
     renderList();
-    if (!state.loading && !$("connect") && !$("pick")) renderTimeline(false);
+    if (!state.loading && !$("connect")) renderTimeline(false);
   };
   startHost({ openSession, openSettings, refreshViews, setFilter: (query) => { state.filter = query; renderList(); } });
   try { await loadModels(); } catch (error) { toast(error.message); }

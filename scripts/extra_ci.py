@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""extra 仓库的构建与发布胶水：只负责合成源码、记录分支前后状态、带租约推送；构建与 release 提交逻辑全在固定版本 Core 的 scripts/pkg_fixture_repo.py。"""
+"""官方插件的合成门禁、独立前端构建、确定性 release/index 和带租约发布。"""
 
 from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-import importlib.util
 import io
 import json
 import os
@@ -14,22 +13,14 @@ import shutil
 import subprocess
 import sys
 import tarfile
-import tempfile
 import time
+import tomllib
 
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from extra_index import build_index  # noqa: E402
-# 与 Core 相同的相对布局：业务插件前端已随插件归属在 plugins/<name>/web/ 下。
-OVERLAY_DIRS = ("plugins", "tests")
-EXTRA_TIERS_FILE = "extra_tiers.toml"
-# 用户界面入口与 Agent operation 一对一门禁的 extra 清单；合成树里与 Core 清单合并检查。
-PARITY_FILE = "interaction_parity.extra.json"
-_COMMIT_ENV = {
-    "GIT_AUTHOR_NAME": "extra-ci", "GIT_AUTHOR_EMAIL": "extra-ci@akashic.invalid",
-    "GIT_COMMITTER_NAME": "extra-ci", "GIT_COMMITTER_EMAIL": "extra-ci@akashic.invalid",
-}
+from release_package import stage_tree  # noqa: E402
 
 
 # 运行命令；失败直接抛出，输出透传。
@@ -44,29 +35,36 @@ def plugin_names(root: Path = ROOT) -> list[str]:
     return sorted(p.name for p in (root / "plugins").iterdir() if p.is_dir() and not p.name.startswith((".", "_")))
 
 
-# 合成源码：固定版本 Core 的提交树，加 extra 的插件、前端与测试覆盖同名目录，提交成一个临时仓库。
+# 仅借用固定的 SDK、测试环境和门禁；Core 中可能仍有旧版同名目录，不能合并。
 def compose(core: Path, ref: str, out: Path) -> None:
-    # 1. 取 Core 固定版本的源码，不带 .git。
     out.mkdir(parents=True)
     archive = subprocess.run(["git", "archive", "--format=tar", ref], cwd=core, check=True, stdout=subprocess.PIPE).stdout
     with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as stream:
         stream.extractall(out, filter="data")
-    # 2. 覆盖：同名插件整目录替换，保证 Core 里的旧副本不会混进来；显式忽略本地 node_modules 与 .generated。
-    ignore = shutil.ignore_patterns("node_modules", ".generated", ".build-staging")
-    for name in plugin_names():
-        for base in OVERLAY_DIRS:
-            source, target = ROOT / base / name, out / base / name
-            if source.is_dir():
-                shutil.rmtree(target, ignore_errors=True)
-                shutil.copytree(source, target, ignore=ignore)
-    # 3. 层级声明文件（如有）放到合成树根目录，边界门禁自动读取。
-    for name in (EXTRA_TIERS_FILE, PARITY_FILE):
-        if (ROOT / name).is_file():
-            shutil.copy(ROOT / name, out / name)
-    # 4. 提交成单个提交，供 Core 的脚本按提交读取。
-    _ = run("git", "init", "-q", "-b", "compose", cwd=out)
-    _ = run("git", "add", "-A", "-f", cwd=out)
-    _ = run("git", "-c", "commit.gpgSign=false", "commit", "-q", "-m", f"compose core {ref}", cwd=out, env=_COMMIT_ENV)
+    ignore = shutil.ignore_patterns("node_modules", ".generated", ".build-staging", "__pycache__", "*.pyc", ".venv", ".pytest_cache")
+    for name in ("plugins", "frontend", "packages", "types"):
+        target = out / name
+        if target.exists():
+            shutil.rmtree(target)
+        shutil.copytree(ROOT / name, target, ignore=ignore)
+    for name in (".oxlintrc.json", "components.json", "eslint.config.js", "package.json", "package-lock.json",
+                 "tsconfig.json", "groups.toml", "extra_tiers.toml", "interaction_parity.extra.json"):
+        shutil.copy(ROOT / name, out / name)
+    for old in (out / "scripts").glob("*.mjs"):
+        old.unlink()
+    for source in (ROOT / "scripts").iterdir():
+        if source.is_file() and source.suffix == ".mjs":
+            shutil.copy(source, out / "scripts")
+        elif source.is_dir() and not source.name.startswith((".", "_")):
+            target = out / "scripts" / source.name
+            if target.exists():
+                shutil.rmtree(target)
+            shutil.copytree(source, target, ignore=ignore)
+    shutil.copytree(ROOT / "tests", out / "tests", dirs_exist_ok=True, ignore=ignore)
+    # 门禁用 git ls-files；构建从此索引读取未生成前的源码，不需要提交或操作两边工作区。
+    run("git", "init", "-q", "-b", "compose", cwd=out)
+    files = subprocess.check_output(["git", "ls-files", "--others", "-z"], cwd=out)
+    subprocess.run(["git", "update-index", "--add", "-z", "--stdin"], input=files, cwd=out, check=True)
 
 
 # 分支名到提交 SHA；分支不存在的不出现。
@@ -97,148 +95,61 @@ def publish_index(bare: Path, text: str, old: str) -> dict[str, str]:
     return {"name": "index", "branch": "index", "tree": tree, "sha": sha, "status": "updated", "old": old}
 
 
-# 加载合成树（源自固定版本 Core）里的 pkg_fixture_repo 模块（只复用其中的 staging 与 release 提交函数）。
-def _load_pkg_fixture(synth: Path):
-    if str(synth) not in sys.path:
-        sys.path.insert(0, str(synth))
-    spec = importlib.util.spec_from_file_location("_core_pkg_fixture_repo", synth / "scripts/pkg_fixture_repo.py")
-    assert spec and spec.loader
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+def build_releases(synth: Path, bare: Path, before: dict[str, str]) -> tuple[list[dict[str, str]], str]:
+    # 使用固定版本的静态清单校验，不导入插件运行代码。
+    sys.path.insert(0, str(synth))
+    from agent.plugins.static_manifest import load_static_plugin_manifest
+    from agent.plugins.package_index import parse_index
 
+    source = run("git", "write-tree", cwd=synth)
+    subprocess.run(["npm", "run", "build"], cwd=synth, env={**os.environ, "CI": "1"}, check=True)
 
-# 复用 synth 已装好的 node_modules 构建插件前端并并行写入 release tree；与 pkg_fixture_repo.py 逐字节等价。
-def _build_release_fast(
-    synth: Path,
-    bare: Path,
-    names: list[str],
-    fetch_future=None,
-) -> list[dict[str, str]]:
-    fixture = _load_pkg_fixture(synth)
-    commit = fixture.git(synth, "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}").decode().strip()
-    fixture.ensure_bare_repo(bare)
-    # 外壳应用归 ui / akashic_clients；extra 不含这两个插件时只构插件前端，省掉 dashboard/chat。
-    needs_shell = any(n in ("ui", "akashic_clients") for n in names)
-    build_cmd = ["npm", "run", "build" if needs_shell else "build:web-plugins"]
-    env = {**os.environ, "CI": "1"}
-    _ = subprocess.run(build_cmd, cwd=synth, env=env, check=True)
-    generated_root = synth / "plugins"
+    def stage(name: str) -> tuple[str, str]:
+        return stage_tree(synth, source, name, bare, load_static_plugin_manifest)
 
-    # 确保远端 release/* fetch 已完成，再向 bare 写对象和比对分支。
-    if fetch_future is not None:
-        fetch_future.result()
-
-    def stage_one(name: str) -> tuple[str, str]:
-        root = f"plugins/{name}"
-        with tempfile.TemporaryDirectory(prefix="akashic-release-") as directory:
-            scratch = Path(directory)
-            package = scratch / "package"
-            package.mkdir()
-            fixture.stage_plugin_package(synth, commit, root, package, generated_root)
-            plugin = fixture.load_static_plugin_manifest(package).name
-            tree = fixture.write_tree(bare, package, scratch)
-        return plugin, tree
-
-    workers = min(8, os.cpu_count() or 4)
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        staged = list(pool.map(stage_one, names))
-
-    rows: list[dict[str, str]] = []
+    with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as pool:
+        staged = list(pool.map(stage, plugin_names(synth)))
+    absorbed = tomllib.loads((synth / "bundles/absorbed.toml").read_text(encoding="utf-8"))["absorbed"]
+    for plugin, _ in staged:
+        if f"{plugin}@release" in absorbed:
+            raise ValueError(f"不可重新发布已吸收的插件：{plugin}")
+    rows = []
     for plugin, tree in staged:
         branch = f"release/{plugin}"
-        old_tree, old_sha = fixture.branch_head(bare, branch)
-        if old_tree == tree:
-            rows.append({"name": plugin, "branch": branch, "tree": tree, "sha": old_sha, "status": "unchanged"})
-            continue
-        sha = fixture.commit_tree(bare, tree, plugin)
-        _ = fixture.git(bare, "update-ref", f"refs/heads/{branch}", sha, old_sha or "0" * 40)
-        rows.append({"name": plugin, "branch": branch, "tree": tree, "sha": sha, "status": "updated"})
-    return rows
+        old = before.get(branch, "")
+        same = bool(old) and run("git", "rev-parse", f"{old}^{{tree}}", cwd=bare) == tree
+        sha = old
+        if not same:
+            sha = run("git", "-c", "commit.gpgSign=false", "commit-tree", tree, "-m", f"release {plugin} {tree}\n",
+                      cwd=bare, env=_INDEX_ENV)
+            run("git", "update-ref", f"refs/heads/{branch}", sha, old or "0" * 40, cwd=bare)
+        rows.append({"name": plugin, "branch": branch, "tree": tree, "sha": sha, "old": old,
+                     "status": "unchanged" if same else "updated"})
+    # 使用消费者同一套约束检查格式、引用、依赖闭包和环。
+    text = build_index(synth, bare)
+    parse_index(text, "")
+    return rows, text
 
 
 # 构建：先把远端已有 release 分支取进裸仓库（tree 对比的基准），再生成 release 分支与发布计划。
 def build(core: Path, synth: Path, bare: Path, remote: str | None, plan: Path) -> None:
-    _ = run("git", "init", "-q", "--bare", "--initial-branch=release", str(bare))
+    if not (bare / "HEAD").is_file():
+        run("git", "init", "-q", "--bare", "--initial-branch=index", str(bare))
+    if run("git", "rev-parse", "--is-bare-repository", cwd=bare) != "true":
+        raise ValueError(f"发布输出必须是裸仓库: {bare}")
 
-    def _fetch_remote() -> tuple[dict[str, str], str]:
-        if remote:
-            _ = run("git", "fetch", "-q", "--no-tags", "--depth=1", remote,
-                    "+refs/heads/release/*:refs/heads/release/*", cwd=bare)
-            # index 分支可能还不存在（第一次发布前）：取不到就当作新分支。
-            _ = subprocess.run(["git", "fetch", "-q", "--no-tags", "--depth=1", remote,
-                                "+refs/heads/index:refs/heads/index"], cwd=bare)
-        heads = release_heads(bare)
-        idx = subprocess.run(["git", "rev-parse", "--verify", "--quiet", "refs/heads/index"], cwd=bare,
-                             stdout=subprocess.PIPE, text=True).stdout.strip()
-        return heads, idx
-
-    names = plugin_names()
-    if (synth / "node_modules").is_dir():
-        with ThreadPoolExecutor(max_workers=1) as fetch_pool:
-            fetch_future = fetch_pool.submit(_fetch_remote)
-            rows = _build_release_fast(synth, bare, names, fetch_future=fetch_future)
-            before, old_index = fetch_future.result()
-    else:
-        before, old_index = _fetch_remote()
-        out = run(sys.executable, str(core / "scripts/pkg_fixture_repo.py"), *names,
-                  "--repository", str(synth), "--revision", "HEAD", "--output", str(bare))
-        rows = json.loads(out)
-    for row in rows:
-        row["old"] = before.get(row["branch"], "")
-    # index 放在最后：推送按计划顺序，release 分支先到位，index 不会指向还没发布的包。
-    rows.append(publish_index(bare, build_index(ROOT, bare), old_index))
+    if remote:
+        refs = run("git", "ls-remote", "--heads", remote, "refs/heads/release/*", "refs/heads/index", cwd=bare)
+        wanted = [line.split("\t")[1] for line in refs.splitlines()]
+        if wanted:
+            run("git", "fetch", "-q", "--no-tags", "--depth=1", remote, *(f"+{ref}:{ref}" for ref in wanted), cwd=bare)
+    before = release_heads(bare)
+    old_index = run("git", "for-each-ref", "--format=%(objectname)", "refs/heads/index", cwd=bare)
+    rows, text = build_releases(synth, bare, before)
+    # release 与 index 在同一次带租约的原子推送中更新。
+    rows.append(publish_index(bare, text, old_index))
     plan.write_text(json.dumps(rows, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(rows, ensure_ascii=False, indent=2))
-
-
-def _discover_plugin_tsconfigs(synth: Path) -> list[Path]:
-    found: list[Path] = []
-    for base, sub in ((synth / "plugins", "web"), (synth / "frontend" / "plugins", "")):
-        if not base.is_dir():
-            continue
-        for entry in sorted(base.iterdir()):
-            if not entry.is_dir():
-                continue
-            container = entry / sub if sub else entry
-            if not container.is_dir():
-                continue
-            for child in sorted(container.iterdir()):
-                if not child.is_dir() or child.name == "node_modules" or child.name.startswith("."):
-                    continue
-                cfg = child / "tsconfig.json"
-                if cfg.is_file():
-                    found.append(cfg)
-    return found
-
-
-# 为 tsgo（TypeScript 7）生成兼容配置：移除已废弃的 baseUrl、补齐相对 paths、关闭副作用导入检查。
-def _prepare_tsgo_configs(synth: Path) -> list[Path]:
-    main_src = synth / "tsconfig.json"
-    main_cfg = json.loads(main_src.read_text(encoding="utf-8"))
-    co = main_cfg.setdefault("compilerOptions", {})
-    co.pop("baseUrl", None)
-    co["noUncheckedSideEffectImports"] = False
-    if "paths" in co:
-        co["paths"] = {
-            k: [v if v.startswith("./") else "./" + v for v in vs]
-            for k, vs in co["paths"].items()
-        }
-    main_out = synth / ".tsconfig.tsgo.json"
-    main_out.write_text(json.dumps(main_cfg, indent=2) + "\n", encoding="utf-8")
-
-    configs = [main_out]
-    for sub_src in _discover_plugin_tsconfigs(synth):
-        sub_cfg = json.loads(sub_src.read_text(encoding="utf-8"))
-        rel_main = Path(os.path.relpath(main_out, sub_src.parent)).as_posix()
-        sub_cfg["extends"] = rel_main if rel_main.startswith(".") else f"./{rel_main}"
-        sco = sub_cfg.setdefault("compilerOptions", {})
-        sco.pop("baseUrl", None)
-        sco["noUncheckedSideEffectImports"] = False
-        sub_out = sub_src.parent / ".tsconfig.tsgo.json"
-        sub_out.write_text(json.dumps(sub_cfg, indent=2) + "\n", encoding="utf-8")
-        configs.append(sub_out)
-    return configs
 
 
 # 并发执行 CI 检查与 release 分支构建；scope 支持 all / python / web。
@@ -249,17 +160,16 @@ def verify(
     remote: str | None,
     plan: Path | None,
     scope: str = "all",
-    skip_boundary: bool = False,
 ) -> None:
-    names = plugin_names()
+    names = plugin_names(synth)
     plugin_paths = [f"plugins/{name}" for name in names]
-    test_dirs = [f"tests/{p.name}" for p in sorted((ROOT / "tests").iterdir()) if p.is_dir()] if (ROOT / "tests").is_dir() else []
+    test_dirs = [f"tests/{p.name}" for p in sorted((ROOT / "tests").iterdir())
+                 if not p.name.startswith((".", "_")) and (p.is_dir() or p.name.startswith("test_"))]
 
     tasks: list[tuple[str, list[list[str]], Path]] = []
 
     if scope in ("all", "python", "static"):
-        if not skip_boundary:
-            tasks.append(("Plugin boundary gate", [[sys.executable, "scripts/plugin_boundary.py", "check"]], synth))
+        tasks.append(("Plugin boundary gate", [[sys.executable, "scripts/plugin_boundary.py", "check"]], synth))
         tasks.append(("User interface and agent operations stay one-to-one", [
             [sys.executable, "scripts/check_interaction_parity.py", "self-test"],
             [sys.executable, "scripts/check_interaction_parity.py", "check"],
@@ -278,11 +188,11 @@ def verify(
         ], synth))
         tasks.append(("Check in-process dependencies", [[
             sys.executable, str(ROOT / "scripts/check_inprocess.py"),
-            "docker/host-runtime/requirements.lock", str(ROOT / "plugins"),
+            "docker/host-runtime/requirements.lock", str(synth / "plugins"),
         ]], synth))
 
     if scope in ("all", "python", "test"):
-        pytest_cmd = ["pytest", "-q", "-n", "2", *test_dirs] if scope == "test" else ["pytest", "-q", *test_dirs]
+        pytest_cmd = [sys.executable, "-m", "pytest", "-q", *(["-n", "2"] if scope == "test" else []), *test_dirs]
         tasks.append(("Run plugin tests", [pytest_cmd] if test_dirs else [], synth))
 
     if scope in ("all", "web"):
@@ -295,21 +205,15 @@ def verify(
         if remote:
             build_cmd.extend(["--remote", remote])
 
-        tsgo = shutil.which("tsgo")
-        if tsgo:
-            tsgo_configs = _prepare_tsgo_configs(synth)
-            frontend_typecheck_cmds = [[tsgo, "--noEmit", "-p", str(cfg)] for cfg in tsgo_configs]
-        else:
-            frontend_typecheck_cmds = [
-                ["npx", "--no-install", "tsc", "--noEmit"],
-                ["node", "scripts/typecheck-plugin-projects.mjs"],
-            ]
+        # 对源码执行 lint，再启动生成 JS 的构建，避免并发扫描半写入的制品。
+        subprocess.run(["npm", "run", "lint:fast"], cwd=synth, check=True)
         tasks.append(("Build release branches", [build_cmd], ROOT))
         tasks.append(("Check frontend", [
-            *frontend_typecheck_cmds,
+            ["npm", "run", "typecheck"],
             ["npm", "run", "check:css-tokens"],
             ["npm", "run", "check:motion"],
             ["npm", "run", "check:frontend-boundary"],
+            ["node", "scripts/webui-performance/run-build-baseline.mjs"],
         ], synth))
 
     def run_task(item: tuple[str, list[list[str]], Path]) -> tuple[str, int, float, str]:
@@ -319,7 +223,7 @@ def verify(
             return label, 0, 0.0, "skipped (no targets)\n"
         chunks: list[str] = []
         for cmd in commands:
-            proc = subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            proc = subprocess.run(cmd, cwd=cwd, check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             if proc.stdout:
                 chunks.append(proc.stdout)
             if proc.returncode != 0:
@@ -355,12 +259,14 @@ def verify(
 
 # 推送：只推 tree 变化的分支；远端必须仍停在构建时观察到的提交（租约），否则放弃，不覆盖更新的内容。
 def push(bare: Path, remote: str, plan: Path) -> None:
-    for row in json.loads(plan.read_text(encoding="utf-8")):
-        if row["status"] != "updated":
-            continue
+    rows = [row for row in json.loads(plan.read_text(encoding="utf-8")) if row["status"] == "updated"]
+    if not rows:
+        return
+    leases = [f"--force-with-lease=refs/heads/{row['branch']}:{row['old']}" for row in rows]
+    refs = [f"{row['sha']}:refs/heads/{row['branch']}" for row in rows]
+    run("git", "push", "--atomic", *leases, remote, *refs, cwd=bare)
+    for row in rows:
         branch = row["branch"]
-        lease = f"--force-with-lease=refs/heads/{branch}:{row['old']}"
-        _ = run("git", "push", lease, remote, f"{row['sha']}:refs/heads/{branch}", cwd=bare)
         print(f"pushed {branch} {row['old'] or '(new)'} -> {row['sha']}")
 
 
@@ -378,7 +284,6 @@ def main() -> None:
     verify_p.add_argument("--bare", type=Path, default=None)
     verify_p.add_argument("--plan", type=Path, default=None)
     verify_p.add_argument("--scope", choices=("all", "python", "static", "lint", "test", "web"), default="all")
-    verify_p.add_argument("--skip-boundary", action="store_true")
     for item in (build_p, verify_p):
         item.add_argument("--remote", default=None)
     push_p.add_argument("--remote", required=True)
@@ -396,7 +301,6 @@ def main() -> None:
             args.remote,
             args.plan.resolve() if args.plan else None,
             scope=args.scope,
-            skip_boundary=args.skip_boundary,
         )
     else:
         push(args.bare.resolve(), args.remote, args.plan.resolve())

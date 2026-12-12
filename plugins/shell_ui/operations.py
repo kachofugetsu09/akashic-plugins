@@ -49,7 +49,7 @@ async def register_ops(ctx: Context, service: PluginInventory) -> None:
         items = cast(list[object], names) if isinstance(names, list) else []
         if not isinstance(names, list) or not all(isinstance(name, str) for name in items):
             raise ValueError("--names 须为包名的 JSON 数组")
-        return await installer.start([str(name) for name in items], bool(req.args.get("first_install", False)))
+        return await installer.start([str(name) for name in items])
 
     async def upgrade(req: OperationRequest) -> Row:
         names = req.args.get("names") or []
@@ -68,10 +68,6 @@ async def register_ops(ctx: Context, service: PluginInventory) -> None:
     async def remove_source(req: OperationRequest) -> Row:
         return {"sources": await installer.remove_source(str(req.args["name"]))}
 
-    async def decline(_req: OperationRequest) -> Row:
-        await installer.decline()
-        return {"first_install": False}
-
     specs = (
         OperationSpec("shell_ui.plugins", ("plugin", "list"), "列出插件、启用状态与阶段", _guarded("插件列表已读取", read),
                       mirrors=("http:shell_ui:GET /api/dashboard/plugins",)),
@@ -82,12 +78,9 @@ async def register_ops(ctx: Context, service: PluginInventory) -> None:
                       mirrors=("http:shell_ui:GET /api/dashboard/plugins/installable",)),
         OperationSpec("shell_ui.install", ("plugin", "install"), "后台安装扩展包（同一时间只允许一个任务）", _guarded("安装任务已开始", install), (
             OptionSpec("names", "包名 JSON 数组，如 [\"feeds\"]", "json", required=True),
-            OptionSpec("first_install", "来自引导「选择功能」的首次挑选或其重试", "bool"),
         ), mirrors=("http:shell_ui:POST /api/dashboard/plugins/install",)),
         OperationSpec("shell_ui.install_status", ("plugin", "install-status"), "读取最近一次安装任务的进度", _guarded("安装进度已读取", lambda _req: installer.status()),
                       mirrors=("http:shell_ui:GET /api/dashboard/plugins/install",)),
-        OperationSpec("shell_ui.decline_first_install", ("plugin", "first-install", "decline"), "首装只用核心，不装扩展包", _guarded("已跳过首装挑选", decline),
-                      mirrors=("http:shell_ui:DELETE /api/dashboard/plugins/first-install",)),
         OperationSpec("shell_ui.updates", ("plugin", "updates"), "检查各来源有更新的插件（联网）", _guarded("更新检查完成", lambda _req: installer.updates()),
                       mirrors=("http:shell_ui:GET /api/dashboard/plugins/updates",)),
         OperationSpec("shell_ui.upgrade", ("plugin", "upgrade"), "后台更新插件：不给范围是全部来源，与安装共用任务位", _guarded("更新任务已开始", upgrade), (

@@ -19,6 +19,9 @@ DEFAULT_WEB_GZIP_BUDGET_KIB = 100.0
 ENTRY_ASSETS = ("web_module.js", "plugin_ui.js", "runner_ui.js", "message_ui.js")
 # 基于当前实测总 gzip 体积 +15% 设定预算上限（含入口与 static 资源）。
 WEB_GZIP_BUDGET_OVERRIDES_KIB: dict[str, float] = {
+    # 两个首次作为独立包交付的完整应用，迁移实测 3023 / 144 KiB。
+    "akashic_clients": 3480.0,
+    "ui": 166.0,
     "design": 7000.0,
     "file_viewer": 4800.0,
     "kubai_icons": 660.0,
@@ -56,6 +59,7 @@ def check_python_imports(synth: Path, extra: Path, budget_ms: float) -> int:
             proc = subprocess.run(
                 [sys.executable, "-c", code],
                 cwd=synth,
+                check=False,
                 env=env,
                 capture_output=True,
                 text=True,

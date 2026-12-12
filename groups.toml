@@ -1,9 +1,27 @@
 # 包组：给终端选装和 `pkg install @组` 用的分类，只是元数据，不决定任何实例装什么。
 # 成员写插件 manifest 名（即 release/<名> 分支名，例如 opencode-go，不是目录名 opencode_go）。
 # 每个插件必须恰好属于一个组：新增插件忘了归组，CI 的 index 步骤会报错。
-# required = true 的组选装时不可取消（目前没有：宿主前端硬依赖的能力都在 Core 里）。
+# required = true 的组选装时不可取消；默认组合与禁用仍由部署方决定。
 # 包间硬依赖（requires）不在这里写：CI 从插件源码的 import 自动算出。
 # [packages.<名>] 声明装上后要用到的外部前置条件：docker、command:<命令名>；不满足的包照装但保持关闭。
+
+[groups.foundation]
+title = "对话与运行基础"
+description = "账本、会话、模型、工具、执行、网关和插件管理"
+members = [
+    "ledger", "ledger_invariants", "content", "content_view", "context", "turn_projection",
+    "sources", "conversation", "reply", "reply_program", "react", "prompt", "compaction",
+    "programmatic", "tools", "tool_search", "host_execution", "workloads", "managed_processes",
+    "working_directory", "shell", "files", "jobs", "models", "openai-compatible", "assets",
+    "gateway", "channels", "delivery", "delivery_policy", "akashic_sender", "plugin_update",
+    "skills", "commands", "operations", "self_cli", "chat_ops", "mcp", "codemode",
+    "runtime_inspection", "runtime_diagnostics",
+]
+
+[groups.interface]
+title = "官方界面"
+description = "工作台与聊天外壳、身份验证、引导和插件设置"
+members = ["ui", "assistant_identity", "akashic_clients", "shell-ui", "conversation-ui", "web-auth", "onboarding", "plugin_settings"]
 
 [groups.chat]
 title = "对话体验"

@@ -1,10 +1,9 @@
-// 设置（模型、插件）与首装挑选：全部经 Self-CLI，与 Agent 用的是同一批命令。
+// 设置（模型、插件）：全部经 Self-CLI，与 Agent 用的是同一批命令。
 import { $, esc, regions, self, toast } from "./api.js";
 
-let hooks = { loadModels: async () => {}, connectModel: async () => {}, refresh: () => {}, synced: async () => {} };
+let hooks = { loadModels: async () => {}, connectModel: async () => {}, synced: async () => {} };
 let tab = "models";
 let pluginTab = "installed";
-let firstPick = null;
 
 export function installSettings(next) {
   hooks = next;
@@ -12,10 +11,7 @@ export function installSettings(next) {
     el.innerHTML = `<div class="foot"><button class="row-btn" type="button">设置</button></div>`;
     el.querySelector("button").onclick = () => openSettings();
   });
-  const empty = regions.get("timeline.empty");
-  regions.set("timeline.empty", (el) => (firstPick ? renderPick(el) : empty(el)));
   $("modelChip").onclick = () => openSettings("models");
-  loadFirstPick();
 }
 
 export function openSettings(next) {
@@ -141,10 +137,9 @@ async function renderSources(el) {
 
 // 安装和更新都是后台任务：记住发起时拿到的任务 ID，只认这个任务的结果。
 // install-status 只给最近一个任务；ID 变了说明本次已结束、又有别的任务开始，这时如实说结果未知。
-// 返回 { ok, reason }：ok 只在本任务成功且每个包都装上时为真。
 async function runTask(argv, note) {
   let id;
-  try { id = (await self(argv)).id; } catch (error) { toast(error.message); return { ok: false, reason: error.message }; }
+  try { id = (await self(argv)).id; } catch (error) { toast(error.message); return; }
   for (;;) {
     const task = (await self(["plugin", "install-status"])).task;
     if (!task || task.id !== id || task.state !== "running") {
@@ -155,46 +150,9 @@ async function runTask(argv, note) {
       toast(ok ? "完成" : reason);
       await hooks.synced();
       if ($("settings")?.open) renderSettings();
-      return { ok, reason };
+      return;
     }
     if (note) note.textContent = task.progress ? `正在处理（${task.progress.done + 1}/${task.progress.total}）${task.progress.current}` : "正在处理…";
     await new Promise((resolve) => setTimeout(resolve, 1500));
   }
-}
-
-// 首装挑选：服务端标着"等待首装挑选"，或上一次首装任务失败了，就出现在空白页。
-// 只有"只用核心"或首装成功才离开；拒收和失败都留在卡片上，写明原因、可以重试。
-let pickError = "";
-const picked = new Set();
-async function loadFirstPick() {
-  try {
-    const [data, status] = await Promise.all([self(["plugin", "installable"]), self(["plugin", "install-status"])]);
-    const task = status.task;
-    // 失败的首装任务只在首装窗口还开着时算数：点过“只用核心”后窗口已关，历史失败不再把卡片拉回来。
-    const failed = data.first_install_open && task?.first_install && ["failed", "unknown"].includes(task.state);
-    if (failed) pickError = `上次首装没有完成：${(task.outcomes || []).filter((o) => o.result !== "installed").map((o) => o.name).join("、") || (task.tail || []).slice(-1)[0] || "原因见插件页"}`;
-    firstPick = data.first_install || failed ? data : null;
-  } catch { firstPick = null; }
-  if (firstPick) hooks.refresh();
-}
-function renderPick(el) {
-  el.innerHTML = `<div class="empty"><h1>要不要顺便装点功能？</h1><p>来自官方源，按组勾选，依赖会自动带上。也可以只用核心，以后在设置里装，或者直接让我装。</p>
-    <form class="card" id="pick">${firstPick.groups.map((g) => `<h3>${esc(g.title)}</h3>${g.packages.map((p) => `<label class="row"><input type="checkbox" value="${esc(p.id)}" ${p.installed || g.required || picked.has(p.id) ? "checked" : ""} ${g.required ? "disabled" : ""}> <b>${esc(p.name)}</b> <span class="hint">${esc(p.desc)}</span></label>`).join("")}`).join("")}
-      <div class="row end"><span class="hint" id="pickNote" style="flex:1">${pickError ? `<span class="bad">${esc(pickError)}</span>` : ""}</span><button class="ghost" type="button" id="skipPick">只用核心</button><button class="primary" type="submit">安装选中的</button></div></form></div>`;
-  $("skipPick").onclick = async () => { await self(["plugin", "first-install", "decline"]); firstPick = null; hooks.refresh(); };
-  $("pick").onsubmit = async (event) => {
-    event.preventDefault();
-    const installed = new Set(firstPick.groups.flatMap((g) => g.packages.filter((p) => p.installed).map((p) => p.id)));
-    const names = [...el.querySelectorAll("input:checked")].map((b) => b.value).filter((n) => !installed.has(n));
-    if (!names.length) return void ($("pickNote").textContent = "没有勾选要装的包；不装就点“只用核心”");
-    picked.clear();
-    names.forEach((n) => picked.add(n));
-    event.submitter.disabled = true;
-    const result = await runTask(["plugin", "install", "--names", JSON.stringify(names), "--first_install", "true"], $("pickNote"));
-    if (result.ok) { pickError = ""; firstPick = null; return void hooks.refresh(); }
-    // 部分装上时重读可安装列表：已装的包标成已装，重试只提交剩下的。
-    await loadFirstPick();
-    pickError = result.reason;
-    hooks.refresh();
-  };
 }

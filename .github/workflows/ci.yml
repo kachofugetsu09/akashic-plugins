@@ -22,71 +22,13 @@ env:
   REMOTE_URL: ${{ github.server_url }}/${{ github.repository }}.git
 
 jobs:
-  # PR 变更路由：按 diff 裁剪无关 job；push main / workflow_dispatch / 改基础设施文件时强制全量。
-  changes:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      python: ${{ steps.detect.outputs.python }}
-      web: ${{ steps.detect.outputs.web }}
-    steps:
-      - name: Check out extra
-        if: github.event_name == 'pull_request'
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          filter: blob:none
-
-      - name: Detect affected areas
-        id: detect
-        shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          if [ "$EVENT_NAME" != "pull_request" ]; then
-            echo "python=true" >> "$GITHUB_OUTPUT"
-            echo "web=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          py=false
-          web=false
-          while IFS= read -r -d '' file; do
-            [ -z "$file" ] && continue
-            case "$file" in
-              .github/workflows/ci.yml|CORE_REF|scripts/*|*.toml|wheels.lock.json|interaction_parity.extra.json)
-                py=true; web=true; break ;;
-            esac
-            # 独立判定两条线路，避免 plugins/*/web/* 下的 .py 或插件元数据/静态资源被互斥分支漏掉。
-            case "$file" in
-              *.py|tests/*|plugins/*/plugin.py|plugins/*/requirements*.txt|plugins/*/wheels/*)
-                py=true ;;
-              plugins/*)
-                case "$file" in
-                  plugins/*/web/*|plugins/*/static/*|plugins/*/resources.json|plugins/*/web_module.*|plugins/*/plugin_ui.*|plugins/*/runner_ui.*|plugins/*/message_ui.*) ;;
-                  *) py=true ;;
-                esac ;;
-            esac
-            case "$file" in
-              plugins/*/web/*|plugins/*/static/*|plugins/*/resources.json|plugins/*/web_module.*|plugins/*/plugin_ui.*|plugins/*/runner_ui.*|plugins/*/message_ui.*|frontend/*|*.ts|*.tsx|*.css|*.js|*.mjs|*.wasm)
-                web=true ;;
-            esac
-          done < <(git diff --no-renames --name-only -z "$BASE_SHA...$HEAD_SHA")
-
-          echo "Changed areas: python=$py web=$web"
-          echo "python=$py" >> "$GITHUB_OUTPUT"
-          echo "web=$web" >> "$GITHUB_OUTPUT"
-
+  # 任一 Python import 都可能改变 index 依赖闭包。PR 与 main 共用完整检查矩阵。
   # 零第三方依赖：迁移追加检查 + 边界门禁 + bundled wheel 重建校验。
   python-static:
-    needs: changes
-    if: needs.changes.outputs.python == 'true' || needs.changes.outputs.web == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Check out extra
+      - name: Check out official plugins
         uses: actions/checkout@v4
         with:
           path: extra
@@ -131,12 +73,10 @@ jobs:
 
   # 独享 runner：ruff + pyright --threads + 进程内依赖声明检查。
   python-lint:
-    needs: changes
-    if: needs.changes.outputs.python == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Check out extra
+      - name: Check out official plugins
         uses: actions/checkout@v4
         with:
           path: extra
@@ -189,12 +129,10 @@ jobs:
 
   # 独享 runner：pytest -n 2 + 插件冷导入性能门禁。
   python-test:
-    needs: changes
-    if: needs.changes.outputs.python == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Check out extra
+      - name: Check out official plugins
         uses: actions/checkout@v4
         with:
           path: extra
@@ -244,14 +182,12 @@ jobs:
           "$SYNTH_DIR/.venv/bin/python" ../extra/scripts/extra_ci.py verify --scope test --core "$CORE_DIR" --synth "$SYNTH_DIR"
           "$SYNTH_DIR/.venv/bin/python" ../extra/scripts/check_plugin_perf.py --mode python --synth "$SYNTH_DIR" --extra "$GITHUB_WORKSPACE/extra"
 
-  # 零 Python 第三方依赖：tsgo + 样式/动效合同 + 构建 release 分支 + 插件 web 产物体积门禁。
+  # 本仓 npm 锁与脚本：类型检查 + 样式/动效合同 + 构建 release 分支 + 插件 web 产物体积门禁。
   build:
-    needs: changes
-    if: needs.changes.outputs.web == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - name: Check out extra
+      - name: Check out official plugins
         uses: actions/checkout@v4
         with:
           path: extra
@@ -279,28 +215,9 @@ jobs:
       - name: Compose Core and extra sources
         run: python extra/scripts/extra_ci.py compose --core "$CORE_DIR" --synth "$SYNTH_DIR"
 
-      - name: Cache Node dependencies and tsgo
-        id: node-cache
-        uses: actions/cache@v4
-        with:
-          path: |
-            synth/node_modules
-            ${{ runner.temp }}/tsgo
-          key: node-and-tsgo-${{ runner.os }}-node22-tsgo7.0.0-dev.20260707.2-${{ hashFiles('core/package-lock.json') }}
-
-      - name: Install Node dependencies and tsgo (on cache miss)
-        if: steps.node-cache.outputs.cache-hit != 'true'
+      - name: Install frontend dependencies
         working-directory: synth
-        run: |
-          npm ci --ignore-scripts --prefer-offline --no-audit --no-fund &
-          npm_pid=$!
-          (
-            mkdir -p "$RUNNER_TEMP/tsgo"
-            npm --prefix "$RUNNER_TEMP/tsgo" install --no-save --no-audit --no-fund @typescript/native-preview@7.0.0-dev.20260707.2
-          ) &
-          tsgo_pid=$!
-          wait "$npm_pid"
-          wait "$tsgo_pid"
+        run: npm ci --ignore-scripts --prefer-offline --no-audit --no-fund
 
       - name: Cache plugin-local web node_modules
         id: plugin-web-cache
@@ -315,9 +232,10 @@ jobs:
         run: |
           set -uo pipefail
           pids=()
-          for lock in synth/plugins/*/web/package-lock.json; do
+          for lock in synth/plugins/*/web/package.json; do
             [ -f "$lock" ] || continue
             dir="$(dirname "$lock")"
+            test -f "$dir/package-lock.json" || exit 1
             echo "Installing plugin web deps in $dir"
             npm ci --prefix "$dir" --ignore-scripts --omit=peer --prefer-offline --no-audit --no-fund &
             pids+=($!)
@@ -330,10 +248,31 @@ jobs:
 
       - name: Verify frontend, build release branches and check web bundle budgets
         run: |
-          export PATH="$RUNNER_TEMP/tsgo/node_modules/.bin:$PATH"
           python extra/scripts/extra_ci.py verify --scope web --core "$CORE_DIR" --synth "$SYNTH_DIR" \
             --bare "$RUNNER_TEMP/release.git" --plan "$RUNNER_TEMP/plan.json" --remote "$REMOTE_URL"
           python extra/scripts/check_plugin_perf.py --mode web --synth "$SYNTH_DIR" --extra "$GITHUB_WORKSPACE/extra"
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: false
+
+      - name: Load built web modules with the actual UI contract
+        working-directory: synth
+        run: |
+          uv venv .venv --python 3.12
+          uv pip install --python .venv -r requirements.txt -e sdk/python
+          .venv/bin/python - <<'PY'
+          from pathlib import Path
+          from plugins.ui.web import resolve_web_module
+          modules = sorted(Path("plugins").glob("*/web_module.js"))
+          assert modules, "未发现 web_module.js"
+          for path in modules:
+              resolve_web_module(path.parent, path.name)
+          PY
+
+      - name: Verify chat reconnect with Chromium and real HTTP/WS
+        working-directory: synth
+        run: CHROMIUM_PATH="$(command -v google-chrome)" node frontend/plugins/akashic_clients/chat/src/verify-reconnect.mjs
 
       - name: Upload build result
         if: github.event_name != 'pull_request'
@@ -355,7 +294,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Check out extra
+      - name: Check out official plugins
         uses: actions/checkout@v4
 
       - uses: actions/download-artifact@v4
