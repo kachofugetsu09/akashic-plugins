@@ -1,6 +1,7 @@
 {
   "version": 3,
   "explicit_exemption": {
+    "http:ui:GET /dashboard/modules/{digest}/{name:path}": {"kind": "view_only", "reason": "只交付活动目录内按内容寻址的静态界面资源，无管理操作", "decision": ""},
     "http:computer:GET /api/dashboard/computer/stream-client": {"kind": "view_only", "reason": "画面流客户端脚本（selkies-core.js）静态资产", "decision": ""},
     "http:computer:GET /api/dashboard/computer/stream-source/{name}": {"kind": "view_only", "reason": "画面流客户端源码与许可证的只读静态资产", "decision": ""},
     "http:computer:POST /api/dashboard/computer/stream-session": {"kind": "transport", "reason": "为这条画面连接选定 WebRTC/WebSocket 传输并下发 ICE 中继配置，属画面传输协商", "decision": ""},

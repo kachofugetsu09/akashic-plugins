@@ -8,7 +8,7 @@
   "license": "MIT",
   "akashic": {
     "kind": "contract",
-    "provider": "conversation-ui"
+    "provider": "conversation_ui"
   },
   "peerDependencies": {
     "@akashic/web-ui-v1": "^1.0.0",

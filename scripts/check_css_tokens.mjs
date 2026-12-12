@@ -131,7 +131,7 @@ function scan(styles, scripts, definers) {
 // 1. 扫描 2. 查依赖方向 3. 查插件占用公开命名空间
 function main() {
   const styles = trackedFiles(["frontend/*.css", "plugins/*/web/*.css", "packages/*.css"]);
-  const scripts = trackedFiles(["frontend/*.ts", "frontend/*.tsx", "plugins/*/web/*.ts", "plugins/*/web/*.tsx"]);
+  const scripts = trackedFiles(["frontend/*.ts", "frontend/*.tsx", "packages/*.ts", "packages/*.tsx", "plugins/*/web/*.ts", "plugins/*/web/*.tsx"]);
   const definers = new Map();
   const { references, problems } = scan(styles, scripts, definers);
   for (const reference of references) {
