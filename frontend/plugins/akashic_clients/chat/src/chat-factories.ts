@@ -11,7 +11,10 @@ function bind(reader: WebFactoryReader) {
     SidebarToolbar: reader.get("sidebar.toolbar.v1"),
     SidebarFooter: reader.get("sidebar.footer.v1"),
     SidebarScrollArea: reader.get("sidebar.scroll.v1"),
-    ModelPickerBody: reader.get("model.picker.v1"),
+    SidebarSpaceDock: reader.get("sidebar.spaces.v1"),
+    SidebarDisclosure: reader.get("sidebar.disclosure.v1"),
+    SidebarBrandCard: reader.get("sidebar.brand.v1"),
+    SidebarSearchBar: reader.get("sidebar.search.v1"),
   };
 }
 

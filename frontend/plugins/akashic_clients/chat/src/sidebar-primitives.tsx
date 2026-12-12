@@ -1,3 +1,4 @@
+import "./space-dock.css";
 import type { ShellSpaceRect } from "./shell-spaces";
 import type {
   SidebarBrandCardProps,
@@ -31,6 +32,7 @@ export function SidebarToolbar({ children }: SidebarToolbarProps) {
 export function SidebarBrandCard({
   heroRef,
   iconSvg,
+  icon,
   title,
   subtitle,
   trailing,
@@ -39,11 +41,11 @@ export function SidebarBrandCard({
     <div ref={heroRef} className="chat-sidebar__brand-row chat-sidebar__brand-row--destination" data-space-hero="">
       <div className="navigation-menu-row destination-row">
         <div className="destination-row__open destination-row__open--static">
-          <span
+          {iconSvg === undefined ? <span className="destination-row__avatar" aria-hidden="true">{icon}</span> : <span
             className="destination-row__avatar"
             aria-hidden="true"
             dangerouslySetInnerHTML={{ __html: iconSvg }}
-          />
+          />}
           <span className="destination-row__copy">
             <span className="destination-row__name"><strong>{title}</strong></span>
             <span className="destination-row__preview" aria-hidden={!subtitle || undefined}>
@@ -115,6 +117,7 @@ export function SidebarSearchBar({
   onChange,
   onNew,
   onSubmitFirst,
+  onNavigate,
 }: SidebarSearchBarProps) {
   const showSearch = open || Boolean(query.trim());
   return (
@@ -136,7 +139,7 @@ export function SidebarSearchBar({
             autoFocus
             onChange={(event) => onChange(event.target.value)}
             onKeyDown={(event) => {
-              if (event.nativeEvent.isComposing) return;
+              if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
               if (event.key === "Escape") {
                 event.preventDefault();
                 if (query) onChange("");
@@ -144,6 +147,8 @@ export function SidebarSearchBar({
               } else if (event.key === "Enter" && onSubmitFirst) {
                 event.preventDefault();
                 onSubmitFirst();
+              } else if (event.key === "Enter" || event.key === "ArrowDown") {
+                onNavigate?.(event);
               }
             }}
           />
@@ -216,17 +221,17 @@ export function SidebarScrollArea({
 export function SidebarDisclosure({
   open,
   instant = false,
+  groupKey,
   header,
   children,
   className,
 }: SidebarDisclosureProps) {
   const [wasOpen, setWasOpen] = useState(open);
   const [closing, setClosing] = useState(false);
+  if (instant && closing) setClosing(false);
   if (open !== wasOpen) {
     setWasOpen(open);
-    if (instant) {
-      if (closing) setClosing(false);
-    } else if (!open) {
+    if (!instant && !open) {
       setClosing(true);
     } else if (closing) {
       setClosing(false);
@@ -237,11 +242,17 @@ export function SidebarDisclosure({
   const collapseAnchorRef = useRef<number | null>(null);
   const motionRef = useRef<Animation[]>([]);
   const previousOpen = useRef(open);
+  const previousInstant = useRef(instant);
 
   useLayoutEffect(() => {
     const before = previousOpen.current;
     previousOpen.current = open;
-    if (instant) {
+    // 搜索开始或结束时整批改变可见项，取消未结束的折叠动画。
+    const skipMotion = instant || previousInstant.current;
+    previousInstant.current = instant;
+    if (skipMotion) {
+      if (!open) setClosing(false);
+      collapseAnchorRef.current = null;
       settle(motionRef.current);
       motionRef.current = [];
       return;
@@ -269,7 +280,7 @@ export function SidebarDisclosure({
     if (headerRow) {
       const top = headerRow.getBoundingClientRect().top;
       const boundaryTop = boundary.getBoundingClientRect().top;
-      if (top <= boundaryTop + 4 && boundary.scrollTop > 2) {
+      if (top - host.getBoundingClientRect().top > 1 || (top <= boundaryTop + 4 && boundary.scrollTop > 2)) {
         collapseAnchorRef.current = top;
       } else {
         collapseAnchorRef.current = null;
@@ -301,13 +312,14 @@ export function SidebarDisclosure({
   return (
     <div
       ref={hostRef}
+      data-group-key={groupKey}
       className={`navigation-group${open || closing ? " is-open" : ""}${className ? ` ${className}` : ""}`}
     >
       {header}
       {showChildren ? (
         <div
           ref={disclosureRef}
-          className="navigation-group__disclosure"
+          className={`navigation-group__disclosure${open ? " open" : ""}`}
           inert={closing ? true : undefined}
           aria-hidden={closing || undefined}
         >

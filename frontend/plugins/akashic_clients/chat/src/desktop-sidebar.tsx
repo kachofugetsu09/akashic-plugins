@@ -38,11 +38,10 @@ import {
 } from "./conversation-navigation";
 import { chatLayout, subscribeChatLayout } from "./chat-layout";
 import type { NavigationRowAction } from "./navigation-row-menu";
-import { ArrowUpToLine, Pin, PinOff, Search, X } from "lucide-react";
+import { ArrowUpToLine, Pin, PinOff } from "lucide-react";
 import { useAssistantName } from "./assistant-name";
 import { activateShellRailAction, useShellRailActions } from "./shell-rail-actions";
-import { SpaceDock } from "./space-dock";
-import { NewChatIcon } from "./new-chat-icon";
+import { useShellSpaces, activateShellSpace } from "./shell-spaces";
 import { PluginUiSlot } from "./plugin-ui-runtime";
 import { SidebarPanelLauncher } from "./sidebar-panels";
 import { SidebarRailResizer } from "./sidebar-rail-controls";
@@ -105,7 +104,9 @@ export const DesktopSidebar = memo(function DesktopSidebar({
   rail,
   initialSessionRows,
 }: DesktopSidebarProps) {
-  const { SidebarToolbar, SidebarFooter, SidebarScrollArea } = useChatFactories();
+  const { SidebarToolbar, SidebarFooter, SidebarScrollArea, SidebarSpaceDock, SidebarBrandCard, SidebarSearchBar } = useChatFactories();
+  const spaces = useShellSpaces();
+  const heroRef = useRef<HTMLDivElement>(null);
   const [query, setQuery] = useState("");
   // 目的地指向的会话只在顶上出现：不进置顶、分组与最近会话。
   const destinationId = destination?.value?.sessionId;
@@ -397,88 +398,42 @@ export const DesktopSidebar = memo(function DesktopSidebar({
   const railAction = useShellRailActions()[0];
   // 按时间排序时列表按日期分组，"今天/昨天"直接当区标题，不再叠一层"最近会话"。
   const dayGrouped = sessionSort === "activity" || sessionSort === "created";
-  const showSearch = searchOpen || searching;
 
   return (
     <aside ref={sidebarRef} className="chat-sidebar chat-sidebar--entry" data-space-region="sidebar">
       <SidebarToolbar>
-        {destination?.value ? <div className="chat-sidebar__brand-row chat-sidebar__brand-row--destination" data-space-hero="">
+        {destination?.value ? <div ref={heroRef} className="chat-sidebar__brand-row chat-sidebar__brand-row--destination" data-space-hero="">
           <IdentityDestinationRow destination={destination.value} mark={brandMask} status={destinationRow?.status}
             updatedAt={destinationRow?.updatedAt} active={Boolean(destinationId) && activeSessionId === destinationId}
             viewOwnerKey={destination.source?.key} destinationView={destination.source?.view}
             actions={(destination.source?.provider.actions ?? []).map(({ label, form }) => ({
               label, icon: <ArrowUpToLine size={18} aria-hidden="true" />, onSelect: () => openDestinationForm(form) }))}
             onOpen={() => destinationId ? onSelectSession(destinationId) : destination.open()} />
-        </div> : <div className="chat-sidebar__brand-row chat-sidebar__brand-row--destination" data-space-hero="">
-          <div className="navigation-menu-row destination-row">
-            <div className="destination-row__open destination-row__open--static">
-              <span className="destination-row__avatar" aria-hidden="true">
-                <span className="chat-sidebar__mark" style={brandMask} />
-              </span>
-              <span className="destination-row__copy">
-                <span className="destination-row__name"><strong>{brandName}</strong></span>
-                <span className="destination-row__preview" aria-hidden="true">{"\u00a0"}</span>
-              </span>
-            </div>
-          </div>
-        </div>}
+        </div> : <SidebarBrandCard heroRef={heroRef} title={brandName}
+          icon={<span className="chat-sidebar__mark" style={brandMask} />} />}
         {destination && destinationControls ? <DestinationNotice state={destination} controls={destinationControls} /> : null}
-        <SpaceDock sidebarRef={sidebarRef} onBeforeActivate={onRailAction} />
-        <div className="chat-sidebar__search-row">
-          {showSearch ? <label className="chat-sidebar__search" onBlur={(event) => {
-            if (!query && !event.currentTarget.contains(event.relatedTarget as Node | null)) setSearchOpen(false);
-          }}>
-            <Search size={14} aria-hidden="true" />
-            <input
-              ref={searchRef}
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
-                // 1. Esc 先清空，词已空时收起搜索框并把焦点还回触发钮。
-                if (event.key === "Escape") {
-                  event.preventDefault();
-                  if (query) setQuery("");
-                  else closeSearch(true);
-                  return;
-                }
-                // 2. 回车打开第一条结果，↓ 进入结果列表；与命令面板同一手感。
-                if (event.key !== "Enter" && event.key !== "ArrowDown") return;
-                // 回车只打开会话，跳过项目标题行；↓ 落到列表首行（可能是项目）。
-                const rows = sessionRows(sidebarRef.current);
-                const first = event.key === "Enter" ? rows.find((row) => !row.matches(".navigation-group__open")) : rows[0];
-                if (!first || (event.key === "Enter" && !searching)) return;
-                event.preventDefault();
-                if (event.key !== "Enter") { first.focus(); return; }
-                // 回车是"跳过去"而不是"边搜边看"：打开后清掉筛选并收起，宽屏把焦点交给输入框接着写；
-                // 抽屉里不抢焦点，免得软键盘再弹出来。
-                first.click();
-                closeSearch(false);
-                if (!sidebarRef.current?.closest("[role='dialog']")) {
-                  window.requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>(".composer-wrap textarea")?.focus({ preventScroll: true }));
-                }
-              }}
-              placeholder="搜索会话"
-              aria-label="搜索会话"
-            />
-            <button type="button" className="chat-sidebar__search-clear" aria-label={query ? "清除搜索" : "收起搜索"} data-tip={query ? "清除搜索" : "收起搜索"}
-              onMouseDown={(event) => event.preventDefault()}
-              onClick={() => {
-                if (query) { setQuery(""); searchRef.current?.focus(); }
-                else closeSearch(true);
-              }}>
-              <X size={14} aria-hidden="true" />
-            </button>
-          </label> : <>
-            <button type="button" className="chat-sidebar__new chat-sidebar__new-row" aria-label="新会话" title="新会话" onClick={newChat}>
-              <NewChatIcon size={16} strokeWidth={1.5} />
-              <span>新会话</span>
-            </button>
-            <button ref={searchTriggerRef} type="button" className="chat-sidebar__search-trigger" aria-label="搜索会话" title="搜索会话" onClick={openSearch}>
-              <Search size={15} strokeWidth={1.75} aria-hidden="true" />
-            </button>
-          </>}
-        </div>
+        <SidebarSpaceDock {...spaces} heroRef={heroRef} onActivate={(id, geometry) => {
+          const run = () => activateShellSpace(id, geometry);
+          if (onRailAction) onRailAction(run);
+          else run();
+        }} />
+        <SidebarSearchBar open={searchOpen} query={query} inputRef={searchRef} triggerRef={searchTriggerRef}
+          onChange={setQuery} onOpen={openSearch} onClose={closeSearch} onNew={newChat}
+          onNavigate={(event) => {
+            // 回车只打开会话，跳过项目标题行；↓ 落到列表首行（可能是项目）。
+            const rows = sessionRows(sidebarRef.current);
+            const first = event.key === "Enter" ? rows.find((row) => !row.matches(".navigation-group__open")) : rows[0];
+            if (!first || (event.key === "Enter" && !searching)) return;
+            event.preventDefault();
+            if (event.key !== "Enter") { first.focus(); return; }
+            // 回车是"跳过去"而不是"边搜边看"：打开后清掉筛选并收起，宽屏把焦点交给输入框接着写；
+            // 抽屉里不抢焦点，免得软键盘再弹出来。
+            first.click();
+            closeSearch(false);
+            if (!sidebarRef.current?.closest("[role='dialog']")) {
+              window.requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>(".composer-wrap textarea")?.focus({ preventScroll: true }));
+            }
+          }} />
       </SidebarToolbar>
 
       <SidebarScrollArea searching={searching}

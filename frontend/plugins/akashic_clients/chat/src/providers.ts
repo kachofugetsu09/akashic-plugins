@@ -38,7 +38,7 @@ export function defaultFactories(reader: WebFactoryReader): SpaceFactories & Mod
     "sidebar.toolbar.v1": SidebarToolbar,
     "space.actions.v1": SpaceHeaderActions,
     "space.shell.v1": ChatSpaceShell,
-    "model.capsule.v1": (props) => createElement(ChatFactoryScope, { reader }, createElement(ModelCapsulePicker, props)),
+    "model.capsule.v1": (props) => createElement(ModelCapsulePicker, { ...props, Picker: reader.get("model.picker.v1") }),
     "model.picker.v1": ModelPickerBody,
     "workbench.splitter.v1": useWorkbenchSplitter,
     "conversation.content.v1": (props) => createElement(ChatFactoryScope, { reader }, createElement(ConversationContentView, props)),

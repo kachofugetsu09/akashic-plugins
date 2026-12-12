@@ -94,11 +94,10 @@ export interface SpaceFactories {
   }>;
   "sidebar.brand.v1": ComponentType<{
     heroRef?: RefObject<HTMLDivElement | null>;
-    iconSvg: string;
     title: string;
     subtitle?: string;
     trailing?: ReactNode;
-  }>;
+  } & ({ iconSvg: string; icon?: never } | { icon: ReactNode; iconSvg?: never })>;
   "sidebar.spaces.v1": ComponentType<{
     activeId: string;
     items: readonly ShellSpaceItem[];
@@ -117,6 +116,7 @@ export interface SpaceFactories {
     onChange: (value: string) => void;
     onNew: () => void;
     onSubmitFirst?: () => void;
+    onNavigate?: (event: KeyboardEvent<HTMLInputElement>) => void;
   }>;
   "sidebar.scroll.v1": ComponentType<{
     onKeyDown?: (event: KeyboardEvent<HTMLDivElement>) => void;
@@ -127,6 +127,7 @@ export interface SpaceFactories {
   "sidebar.disclosure.v1": ComponentType<{
     open: boolean;
     instant?: boolean;
+    groupKey?: string;
     header: ReactNode;
     children: ReactNode;
     className?: string;

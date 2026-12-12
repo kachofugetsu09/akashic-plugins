@@ -1,4 +1,3 @@
-import { useChatFactories } from "./chat-factories";
 export type {
   ChatModelRuntime,
   ModelCapsulePickerProps,
@@ -528,6 +527,7 @@ function triggerLabel(model: string, hasSelection: boolean, pinned: boolean): st
 }
 
 export function ModelCapsulePicker({
+  Picker,
   defaultRuntime,
   runtimes,
   selectedRuntimeId,
@@ -538,8 +538,7 @@ export function ModelCapsulePicker({
   triggerPrefix,
   footerAction,
   statusHint,
-}: ModelCapsulePickerProps) {
-  const { ModelPickerBody: Picker } = useChatFactories();
+}: ModelCapsulePickerProps & { Picker: React.ComponentType<ModelPickerBodyProps> }) {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
