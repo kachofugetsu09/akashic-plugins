@@ -1,55 +1,38 @@
-import type {
-  WebChildRenderOptions,
-  WebEntry,
-  WebEntryView,
-  WebHostContextV1,
-  WebMountCardinality,
-  WebMountRegistration,
-  WebUiDisposer,
-} from "@akashic/web-ui-v1";
-import { sha256 } from "@noble/hashes/sha2.js";
-import { bytesToHex } from "@noble/hashes/utils.js";
+import type { WebChildRenderOptions, WebEntry, WebEntryView, WebHostContextV1, WebMountCardinality, WebMountRegistration } from "@akashic/web-ui-v1";
 import {
-  setExternalThemeFamilies,
-} from "../../../../../packages/akashic-theme/src/theme-runtime";
-import { pageProviders, WebFactoryTable } from "./webFactories";
-import { WebDataRegistry } from "./webData";
+  activationOrder,
+  isRecord,
+  parseBootstrap,
+  sameStrings,
+  type WebModulePayload,
+  type WebUiBootstrap,
+  verifyModuleDescriptor,
+} from "./webBootstrap";
+import { disposeReverse, once, type Disposer } from "./webDisposal";
 import { WebThemes } from "./webThemes";
+import { WebFactoryTable, pageProviders } from "./webFactories";
+import { WebDataRegistry } from "./webData";
 import { WebNavigation } from "./webNavigation";
+import {
+  importModule,
+  installStyle,
+  loadCachedDigests,
+  preloadHostModules,
+  rememberCatalogDigests,
+  styleScopeId,
+  type WebModuleExports,
+  warmModuleCache,
+} from "./webModules";
+import { setExternalThemeFamilies } from "../../../../../packages/akashic-theme/src/theme-runtime";
 
-type Disposer = WebUiDisposer;
 type MountCardinality = WebMountCardinality;
 let activeThemeOwner: symbol | null = null;
-
-interface WebModulePayload {
-  pluginId: string;
-  generationId: string;
-  module: string;
-  moduleSha256: string;
-  moduleBytes: number;
-  stylesheet: string;
-  stylesheetSha256: string | null;
-  stylesheetBytes: number;
-  requires: string[];
-  provides: string[];
-  contractDigests: Record<string, string>;
-  contractSha256: string;
-}
 
 /** 当前宿主运行时支持的最高 WebHostContext 能力版本；服务端要求更高版本时整页刷新而非原地注入不兼容模块。 */
 const SUPPORTED_HOST_PROTOCOL_VERSION = 4;
 
 function isThemeCandidate(module: WebModulePayload): boolean {
   return !module.requires.length && !module.provides.length && module.stylesheetSha256 === null;
-}
-
-interface WebUiBootstrap {
-  schemaVersion: 1;
-  hostProtocolVersion: number;
-  snapshotId: string;
-  catalogId: string;
-  assistantName: string;
-  modules: WebModulePayload[];
 }
 
 class BrandingStore {
@@ -76,10 +59,6 @@ class BrandingStore {
     return () => { this.listeners.delete(listener); };
   }
 }
-
-type WebModuleExports =
-  | { readonly themeOnly: true; activate(ctx: Pick<WebHostContextV1, "themes">): Disposer }
-  | { readonly themeOnly?: false; activate(ctx: WebHostContextV1): Disposer };
 
 interface MountedEntry {
   readonly entry: WebEntry;
@@ -830,32 +809,6 @@ function installEntryStyle(mounted: MountedEntry, host: HTMLElement): Disposer {
   });
 }
 
-/** Load providers before consumers so inherited CSS follows the mount tree. */
-function activationOrder(modules: WebModulePayload[]): WebModulePayload[] {
-  const provider = new Map<string, WebModulePayload>();
-  for (const module of modules) {
-    for (const mountId of module.provides) {
-      if (provider.has(mountId)) throw new Error(`duplicate Web mount provider: ${mountId}`);
-      provider.set(mountId, module);
-    }
-  }
-  const pending = new Set(modules);
-  const ordered: WebModulePayload[] = [];
-  while (pending.size) {
-    const ready = modules.filter((module) => pending.has(module) && module.requires.every((mountId) => {
-      const dependency = provider.get(mountId);
-      // 模块先声明再使用自己的子挂载点，不构成跨模块依赖。
-      return dependency === module || dependency === undefined || !pending.has(dependency);
-    }));
-    if (!ready.length) throw new Error("Web UI mount dependencies contain a cycle");
-    for (const module of ready) {
-      pending.delete(module);
-      ordered.push(module);
-    }
-  }
-  return ordered;
-}
-
 export async function startWebHost(host: HTMLElement): Promise<WebHostSession> {
   const preloads = preloadHostModules();
   const providers = pageProviders();
@@ -1030,249 +983,6 @@ export async function startWebHost(host: HTMLElement): Promise<WebHostSession> {
   })};
 }
 
-/** 提前下载 Host SDK；modulepreload 不执行读取共享 runtime 的模块正文。 */
-function preloadHostModules(): HTMLLinkElement[] {
-  // URL 只由页面的 import map 拥有，避免再维护一份 SDK 路径表。
-  const map = document.querySelector<HTMLScriptElement>('script[type="importmap"]');
-  if (!map) throw new Error("Web Host import map is missing");
-  const { imports } = JSON.parse(map.text) as { imports: Record<string, string> };
-  return Object.values(imports).map((href) => {
-    const link = document.createElement("link");
-    link.rel = "modulepreload";
-    link.href = href;
-    document.head.appendChild(link);
-    return link;
-  });
-}
-
-function parseBootstrap(value: unknown): WebUiBootstrap {
-  if (!isRecord(value) || value.schemaVersion !== 1 || typeof value.snapshotId !== "string"
-    || !value.snapshotId || typeof value.catalogId !== "string" || !/^[0-9a-f]{64}$/.test(value.catalogId)
-    || !Array.isArray(value.modules)) {
-    throw new Error("Web UI bootstrap is invalid");
-  }
-  const modules = value.modules.map((raw, index): WebModulePayload => {
-    if (!isRecord(raw)
-      || typeof raw.pluginId !== "string" || !raw.pluginId
-      || typeof raw.generationId !== "string" || !raw.generationId
-      || typeof raw.module !== "string"
-      || typeof raw.moduleSha256 !== "string" || !/^[0-9a-f]{64}$/.test(raw.moduleSha256)
-      || typeof raw.moduleBytes !== "number" || !Number.isSafeInteger(raw.moduleBytes) || raw.moduleBytes < 1
-      || typeof raw.stylesheet !== "string"
-      || (raw.stylesheetSha256 !== null
-        && (typeof raw.stylesheetSha256 !== "string" || !/^[0-9a-f]{64}$/.test(raw.stylesheetSha256)))
-      || typeof raw.stylesheetBytes !== "number"
-      || !Number.isSafeInteger(raw.stylesheetBytes)
-      || raw.stylesheetBytes < 0
-      || !stringList(raw.requires) || !stringList(raw.provides)
-      || !digestRecord(raw.contractDigests)
-      || typeof raw.contractSha256 !== "string"
-      || !/^[0-9a-f]{64}$/.test(raw.contractSha256)) {
-      throw new Error(`Web UI module ${index} is invalid`);
-    }
-    return raw as unknown as WebModulePayload;
-  });
-  if (new Set(modules.map((item) => item.pluginId)).size !== modules.length) {
-    throw new Error("Web UI bootstrap contains duplicate modules");
-  }
-  const assistantName = typeof value.assistantName === "string" && value.assistantName.trim()
-    ? value.assistantName.trim()
-    : "Akashic";
-  const hostProtocolVersion = typeof value.hostProtocolVersion === "number" && Number.isSafeInteger(value.hostProtocolVersion) && value.hostProtocolVersion >= 1
-    ? value.hostProtocolVersion
-    : 1;
-  return { schemaVersion: 1, hostProtocolVersion, snapshotId: value.snapshotId, catalogId: value.catalogId, assistantName, modules };
-}
-
-function verifyAsset(content: string, bytes: number, digest: string): void {
-  const encoded = new TextEncoder().encode(content);
-  if (encoded.byteLength !== bytes) throw new Error("Web UI asset byte count mismatch");
-  const actual = bytesToHex(sha256(encoded));
-  if (actual !== digest) throw new Error("Web UI asset digest mismatch");
-}
-
-// 大字节校验优先用原生 SubtleCrypto：纯 JS noble 在降速设备上哈希整段模块要花
-// 数百毫秒主线程；subtle 在浏览器内部线程算且不阻塞激活链。非安全上下文
-// （如局域网裸 HTTP 入口）没有 subtle，回落 noble，校验语义不变。
-async function verifyAssetAsync(content: string, bytes: number, digest: string): Promise<void> {
-  const encoded = new TextEncoder().encode(content);
-  if (encoded.byteLength !== bytes) throw new Error("Web UI asset byte count mismatch");
-  const subtle = globalThis.crypto?.subtle;
-  const actual = subtle
-    ? bytesToHex(new Uint8Array(await subtle.digest("SHA-256", encoded)))
-    : bytesToHex(sha256(encoded));
-  if (actual !== digest) throw new Error("Web UI asset digest mismatch");
-}
-
-function verifyModuleDescriptor(module: WebModulePayload): void {
-  if (module.stylesheetSha256 !== null) {
-    verifyAsset(module.stylesheet, module.stylesheetBytes, module.stylesheetSha256);
-  } else if (module.stylesheet || module.stylesheetBytes !== 0) {
-    throw new Error("stylesheet descriptor is inconsistent");
-  }
-  const contract = JSON.stringify({
-    contractDigests: module.contractDigests,
-    provides: module.provides,
-    requires: module.requires,
-  });
-  verifyAsset(contract, new TextEncoder().encode(contract).byteLength, module.contractSha256);
-}
-
-function digestRecord(value: unknown): value is Record<string, string> {
-  return isRecord(value) && Object.entries(value).every(([contract, digest]) => (
-    contract.length > 0 && contract === contract.trim()
-      && typeof digest === "string" && /^[0-9a-f]{64}$/.test(digest)
-  ));
-}
-
-// 模块 import 双通道:暖启动按内容寻址 URL import,V8 code cache 以 URL 为身份
-// 跨重启复用编译结果;首访、目录换代或缓存失效时回落到 bootstrap 内联字节的
-// blob import,冷启动网络量与字节围栏不变。
-const cachedCatalogKey = "akashic.webui.modules.v1";
-// A URL module is evaluated once per document; later catalogs need fresh instances.
-const importedModuleUrls = new Set<string>();
-
-function moduleUrl(pluginId: string, sha256: string): string {
-  return `/api/chat/web-ui/module?plugin_id=${encodeURIComponent(pluginId)}&sha256=${sha256}`;
-}
-
-async function importModuleFromBytes(module: WebModulePayload): Promise<WebModuleExports> {
-  // 只有真正执行内联字节时才支付整模块哈希;URL import 的字节由服务端按摘要围栏。
-  await verifyAssetAsync(module.module, module.moduleBytes, module.moduleSha256);
-  const url = URL.createObjectURL(new Blob([module.module], { type: "text/javascript" }));
-  try {
-    return await import(/* @vite-ignore */ url) as WebModuleExports;
-  } finally {
-    URL.revokeObjectURL(url);
-  }
-}
-
-/** Load cache hints without executing code from an old catalog. */
-function loadCachedDigests(): Map<string, string> {
-  const digests = new Map<string, string>();
-  try {
-    const stored = JSON.parse(localStorage.getItem(cachedCatalogKey) ?? "null") as unknown;
-    if (!isRecord(stored) || !isRecord(stored.modules)) return digests;
-    for (const [pluginId, sha256] of Object.entries(stored.modules)) {
-      if (typeof sha256 === "string" && /^[0-9a-f]{64}$/.test(sha256)) digests.set(pluginId, sha256);
-    }
-  } catch (error) {
-    if (!(error instanceof SyntaxError) && !(error instanceof DOMException)) throw error;
-    // Unavailable or damaged cache hints leave the inline path available.
-  }
-  return digests;
-}
-
-function rememberCatalogDigests(bootstrap: WebUiBootstrap): void {
-  try {
-    const modules: Record<string, string> = {};
-    for (const module of bootstrap.modules) modules[module.pluginId] = module.moduleSha256;
-    localStorage.setItem(cachedCatalogKey, JSON.stringify({ modules }));
-  } catch (error) {
-    if (!(error instanceof DOMException)) throw error;
-    // 存储不可写时下一次启动退回内联字节路径。
-  }
-}
-
-// 首屏读取（会话、目录、历史、插件资源）都在挂载后几秒内发出；补缓存再等一会儿，不在弱网上和它们抢连接与带宽。
-const MODULE_WARM_DELAY_MS = 20_000;
-
-/** 内联字节路径启动后,首屏读取过后空闲时把内容寻址 URL 写入 HTTP 缓存,下一次暖启动才能命中。 */
-function warmModuleCache(modules: WebModulePayload[]): void {
-  const idle = (callback: () => void) => window.setTimeout(() => window.requestIdleCallback
-    ? window.requestIdleCallback(callback) : callback(), MODULE_WARM_DELAY_MS);
-  idle(() => {
-    const connection = (navigator as { connection?: { saveData?: boolean } }).connection;
-    if (connection?.saveData) return;
-    for (const module of modules) {
-      // 预热只为下次打开，低优先级，不和当前页面的请求抢连接。
-      void fetch(moduleUrl(module.pluginId, module.moduleSha256), { priority: "low" })
-        .then((response) => response.blob())
-        .catch(() => undefined);
-    }
-  });
-}
-
-/** 按实际 HTTP 缓存选择导入路径，缺失时校验并执行当前目录的内联字节。 */
-async function importModule(
-  module: WebModulePayload,
-  cached: Map<string, string>,
-): Promise<WebModuleExports> {
-  const url = moduleUrl(module.pluginId, module.moduleSha256);
-  if (cached.get(module.pluginId) === module.moduleSha256 && !importedModuleUrls.has(url)) {
-    // 1. 本机摘要只说明执行过，不证明 HTTP 缓存仍在；提前刷新、缓存逐出和省流量都会缺缓存。
-    // 只查缓存，不为启动响应里已经携带的模块再等一次网络下载；未命中撤回提示，让空闲预热补缓存。
-    let response: Response;
-    try {
-      response = await fetch(url, { cache: "only-if-cached", mode: "same-origin" });
-    } catch (error) {
-      // Chromium 的缓存未命中返回 TypeError，而不是规范中的 504 响应。
-      if (!(error instanceof TypeError)) throw error;
-      cached.delete(module.pluginId);
-      return importModuleFromBytes(module);
-    }
-    await response.body?.cancel();
-    if (!response.ok) {
-      cached.delete(module.pluginId);
-      return importModuleFromBytes(module);
-    }
-    // 2. 当前目录已批准该模块；跨页面复用编译缓存，同一页面换目录仍创建新模块实例。
-    if (importedModuleUrls.has(url)) return importModuleFromBytes(module);
-    importedModuleUrls.add(url);
-    return (import(/* @vite-ignore */ url) as Promise<WebModuleExports>)
-      .catch(() => importModuleFromBytes(module));
-  }
-  return importModuleFromBytes(module);
-}
-
-// 不同模块常携带字节相同的样式表（共享底包分别打包）：按样式哈希引用计数共享同一个
-// <style>，最后一个使用者释放才移除。@scope 锚点是内容哈希，宿主元素本就各自带同一哈希。
-const installedStyles = new Map<string, { element: HTMLStyleElement; users: number }>();
-
-function installStyle(module: WebModulePayload): Disposer {
-  const scope = styleScopeId(module);
-  const existing = installedStyles.get(scope);
-  if (existing && existing.element.isConnected) {
-    existing.users += 1;
-    return once(() => releaseStyle(scope));
-  }
-  const style = document.createElement("style");
-  style.dataset.akashicModuleStyle = module.pluginId;
-  style.textContent = `@scope ([data-akashic-style="${scope}"]) {\n${module.stylesheet}\n}`;
-  document.head.appendChild(style);
-  installedStyles.set(scope, { element: style, users: 1 });
-  return once(() => releaseStyle(scope));
-}
-
-function releaseStyle(scope: string): void {
-  const installed = installedStyles.get(scope);
-  if (!installed) return;
-  installed.users -= 1;
-  if (installed.users > 0) return;
-  installedStyles.delete(scope);
-  installed.element.remove();
-}
-
-function styleScopeId(module: WebModulePayload): string {
-  return module.stylesheetSha256 ?? module.moduleSha256;
-}
-
-function disposeReverse(disposers: Disposer[]): void {
-  for (const dispose of [...disposers].reverse()) {
-    try { dispose(); } catch (error) { console.error("[web-host] cleanup failed", error); }
-  }
-  disposers.length = 0;
-}
-
-function once(dispose: Disposer): Disposer {
-  let active = true;
-  return () => {
-    if (!active) return;
-    active = false;
-    dispose();
-  };
-}
-
 function requireMountId(value: string, label: string): void {
   if (typeof value !== "string" || !/^[a-z][a-z0-9.-]*\.v[1-9][0-9]*$/.test(value)) {
     throw new Error(`${label} id is invalid: ${String(value)}`);
@@ -1287,19 +997,4 @@ function requireEntryId(value: string): void {
 
 function asError(reason: unknown): Error {
   return reason instanceof Error ? reason : new Error(String(reason));
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function stringList(value: unknown): value is string[] {
-  return Array.isArray(value)
-    && new Set(value).size === value.length
-    && value.every((item) => typeof item === "string"
-      && /^[a-z][a-z0-9.-]*\.v[1-9][0-9]*$/.test(item));
-}
-
-function sameStrings(left: string[], right: string[]): boolean {
-  return left.length === right.length && left.every((item, index) => item === right[index]);
 }
