@@ -46,4 +46,4 @@ PYTHONPATH=/path/to/akashic-agent pytest -q tests/
 
 ## 本机授权的交互归档（Shell 0.9.0+）
 
-Shell 设置 → 应用事件 → 管理，逐应用选择「记录操作」，默认不开。配合手机控制、无障碍及 `welcome.interaction_archive=true`，由端侧批量 POST `/api/phone/events`。`phone_events(adapter="interaction")` 查询；不是 `device_subscribe` 可远程开启的订阅。交互不进 Watch，主屏来源不等于用户亲手执行，控件状态不等于业务成功。飞书等已知工作包的事件在入口额外丢弃。其他来源、混用应用中的工作内容不在包名拦截保证内。
+Shell 0.9.0 在设置 → 应用事件 → 管理，逐应用选择「记录操作」。0.10.0 起还可在手机上开启「黑名单模式」，默认记录未屏蔽的普通应用（含新安装应用）。模式按服务器授权，切换服务器即重置，原有订阅不变。配合手机控制、无障碍及 `welcome.interaction_archive=true`，由端侧批量 POST `/api/phone/events`。`phone_events(adapter="interaction")` 查询；不是 `device_subscribe` 可远程开启的订阅。交互不进 Watch，主屏来源不等于用户亲手执行，控件状态不等于业务成功。飞书等已知工作包的事件在入口额外丢弃。其他来源、混用应用中的工作内容不在包名拦截保证内。

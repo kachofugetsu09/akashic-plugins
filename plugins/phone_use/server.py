@@ -35,6 +35,8 @@ _PROTECTED = (
     "com.ss.android.lark", "com.larksuite.suite", "com.bytedance.lark",
     "com.volcengine.corplink", "com.arraynetworks.authentication",
     "com.tencent.wework", "com.alibaba.android.rimet", "com.microsoft.teams",
+    "com.didi.es.psngr", "com.tencent.wemeet.app", "com.azure.authenticator",
+    "com.google.android.apps.authenticator2",
 )
 
 

@@ -185,6 +185,7 @@ def test_interactions_are_archive_only(tmp_path: Path):
     ordinary = {"event_id": "media:1", "adapter": "media", "package_name": "org.example.reader"}
     blocked = [{**ordinary, "event_id": pkg, "package_name": pkg} for pkg in (
         "com.ss.android.lark", "com.larksuite.suite.beta", "com.volcengine.corplink", "com.arraynetworks.authentication",
+        "com.didi.es.psngr", "com.tencent.wemeet.app:push", "com.azure.authenticator", "com.google.android.apps.authenticator2",
     )]
     with TestClient(app) as client:
         with client.websocket_connect("/api/phone/ws") as ws:
@@ -198,6 +199,7 @@ def test_interactions_are_archive_only(tmp_path: Path):
             return reply.json()["accepted"]
 
         assert send([click, *blocked]) == 1
+        assert send([{**click, "event_id": "deny:" + e["event_id"], "package_name": e["package_name"]} for e in blocked]) == 0
         assert send([click]) == 0
         notify.assert_not_awaited()
         assert send([{**click, "event_id": "ui:2"}, ordinary]) == 2
