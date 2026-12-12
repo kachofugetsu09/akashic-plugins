@@ -22,9 +22,9 @@ import type {
   WorkspaceFileResponse,
   WorkspaceTreeResponse,
 } from "./types";
+import { CODE_LINE_WINDOW, basename, copyText, formatBytes } from "./workbench-file-utils";
 import { HerdrVisualFrame } from "./chat-view";
 import { parseAnsiLines } from "./ansi";
-import { currentTheme, subscribeTheme } from "@akashic/web-ui-v1";
 import {
   closeWorkbenchTab,
   isTerminalTabId,
@@ -38,16 +38,8 @@ import {
   type WorkbenchTabId,
 } from "./workbench-layout";
 import { useSpaceFactories } from "./factories";
+import { DESIGN_RETRY_MS, DesignTabIcon, DesignTabPanel, herdrDesignSessionId, type DesignLiveEvent, type QueuedDesignEvent } from "./workbench-design";
 
-const DESIGN_CHANNEL = "akashic.design.v1";
-const DESIGN_FRAME_URL = "/design/assets/editor.html";
-const DESIGN_RETRY_MS = 3000;
-
-export function herdrDesignSessionId(machineId: string, paneId: string): string {
-  const mid = (machineId || "local").trim() || "local";
-  const pid = (paneId || "default").trim() || "default";
-  return `herdr:${mid}:${pid}`;
-}
 const MIN_PANEL_WIDTH = 360;
 const MIN_CHAT_WIDTH = 420;
 const DEFAULT_WIDTH_RATIO = 0.42;
@@ -55,44 +47,6 @@ const DEFAULT_WIDTH_RATIO = 0.42;
 // Codex 20×20 右栏图标：与 Akashic conversation_ui 顶栏工作台开关逐像素一致。
 export const WORKBENCH_TOGGLE_SVG =
   '<svg viewBox="0 0 20 20" fill="none" data-icon="fill" aria-hidden="true"><path fill-rule="evenodd" clip-rule="evenodd" d="M5.5 2.877C3.476 2.877 1.835 4.518 1.835 6.542V13.459C1.835 15.483 3.476 17.124 5.5 17.124H14.5C16.524 17.124 18.165 15.483 18.165 13.459V6.542C18.165 4.518 16.524 2.877 14.5 2.877H5.5ZM11.835 15.794H5.5C4.21 15.794 3.165 14.748 3.165 13.459V6.542C3.165 5.252 4.21 4.207 5.5 4.207H11.835V15.794ZM14.5 4.207C15.79 4.207 16.835 5.252 16.835 6.542V13.459C16.835 14.748 15.79 15.794 14.5 15.794H13.165V4.207H14.5Z" fill="currentColor"/></svg>';
-
-function basename(path: string): string {
-  const trimmed = path.replace(/\/+$/, "");
-  const idx = trimmed.lastIndexOf("/");
-  return idx >= 0 ? trimmed.slice(idx + 1) : trimmed;
-}
-
-function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return "";
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-}
-
-async function copyText(text: string): Promise<boolean> {
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    // fallback
-  }
-  try {
-    const area = document.createElement("textarea");
-    area.value = text;
-    area.setAttribute("readonly", "true");
-    area.style.position = "fixed";
-    area.style.opacity = "0";
-    document.body.append(area);
-    area.select();
-    const ok = document.execCommand("copy");
-    area.remove();
-    return ok;
-  } catch {
-    return false;
-  }
-}
 
 function FilesTabIcon() {
   return (
@@ -156,8 +110,6 @@ function FolderRowIcon() {
     </svg>
   );
 }
-
-const CODE_LINE_WINDOW = 1000;
 
 function parseFileTabSpec(spec: string): { relPath: string; commit: string } {
   const m = /^(.*)@([0-9a-fA-F]{7,40})$/.exec(spec);
@@ -1720,175 +1672,6 @@ function TerminalTabPanel({
       </footer>
     </div>
   );
-}
-
-function DesignTabIcon() {
-  return (
-    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      <path d="M15.707 21.293a1 1 0 0 1-1.414 0l-1.586-1.586a1 1 0 0 1 0-1.414l5.586-5.586a1 1 0 0 1 1.414 0l1.586 1.586a1 1 0 0 1 0 1.414z" />
-      <path d="m18 13-1.375-6.874a1 1 0 0 0-.746-.776L3.235 2.028a1 1 0 0 0-1.207 1.207L5.35 15.879a1 1 0 0 0 .776.746L13 18" />
-      <path d="m2.3 2.3 7.286 7.286" />
-      <circle cx="11" cy="11" r="2" />
-    </svg>
-  );
-}
-
-type DesignLiveEvent =
-  | { type: "agent"; turn: string; document: string; view: "canvas" | "preview" }
-  | { type: "changed"; document: string; revision: number }
-  | { type: "resync" };
-
-interface QueuedDesignEvent {
-  readonly seq: number;
-  readonly event: DesignLiveEvent;
-}
-
-/** 复用 Akashic Design 插件的同源画布 iframe（/design/assets/editor.html）与实时协同协议。 */
-function DesignTabPanel({
-  api,
-  designSession,
-  active,
-  enabled,
-  liveEvents,
-}: {
-  api: HerdrApi;
-  designSession: string;
-  active: boolean;
-  enabled: boolean;
-  liveEvents: readonly QueuedDesignEvent[];
-}) {
-  const hostRef = useRef<HTMLDivElement>(null);
-  const frameRef = useRef<HTMLIFrameElement | null>(null);
-  const readyRef = useRef(false);
-  const queuedRef = useRef<Record<string, unknown>[]>([]);
-  const lastSeqRef = useRef(0);
-  const activeRef = useRef(active);
-  activeRef.current = active;
-  const sessionRef = useRef(designSession);
-  sessionRef.current = designSession;
-  const [started, setStarted] = useState(false);
-
-  const postToFrame = useCallback((message: Record<string, unknown>, transfer: Transferable[] = [], targetFrame?: HTMLIFrameElement) => {
-    const frame = targetFrame ?? frameRef.current;
-    if (targetFrame && frameRef.current !== targetFrame) return;
-    if (!readyRef.current) {
-      if (frame && (message.type === "agent" || message.type === "changed")) {
-        queuedRef.current.push(message);
-      }
-      return;
-    }
-    frame?.contentWindow?.postMessage({ channel: DESIGN_CHANNEL, ...message }, location.origin, transfer);
-  }, []);
-
-  useEffect(() => {
-    if (enabled && active && !started) setStarted(true);
-  }, [active, enabled, started]);
-
-  // 首次可见才挂载编辑器 iframe，卸载时彻底释放；异步请求回包严格绑定到发起请求的 iframe 实例。
-  useEffect(() => {
-    const host = hostRef.current;
-    if (!enabled || !started || !host) return;
-    readyRef.current = false;
-
-    const frame = document.createElement("iframe");
-    frame.className = "herdr-design-frame";
-    frame.title = "设计编辑器";
-    frame.src = DESIGN_FRAME_URL;
-    frameRef.current = frame;
-    host.replaceChildren(frame);
-
-    const onFrameMessage = (event: MessageEvent<Record<string, unknown>>) => {
-      if (frameRef.current !== frame || event.source !== frame.contentWindow || event.origin !== location.origin) return;
-      const data = event.data;
-      if (!data || data.channel !== DESIGN_CHANNEL) return;
-      if (data.type === "ready") {
-        readyRef.current = true;
-        postToFrame({
-          type: "init",
-          session: sessionRef.current,
-          dark: currentTheme().colorScheme === "dark",
-          active: activeRef.current,
-        }, [], frame);
-        const pending = queuedRef.current;
-        queuedRef.current = [];
-        for (const msg of pending) postToFrame(msg, [], frame);
-      } else if (data.type === "request" && typeof data.id === "number" && typeof data.path === "string" && typeof data.method === "string") {
-        const reqId = data.id;
-        const headers = Array.isArray(data.headers) ? (data.headers as [string, string][]) : [];
-        const body = data.body instanceof ArrayBuffer ? data.body : null;
-        void api
-          .designRequest(data.path, { method: data.method, headers, body })
-          .then((reply) => postToFrame({ type: "response", id: reqId, ...reply }, [reply.body], frame))
-          .catch((err) =>
-            postToFrame({
-              type: "response",
-              id: reqId,
-              error: err instanceof Error ? err.message : String(err),
-            }, [], frame),
-          );
-      }
-    };
-
-    window.addEventListener("message", onFrameMessage);
-    const stopTheme = subscribeTheme(() => {
-      postToFrame({ type: "theme", dark: currentTheme().colorScheme === "dark" }, [], frame);
-    });
-
-    return () => {
-      stopTheme();
-      window.removeEventListener("message", onFrameMessage);
-      readyRef.current = false;
-      queuedRef.current = [];
-      if (frameRef.current === frame) frameRef.current = null;
-      host.replaceChildren();
-    };
-  }, [api, enabled, postToFrame, started]);
-
-  useEffect(() => {
-    if (!started) return;
-    postToFrame({ type: "active", active });
-  }, [active, postToFrame, started]);
-
-  const lastAppliedSessionRef = useRef(designSession);
-  useEffect(() => {
-    if (!started) {
-      lastAppliedSessionRef.current = designSession;
-      return;
-    }
-    if (lastAppliedSessionRef.current === designSession) return;
-    lastAppliedSessionRef.current = designSession;
-    queuedRef.current = [];
-    postToFrame({ type: "session", session: designSession });
-  }, [designSession, postToFrame, started]);
-
-  useEffect(() => {
-    const fresh = liveEvents.filter((item) => item.seq > lastSeqRef.current);
-    if (!fresh.length) return;
-    lastSeqRef.current = fresh[fresh.length - 1].seq;
-    for (const item of fresh) {
-      const msg = item.event;
-      if (msg.type === "agent") {
-        if (!started) {
-          queuedRef.current.push({ type: "agent", document: msg.document, view: msg.view });
-          setStarted(true);
-        } else {
-          postToFrame({ type: "agent", document: msg.document, view: msg.view });
-        }
-      } else if (started) {
-        postToFrame(msg as unknown as Record<string, unknown>);
-      }
-    }
-  }, [liveEvents, postToFrame, started]);
-
-  if (!enabled) {
-    return (
-      <div className="herdr-design-empty">
-        <p className="herdr-wb-state">Design 插件未启用，启用后可在此与本机/远端 Agent 协同编辑设计画布与网页原型。</p>
-      </div>
-    );
-  }
-
-  return <div ref={hostRef} className="herdr-design-panel" />;
 }
 
 export interface HerdrWorkbenchProps {
