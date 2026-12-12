@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -33,7 +33,7 @@ function useShellTheme(): Plugin {
 }
 
 // 构建版本：参与构建的全部源文件（相对路径与内容）的摘要，写进挂载代码并另存 chat-app.build；服务端读后者，页面对照前者，
-// 不同就提示刷新。稳定入口的 URL 也带同一版本，避免 CDN 改写缓存头后刷新仍复用旧模块。
+// 不同就提示刷新。入口由服务端按 ETag 重新校验，挂载分块和 CSS 沿用版本缓存。
 const BUILD_PLACEHOLDER = "__AKASHIC_CHAT_BUILD__";
 
 // 模块在版本摘要里的名字：rollup 虚拟模块以 \0 开头，CommonJS 代理还带着依赖的绝对路径；
@@ -63,7 +63,7 @@ function stampChatBuild(): Plugin {
     },
     renderChunk(code) {
       if (code.includes(BUILD_PLACEHOLDER)) stamped += 1;
-      // 入口与 HTML 预加载必须引用同一个模块 URL，否则浏览器会执行两份挂载模块。
+      // 入口携带当前客户端版本，Dashboard 无需感知具体版本。
       return { code: code.replaceAll(BUILD_PLACEHOLDER, build)
         .replaceAll("./chat-app-mount.js", `./chat-app-mount.js?v=${build}`), map: null };
     },
@@ -78,13 +78,6 @@ function stampChatBuild(): Plugin {
         }
         this.emitFile({ type: "asset", fileName: "chat-app.build", source: build });
       },
-    },
-    writeBundle() {
-      // 发布构建先生成外壳，再生成聊天；只在聊天产物完成后写入它的版本。
-      const index = resolve(repoRoot, "static/dashboard/index.html");
-      const html = readFileSync(index, "utf8");
-      const entries = /\/assets\/chat-app(?:-mount)?\.(?:js|css)(?:\?v=[a-f0-9]+)?/g;
-      writeFileSync(index, html.replace(entries, (url) => `${url.split("?")[0]}?v=${build}`));
     },
   };
 }
@@ -174,9 +167,7 @@ export default defineConfig({
       external: ["react", "react/jsx-runtime", "react-dom", "react-dom/client", "@akashic/web-ui-v1", "@akashic/chat-ui-v1"],
       output: {
         entryFileNames: "[name].js",
-        // 入口唯一的静态依赖分块（providers.ts 本体）用稳定文件名：外壳 index.html 直接 modulepreload 它
-        // （浏览器的 modulepreload 不抓依赖分块，带哈希的名字外壳无从得知）。缓存合同与入口/样式一致
-        // （ETag 校验，见 plugins/akashic_clients/static.py 的 _STABLE_ENTRY）。懒加载分块仍带内容哈希。
+        // 挂载分块和样式由入口带版本引用，懒加载分块用内容哈希。
         chunkFileNames: (chunk) => chunk.name === "providers" ? "chat-app-mount.js" : "chat-app-[name]-[hash].js",
         // 合并出的样式在 Vite 里叫 style.css；按 ?url 引用的样式（如 katex）保留带哈希的文件名，由使用处自己加载。
         assetFileNames: (asset) => asset.names.includes("style.css") ? "chat-app.css" : "[name]-[hash][extname]",

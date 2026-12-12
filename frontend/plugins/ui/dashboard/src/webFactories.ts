@@ -46,13 +46,13 @@ export class WebFactoryTable {
 }
 
 /** 只有页面构建时选入的资源包能在模块目录外提供基础件。 */
-export function loadPageProviders() {
+export function pageProviders() {
   const links = document.head.querySelectorAll<HTMLLinkElement>("link[rel=modulepreload][data-web-provider]");
-  return [...links].map((link) => ({
-    id: link.href,
-    load: async (): Promise<{ activate(factories: WebFactoryRegistry): WebUiDisposer }> => {
-      if (new URL(link.href).origin !== location.origin) throw new Error("界面组件包必须同源");
-      return import(/* @vite-ignore */ link.href);
+  return [...links].map(({ href }) => ({
+    id: href,
+    load: async (): Promise<{ activate(factories: WebFactoryRegistry): Promise<WebUiDisposer> }> => {
+      if (new URL(href).origin !== location.origin) throw new Error("界面组件包必须同源");
+      return import(/* @vite-ignore */ href);
     },
   }));
 }

@@ -33,16 +33,8 @@
     }
   }
   </script>
-  <!-- 聊天挂载图提前到首波下载：静态 modulepreload 让浏览器解析 head 时就发出请求，与 bootstrap
-       并行；modulepreload 不抓依赖分块，所以入口 facade 与它的静态分块都要列出（分块稳定文件名
-       由 frontend/plugins/akashic_clients/chat/vite.config.ts 拥有）。不用提前 import 执行：聊天模块依赖
-       window.__akashicRuntime（SDK 垫片顶层解引用），在外壳运行时发布前执行会失败并被模块图缓存住。
-       文件名稳定，发布构建由聊天构建器给这三个 URL 加同一构建版本，避免 CDN 缓存旧入口。
-       样式只暖缓存不应用，组件包激活时按目录计数。 -->
-  <!-- Vite 6 recognizes self-closing preload tags when placing the import map. -->
+  <!-- 外壳只知道页面组件包的稳定入口。分块和样式版本由包自身选择。 -->
   <link rel="modulepreload" data-web-provider href="/assets/chat-app.js" />
-  <link rel="modulepreload" href="/assets/chat-app-mount.js" />
-  <link rel="preload" as="style" href="/assets/chat-app.css">
   <!-- Host SDK 同样在解析 head 时就开始下载，不等入口脚本执行到 startWebHost（运行时那份 preloadHostModules 留作兜底，
        浏览器按 URL 去重）。地址与上面的 import map 一字不差：构建期 version-sdk-imports 对两处加同一个内容版本。 -->
   <link rel="modulepreload" href="/dashboard/assets/sdk/react.js" />

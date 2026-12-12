@@ -15,7 +15,7 @@ import {
   validateThemeFamilyRegistration,
   type ThemeFamily,
 } from "../../../../../packages/akashic-theme/src/theme-runtime";
-import { loadPageProviders, WebFactoryTable } from "./webFactories";
+import { pageProviders, WebFactoryTable } from "./webFactories";
 import { WebDataRegistry } from "./webData";
 import { WebNavigation } from "./webNavigation";
 
@@ -144,6 +144,7 @@ class BrowserCatalogSession implements WebHostSession {
     readonly bootstrap: WebUiBootstrap,
     private readonly navigation: WebNavigation,
     private readonly branding: BrandingStore,
+    private readonly providers: ReturnType<typeof pageProviders>,
   ) {
     this.mounts.set("web.root.v1", {
       id: "web.root.v1",
@@ -211,13 +212,13 @@ class BrowserCatalogSession implements WebHostSession {
       imported.catch(() => undefined);
       preimported.set(module.pluginId, imported);
     }
-    for (const provider of loadPageProviders()) {
+    for (const provider of this.providers) {
       const effects: Disposer[] = [];
       let admitting = true;
       try {
         const { activate } = await provider.load();
         const scope = this.factories.scope(provider.id, () => admitting, () => this.closed, effects);
-        const stop = activate(scope);
+        const stop = await activate(scope);
         if (typeof stop !== "function") throw new Error("组件包必须返回清理函数");
         this.pageEffects.push(...effects, stop);
       } catch (reason) {
@@ -797,6 +798,7 @@ function activationOrder(modules: WebModulePayload[]): WebModulePayload[] {
 
 export async function startWebHost(host: HTMLElement): Promise<WebHostSession> {
   const preloads = preloadHostModules();
+  const providers = pageProviders();
   // 运行时下载与目录读取彼此独立；插件执行仍等共享运行时发布完成。
   const runtimeReady = import("./design/runtime").then((runtime) => runtime.exposeRuntime());
   const cached = loadCachedDigests();
@@ -837,7 +839,7 @@ export async function startWebHost(host: HTMLElement): Promise<WebHostSession> {
     }
     try { sessionStorage.removeItem("akashic.web-host.protocol-reload"); } catch { /* ignore */ }
     if (applyBranding) branding.set(bootstrap.assistantName);
-    const next = new BrowserCatalogSession(bootstrap, navigation, branding);
+    const next = new BrowserCatalogSession(bootstrap, navigation, branding, providers);
     try {
       await next.activateModules(cached);
       rememberCatalogDigests(next.bootstrap);

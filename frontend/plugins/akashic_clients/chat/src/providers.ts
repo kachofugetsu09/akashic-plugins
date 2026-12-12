@@ -10,9 +10,7 @@ import {
   SidebarSearchBar, SidebarSpaceDock, SidebarToolbar, SpaceHeaderActions, useWorkbenchSplitter,
 } from "./space-shell";
 
-// 候选目录与当前目录可以同时引用同一份样式，最后一份目录释放时撤下。
-let stylesheet: HTMLLinkElement | undefined;
-let users = 0;
+import { acquireStyles } from "./styles";
 
 export function activate(factories: WebFactoryRegistry) {
   factories.provide("chat.page.v1", (host, link) => mountChat(host, link, factories));
@@ -33,18 +31,5 @@ export function activate(factories: WebFactoryRegistry) {
   factories.provide("workbench.splitter.v1", useWorkbenchSplitter);
   factories.provide("conversation.content.v1", ConversationContentView);
 
-  if (!stylesheet) {
-    stylesheet = document.createElement("link");
-    stylesheet.rel = "stylesheet";
-    const url = new URL(/* @vite-ignore */ "./chat-app.css", import.meta.url);
-    url.search = new URL(import.meta.url).search;
-    stylesheet.href = url.href;
-    document.head.append(stylesheet);
-  }
-  users++;
-  return () => {
-    if (--users > 0) return;
-    stylesheet?.remove();
-    stylesheet = undefined;
-  };
+  return acquireStyles();
 }
