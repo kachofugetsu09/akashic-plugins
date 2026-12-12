@@ -21,7 +21,7 @@ from core.common.file_io import run_file_io
 from core.common.unix_socket import prepare_unix_socket, socket_alias_path
 
 from .bridge import PhoneBridge, PhoneNodeError, _NodeSession
-from .events import PhoneEventStore, StoredPhoneEvent
+from .events import INTERACTION_DAYS, PhoneEventStore, StoredPhoneEvent
 
 logger = logging.getLogger(__name__)
 HEARTBEAT_SECONDS = 10.0
@@ -155,6 +155,8 @@ def create_phone_app(
         if event_store is not None and session.supports_events:
             payload.update(event_store.get_rules_payload())
             payload["interaction_archive"] = True
+            payload["interaction_ack"] = 2
+            payload["interaction_days"] = INTERACTION_DAYS
         return payload
 
     @app.get("/api/phone/apk")
@@ -268,8 +270,20 @@ def create_phone_app(
         if len(raw_events) > 200:
             raise HTTPException(status_code=400, detail="单次上报事件数不能超过 200")
         normalized: list[Mapping[str, object]] = [item for item in raw_events if isinstance(item, dict)]
-        normalized = [item for item in normalized if not _protected_event(item)]
-        accepted = await run_file_io(lambda: event_store.ingest_events(device_id, normalized))
+        receipts: dict[str, str] = {}
+        safe: list[Mapping[str, object]] = []
+        for item in normalized:
+            blocked = _protected_event(item)
+            if item.get("adapter") == "interaction":
+                key = str(item.get("event_id") or "")
+                if not key or len(key) > 128 or key.strip() != key:
+                    continue
+                if blocked or not str(item.get("package_name") or "").strip():
+                    receipts[key] = "rejected"
+                    continue
+            if not blocked:
+                safe.append(item)
+        accepted = await run_file_io(lambda: event_store.ingest_events(device_id, safe, receipts=receipts))
         # Unknown rule IDs ordinarily fall through to Watch. Interactions must never do so.
         dispatch = [ev for ev in accepted if ev.adapter != "interaction"]
         if dispatch and on_events_ingested is not None:
@@ -278,6 +292,7 @@ def create_phone_app(
         return JSONResponse({
             "ok": True,
             "accepted": len(accepted),
+            "interaction_receipts": receipts,
             "rules_version": rules_info["rules_version"],
             "rules": rules_info["rules"],
         })

@@ -209,3 +209,25 @@ def test_interactions_are_archive_only(tmp_path: Path):
     assert tools_mod.PhoneEventsInput(adapter="interaction").adapter == "interaction"
     rows = store.query_recent_events(adapter="interaction")
     assert rows["count"] == 2 and rows["events"][0]["payload"] == click["payload"]
+
+
+def test_v2_ack_retry_rejection_and_retention(tmp_path: Path):
+    from fastapi.testclient import TestClient
+
+    store = PhoneEventStore(tmp_path)
+    app = server_mod.create_phone_app(server_mod.PhoneBridge(), event_store=store)
+    base = dict(adapter='interaction', event_id='ui2:a', package_name='player', ts_ms=int(time.time()*1000))
+    with TestClient(app) as client:
+        def post(*items):
+            return client.post('/api/phone/events', json={'device_id': 'pixel', 'events': items}).json()['interaction_receipts']
+        assert post(base, dict(base, event_id='ui2:b', package_name='com.ss.android.lark')) == {'ui2:a': 'stored', 'ui2:b': 'rejected'}
+        assert post(base) == {'ui2:a': 'duplicate'}
+        assert post(dict(base, payload={'checked': True})) == {'ui2:a': 'conflict'}
+        assert post(dict(base, package_name='other')) == {'ui2:a': 'conflict'}
+        post(dict(base, event_id='ui:legacy'), dict(base, event_id='ui2:new'), dict(base, event_id='media:1', adapter='media'))
+    with store._connect() as db:
+        db.execute("UPDATE events SET received_at_ms=0 WHERE event_id != 'ui2:new'")
+    store._next_sweep = 0
+    store.query_recent_events()
+    with store._connect() as db:
+        assert {r[0] for r in db.execute('SELECT event_id FROM events')} == {'ui:legacy', 'media:1', 'ui2:new'}

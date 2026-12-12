@@ -21,6 +21,7 @@ RedactKind = Literal["full", "summary", "metadata_only"]
 
 DEFAULT_TIMEZONE = "Asia/Shanghai"
 _MAX_QUERY_LIMIT = 100
+INTERACTION_DAYS = 30
 
 
 class RuleMatchConfig(BaseModel):
@@ -241,6 +242,8 @@ class PhoneEventStore:
         self._rules_path = self.data_root / "rules.json"
         self._init_db()
         self._ensure_rules_file()
+        self._next_sweep = 0.0
+        self._expire_interactions()
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self._db_path), timeout=10.0)
@@ -290,6 +293,18 @@ class PhoneEventStore:
                 )
                 """
             )
+
+    def _expire_interactions(self) -> None:
+        # No periodic wake-up. Only v2 records are subject to this policy.
+        now = time.time()
+        if now < self._next_sweep:
+            return
+        with self._connect() as conn:
+            conn.execute(
+                "DELETE FROM events WHERE adapter='interaction' AND event_id GLOB 'ui2:*' AND received_at_ms <= ?",
+                (int((now - INTERACTION_DAYS * 86400) * 1000),),
+            )
+        self._next_sweep = now + 3600
 
     def _ensure_rules_file(self) -> None:
         if self._rules_path.exists():
@@ -409,7 +424,9 @@ class PhoneEventStore:
         self,
         device_id: str,
         raw_events: list[Mapping[str, object]],
+        *, receipts: dict[str, str] | None = None,
     ) -> list[StoredPhoneEvent]:
+        self._expire_interactions()
         if not raw_events:
             return []
         now_ms = int(time.time() * 1000)
@@ -446,6 +463,21 @@ class PhoneEventStore:
                         rule_id, package_name, title, summary, payload_json, now_ms,
                     ),
                 )
+                if receipts is not None and adapter == "interaction" and event_id not in receipts:
+                    if cur.rowcount > 0:
+                        receipts[event_id] = "stored"
+                    else:
+                        previous = conn.execute(
+                            "SELECT adapter, package_name, event_type, ts_ms, payload_json FROM events WHERE device_id=? AND event_id=?",
+                            (device_id, event_id),
+                        ).fetchone()
+                        same = (
+                            previous is not None
+                            and tuple(previous)[:3] == (adapter, package_name, event_type)
+                            and (raw_ts is None or previous["ts_ms"] == ts_ms)
+                            and json.loads(previous["payload_json"]) == payload_dict
+                        )
+                        receipts[event_id] = "duplicate" if same else "conflict"
                 if cur.rowcount > 0:
                     accepted.append(
                         StoredPhoneEvent(
@@ -497,9 +529,12 @@ class PhoneEventStore:
         since_hours: float = 24.0,
         limit: int = 50,
     ) -> dict[str, object]:
+        self._expire_interactions()
         cutoff_ms = int((time.time() - since_hours * 3600.0) * 1000)
         clauses = ["ts_ms >= ?"]
         args: list[Any] = [cutoff_ms]
+        clauses.append("(adapter != 'interaction' OR event_id NOT GLOB 'ui2:*' OR received_at_ms > ?)")
+        args.append(int((time.time() - INTERACTION_DAYS * 86400) * 1000))
         if adapter:
             clauses.append("adapter = ?")
             args.append(adapter)
@@ -513,7 +548,7 @@ class PhoneEventStore:
         args.append(bounded)
         sql = (
             "SELECT device_id, event_id, ts_ms, adapter, event_type, rule_id, "
-            "package_name, title, summary, payload_json "
+            "package_name, title, summary, payload_json, received_at_ms "
             f"FROM events WHERE {' AND '.join(clauses)} "
             "ORDER BY ts_ms DESC, id DESC LIMIT ?"
         )
@@ -524,6 +559,8 @@ class PhoneEventStore:
                 "device_id": row["device_id"],
                 "event_id": row["event_id"],
                 "ts_ms": row["ts_ms"],
+                "received_at_ms": row["received_at_ms"],
+                "received_at_iso": self._iso(int(row["received_at_ms"])),
                 "ts_iso": self._iso(int(row["ts_ms"])),
                 "adapter": row["adapter"],
                 "event_type": row["event_type"],
