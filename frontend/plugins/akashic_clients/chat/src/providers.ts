@@ -6,9 +6,17 @@ import { NavigationRowMenu } from "./navigation-row-menu";
 import { SessionStatusMark } from "./session-status-mark";
 import { ModelCapsulePicker, ModelPickerBody } from "./model-capsule-picker";
 import {
-  ChatSpaceShell, SidebarBrandCard, SidebarDisclosure, SidebarFooter, SidebarScrollArea,
-  SidebarSearchBar, SidebarSpaceDock, SidebarToolbar, SpaceHeaderActions, useWorkbenchSplitter,
+  ChatSpaceShell,
+  SidebarBrandCard,
+  SidebarDisclosure,
+  SidebarFooter,
+  SidebarScrollArea,
+  SidebarSearchBar,
+  SidebarSpaceDock,
+  SidebarToolbar,
+  SpaceHeaderActions,
 } from "./space-shell";
+import { useWorkbenchSplitter } from "./workbench-splitter";
 
 import { acquireStyles } from "./styles";
 

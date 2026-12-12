@@ -1,39 +1,44 @@
-import { MessageMenuHost } from "./message-info";
-import { type ReplyActivity, type TimelineReply, timelineReplyGroups, timelineToolResults, timelineInputStarts, timelineSourceKey, timelineSourceRefreshTokens } from "./message-timeline";
+import type { DesktopChatController } from "./use-desktop-chat-controller";
 import React, { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { useAssistantName } from "./assistant-name";
-import { useStickToBottomContext } from "use-stick-to-bottom";
-import { MaterialButton } from "../../../../../packages/akashic-theme/src/material-react";
-import {
-  Conversation,
-  ConversationContent,
-  ConversationEmptyState,
-} from "@/components/ai-elements/conversation";
-import { DesktopAutoScroll, NarrowReadingChrome, ReadingReturnButton, SessionReadingMemory, ToggleKeepsPlace, TurnRail } from "./desktop-auto-scroll";
-import { ComposerStatsLine } from "./composer-stats-line";
-import { ThinkingPlaceholder } from "./thinking-placeholder";
 import { DesktopComposer, type ComposerApi } from "./desktop-composer";
-import { onWorkbenchQuote } from "./shell-workbench";
-import { DesktopConversationMessages, DesktopTimelineMessages, messageDayKey, withoutOrphanResults } from "./desktop-conversation";
-import { ReplyActivityView } from "./message-view";
+import { useSidebarRail } from "./use-sidebar-rail";
 import { useReplyImagePopup } from "./media-popup";
-import { NewChatIcon } from "./new-chat-icon";
+import { onWorkbenchQuote } from "./shell-workbench";
+import {
+  timelineInputStarts,
+  timelineReplyGroups,
+  timelineSourceKey,
+  timelineSourceRefreshTokens,
+  timelineToolResults,
+  type ReplyActivity,
+  type TimelineReply,
+} from "./message-timeline";
+import { isGeneratingChatStatus } from "./web-chat-status";
+import { DesktopConversationMessages, DesktopTimelineMessages, messageDayKey, withoutOrphanResults } from "./desktop-conversation";
+import { useAssistantName } from "./assistant-name";
+import { useComposerClearance } from "./composer-clearance";
 import { ThreadFind, useThreadFind } from "./thread-find";
-import { MessageSelectionLayer } from "./message-selection";
-import { CompactNavigation } from "./compact-navigation";
 import { NewChatScope } from "./new-chat-scope";
+import { SidebarEdgePull, SidebarExpandButton } from "./sidebar-rail-controls";
 import { DesktopSidebar } from "./desktop-sidebar";
 import { SidebarPanelHost } from "./sidebar-panels";
-import { useSidebarRail } from "./use-sidebar-rail";
-import { SidebarEdgePull, SidebarExpandButton } from "./sidebar-rail-controls";
-import type { DesktopChatController } from "./use-desktop-chat-controller";
+import { CompactNavigation } from "./compact-navigation";
+import { HeaderMeta } from "./header-meta";
 import { PluginUiSlot } from "./plugin-ui-runtime";
 import { HeaderActions } from "./header-actions";
-import { HeaderMeta } from "./header-meta";
+import { NewChatIcon } from "./new-chat-icon";
+import { Conversation, ConversationContent, ConversationEmptyState } from "@/components/ai-elements/conversation";
+import { ReplyActivityView } from "./message-view";
+import { ThinkingPlaceholder } from "./thinking-placeholder";
+import { DesktopAutoScroll, NarrowReadingChrome, ReadingReturnButton, SessionReadingMemory, ToggleKeepsPlace, TurnRail } from "./desktop-auto-scroll";
+import { MessageSelectionLayer } from "./message-selection";
+import { MessageMenuHost } from "./message-info";
 import { SelectionQuote } from "./selection-quote";
-import { MarqueeText } from "./marquee-text";
-import { isGeneratingChatStatus } from "./web-chat-status";
 import { SteerCards } from "./steer-cards";
+import { ComposerStatsLine } from "./composer-stats-line";
+import { MaterialButton } from "../../../../../packages/akashic-theme/src/material-react";
+import { useStickToBottomContext } from "use-stick-to-bottom";
+import { MarqueeText } from "./marquee-text";
 
 interface DesktopChatViewProps {
   controller: DesktopChatController;
@@ -404,51 +409,6 @@ function HistoryWindowEnd({ loading, onLoadNewer, onLatest }: {
       requestAnimationFrame(() => void scrollToBottom("instant"));
     }}>回到最新</button>
   </div>;
-}
-
-// 输入卡浮在消息区底部，展开（多行、附件、引用、排队、触屏聚焦）时会长高；消息区底部留白只按紧凑态预留，
-// 多出来的部分写进 --composer-grown，留白与回到底部按钮一起让开，最新一条回复不会被盖在卡片下面。
-export function useComposerClearance(wrapRef: React.RefObject<HTMLDivElement | null>): void {
-  // 必要 effect：输入卡高度只能在布局后量到。
-  useEffect(() => {
-    const wrap = wrapRef.current;
-    const main = wrap?.closest<HTMLElement>(".chat-main");
-    const scroller = main?.querySelector<HTMLElement>(".conversation-scroll");
-    if (!wrap || !main || !scroller) return;
-    // 1. 记下最近一次滚动时是否停在底部；留白变大时只有贴底的读者需要跟下去，往上翻着读的不动。
-    let pinned = true;
-    const onScroll = () => { pinned = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 4; };
-    scroller.addEventListener("scroll", onScroll, { passive: true });
-    // 同值守护：输入卡高度不变时不重复写自定义属性，避免多余的失效与样式重算；
-    // 0 与未设置等价（消费端 var(--composer-grown, 0px) 兜底），初始紧凑态不写。
-    let lastGrown = 0;
-    const sync = () => {
-      const style = getComputedStyle(main);
-      const rem = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
-      const length = (name: string) => {
-        const value = style.getPropertyValue(name).trim();
-        return value.endsWith("rem") ? parseFloat(value) * rem : parseFloat(value) || 0;
-      };
-      // 生成中的统计行本来就在预算里，不重复计入。
-      const grown = Math.max(0, Math.round(wrap.offsetHeight - length("--composer-compact-h")));
-      if (grown !== lastGrown) {
-        lastGrown = grown;
-        if (grown === 0) main.style.removeProperty("--composer-grown");
-        else main.style.setProperty("--composer-grown", `${grown}px`);
-      }
-      // 2. 紧凑高度本身也会随聚焦态变化（窄屏），所以无论哪种长高，贴底时都把底部重新露出来；
-      //    正在把本轮提问锚定在阅读区顶缘时不再拉回底部。
-      if (pinned && !scroller.dataset.turnAnchored) scroller.scrollTop = scroller.scrollHeight;
-    };
-    const observer = new ResizeObserver(sync);
-    observer.observe(wrap);
-    sync();
-    return () => {
-      observer.disconnect();
-      scroller.removeEventListener("scroll", onScroll);
-      main.style.removeProperty("--composer-grown");
-    };
-  }, [wrapRef]);
 }
 
 // 标签页标题跟随当前会话，开着几个标签也分得清；页面在后台时本轮答完，标题前加"●"，回到页面即清除。

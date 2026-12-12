@@ -6,7 +6,7 @@ import { Conversation, ConversationContent } from "@/components/ai-elements/conv
 import { ChatPortalContext, observeChatLayout } from "./chat-layout";
 import { DesktopComposer, type ComposerApi } from "./desktop-composer";
 import { DesktopTimelineMessages } from "./desktop-conversation";
-import { useComposerClearance } from "./desktop-chat-view";
+import { useComposerClearance } from "./composer-clearance";
 import {
   NarrowReadingChrome,
   ReadingReturnButton,
