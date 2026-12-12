@@ -133,7 +133,6 @@ export interface MountedChat extends ChatHandle {
 }
 
 export interface ConversationFactories {
-  "chat.page.v1": (host: HTMLElement, link: ChatHostLink) => MountedChat;
   "conversation.content.v1": React.ComponentType<{ state: ConversationSurfaceState }>;
 }
 

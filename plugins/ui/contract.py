@@ -52,6 +52,16 @@ from plugins.ledger.contract import (
 DashboardRoute = APIRoute | WebSocketRoute
 
 @dataclass(frozen=True)
+class WebBundle:
+    digest: str
+    files: Mapping[str, bytes]
+
+    @property
+    def base(self) -> str:
+        return f"/dashboard/modules/{self.digest}/"
+
+
+@dataclass(frozen=True)
 class WebModuleAsset:
     module: str
     module_sha256: str
@@ -64,6 +74,7 @@ class WebModuleAsset:
     contract_digests: tuple[tuple[str, str], ...] = ()
     contract_sha256: str = ""
     theme_only: bool = False
+    bundle: WebBundle | None = None
 
 @dataclass(frozen=True)
 class WebModuleDescriptor:

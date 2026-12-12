@@ -13,15 +13,11 @@ import { notifyShown } from "./plugin-ui-visibility";
 import { setShellRailActions } from "./shell-rail-actions";
 import { setShellSpaces } from "./shell-spaces";
 import { receiveWorkbenchQuote, setWorkbenchIntents } from "./shell-workbench";
-import { setPageBuild } from "./chat-version";
 import { WebUiErrorBoundary } from "./webui-error-boundary";
 
 import type { MountedChat } from "@akashic/conversation-ui-v1";
 import type { WebFactoryReader } from "@akashic/web-ui-v1";
 import { ChatFactoryScope } from "./chat-factories";
-
-// 发布构建时替换为本次产物的版本（vite.config.ts 的 stampChatBuild），用来发现服务端已换了前端；夹具页面不替换，不做版本核对。
-const MODULE_BUILD = "__AKASHIC_CHAT_BUILD__";
 
 // 宿主到聊天的句柄：外壳与工具区的状态只经这里进入聊天。
 function chatHandle(frame: HTMLElement): ChatHandle {
@@ -51,7 +47,6 @@ function slowLink(): boolean {
 
 export function mountChat(host: HTMLElement, link: ChatHostLink, factories: WebFactoryReader): MountedChat {
   // 1. 样式、版本与公开运行时先就位，聊天插件模块随后才会加载。
-  if (!MODULE_BUILD.startsWith("__")) setPageBuild(MODULE_BUILD);
   exposeChatRuntime();
   // 2. 聊天根节点承载布局、按键范围与弹层。
   const title = document.title;

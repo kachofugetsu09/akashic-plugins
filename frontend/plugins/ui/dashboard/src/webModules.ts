@@ -12,7 +12,7 @@ export function preloadHostModules(): HTMLLinkElement[] {
   const map = document.querySelector<HTMLScriptElement>('script[type="importmap"]');
   if (!map) throw new Error("Web Host import map is missing");
   const { imports } = JSON.parse(map.text) as { imports: Record<string, string> };
-  return Object.values(imports).map((href) => {
+  return Object.values(imports).filter((href) => href.startsWith("/dashboard/assets/sdk/")).map((href) => {
     const link = document.createElement("link");
     link.rel = "modulepreload";
     link.href = href;
@@ -81,6 +81,7 @@ export function warmModuleCache(modules: WebModulePayload[]): void {
     const connection = (navigator as { connection?: { saveData?: boolean } }).connection;
     if (connection?.saveData) return;
     for (const module of modules) {
+      if (module.bundleSha256) continue;
       // 预热只为下次打开，低优先级，不和当前页面的请求抢连接。
       void fetch(moduleUrl(module.pluginId, module.moduleSha256), { priority: "low" })
         .then((response) => response.blob())
@@ -94,6 +95,10 @@ export async function importModule(
   module: WebModulePayload,
   cached: Map<string, string>,
 ): Promise<WebModuleExports> {
+  if (module.bundleSha256) {
+    const url = `/dashboard/modules/${module.bundleSha256}/web_module.js`;
+    return import(/* @vite-ignore */ url) as Promise<WebModuleExports>;
+  }
   const url = moduleUrl(module.pluginId, module.moduleSha256);
   if (cached.get(module.pluginId) === module.moduleSha256 && !importedModuleUrls.has(url)) {
     // 1. 本机摘要只说明执行过，不证明 HTTP 缓存仍在；提前刷新、缓存逐出和省流量都会缺缓存。
@@ -151,4 +156,18 @@ function releaseStyle(scope: string): void {
 
 export function styleScopeId(module: WebModulePayload): string {
   return module.stylesheetSha256 ?? module.moduleSha256;
+}
+
+/** 候选模块先下载，正式提交时才启用已按包根选择器限定的共享样式。 */
+export function prepareBundleStyle(digest: string) {
+  const link = document.createElement("link");
+  link.rel = "stylesheet";
+  link.media = "not all";
+  link.href = `/dashboard/modules/${digest}/static/web/style.css`;
+  const ready = new Promise<void>((resolve, reject) => {
+    link.onload = () => resolve();
+    link.onerror = () => reject(new Error(`界面样式加载失败 ${link.href}`));
+  });
+  document.head.append(link);
+  return { ready, apply: () => { link.media = "all"; }, close: once(() => link.remove()) };
 }

@@ -1,7 +1,6 @@
-import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, isAbsolute, relative, resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import react from "@vitejs/plugin-react";
 import autoprefixer from "autoprefixer";
@@ -32,56 +31,6 @@ function useShellTheme(): Plugin {
   };
 }
 
-// 构建版本：参与构建的全部源文件（相对路径与内容）的摘要，写进挂载代码并另存 chat-app.build；服务端读后者，页面对照前者，
-// 不同就提示刷新。入口由服务端按 ETag 重新校验，挂载分块和 CSS 沿用版本缓存。
-const BUILD_PLACEHOLDER = "__AKASHIC_CHAT_BUILD__";
-
-// 模块在版本摘要里的名字：rollup 虚拟模块以 \0 开头，CommonJS 代理还带着依赖的绝对路径；
-// 去掉前缀再按仓库相对路径记，发行构建每次换临时目录时版本才不会无故变化。
-function moduleKey(id: string): string {
-  const bare = id.startsWith("\0") ? id.slice(1) : id;
-  return isAbsolute(bare) ? relative(repoRoot, bare) : bare;
-}
-
-function stampChatBuild(): Plugin {
-  let build = "";
-  let stamped = 0;
-  return {
-    name: "stamp-chat-build",
-    apply: "build",
-    // watch 模式复用同一插件实例，每轮输出从零计数。
-    renderStart() {
-      stamped = 0;
-    },
-    buildEnd() {
-      const hash = createHash("sha256");
-      const ids = [...this.getModuleIds()].map((id) => id.split("?")[0]);
-      for (const [key, id] of ids.map((id) => [moduleKey(id), id] as const).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) {
-        hash.update(key).update(existsSync(id) ? readFileSync(id) : this.getModuleInfo(id)?.code ?? "");
-      }
-      build = hash.digest("hex").slice(0, 16);
-    },
-    renderChunk(code) {
-      if (code.includes(BUILD_PLACEHOLDER)) stamped += 1;
-      // 入口携带当前客户端版本，Dashboard 无需感知具体版本。
-      return { code: code.replaceAll(BUILD_PLACEHOLDER, build)
-        .replaceAll("./chat-app-mount.js", `./chat-app-mount.js?v=${build}`), map: null };
-    },
-    generateBundle: {
-      // Vite 在自己的 generateBundle 里才写出懒分块的预加载依赖表（__vite__mapDeps），renderChunk 改不到；
-      // 表里不带版本的挂载模块会被另按一个 URL 预加载，慢链路上白下一遍 178KB。
-      order: "post",
-      handler(_options, bundle) {
-        if (stamped !== 1) throw new Error(`构建版本占位应只出现在一个分块里，实际 ${stamped} 个`);
-        for (const chunk of Object.values(bundle)) {
-          if (chunk.type === "chunk") chunk.code = chunk.code.replaceAll("\"chat-app-mount.js\"", `"chat-app-mount.js?v=${build}"`);
-        }
-        this.emitFile({ type: "asset", fileName: "chat-app.build", source: build });
-      },
-    },
-  };
-}
-
 // 阅读字体在聊天与外壳是同一批源文件、同一内容哈希(见 packages/akashic-theme/src/fonts):
 // 同一文档里外壳先加载字体,聊天产物把共享字体的 src 写成多源列表——外壳 URL 在前、本地 URL 兜底,
 // 浏览器按 URL 去重,首个可用源命中后不再请求后面的源,首访不再为同一份字体付两次下载(约 1.7MB)。
@@ -104,7 +53,7 @@ function shareShellFonts(): Plugin {
           missed.push(item.fileName);
           continue;
         }
-        const local = `/assets/${item.fileName}`;
+        const local = `./${item.fileName}`;
         const shared = `/dashboard/assets/${item.fileName}`;
         // 只改 url(...) 引用(兼容引号与否),改成「外壳源在前、本地源兜底」的多源列表。
         const pattern = new RegExp(`url\\((['"]?)${local.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\1\\)`, "gu");
@@ -132,11 +81,10 @@ function shareShellFonts(): Plugin {
 
 export default defineConfig({
   root: here,
-  base: "/assets/",
+  base: "./",
   plugins: [
     react(),
     useShellTheme(),
-    stampChatBuild(),
     emitThemeCatalog(),
     // 扫描全部产物改写字体引用,必须排在所有会 emit 资产的插件(如 emitThemeCatalog)之后。
     shareShellFonts(),
@@ -158,19 +106,19 @@ export default defineConfig({
     emptyOutDir: true,
     assetsDir: "",
     sourcemap: false,
-    // 样式合成一份稳定文件名的 chat-app.css，由挂载入口自己插入页面。
+    // 样式合成一份稳定文件名的 style.css，跟随目录提交。
     cssCodeSplit: false,
     // 不用库模式：库模式会把字体等资源全部内联进样式表。普通构建保留入口导出，资源各自成文件。
     rollupOptions: {
       input: { "chat-app": resolve(here, "src", "providers.ts") },
       preserveEntrySignatures: "exports-only",
-      external: ["react", "react/jsx-runtime", "react-dom", "react-dom/client", "@akashic/web-ui-v1", "@akashic/chat-ui-v1"],
+      external: ["react", "react/jsx-runtime", "react-dom", "react-dom/client", "@akashic/web-ui-v1", "@akashic/chat-ui-v1", "@akashic/chat-ui-v1/loader"],
       output: {
         entryFileNames: "[name].js",
-        // 挂载分块和样式由入口带版本引用，懒加载分块用内容哈希。
+        // 整包 URL 按内容寻址，懒加载分块用内容哈希。
         chunkFileNames: (chunk) => chunk.name === "providers" ? "chat-app-mount.js" : "chat-app-[name]-[hash].js",
         // 合并出的样式在 Vite 里叫 style.css；按 ?url 引用的样式（如 katex）保留带哈希的文件名，由使用处自己加载。
-        assetFileNames: (asset) => asset.names.includes("style.css") ? "chat-app.css" : "[name]-[hash][extname]",
+        assetFileNames: (asset) => asset.names.includes("style.css") ? "style.css" : "[name]-[hash][extname]",
       },
     },
   },

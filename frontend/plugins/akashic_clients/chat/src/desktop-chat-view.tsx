@@ -277,7 +277,7 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
           {controller.pageOutdated ? <div className="update-line" role="status">
             <span className="update-line__body">
               <i className="update-line__dot" aria-hidden="true" />
-              <span>聊天页面已更新{controller.updatedCommit ? `（${controller.updatedCommit.slice(0, 7)}）` : ""}，刷新后即可使用新版本。</span>
+              <span>部分界面资源未能加载，请保存草稿后刷新页面。</span>
             </span>
             <MaterialButton variant="tonal" onClick={() => window.location.reload()}>刷新页面</MaterialButton>
           </div> : controller.backendUpdatedCommit ? <div className="update-line" role="status">

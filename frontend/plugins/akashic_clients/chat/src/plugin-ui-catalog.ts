@@ -1,3 +1,4 @@
+import { loadSlot } from "@akashic/chat-ui-v1/loader";
 import {
   PluginDefinitionError,
   parseDefinition,
@@ -295,7 +296,7 @@ function importPluginModule(plugin: PluginUiCatalogItem, current: () => boolean)
       started += 1;
       timer = window.setTimeout(() => started < MODULE_ATTEMPTS ? start()
         : finish(() => reject(new Error(`插件界面加载超时: ${plugin.id}`))), MODULE_PATIENCE_MS * started);
-      (import(/* @vite-ignore */ url) as Promise<{ default?: unknown }>).then(
+      loadSlot(url).then(
         (module) => finish(() => resolve(module)),
         (error: unknown) => {
           failed += 1;

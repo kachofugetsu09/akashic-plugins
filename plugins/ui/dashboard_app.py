@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import html as html_escape
 import logging
+import mimetypes
 from collections.abc import Callable
 from pathlib import Path
 import re
@@ -9,7 +10,7 @@ import re
 from fastapi import FastAPI, Request
 from fastapi.responses import Response
 from core.common.file_io import run_file_io
-from plugins.ui.contract import CompressedStaticFiles, UiBranding
+from plugins.ui.contract import CompressedStaticFiles, UiBranding, WebUiCatalog
 
 logger = logging.getLogger(__name__)
 
@@ -59,7 +60,8 @@ def _install_dashboard_access_log_filter() -> None:
     access_logger.addFilter(_DashboardAccessLogFilter())
 
 
-def create_dashboard_app(static_dir: Path, *, branding: Callable[[], UiBranding] | None = None) -> FastAPI:
+def create_dashboard_app(static_dir: Path, *, catalog: Callable[[], WebUiCatalog] | None = None,
+                         branding: Callable[[], UiBranding] | None = None) -> FastAPI:
     """只读取固定代码制品中的构建资产；缺少入口时明确返回不可用。"""
     app = FastAPI(title="Akashic Dashboard API")
 
@@ -75,6 +77,18 @@ def create_dashboard_app(static_dir: Path, *, branding: Callable[[], UiBranding]
         if _HASHED_ASSET.search(path) or (_SDK_SHIM.match(path) and request.query_params.get("v")):
             response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
         return response
+
+    @app.get("/dashboard/modules/{digest}/{name:path}")
+    async def module_resource(digest: str, name: str) -> Response:
+        """只提供活动目录批准的完整构建，旧版本不能命中新版同名文件。"""
+        if catalog is not None:
+            for item in catalog().modules:
+                bundle = item.asset.bundle
+                if bundle and bundle.digest == digest and name in bundle.files:
+                    return Response(bundle.files[name], media_type=mimetypes.guess_type(name)[0] or "application/octet-stream",
+                                    headers={"Cache-Control": "public, max-age=31536000, immutable",
+                                             "X-Content-Type-Options": "nosniff"})
+        return Response(status_code=404, headers={"Cache-Control": "no-store"})
 
     # Vite 构建产物被 gitignore，新 clone 或 CI 环境可能没有该目录。
     # 挂载时不写代码目录，避免 app 创建依赖构建是否执行；
@@ -106,6 +120,14 @@ def create_dashboard_app(static_dir: Path, *, branding: Callable[[], UiBranding]
             if current.assistant_name and current.assistant_name != "Akashic":
                 safe = html_escape.escape(current.assistant_name, quote=False)
                 html = html.replace("<title>Akashic Dashboard</title>", f"<title>{safe} Dashboard</title>", 1)
-        return Response(content=html, media_type="text/html")
+        if catalog is not None:
+            # import map 必须先于 modulepreload，避免分块的裸 SDK 名称提前解析失败。
+            links = "".join(
+                f'<link rel="modulepreload" href="{bundle.base}web_module.js">'
+                f'<link rel="preload" as="style" href="{bundle.base}static/web/style.css">'
+                for item in catalog().modules if (bundle := item.asset.bundle)
+            )
+            html = html.replace("</head>", links + "</head>", 1)
+        return Response(content=html, media_type="text/html", headers={"Cache-Control": "no-store"})
 
     return app

@@ -20,7 +20,7 @@ ENTRY_ASSETS = ("web_module.js", "plugin_ui.js", "runner_ui.js", "message_ui.js"
 # 基于当前实测总 gzip 体积 +15% 设定预算上限（含入口与 static 资源）。
 WEB_GZIP_BUDGET_OVERRIDES_KIB: dict[str, float] = {
     # 两个首次作为独立包交付的完整应用，迁移实测 3023 / 144 KiB。
-    "akashic_clients": 3480.0,
+    "conversation_ui": 3480.0,
     "ui": 166.0,
     "design": 7000.0,
     "file_viewer": 4800.0,

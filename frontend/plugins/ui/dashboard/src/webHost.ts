@@ -10,12 +10,13 @@ import {
 } from "./webBootstrap";
 import { disposeReverse, once, type Disposer } from "./webDisposal";
 import { resolveThemes, WebThemes } from "./webThemes";
-import { WebFactoryTable, pageProviders } from "./webFactories";
+import { WebFactoryTable } from "./webFactories";
 import { WebDataRegistry } from "./webData";
 import { WebNavigation } from "./webNavigation";
 import {
   importModule,
   installStyle,
+  prepareBundleStyle,
   loadCachedDigests,
   preloadHostModules,
   rememberCatalogDigests,
@@ -82,6 +83,7 @@ interface Injection {
 
 interface ModuleActivation {
   readonly themes: WebThemes;
+  style?: ReturnType<typeof prepareBundleStyle>;
   readonly module: WebModulePayload;
   readonly effects: Disposer[];
   admitting: boolean;
@@ -119,14 +121,12 @@ class BrowserCatalogSession implements WebHostSession {
   private staleCatalog = false;
   private staleNotice: HTMLElement | null = null;
   private readonly factories = new WebFactoryTable();
-  private readonly pageEffects: Disposer[] = [];
   private readonly data = new WebDataRegistry();
 
   constructor(
     public bootstrap: WebUiBootstrap,
     private readonly navigation: WebNavigation,
     private readonly branding: BrandingStore,
-    private readonly providers: ReturnType<typeof pageProviders>,
   ) {
     this.mounts.set("web.root.v1", {
       id: "web.root.v1",
@@ -213,22 +213,6 @@ class BrowserCatalogSession implements WebHostSession {
       imported.catch(() => undefined);
       preimported.set(module.pluginId, imported);
     }
-    for (const provider of this.themesOnly ? [] : this.providers) {
-      const effects: Disposer[] = [];
-      let admitting = true;
-      try {
-        const { activate } = await provider.load();
-        const scope = this.factories.scope(provider.id, () => admitting, () => this.closed, effects);
-        const stop = await activate(scope);
-        if (typeof stop !== "function") throw new Error("组件包必须返回清理函数");
-        this.pageEffects.push(...effects, stop);
-      } catch (reason) {
-        disposeReverse(effects);
-        this.errors.set(provider.id, asError(reason));
-      } finally {
-        admitting = false;
-      }
-    }
     for (const module of ordered) {
       const imported = preimported.get(module.pluginId);
       if (imported) await this.activateModule(module, imported);
@@ -245,6 +229,7 @@ class BrowserCatalogSession implements WebHostSession {
   renderRoot(host: HTMLElement): Disposer {
     this.requireOpen();
     disposeReverse(this.renderEffects);
+    for (const owner of this.activations) if (!owner.disposed) owner.style?.apply();
     const root = this.mounts.get("web.root.v1");
     const entry = root ? this.sortedEntries(root)[0] : undefined;
     host.replaceChildren();
@@ -348,7 +333,6 @@ class BrowserCatalogSession implements WebHostSession {
       activation.disposed = true;
       disposeReverse(activation.effects);
     }
-    disposeReverse(this.pageEffects);
     this.retained = null;
     if (activeThemeOwner === this.themeOwnerToken && !options.keepThemes) {
       activeThemeOwner = null;
@@ -377,7 +361,11 @@ class BrowserCatalogSession implements WebHostSession {
       if (module.stylesheetSha256 !== null) {
         activation.effects.push(installStyle(module));
       }
-      const exports = await imported;
+      if (module.bundleSha256) {
+        activation.style = prepareBundleStyle(module.bundleSha256);
+        activation.effects.push(activation.style.close);
+      }
+      const [exports] = await Promise.all([imported, activation.style?.ready]);
       if (typeof exports.activate !== "function") {
         throw new Error("web module does not export activate(ctx)");
       }
@@ -792,7 +780,6 @@ function installEntryStyle(mounted: MountedEntry, host: HTMLElement): Disposer {
 
 export async function startWebHost(host: HTMLElement): Promise<WebHostSession> {
   const preloads = preloadHostModules();
-  const providers = pageProviders();
   // 运行时下载与目录读取彼此独立；插件执行仍等共享运行时发布完成。
   const runtimeReady = import("./design/runtime").then((runtime) => runtime.exposeRuntime());
   const cached = loadCachedDigests();
@@ -833,7 +820,7 @@ export async function startWebHost(host: HTMLElement): Promise<WebHostSession> {
     }
     try { sessionStorage.removeItem("akashic.web-host.protocol-reload"); } catch { /* ignore */ }
     if (applyBranding) branding.set(bootstrap.assistantName);
-    const next = new BrowserCatalogSession(bootstrap, navigation, branding, providers);
+    const next = new BrowserCatalogSession(bootstrap, navigation, branding);
     try {
       await next.activateModules(cached, applyBranding ? undefined : session);
       rememberCatalogDigests(next.bootstrap);

@@ -29,12 +29,12 @@
       "react-dom": "/dashboard/assets/sdk/react-dom.js",
       "react-dom/client": "/dashboard/assets/sdk/react-dom-client.js",
       "@akashic/web-ui-v1": "/dashboard/assets/sdk/web-ui-v1.js",
-      "@akashic/chat-ui-v1": "/dashboard/assets/sdk/chat-ui-v1.js"
+      "@akashic/chat-ui-v1/loader": "/dashboard/assets/sdk/chat-loader.js",
+      "@akashic/chat-ui-v1": "/dashboard/assets/sdk/chat-ui-v1.js",
+      "@akashic/chat-app-v1": "/assets/chat-app.js"
     }
   }
   </script>
-  <!-- 外壳只知道页面组件包的稳定入口。分块和样式版本由包自身选择。 -->
-  <link rel="modulepreload" data-web-provider href="/assets/chat-app.js" />
   <!-- Host SDK 同样在解析 head 时就开始下载，不等入口脚本执行到 startWebHost（运行时那份 preloadHostModules 留作兜底，
        浏览器按 URL 去重）。地址与上面的 import map 一字不差：构建期 version-sdk-imports 对两处加同一个内容版本。 -->
   <link rel="modulepreload" href="/dashboard/assets/sdk/react.js" />

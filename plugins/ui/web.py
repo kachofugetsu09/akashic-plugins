@@ -8,11 +8,12 @@ import sys
 from functools import lru_cache
 from importlib import metadata as importlib_metadata
 from pathlib import Path
+from types import MappingProxyType
 
 import tree_sitter_javascript
-from tree_sitter import Language, Node, Parser
+from tree_sitter import Language, Node, Parser, Query, QueryCursor
 
-from plugins.ui.contract import WebModuleAsset, WebModuleDescriptor, WebUiCatalog
+from plugins.ui.contract import WebBundle, WebModuleAsset, WebModuleDescriptor, WebUiCatalog
 
 
 WEB_MODULE_MAX_BYTES = 4 * 1024 * 1024
@@ -32,8 +33,75 @@ _WEB_MODULE_IMPORTS = frozenset(
         "react/jsx-runtime",
         "react-dom/client",
         "@akashic/web-ui-v1",
+        "@akashic/chat-app-v1",  # 过渡期只供尚未升级的模块使用。
     }
 )
+
+
+_FILE_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*\.(?:m?js|css|woff2?|ttf|svg|png|webp|json|txt|wasm)")
+_MAX_BUNDLE_BYTES = 64 * 1024 * 1024
+
+
+def _read_bundle(root: Path, module: str) -> WebBundle | None:
+    """冻结同包分块。路由只查这份字节表，不拼接请求路径或重读磁盘。"""
+    folder = root / "static/web"
+    if not folder.exists():
+        return None
+    if folder.is_symlink() or folder.parent.is_symlink() or not folder.is_dir():
+        raise RuntimeError("插件 web 分块目录无效")
+    files = {"web_module.js": module.encode()}
+    remaining = _MAX_BUNDLE_BYTES
+    for path in sorted(folder.iterdir()):
+        if not _FILE_NAME.fullmatch(path.name) or path.is_symlink() or not path.is_file():
+            raise RuntimeError(f"插件 web 分块无效: {path.name}")
+        if path.stat().st_size > remaining or len(files) > 1024:
+            raise RuntimeError("插件 web 分块超过预算")
+        data = path.read_bytes()
+        remaining -= len(data)
+        if remaining < 0:
+            raise RuntimeError("插件 web 分块超过预算")
+        files[f"static/web/{path.name}"] = data
+    if "static/web/style.css" not in files:
+        raise RuntimeError("分块缺少共享样式 static/web/style.css")
+    digest = hashlib.sha256()
+    for name, content in files.items():
+        digest.update(name.encode() + b"\0" + hashlib.sha256(content).digest())
+    return WebBundle(digest.hexdigest(), MappingProxyType(files))
+
+
+_IMPORTS = Query(_JAVASCRIPT, """
+    (import_statement source: (string) @source)
+    (export_statement source: (string) @source)
+    (call_expression function: (import) arguments: (arguments) @dynamic)
+""")
+
+
+def _validate_chunks(bundle: WebBundle, fact_root: Path | None) -> None:
+    """按整包摘要复用校验。懒加载与静态引用都只能指向本包文件或公开 SDK。"""
+    key = b"bundle:" + bundle.digest.encode()
+    if _validation_fact_verified(key, fact_root):
+        return
+    parser = Parser(_JAVASCRIPT)
+    for name, body in bundle.files.items():
+        if not name.startswith("static/web/") or not name.endswith((".js", ".mjs")):
+            continue
+        tree = parser.parse(body)
+        if tree.root_node.has_error:
+            raise RuntimeError(f"无效的 Web 分块: {name}")
+        refs = QueryCursor(_IMPORTS).captures(tree.root_node)
+        sources = refs.get("source", [])
+        for args in refs.get("dynamic", []):
+            if args.named_child_count != 1 or args.named_children[0].type != "string":
+                raise RuntimeError(f"Web 分块动态导入必须使用字面量: {name}")
+            sources.append(args.named_children[0])
+        for node in sources:
+            path = body[node.start_byte + 1:node.end_byte - 1].decode()
+            if path in _WEB_MODULE_IMPORTS or path in ("react-dom", "@akashic/chat-ui-v1/loader"):
+                continue
+            if not (path.startswith("./") and path.endswith((".js", ".mjs"))
+                    and f"static/web/{path[2:]}" in bundle.files):
+                raise RuntimeError(f"Web 分块导入越界或缺失: {name} -> {path}")
+    _record_validation_fact(key, fact_root)
 
 
 def resolve_web_module(
@@ -63,7 +131,12 @@ def resolve_web_module(
     ):
         raise RuntimeError(f"插件 web module 无效: {declared}")
     module = _read_text(module_path, WEB_MODULE_MAX_BYTES, "web module")
-    _validate_javascript_module(module, fact_root=fact_root)
+    bundle = _read_bundle(root, module)
+    if bundle and (theme_only or declared != "web_module.js"):
+        raise RuntimeError("分块只能属于普通 web_module.js")
+    _validate_javascript_module(module, fact_root=fact_root, bundle=bundle)
+    if bundle:
+        _validate_chunks(bundle, fact_root)
 
     stylesheet_path = raw_module.with_suffix(".css")
     stylesheet = ""
@@ -94,6 +167,7 @@ def resolve_web_module(
     module_bytes = len(module.encode("utf-8"))
     contract = json.dumps(
         {
+            **({"bundleSha256": bundle.digest} if bundle else {}),
             **({"themeOnly": True} if theme_only else {}),
             "contractDigests": dict(contract_digests),
             "provides": provides,
@@ -114,6 +188,7 @@ def resolve_web_module(
         contract_digests=contract_digests,
         contract_sha256=_sha256_text(contract),
         theme_only=theme_only,
+        bundle=bundle,
     )
 
 
@@ -162,6 +237,7 @@ def encode_web_ui_bootstrap(catalog: WebUiCatalog, snapshot_id: str, *, assistan
                 "pluginId": item.plugin_id,
                 "generationId": item.generation_id,
                 "themeOnly": item.asset.theme_only,
+                "bundleSha256": item.asset.bundle.digest if item.asset.bundle else None,
                 "module": item.asset.module,
                 "moduleSha256": item.asset.module_sha256,
                 "moduleBytes": item.asset.module_bytes,
@@ -288,10 +364,12 @@ def _record_validation_fact(source: bytes, fact_root: Path | None) -> None:
             pass
 
 
-def _validate_javascript_module(source: str, *, fact_root: Path | None = None) -> None:
+def _validate_javascript_module(source: str, *, fact_root: Path | None = None, bundle: WebBundle | None = None) -> None:
     """Require one synchronous activate export and only Host SDK imports."""
 
     source_bytes = source.encode("utf-8")
+    if bundle is not None:
+        fact_root = None  # 分块存在性取决于整包，不得复用仅按入口字节索引的结论。
     if _validation_fact_verified(source_bytes, fact_root):
         return
     tree = Parser(_JAVASCRIPT).parse(source_bytes)
@@ -316,7 +394,11 @@ def _validate_javascript_module(source: str, *, fact_root: Path | None = None) -
                 len(raw_module) < 2
                 or raw_module[0] not in "\"'"
                 or raw_module[-1] != raw_module[0]
-                or raw_module[1:-1] not in _WEB_MODULE_IMPORTS
+                or (raw_module[1:-1] not in _WEB_MODULE_IMPORTS and not (
+                    bundle and raw_module.startswith(('"./static/web/', "'./static/web/"))
+                    and raw_module[3:-1].endswith((".js", ".mjs"))
+                    and raw_module[3:-1] in bundle.files
+                ))
             ):
                 raise RuntimeError("插件 web module 只能 import Host SDK")
         if node.type == "export_statement":

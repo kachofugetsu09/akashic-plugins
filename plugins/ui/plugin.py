@@ -340,6 +340,7 @@ async def apply(ctx: Context) -> None:
     registry_ref: list[Ui] = []
     app = create_dashboard_app(
         ctx.runtime.plugin_dir / "static/dashboard",
+        catalog=lambda: registry_ref[0].catalog(),
         branding=lambda: registry_ref[0].branding() if registry_ref else UiBranding(),
     )
     registry = Ui(ctx, tuple(app.routes))

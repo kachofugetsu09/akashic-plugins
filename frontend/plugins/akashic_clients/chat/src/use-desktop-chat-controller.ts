@@ -40,7 +40,7 @@ import { composerContributions, notifyComposerSent, type ComposerInputPart, useC
 import { invalidatePluginUiSession, receivePluginUiEvent, receivePluginUiSlotInvalidated, resetPluginUiEvents } from "./plugin-ui-events";
 import { CONNECTION_ABORTED, runConnection, sleepInterruptible } from "./chat-connection";
 import { parseChatFrame, sendWhenOpen } from "./web-chat-transport";
-import { checkRuntimeState, pageBuild, pageBuildOutdated } from "./chat-version";
+import { checkRuntimeState } from "./chat-version";
 import { onPageShown } from "./plugin-ui-visibility";
 import { type IdentityDestinationState, useIdentityDestination } from "./navigation-destinations";
 import type { DestinationSource } from "./plugin-ui-runtime";
@@ -176,7 +176,12 @@ export function useDesktopChatController() {
   const [errorFromSend, setErrorFromSend] = useState(false);
   const [connectionError, setConnectionError] = useState("");
   const [pageOutdated, setPageOutdated] = useState(false);
-  const [updatedCommit, setUpdatedCommit] = useState<string | null>(null);
+  // 旧标签页可能延迟请求已退役的渲染分块，保留正文并给出恢复动作。
+  useEffect(() => {
+    const failed = () => setPageOutdated(true);
+    window.addEventListener("vite:preloadError", failed);
+    return () => window.removeEventListener("vite:preloadError", failed);
+  }, []);
   const [backendUpdatedCommit, setBackendUpdatedCommit] = useState<string | null>(null);
   const [shellState, setShellState] = useState<WebShellState | null>(null);
   // 就绪轮询是否已见到 chatReady、最近一次拿到 shell state 的时刻（onopen 据此去重 build 核对，见下）。
@@ -655,19 +660,15 @@ export function useDesktopChatController() {
           setError("");
         }
         console.info("[chat-ui] ws connected", current.url);
-        // 就绪前轮询仍在跑（每轮已核对 build），或几秒内刚核对过且这是首个连接：跳过这次重复取证（#1556）。
+        // 就绪前轮询仍在跑，或几秒内刚核对过且这是首个连接：跳过这次重复取证（#1556）。
         // 重连时不论间隔长短都核对版本，免得容器快速重启换代后漏检前后端更新。
         const shellStateStale = Date.now() - shellStateFreshAtRef.current > 5000;
         const isReconnect = current !== firstCatalogSocketRef.current;
         if (isReconnect) reloadGroupsRef.current();
-        if (chatReadyRef.current && (pageBuild || initialCommitRef.current) && (isReconnect || shellStateStale)) {
+        if (chatReadyRef.current && (isReconnect || shellStateStale)) {
           checkRuntimeState((state) => {
             if (initialCommitRef.current === null && state.commit) initialCommitRef.current = state.commit;
-            if (pageBuildOutdated(state)) {
-              setPageOutdated(true);
-              setUpdatedCommit(state.commit);
-              setBackendUpdatedCommit(null);
-            } else if (initialCommitRef.current && state.commit && state.commit !== initialCommitRef.current) {
+            if (initialCommitRef.current && state.commit && state.commit !== initialCommitRef.current) {
               setBackendUpdatedCommit(state.commit);
             }
           }, () => socketRef.current === current);
@@ -732,11 +733,7 @@ export function useDesktopChatController() {
           setShellState(next);
           shellStateFreshAtRef.current = Date.now();
           if (initialCommitRef.current === null && next.commit) initialCommitRef.current = next.commit;
-          if (pageBuildOutdated(next)) {
-            setPageOutdated(true);
-            setUpdatedCommit(next.commit);
-            setBackendUpdatedCommit(null);
-          } else if (initialCommitRef.current && next.commit && next.commit !== initialCommitRef.current) {
+          if (initialCommitRef.current && next.commit && next.commit !== initialCommitRef.current) {
             setBackendUpdatedCommit(next.commit);
           }
           if (next?.chatReady === true) {
@@ -1323,7 +1320,7 @@ export function useDesktopChatController() {
     activeSessionDeleted, restoringSessionIds, deleteSession, restoreSession, renameSession,
     // 自动重连是会自己恢复的临时状态，单独给视图一个安静的状态行；重连失败等才走错误行。
     reconnecting: !error && connectionError === RECONNECTING_NOTICE,
-    connectionLost: connectionError !== "", pageOutdated, updatedCommit, backendUpdatedCommit,
+    connectionLost: connectionError !== "", pageOutdated, backendUpdatedCommit,
     dismissBackendUpdate: useCallback(() => {
       if (backendUpdatedCommit) initialCommitRef.current = backendUpdatedCommit;
       setBackendUpdatedCommit(null);

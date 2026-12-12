@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
 const MODULES = [
@@ -49,13 +49,25 @@ export function createWebUiBootstrap(repoRoot) {
     const root = resolve(repoRoot, "plugins", descriptor.directory);
     const module = readFileSync(resolve(root, "web_module.js"), "utf8");
     const stylesheet = readFileSync(resolve(root, "web_module.css"), "utf8");
+    const bundle = {};
+    if (descriptor.directory === "conversation_ui") {
+      const digest = createHash("sha256");
+      digest.update("web_module.js\0").update(createHash("sha256").update(module).digest());
+      const directory = resolve(repoRoot, "static/chat");
+      for (const name of readdirSync(directory).sort()) {
+        digest.update(`static/web/${name}\0`).update(createHash("sha256").update(readFileSync(resolve(directory, name))).digest());
+      }
+      bundle.bundleSha256 = digest.digest("hex");
+    }
     const contract = JSON.stringify({
+      ...bundle,
       contractDigests: descriptor.contractDigests,
       provides: descriptor.provides,
       requires: descriptor.requires,
     });
     return {
       ...descriptor,
+      ...bundle,
       generationId: "fixture-generation",
       module,
       moduleSha256: sha256(module),

@@ -5,6 +5,7 @@ export interface WebModulePayload {
   pluginId: string;
   generationId: string;
   themeOnly?: boolean;
+  bundleSha256?: string | null;
   module: string;
   moduleSha256: string;
   moduleBytes: number;
@@ -112,12 +113,16 @@ export async function verifyAssetAsync(content: string, bytes: number, digest: s
 }
 
 export function verifyModuleDescriptor(module: WebModulePayload): void {
+  if (module.bundleSha256 != null && !/^[0-9a-f]{64}$/.test(module.bundleSha256)) {
+    throw new Error("Web UI bundle digest is invalid");
+  }
   if (module.stylesheetSha256 !== null) {
     verifyAsset(module.stylesheet, module.stylesheetBytes, module.stylesheetSha256);
   } else if (module.stylesheet || module.stylesheetBytes !== 0) {
     throw new Error("stylesheet descriptor is inconsistent");
   }
   const contract = JSON.stringify({
+    ...(module.bundleSha256 ? {bundleSha256: module.bundleSha256} : {}),
     contractDigests: module.contractDigests,
     provides: module.provides,
     requires: module.requires,

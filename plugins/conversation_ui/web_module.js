@@ -1,3 +1,4 @@
+import { mountChat, provideComponents } from "./static/web/chat-app.js";
 const WIDTH_KEY = "akashic.conversation.tools.width";
 const SAMPLES_KEY = "akashic.conversation.tools.samples";
 const DEFAULT_WIDTH_RATIO = 0.42;
@@ -1583,7 +1584,7 @@ function renderConversation(ctx, host, view, props) {
   root.appendChild(chatHost);
   host.replaceChildren(root);
   const spaces = props?.spaces;
-  const chat = connectChat(ctx.factories.get("chat.page.v1"), chatHost, railActions, ctx.branding?.assistantName, spaces);
+  const chat = connectChat((host, link) => mountChat(host, link, ctx.factories), chatHost, railActions, ctx.branding?.assistantName, spaces);
   const stopSpaces = spaces?.subscribe
     ? spaces.subscribe(() => chat.handle.setSpaces?.(spaces.snapshot()))
     : () => {};
@@ -1612,6 +1613,7 @@ function renderConversation(ctx, host, view, props) {
 }
 
 export function activate(ctx) {
+  provideComponents(ctx.factories);
   return ctx.ui.inject("shell.pages.v1", (mount) => mount.register({
     id: "conversation",
     label: "对话",

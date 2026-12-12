@@ -198,9 +198,17 @@ export async function startDesktopFixtureServer(root, { port = 0, historyCount =
       assetRoot = dashboardRoot;
       requested = url.pathname.slice("/dashboard/assets/".length);
     } else requested = requested.replace(/^assets\//u, "");
-    if (chatAppRoot && url.pathname.startsWith("/assets/chat-app")) {
-      assetRoot = chatAppRoot;
-      requested = url.pathname.slice("/assets/".length);
+    const bundle = /^\/dashboard\/modules\/([a-f0-9]{64})\/(.*)$/u.exec(url.pathname);
+    if (webUi && bundle) {
+      const item = webUi.bootstrap.modules.find((entry) => entry.bundleSha256 === bundle[1]);
+      if (!item) return response.writeHead(404).end();
+      if (bundle[2] === "web_module.js") {
+        response.writeHead(200, { "content-type": "text/javascript" });
+        return response.end(item.module);
+      }
+      if (!bundle[2].startsWith("static/web/")) return response.writeHead(404).end();
+      assetRoot = chatAppRoot ?? root;
+      requested = bundle[2].slice("static/web/".length);
     }
     const file = resolve(assetRoot, requested);
     if (!file.startsWith(`${assetRoot}${sep}`) || !existsSync(file) || !statSync(file).isFile()) {

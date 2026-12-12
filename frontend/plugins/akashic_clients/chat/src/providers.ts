@@ -4,7 +4,7 @@ import type { WebFactoryRegistry, WebFactoryReader } from "@akashic/web-ui-v1";
 import type { SpaceFactories } from "@akashic/space-ui-v1";
 import type { ModelFactories } from "@akashic/models-ui-v1";
 import type { ConversationFactories } from "@akashic/conversation-ui-v1";
-import { mountChat } from "./mount";
+export { mountChat } from "./mount";
 import { ConversationContentView } from "./conversation-surface";
 import { MarqueeText } from "./marquee-text";
 import { NavigationRowMenu } from "./navigation-row-menu";
@@ -23,12 +23,10 @@ import {
 import { SpaceHeaderActions } from "./space-header";
 import { useWorkbenchSplitter } from "./workbench-splitter";
 
-import { acquireStyles } from "./styles";
 
 /** 页面和独立夹具共用同一组默认实现，每个目录绑定自己的读取端。 */
 export function defaultFactories(reader: WebFactoryReader): SpaceFactories & ModelFactories & ConversationFactories {
   return {
-    "chat.page.v1": (host, link) => mountChat(host, link, reader),
     "text.marquee.v1": MarqueeText,
     "navigation.rowMenu.v1": NavigationRowMenu,
     "session.status.v1": SessionStatusMark,
@@ -48,10 +46,9 @@ export function defaultFactories(reader: WebFactoryReader): SpaceFactories & Mod
   };
 }
 
-export function activate(factories: WebFactoryRegistry) {
+export function provideComponents(factories: WebFactoryRegistry) {
   const defaults = defaultFactories({ get: factories.get });
   for (const name of Object.keys(defaults) as (keyof typeof defaults)[]) {
     factories.provide(name, defaults[name]);
   }
-  return acquireStyles();
 }
