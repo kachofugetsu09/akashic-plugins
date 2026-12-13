@@ -666,3 +666,157 @@ def test_phone_stream_skill_exists():
     assert "name: phone-stream" in text
     assert "PHONE_EVENTS_INPUT" in text
     assert "curated_events" in text
+
+
+def test_scoped_materialize_rejected_and_device_isolation(tmp_path: Path):
+    """局部 materialize 不得污染全局水位线；全量落盘后多设备在 filtered 与 session_digest 中严格隔离。"""
+    store = PhoneEventStore(tmp_path / "events.sqlite3")
+    pipeline = StreamPipeline(tmp_path)
+    now_ms = int(time.time() * 1000)
+
+    store.ingest_events(
+        "dev-a",
+        [_make_ev("ui2:a1", now_ms - 30_000, "com.qidian.QDReader", "click", {"control": "设备A点击"})],
+    )
+    store.ingest_events(
+        "dev-b",
+        [_make_ev("ui2:b1", now_ms - 20_000, "com.qidian.QDReader", "click", {"control": "设备B点击"})],
+    )
+
+    # 局部 device_id materialize 应直接拒绝，不推进全局水位线
+    bad = pipeline.materialize(store, view_id="filtered", since_hours=1.0, device_id="dev-b")
+    assert bad["ok"] is False
+    assert store.get_pipeline_watermark("filtered") is None
+
+    # 全量落盘后按 device_id 查询严格隔离
+    ok_f = pipeline.materialize(store, view_id="filtered", since_hours=1.0)
+    assert ok_f["ok"] is True
+    read_a = pipeline.read_curated(store, view_id="filtered", device_id="dev-a", since_hours=1.0)
+    read_b = pipeline.read_curated(store, view_id="filtered", device_id="dev-b", since_hours=1.0)
+    assert [x["device_id"] for x in read_a["items"]] == ["dev-a"]
+    assert [x["device_id"] for x in read_b["items"]] == ["dev-b"]
+
+    # session_digest 也按 device_id 隔离，不发生跨设备摘要泄漏
+    ok_d = pipeline.materialize(store, view_id=BUILTIN_DIGEST_ID, since_hours=1.0)
+    assert ok_d["ok"] is True
+    dig_a = pipeline.read_curated(store, view_id=BUILTIN_DIGEST_ID, device_id="dev-a", since_hours=1.0)
+    dig_b = pipeline.read_curated(store, view_id=BUILTIN_DIGEST_ID, device_id="dev-b", since_hours=1.0)
+    assert len(dig_a["items"]) == 1
+    assert dig_a["items"][0]["device_id"] == "dev-a"
+    assert dig_a["items"][0]["payload"]["clicks"] == ["设备A点击"]
+    assert len(dig_b["items"]) == 1
+    assert dig_b["items"][0]["device_id"] == "dev-b"
+    assert dig_b["items"][0]["payload"]["clicks"] == ["设备B点击"]
+
+
+def test_out_of_order_batch_pagination_never_skips_events(tmp_path: Path):
+    """离线乱序补传且超过单批大小时，按 id ASC 循环分页不得跳过任何事件。"""
+    store = PhoneEventStore(tmp_path / "events.sqlite3")
+    pipeline = StreamPipeline(tmp_path)
+    pipeline.materialize_batch_size = 3
+    now_ms = int(time.time() * 1000)
+
+    # 刻意让后入库（大 id）的事件带有更早的 ts_ms，模拟离线补传乱序
+    events = [
+        _make_ev("ui2:oo1", now_ms - 10_000, "com.app.one", "click", {"control": "c1"}),
+        _make_ev("ui2:oo2", now_ms - 50_000, "com.app.one", "click", {"control": "c2"}),
+        _make_ev("ui2:oo3", now_ms - 20_000, "com.app.one", "click", {"control": "c3"}),
+        _make_ev("ui2:oo4", now_ms - 60_000, "com.app.one", "click", {"control": "c4"}),
+        _make_ev("ui2:oo5", now_ms - 5_000, "com.app.one", "click", {"control": "c5"}),
+    ]
+    store.ingest_events("pixel-9", events)
+
+    res = pipeline.materialize(store, view_id="filtered", since_hours=1.0)
+    assert res["ok"] is True
+    assert res["batches"] == 2
+    assert res["raw_processed"] == 5
+    assert res["written"] == 5
+
+    cur = pipeline.read_curated(store, view_id="filtered", since_hours=1.0, limit=20)
+    assert cur["mode"] == "curated"
+    assert cur["curated_count"] == 5
+    ctrls = {item["payload"]["payload"]["control"] for item in cur["items"]}
+    assert ctrls == {"c1", "c2", "c3", "c4", "c5"}
+
+
+def test_filter_error_aborts_materialize_without_advancing_watermark(tmp_path: Path):
+    """Filter 执行失败时必须中止落盘，不写入 curated_events 也不推进水位线。"""
+    store = PhoneEventStore(tmp_path / "events.sqlite3")
+    pipeline = StreamPipeline(tmp_path)
+    now_ms = int(time.time() * 1000)
+    store.ingest_events(
+        "pixel-9",
+        [_make_ev("ui2:fe1", now_ms - 10_000, "com.app.one", "click", {"control": "ok"})],
+    )
+
+    # 先保存一个正常过滤模块，再篡改其源码模拟运行时异常
+    raw = store.query_stream_events(adapter="interaction", since_hours=1.0)
+    saved = pipeline.save_module(
+        module_id="flaky_filter",
+        role="filter",
+        code="def transform(events, context):\n    return list(events)\n",
+        raw_events=raw,
+    )
+    assert saved["ok"] is True
+    # 直接往模块文件写入必然抛错的源码
+    mod_file = pipeline._module_file("flaky_filter", 1)
+    mod_file.write_text("def transform(events, context):\n    raise RuntimeError('boom')\n", encoding="utf-8")
+
+    mat = pipeline.materialize(store, view_id="filtered", since_hours=1.0)
+    assert mat["ok"] is False
+    assert "中止落盘" in str(mat.get("error"))
+    assert store.get_pipeline_watermark("filtered") is None
+
+
+def test_raw_fallback_returns_newest_events_beyond_limit(tmp_path: Path):
+    """raw_fallback 场景下超过 limit（如 250 条读 limit=5）必须返回最新的 5 条而非最老的 5 条。"""
+    store = PhoneEventStore(tmp_path / "events.sqlite3")
+    pipeline = StreamPipeline(tmp_path)
+    now_ms = int(time.time() * 1000)
+
+    batch = [
+        _make_ev(f"ui2:n{i:03d}", now_ms - (250 - i) * 1000, "com.app.seq", "click", {"control": f"item-{i:03d}"})
+        for i in range(250)
+    ]
+    store.ingest_events("pixel-9", batch)
+
+    # 未落盘触发 raw_fallback
+    res = pipeline.read_curated(store, view_id="filtered", since_hours=1.0, limit=5)
+    assert res["mode"] == "raw_fallback"
+    ctrls = [item["payload"]["control"] for item in res["items"]]
+    assert ctrls == ["item-245", "item-246", "item-247", "item-248", "item-249"]
+
+    # 停用全部 filter 触发 no_active_filters 回退同样返回最新 5 条
+    pipeline.configure_module(BUILTIN_DENOISE_ID, enabled=False)
+    res2 = pipeline.read_curated(store, view_id="filtered", since_hours=1.0, limit=5)
+    assert res2["fallback_reason"] == "no_active_filters"
+    ctrls2 = [item["payload"]["control"] for item in res2["items"]]
+    assert ctrls2 == ["item-245", "item-246", "item-247", "item-248", "item-249"]
+
+
+def test_disabled_watch_adapter_blocked_from_dispatch(tmp_path: Path):
+    """禁用的 Watch Adapter 不得投递给 Watch。"""
+    store = PhoneEventStore(tmp_path / "events.sqlite3")
+    pipeline = StreamPipeline(tmp_path)
+    now_ms = int(time.time() * 1000)
+    store.ingest_events(
+        "pixel-9",
+        [_make_ev("ui2:w1", now_ms - 10_000, "com.qidian.QDReader", "click", {"control": "听书"})],
+    )
+    raw = store.query_stream_events(adapter="interaction", since_hours=1.0)
+
+    pipeline.configure_module(BUILTIN_WATCH_SESSIONS_ID, enabled=False, emit_to_watch=True)
+
+    async def fake_emit(*args, **kwargs):
+        return "ev_1"
+
+    res = asyncio.run(
+        pipeline.dispatch_watch_events(
+            adapter_id=BUILTIN_WATCH_SESSIONS_ID,
+            raw_events=raw,
+            watch_emit=fake_emit,
+            dry_run=False,
+        )
+    )
+    assert res["ok"] is False
+    assert "已禁用" in str(res.get("error"))

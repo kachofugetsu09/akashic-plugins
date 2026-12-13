@@ -55,7 +55,7 @@ phone_pipeline(action="storage")
 
 **输入环境变量**：
 - `PHONE_EVENTS_INPUT`：本次批次的 JSON 文件路径，结构为 `{"events": [...], "context": {"tz": "...", "raw_count": N, "window_hours": 6.0, "db_path": ".../events.sqlite3"}}`。
-- `PHONE_EVENTS_DB`：`events.sqlite3` 路径（**只读访问**，可用于跨表关联 `foreground` / `media` / `notification` 事件）。
+- `PHONE_EVENTS_DB`：`events.sqlite3` 路径（按只读约定访问，推荐 `file:$PHONE_EVENTS_DB?mode=ro`，切勿改写原始 `events` 表；可用于跨表关联 `foreground` / `media` / `notification` 事件）。
 - `PHONE_PIPELINE_ROLE`：`filter` 或 `adapter`。
 - `PHONE_PIPELINE_VIEW`：当前视图 ID。
 

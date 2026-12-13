@@ -1,14 +1,14 @@
 """Phone 端侧通用事件流存储、声明式订阅规则与 Watch / UserInformation 适配。"""
 from __future__ import annotations
 
+import json
+import os
+import sqlite3
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-import json
-import os
 from pathlib import Path
-import sqlite3
-import time
 from typing import Any, Literal, cast
 from zoneinfo import ZoneInfo
 
@@ -652,8 +652,14 @@ class PhoneEventStore:
         since_hours: float = 6.0,
         after_id: int | None = None,
         max_events: int = 15_000,
+        order_by_id: bool = False,
+        newest_first: bool = False,
     ) -> list[dict[str, object]]:
-        """按时间正序读取原始事件流，供 Filter / Adapter 管线消费（保留自增 id 血缘）。"""
+        """读取原始事件流，供 Filter / Adapter 管线消费（保留自增 id 血缘）。
+
+        - ``order_by_id=True``：严格按 ``id ASC`` 分页，供增量水位线扫描使用，避免乱序补传漏读。
+        - ``newest_first=True``：取时间窗内最新的 ``max_events`` 条，返回时仍保持正序。
+        """
         self._expire_interactions()
         cutoff_ms = int((time.time() - since_hours * 3600.0) * 1000)
         clauses = ["ts_ms >= ?"]
@@ -674,32 +680,40 @@ class PhoneEventStore:
             args.append(after_id)
         bounded = max(1, min(max_events, 50_000))
         args.append(bounded)
+        if order_by_id:
+            order_sql = "ORDER BY id ASC"
+        elif newest_first:
+            order_sql = "ORDER BY ts_ms DESC, id DESC"
+        else:
+            order_sql = "ORDER BY ts_ms ASC, id ASC"
         sql = (
             "SELECT id, device_id, event_id, ts_ms, adapter, event_type, rule_id, "
             "package_name, title, summary, payload_json, received_at_ms "
             f"FROM events WHERE {' AND '.join(clauses)} "
-            "ORDER BY ts_ms ASC, id ASC LIMIT ?"
+            f"{order_sql} LIMIT ?"
         )
         with self._connect() as conn:
             rows = conn.execute(sql, args).fetchall()
-        return [
-            {
-                "id": int(row["id"]),
-                "device_id": row["device_id"],
-                "event_id": row["event_id"],
-                "ts_ms": int(row["ts_ms"]),
-                "ts_iso": self._iso(int(row["ts_ms"])),
-                "received_at_ms": int(row["received_at_ms"]),
-                "adapter": row["adapter"],
-                "event_type": row["event_type"],
-                "rule_id": row["rule_id"],
-                "package_name": row["package_name"],
-                "title": row["title"],
-                "summary": row["summary"],
-                "payload": json.loads(row["payload_json"]),
-            }
-            for row in rows
-        ]
+        if newest_first:
+            rows = list(reversed(rows))
+        return [self._row_to_stream_event(row) for row in rows]
+
+    def _row_to_stream_event(self, row: sqlite3.Row) -> dict[str, object]:
+        return {
+            "id": int(row["id"]),
+            "device_id": row["device_id"],
+            "event_id": row["event_id"],
+            "ts_ms": int(row["ts_ms"]),
+            "ts_iso": self._iso(int(row["ts_ms"])),
+            "received_at_ms": int(row["received_at_ms"]),
+            "adapter": row["adapter"],
+            "event_type": row["event_type"],
+            "rule_id": row["rule_id"],
+            "package_name": row["package_name"],
+            "title": row["title"],
+            "summary": row["summary"],
+            "payload": json.loads(row["payload_json"]),
+        }
 
     def query_raw_range(
         self,
@@ -873,7 +887,27 @@ class PhoneEventStore:
         reset: bool = False,
     ) -> dict[str, int]:
         now_ms = int(time.time() * 1000)
-        written = 0
+        # 在进入写事务前完成 JSON 序列化，缩短 SQLite WAL 写锁持有时间
+        prepared_rows = [
+            (
+                view_id,
+                str(item["item_key"]),
+                str(item["output_kind"]),
+                str(item.get("device_id") or ""),
+                int(item["ts_ms"]),
+                int(item.get("end_ts_ms") or item["ts_ms"]),
+                str(item.get("package_name") or ""),
+                str(item.get("event_type") or ""),
+                str(item.get("summary") or ""),
+                int(item.get("source_start_id") or 0),
+                int(item.get("source_end_id") or 0),
+                json.dumps(item.get("source_ids") or [], ensure_ascii=False, separators=(",", ":")),
+                json.dumps(item.get("payload") or {}, ensure_ascii=False, separators=(",", ":")),
+                now_ms,
+            )
+            for item in rows
+        ]
+        written = len(prepared_rows)
         with self._connect() as conn:
             if reset:
                 conn.execute("DELETE FROM curated_events WHERE view_id = ?", (view_id,))
@@ -885,8 +919,8 @@ class PhoneEventStore:
                 ).fetchone()
                 prev_raw_count = int(prev["raw_count"]) if prev is not None else 0
 
-            for item in rows:
-                conn.execute(
+            if prepared_rows:
+                conn.executemany(
                     """
                     INSERT OR REPLACE INTO curated_events (
                         view_id, item_key, output_kind, device_id, ts_ms, end_ts_ms,
@@ -895,24 +929,8 @@ class PhoneEventStore:
                         payload_json, created_at_ms
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (
-                        view_id,
-                        str(item["item_key"]),
-                        str(item["output_kind"]),
-                        str(item.get("device_id") or ""),
-                        int(item["ts_ms"]),
-                        int(item.get("end_ts_ms") or item["ts_ms"]),
-                        str(item.get("package_name") or ""),
-                        str(item.get("event_type") or ""),
-                        str(item.get("summary") or ""),
-                        int(item.get("source_start_id") or 0),
-                        int(item.get("source_end_id") or 0),
-                        json.dumps(item.get("source_ids") or [], ensure_ascii=False, separators=(",", ":")),
-                        json.dumps(item.get("payload") or {}, ensure_ascii=False, separators=(",", ":")),
-                        now_ms,
-                    ),
+                    prepared_rows,
                 )
-                written += 1
 
             total_row = conn.execute(
                 "SELECT COUNT(*) AS cnt FROM curated_events WHERE view_id = ?",
@@ -944,6 +962,25 @@ class PhoneEventStore:
             conn.commit()
         return {"written": written, "total_stored": total_stored}
 
+    def _row_to_curated_item(self, row: sqlite3.Row) -> dict[str, object]:
+        return {
+            "origin": "curated",
+            "curated_id": int(row["id"]),
+            "view_id": str(row["view_id"]),
+            "item_key": str(row["item_key"]),
+            "output_kind": str(row["output_kind"]),
+            "device_id": str(row["device_id"]),
+            "ts_ms": int(row["ts_ms"]),
+            "ts_iso": self._iso(int(row["ts_ms"])),
+            "end_ts_ms": int(row["end_ts_ms"]),
+            "package_name": str(row["package_name"]),
+            "event_type": str(row["event_type"]),
+            "summary": str(row["summary"]),
+            "source_event_ids": [int(row["source_start_id"]), int(row["source_end_id"])],
+            "source_ids": json.loads(row["source_ids_json"]),
+            "payload": json.loads(row["payload_json"]),
+        }
+
     def query_curated_events(
         self,
         *,
@@ -961,7 +998,7 @@ class PhoneEventStore:
             clauses.append("package_name = ?")
             args.append(package_name)
         if device_id:
-            clauses.append("(device_id = ? OR device_id = '')")
+            clauses.append("device_id = ?")
             args.append(device_id)
         bounded = max(1, min(limit, _MAX_QUERY_LIMIT))
         args.append(bounded)
@@ -974,28 +1011,114 @@ class PhoneEventStore:
         )
         with self._connect() as conn:
             rows = conn.execute(sql, args).fetchall()
-        items: list[dict[str, object]] = []
-        for row in reversed(rows):
-            items.append(
-                {
-                    "origin": "curated",
-                    "curated_id": int(row["id"]),
-                    "view_id": str(row["view_id"]),
-                    "item_key": str(row["item_key"]),
-                    "output_kind": str(row["output_kind"]),
-                    "device_id": str(row["device_id"]),
-                    "ts_ms": int(row["ts_ms"]),
-                    "ts_iso": self._iso(int(row["ts_ms"])),
-                    "end_ts_ms": int(row["end_ts_ms"]),
-                    "package_name": str(row["package_name"]),
-                    "event_type": str(row["event_type"]),
-                    "summary": str(row["summary"]),
-                    "source_event_ids": [int(row["source_start_id"]), int(row["source_end_id"])],
-                    "source_ids": json.loads(row["source_ids_json"]),
-                    "payload": json.loads(row["payload_json"]),
-                }
-            )
-        return items
+        return [self._row_to_curated_item(row) for row in reversed(rows)]
+
+    def read_curated_snapshot(
+        self,
+        *,
+        view_id: str,
+        expected_pipeline_hash: str,
+        package_name: str | None = None,
+        device_id: str | None = None,
+        since_hours: float = 24.0,
+        limit: int = 50,
+    ) -> tuple[dict[str, object] | None, list[dict[str, object]], list[dict[str, object]]]:
+        """在单个 SQLite 只读事务快照内读取水位线、已落盘 curated 与尾部未同步原始事件，避免并发提交导致的重复或漏读。"""
+        self._expire_interactions()
+        now_s = time.time()
+        cutoff_ms = int((now_s - since_hours * 3600.0) * 1000)
+        expire_ms = int((now_s - INTERACTION_DAYS * 86400) * 1000)
+        bounded = max(1, min(limit, _MAX_QUERY_LIMIT))
+
+        with self._connect() as conn:
+            conn.execute("BEGIN")
+            try:
+                wm_row = conn.execute(
+                    "SELECT view_id, last_raw_id, pipeline_hash, raw_count, stored_count, updated_at_ms "
+                    "FROM pipeline_watermarks WHERE view_id = ?",
+                    (view_id,),
+                ).fetchone()
+                wm: dict[str, object] | None = None
+                if wm_row is not None:
+                    wm = {
+                        "view_id": str(wm_row["view_id"]),
+                        "last_raw_id": int(wm_row["last_raw_id"]),
+                        "pipeline_hash": str(wm_row["pipeline_hash"]),
+                        "raw_count": int(wm_row["raw_count"]),
+                        "stored_count": int(wm_row["stored_count"]),
+                        "updated_at_ms": int(wm_row["updated_at_ms"]),
+                        "updated_at_iso": self._iso(int(wm_row["updated_at_ms"])),
+                    }
+
+                if wm is None or str(wm.get("pipeline_hash") or "") != expected_pipeline_hash:
+                    raw_clauses = [
+                        "ts_ms >= ?",
+                        "(adapter != 'interaction' OR event_id NOT GLOB 'ui2:*' OR received_at_ms > ?)",
+                        "adapter = 'interaction'",
+                    ]
+                    raw_args: list[Any] = [cutoff_ms, expire_ms]
+                    if package_name:
+                        raw_clauses.append("package_name = ?")
+                        raw_args.append(package_name)
+                    if device_id:
+                        raw_clauses.append("device_id = ?")
+                        raw_args.append(device_id)
+                    raw_args.append(bounded)
+                    raw_rows = conn.execute(
+                        "SELECT id, device_id, event_id, ts_ms, adapter, event_type, rule_id, "
+                        "package_name, title, summary, payload_json, received_at_ms "
+                        f"FROM events WHERE {' AND '.join(raw_clauses)} "
+                        "ORDER BY ts_ms DESC, id DESC LIMIT ?",
+                        raw_args,
+                    ).fetchall()
+                    return wm, [], [self._row_to_stream_event(r) for r in reversed(raw_rows)]
+
+                cur_clauses = ["view_id = ?", "ts_ms >= ?"]
+                cur_args: list[Any] = [view_id, cutoff_ms]
+                if package_name:
+                    cur_clauses.append("package_name = ?")
+                    cur_args.append(package_name)
+                if device_id:
+                    cur_clauses.append("device_id = ?")
+                    cur_args.append(device_id)
+                cur_args.append(bounded)
+                cur_rows = conn.execute(
+                    "SELECT id, view_id, item_key, output_kind, device_id, ts_ms, end_ts_ms, "
+                    "package_name, event_type, summary, source_start_id, source_end_id, "
+                    "source_ids_json, payload_json, created_at_ms "
+                    f"FROM curated_events WHERE {' AND '.join(cur_clauses)} "
+                    "ORDER BY ts_ms DESC, id DESC LIMIT ?",
+                    cur_args,
+                ).fetchall()
+
+                tail_clauses = [
+                    "ts_ms >= ?",
+                    "(adapter != 'interaction' OR event_id NOT GLOB 'ui2:*' OR received_at_ms > ?)",
+                    "adapter = 'interaction'",
+                    "id > ?",
+                ]
+                tail_args: list[Any] = [cutoff_ms, expire_ms, int(cast(int, wm["last_raw_id"]))]
+                if package_name:
+                    tail_clauses.append("package_name = ?")
+                    tail_args.append(package_name)
+                if device_id:
+                    tail_clauses.append("device_id = ?")
+                    tail_args.append(device_id)
+                tail_args.append(bounded)
+                tail_rows = conn.execute(
+                    "SELECT id, device_id, event_id, ts_ms, adapter, event_type, rule_id, "
+                    "package_name, title, summary, payload_json, received_at_ms "
+                    f"FROM events WHERE {' AND '.join(tail_clauses)} "
+                    "ORDER BY ts_ms DESC, id DESC LIMIT ?",
+                    tail_args,
+                ).fetchall()
+                return (
+                    wm,
+                    [self._row_to_curated_item(r) for r in reversed(cur_rows)],
+                    [self._row_to_stream_event(r) for r in reversed(tail_rows)],
+                )
+            finally:
+                conn.rollback()
 
     def curated_storage_stats(self) -> dict[str, object]:
         with self._connect() as conn:

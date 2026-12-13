@@ -8,10 +8,11 @@
      * "session_digest"：面向 Agent 阅读的高密度应用会话摘要（附 source_event_ids 血缘指针）。
      * "watch_event"：可被 Watch 接受的宽类型事件（对齐 source/title/text/url/at/state/key + 宽 data 字段，默认不自动投递）。
      * 任意自定义 output_kind（如 "habit_trace" / "topic_view"）：Agent 自定义结构。
-3. 自定义模块通过独立 Python 隔离进程（python -I）执行，超时保护，不污染主进程。
+3. 自定义模块通过独立子进程（Python / Shell）执行，带超时与输出体积上限保护，不污染主进程（与宿主 feed 脚本同属本机受信任执行模型）。
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
@@ -302,11 +303,12 @@ def builtin_session_digest(
     """内置面向 Agent 阅读的紧凑应用会话摘要 Adapter（output_kind = session_digest）。"""
     sessions: list[dict[str, Any]] = []
     cur: dict[str, Any] | None = None
-    # 跨会话 30 分钟内去重重复的列表置顶/常驻预览条目
-    recent_text_seen: dict[tuple[str, str], int] = {}
+    # 跨会话 30 分钟内去重重复的列表置顶/常驻预览条目（按设备与包名隔离）
+    recent_text_seen: dict[tuple[str, str, str], int] = {}
 
-    def start_session(pkg: str, ts_ms: int, ts_iso: str, eid: int | None) -> dict[str, Any]:
+    def start_session(dev: str, pkg: str, ts_ms: int, ts_iso: str, eid: int | None) -> dict[str, Any]:
         return {
+            "device_id": dev,
             "pkg": pkg,
             "start_ms": ts_ms,
             "end_ms": ts_ms,
@@ -328,6 +330,7 @@ def builtin_session_digest(
         pkg = str(ev.get("package_name") or "")
         if not pkg or pkg == "com.google.android.apps.nexuslauncher":
             continue
+        dev = str(ev.get("device_id") or "")
         ts_ms = int(ev.get("ts_ms") or 0)
         ts_iso = str(ev.get("ts_iso") or "")
         et = str(ev.get("event_type") or "")
@@ -341,10 +344,10 @@ def builtin_session_digest(
         payload_raw = ev.get("payload")
         payload = payload_raw if isinstance(payload_raw, Mapping) else {}
 
-        if cur is None or cur["pkg"] != pkg or (ts_ms - cur["end_ms"]) > 180_000:
+        if cur is None or cur["device_id"] != dev or cur["pkg"] != pkg or (ts_ms - cur["end_ms"]) > 180_000:
             if cur is not None:
                 sessions.append(cur)
-            cur = start_session(pkg, ts_ms, ts_iso, min(all_eids) if all_eids else None)
+            cur = start_session(dev, pkg, ts_ms, ts_iso, min(all_eids) if all_eids else None)
 
         cur["end_ms"] = ts_ms
         if ts_iso:
@@ -417,10 +420,10 @@ def builtin_session_digest(
                         continue
                     if t in cur["_seen_texts"]:
                         continue
-                    prev_ts = recent_text_seen.get((pkg, t))
+                    prev_ts = recent_text_seen.get((dev, pkg, t))
                     if prev_ts is not None and (ts_ms - prev_ts) < 30 * 60_000:
                         continue
-                    recent_text_seen[(pkg, t)] = ts_ms
+                    recent_text_seen[(dev, pkg, t)] = ts_ms
                     cur["_seen_texts"].add(t)
                     cur["novel_texts"].append(t[:140])
 
@@ -443,6 +446,8 @@ def builtin_session_digest(
             "scrolls": s["scrolls"],
             "source_event_ids": source_ids,
         }
+        if s["device_id"]:
+            item["device_id"] = s["device_id"]
         if s["edits"]:
             item["edits"] = s["edits"][:20]
         if s["clicks"]:
@@ -1154,6 +1159,8 @@ class StreamPipeline:
         meta = self.get_module(adapter_id)
         if meta is None or meta.role != "adapter":
             return {"ok": False, "error": f"未找到 adapter {adapter_id!r}"}
+        if not meta.enabled:
+            return {"ok": False, "error": f"adapter {adapter_id!r} 已禁用（enabled=false），请先启用后再投递"}
         if meta.output_kind != "watch_event":
             return {"ok": False, "error": f"adapter {adapter_id!r} 的 output_kind 是 {meta.output_kind!r}，不是 watch_event"}
         if not dry_run and not meta.emit_to_watch:
@@ -1165,9 +1172,23 @@ class StreamPipeline:
                 ),
             }
 
-        view = self.run_view(raw_events, adapter_id=adapter_id, tz_name=tz_name, window_hours=window_hours)
+        view = await asyncio.to_thread(
+            self.run_view,
+            raw_events,
+            adapter_id=adapter_id,
+            tz_name=tz_name,
+            window_hours=window_hours,
+        )
         if not view.get("ok"):
             return view
+        filter_trace = cast(list[dict[str, object]], view.get("filter_trace") or [])
+        failed_filters = [t for t in filter_trace if t.get("status") == "error"]
+        if failed_filters:
+            return {
+                "ok": False,
+                "error": "前置 Filter 执行失败，已中止 Watch 投递以避免推送未过滤数据",
+                "filter_trace": filter_trace,
+            }
         items = cast(list[dict[str, Any]], view.get("items") or [])
         errors = validate_watch_events(items)
         if errors:
@@ -1402,6 +1423,8 @@ class StreamPipeline:
                 all_ok = False
         return {"ok": all_ok, "mode": "streaming", "views": results}
 
+    materialize_batch_size: int = 5000
+
     def _materialize_locked(
         self,
         store: Any,
@@ -1412,6 +1435,16 @@ class StreamPipeline:
         package_name: str | None = None,
         device_id: str | None = None,
     ) -> dict[str, object]:
+        if package_name or device_id:
+            return {
+                "ok": False,
+                "view_id": view_id,
+                "error": (
+                    "materialize 为全局流物化，不支持按 package_name/device_id 局部推进全局水位线；"
+                    "请直接全量落盘，再通过 read_curated 传 package_name/device_id 按条件查询。"
+                ),
+            }
+
         adapter_meta: PipelineModuleMeta | None = None
         if view_id != FILTERED_VIEW_ID:
             adapter_meta = self.get_module(view_id)
@@ -1431,16 +1464,93 @@ class StreamPipeline:
         p_hash = self.pipeline_hash(view_id)
         wm = store.get_pipeline_watermark(view_id)
         need_reset = rebuild or wm is None or str(wm.get("pipeline_hash") or "") != p_hash
-        after_id = None if (need_reset or wm is None) else int(wm["last_raw_id"])
+        cursor_id: int | None = None if (need_reset or wm is None) else int(wm["last_raw_id"])
+        batch_size = max(1, int(self.materialize_batch_size))
 
-        raw_events = store.query_stream_events(
-            adapter="interaction",
-            package_name=package_name,
-            device_id=device_id,
-            since_hours=since_hours,
-            after_id=after_id,
-        )
-        if not raw_events:
+        total_raw = 0
+        total_filtered = 0
+        total_written = 0
+        total_stored = 0
+        batches = 0
+        last_max_id = cursor_id or 0
+        last_filter_trace: list[dict[str, object]] = []
+        output_kind = "filtered_event" if adapter_meta is None else adapter_meta.output_kind
+
+        while True:
+            # 严格按原始自增 id ASC 分页扫描，避免乱序补传超过单批上限时跳过事件
+            raw_batch = store.query_stream_events(
+                adapter="interaction",
+                since_hours=since_hours,
+                after_id=cursor_id,
+                max_events=batch_size,
+                order_by_id=True,
+            )
+            if not raw_batch:
+                break
+
+            batch_max_id = max(int(e["id"]) for e in raw_batch)
+            # 批内按事件时间正序排齐后再喂给 Filter / Adapter
+            raw_events = sorted(raw_batch, key=lambda e: (int(e.get("ts_ms") or 0), int(e.get("id") or 0)))
+
+            filtered, context, filter_trace = self.run_filters(
+                raw_events,
+                tz_name=store.tz.key,
+                window_hours=since_hours,
+            )
+            last_filter_trace = filter_trace
+            failed_filters = [t for t in filter_trace if t.get("status") == "error"]
+            if failed_filters:
+                return {
+                    "ok": False,
+                    "view_id": view_id,
+                    "error": f"Filter 执行失败（{failed_filters[0].get('id')}），已中止落盘且不推进水位线",
+                    "filter_trace": filter_trace,
+                }
+
+            if adapter_meta is None:
+                output_kind = "filtered_event"
+                output_items: list[dict[str, Any]] = filtered
+            else:
+                context["view_id"] = view_id
+                if adapter_meta.watch_source:
+                    context["watch_source"] = adapter_meta.watch_source
+                ok, adapted, err, _ = self._run_module(adapter_meta, filtered, context)
+                if not ok:
+                    return {
+                        "ok": False,
+                        "view_id": view_id,
+                        "error": err,
+                        "filter_trace": filter_trace,
+                    }
+                output_kind = adapter_meta.output_kind
+                output_items = adapted
+
+            raw_ts_by_id = {int(e["id"]): int(e["ts_ms"]) for e in raw_events if isinstance(e.get("id"), int)}
+            normalized = [
+                self._normalize_curated_row(
+                    item, view_id=view_id, output_kind=output_kind, idx=i, raw_ts_by_id=raw_ts_by_id
+                )
+                for i, item in enumerate(output_items)
+            ]
+            counts = store.upsert_curated_events(
+                view_id,
+                normalized,
+                last_raw_id=batch_max_id,
+                pipeline_hash=p_hash,
+                raw_processed=len(raw_events),
+                reset=(need_reset and batches == 0),
+            )
+            batches += 1
+            total_raw += len(raw_events)
+            total_filtered += len(filtered)
+            total_written += counts["written"]
+            total_stored = counts["total_stored"]
+            last_max_id = batch_max_id
+            cursor_id = batch_max_id
+            if len(raw_batch) < batch_size:
+                break
+
+        if batches == 0:
             return {
                 "ok": True,
                 "view_id": view_id,
@@ -1451,58 +1561,19 @@ class StreamPipeline:
                 "watermark": store.get_pipeline_watermark(view_id),
             }
 
-        max_raw_id = max(int(e["id"]) for e in raw_events)
-        filtered, context, filter_trace = self.run_filters(
-            raw_events,
-            tz_name=store.tz.key,
-            window_hours=since_hours,
-        )
-
-        if adapter_meta is None:
-            output_kind = "filtered_event"
-            output_items: list[dict[str, Any]] = filtered
-        else:
-            context["view_id"] = view_id
-            if adapter_meta.watch_source:
-                context["watch_source"] = adapter_meta.watch_source
-            ok, adapted, err, _ = self._run_module(adapter_meta, filtered, context)
-            if not ok:
-                return {
-                    "ok": False,
-                    "view_id": view_id,
-                    "error": err,
-                    "filter_trace": filter_trace,
-                }
-            output_kind = adapter_meta.output_kind
-            output_items = adapted
-
-        raw_ts_by_id = {int(e["id"]): int(e["ts_ms"]) for e in raw_events if isinstance(e.get("id"), int)}
-        normalized = [
-            self._normalize_curated_row(
-                item, view_id=view_id, output_kind=output_kind, idx=i, raw_ts_by_id=raw_ts_by_id
-            )
-            for i, item in enumerate(output_items)
-        ]
-        counts = store.upsert_curated_events(
-            view_id,
-            normalized,
-            last_raw_id=max_raw_id,
-            pipeline_hash=p_hash,
-            raw_processed=len(raw_events),
-            reset=need_reset,
-        )
         return {
             "ok": True,
             "view_id": view_id,
             "output_kind": output_kind,
             "rebuilt": need_reset,
-            "raw_processed": len(raw_events),
-            "filtered_count": len(filtered),
-            "written": counts["written"],
-            "total_stored": counts["total_stored"],
-            "last_raw_id": max_raw_id,
+            "batches": batches,
+            "raw_processed": total_raw,
+            "filtered_count": total_filtered,
+            "written": total_written,
+            "total_stored": total_stored,
+            "last_raw_id": last_max_id,
             "pipeline_hash": p_hash,
-            "filter_trace": filter_trace,
+            "filter_trace": last_filter_trace,
         }
 
     @staticmethod
@@ -1544,8 +1615,9 @@ class StreamPipeline:
                 package_name=package_name,
                 device_id=device_id,
                 since_hours=since_hours,
-                max_events=max(limit, 200),
-            )[-limit:]
+                max_events=limit,
+                newest_first=True,
+            )
             items = [self._wrap_raw_fallback(e) for e in raw]
             return {
                 "ok": True,
@@ -1565,8 +1637,9 @@ class StreamPipeline:
                 package_name=package_name,
                 device_id=device_id,
                 since_hours=since_hours,
-                max_events=max(limit, 200),
-            )[-limit:]
+                max_events=limit,
+                newest_first=True,
+            )
             items = [self._wrap_raw_fallback(e) for e in raw]
             return {
                 "ok": True,
@@ -1584,24 +1657,22 @@ class StreamPipeline:
                 store,
                 view_id=view_id,
                 since_hours=since_hours,
-                package_name=package_name,
-                device_id=device_id,
             )
             if not mat.get("ok"):
                 return mat
 
         p_hash = self.pipeline_hash(view_id)
-        wm = store.get_pipeline_watermark(view_id)
+        wm, curated, tail_raw = store.read_curated_snapshot(
+            view_id=view_id,
+            expected_pipeline_hash=p_hash,
+            package_name=package_name,
+            device_id=device_id,
+            since_hours=since_hours,
+            limit=limit,
+        )
         if wm is None or str(wm.get("pipeline_hash") or "") != p_hash:
             reason = "not_materialized" if wm is None else "pipeline_changed"
-            raw = store.query_stream_events(
-                adapter="interaction",
-                package_name=package_name,
-                device_id=device_id,
-                since_hours=since_hours,
-                max_events=max(limit, 200),
-            )[-limit:]
-            items = [self._wrap_raw_fallback(e) for e in raw]
+            items = [self._wrap_raw_fallback(e) for e in tail_raw]
             return {
                 "ok": True,
                 "view_id": view_id,
@@ -1614,22 +1685,6 @@ class StreamPipeline:
                 "items": items,
             }
 
-        curated = store.query_curated_events(
-            view_id=view_id,
-            package_name=package_name,
-            device_id=device_id,
-            since_hours=since_hours,
-            limit=limit,
-        )
-        # 尾部尚未落库的新原始事件自动回退拼接
-        tail_raw = store.query_stream_events(
-            adapter="interaction",
-            package_name=package_name,
-            device_id=device_id,
-            since_hours=since_hours,
-            after_id=int(wm["last_raw_id"]),
-            max_events=max(limit, 200),
-        )
         tail_items = [self._wrap_raw_fallback(e) for e in tail_raw]
 
         def _ts_key(row: dict[str, object]) -> int:
