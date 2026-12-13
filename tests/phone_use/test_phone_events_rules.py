@@ -21,7 +21,7 @@ def _load_mods():
         pkg = importlib.util.module_from_spec(spec)
         sys.modules["phone_use_events_test_pkg"] = pkg
         spec.loader.exec_module(pkg)
-        for mod in ("contract", "safety", "bridge", "events", "tools", "server"):
+        for mod in ("contract", "safety", "bridge", "events", "pipeline", "tools", "server"):
             m_spec = importlib.util.spec_from_file_location(
                 f"phone_use_events_test_pkg.{mod}",
                 root / f"{mod}.py",
@@ -170,5 +170,64 @@ def test_purge_events_removes_only_target_noise(tmp_path: Path):
 
 def test_bundled_apk_version_matches_file():
     root = Path(__file__).resolve().parents[2] / "plugins" / "phone_use"
-    assert server_mod.BUNDLED_SHELL_VERSION == "0.8.0"
+    assert server_mod.BUNDLED_SHELL_VERSION == "0.9.0"
     assert (root / f"akashic-shell-v{server_mod.BUNDLED_SHELL_VERSION}.apk").is_file()
+
+
+def test_interactions_are_archive_only(tmp_path: Path):
+    from fastapi.testclient import TestClient
+
+    store = PhoneEventStore(tmp_path)
+    notify = AsyncMock()
+    app = server_mod.create_phone_app(server_mod.PhoneBridge(), event_store=store, on_events_ingested=notify)
+    click = {"event_id": "ui:1", "adapter": "interaction", "event_type": "click",
+             "package_name": "org.example.reader", "payload": {"control": "定时关闭", "selected": True}}
+    ordinary = {"event_id": "media:1", "adapter": "media", "package_name": "org.example.reader"}
+    blocked = [{**ordinary, "event_id": pkg, "package_name": pkg} for pkg in (
+        "com.ss.android.lark", "com.larksuite.suite.beta", "com.volcengine.corplink", "com.arraynetworks.authentication",
+        "com.didi.es.psngr", "com.tencent.wemeet.app:push", "com.azure.authenticator", "com.google.android.apps.authenticator2",
+    )]
+    with TestClient(app) as client:
+        with client.websocket_connect("/api/phone/ws") as ws:
+            ws.send_json({"type": "hello", "device_id": "test", "supports_snapshot_ref": True,
+                          "supports_events": True, "supports_tree_v2": True, "shell_version": "0.9.0"})
+            assert ws.receive_json()["interaction_archive"] is True
+
+        def send(batch):
+            reply = client.post("/api/phone/events", json={"device_id": "test", "events": batch})
+            assert reply.status_code == 200 and reply.json()["ok"]
+            return reply.json()["accepted"]
+
+        assert send([click, *blocked]) == 1
+        assert send([{**click, "event_id": "deny:" + e["event_id"], "package_name": e["package_name"]} for e in blocked]) == 0
+        assert send([click]) == 0
+        notify.assert_not_awaited()
+        assert send([{**click, "event_id": "ui:2"}, ordinary]) == 2
+        notify.assert_awaited_once()
+        assert [ev.adapter for ev in notify.await_args.args[0]] == ["media"]
+    assert store.query_recent_events()["count"] == 3
+    assert tools_mod.PhoneEventsInput(adapter="interaction").adapter == "interaction"
+    rows = store.query_recent_events(adapter="interaction")
+    assert rows["count"] == 2 and rows["events"][0]["payload"] == click["payload"]
+
+
+def test_v2_ack_retry_rejection_and_retention(tmp_path: Path):
+    from fastapi.testclient import TestClient
+
+    store = PhoneEventStore(tmp_path)
+    app = server_mod.create_phone_app(server_mod.PhoneBridge(), event_store=store)
+    base = dict(adapter='interaction', event_id='ui2:a', package_name='player', ts_ms=int(time.time()*1000))
+    with TestClient(app) as client:
+        def post(*items):
+            return client.post('/api/phone/events', json={'device_id': 'pixel', 'events': items}).json()['interaction_receipts']
+        assert post(base, dict(base, event_id='ui2:b', package_name='com.ss.android.lark')) == {'ui2:a': 'stored', 'ui2:b': 'rejected'}
+        assert post(base) == {'ui2:a': 'duplicate'}
+        assert post(dict(base, payload={'checked': True})) == {'ui2:a': 'conflict'}
+        assert post(dict(base, package_name='other')) == {'ui2:a': 'conflict'}
+        post(dict(base, event_id='ui:legacy'), dict(base, event_id='ui2:new'), dict(base, event_id='media:1', adapter='media'))
+    with store._connect() as db:
+        db.execute("UPDATE events SET received_at_ms=0 WHERE event_id != 'ui2:new'")
+    store._next_sweep = 0
+    store.query_recent_events()
+    with store._connect() as db:
+        assert {r[0] for r in db.execute('SELECT event_id FROM events')} == {'ui:legacy', 'media:1', 'ui2:new'}

@@ -6,7 +6,7 @@
 
 1. **Prompt Cache 零污染（`always_on=False`）**：
    - 不在系统提示词或 `channel.origin` 注入动态设备状态；
-   - 通过 `TOOLS.declare_group(ctx, always_on=False)` 注册，模型仅在需要操作手机时按需调用 `load_tools` 加载 `phone_devices`、`phone_observe`、`phone_action`、`phone_shell`、`phone_file`、`phone_events`、`device_subscribe`。
+   - 通过 `TOOLS.declare_group(ctx, always_on=False)` 注册，模型仅在需要操作手机时按需调用 `load_tools` 加载 `phone_devices`、`phone_observe`、`phone_action`、`phone_shell`、`phone_file`、`phone_events`、`phone_pipeline`、`device_subscribe`。
 2. **前后台双模自动路由（`display="auto" | "background" | "foreground"`）**：
    - **已开启后台虚拟屏（UID 2000 助手在线）**：默认（`display="auto"`）走**后台独立虚拟屏**（`FLAG_TRUSTED | FLAG_OWN_DISPLAY_GROUP | FLAG_ALWAYS_UNLOCKED | FLAG_OWN_FOCUS | FLAG_STEAL_TOP_FOCUS_DISABLED` + `DISPLAY_IME_POLICY_LOCAL`），完全不打扰用户主屏；需要操作用户当前主屏时，显式传 `display="foreground"` 即可切到前台主屏。
    - **未开启后台虚拟屏（仅开启无障碍服务，`accessibility_only`）**：默认（`display="auto"`）**自动走前台主屏**，纯无障碍降级即可完成点击、滑动、输入、启动应用、截图与系统导航键操作。
@@ -22,7 +22,7 @@
 
 ## 手机端权限开启全指南（推荐全开）
 
-通过 `/api/phone/apk` 安装 `akashic-shell-v0.8.0.apk` 后，引导页与设置页会显示 **5 项权限解锁进度**：
+通过 `/api/phone/apk` 安装 `akashic-shell-v0.9.0.apk` 后，引导页与设置页会显示 **5 项权限解锁进度**：
 
 1. **通知权限** — 接收定时任务与主动提醒。
 2. **忽略电池优化** — 保活长连接，减少锁屏断连。
@@ -33,7 +33,7 @@
 
 ## 配套版本与协议
 
-- **phone-use 0.6.0** 需要 Akashic Shell 0.5.0+（事件订阅需要 0.6.0+，正则过滤需要 0.7.1+，**前台主屏操控与全权限引导需要 0.8.0+**）；`/api/phone/apk` 下发仓库内的 `akashic-shell-v0.8.0.apk`。
+- **phone-use 0.9.0** 需要 Akashic Shell 0.5.0+（事件订阅需要 0.6.0+，正则过滤需要 0.7.1+，**前台主屏操控与全权限引导需要 0.8.0+**，通用交互与页面上下文同步需要 0.13.0+）；`/api/phone/apk` 下发仓库内的 `akashic-shell-v0.9.0.apk`。
 - **连接身份**：注册时服务端在 `welcome` 里下发 `connection_id`，端侧回传均校验它；旧连接迟到回传返回 409。
 - **结果不明不重放**：发送后断连或超时报告“结果不确定，可能已执行”，不自动重试；模型应先 `phone_observe` 核实。
 - **收尾归属**：旧 Turn 闭合时若设备已被新 Turn 占用，不发送 `finish`。
@@ -43,3 +43,19 @@
 ```sh
 PYTHONPATH=/path/to/akashic-agent pytest -q tests/
 ```
+
+## 本机授权的交互归档（Shell 0.9.0+）
+
+Shell 0.11.0 的 `ui2:` 交互使用 `interaction_ack=2`，`interaction_receipts` 按 ID 返回 stored / duplicate / rejected / conflict。未确认的交互不出队，明确拒收或冲突计入异常，不算已归档。新交互按服务器接收时间保留 30 天，启动、写入或查询时按小时清理过期行（闲置时延后），不追删旧交互或其它来源。记录源端进程批号、序号、事件及接收时间，可按 `payload` 还原先后，不将操作等同于结果。
+
+Shell 0.9.0 在设置 → 应用事件 → 管理，逐应用选择「记录操作」。0.10.0 起还可在手机上开启「黑名单模式」，默认记录未屏蔽的普通应用（含新安装应用）。模式按服务器授权，切换服务器即重置，原有订阅不变。配合手机控制、无障碍及 `welcome.interaction_archive=true`，由端侧批量 POST `/api/phone/events`。`phone_events(adapter="interaction")` 查询；不是 `device_subscribe` 可远程开启的订阅。交互默认不进 Watch，主屏来源不等于用户亲手执行，控件状态不等于业务成功。飞书等已知工作包的事件在入口额外丢弃。其他来源、混用应用中的工作内容不在包名拦截保证内。
+
+## 原始流留存、流式 Filter / Adapter 与双形态读视图（phone-use 0.9.0+）
+
+手机上报的原始 `interaction` 流以 **append-only** 方式无损保存在 `events.sqlite3`（`events` 表，30 天留存）；同时后台流式过滤循环（`phone-stream-filter`）会在新事件入库后自动增量执行启用的 Filter 链并落盘到过滤库（`curated_events` + `pipeline_watermarks`）。未启用 Filter 或尚未覆盖尾部时，读取 `curated` 会自动回退原始事件流；交互流绝不默认推入 Watch。
+
+- **Filter 责任链（Raw → Raw'）**：按 `order` 串行执行；内置 `builtin.default_denoise` 自动过滤进度条/加载态 `state`、按帧文档频率抠除各 App 固定 UI 壳子、合并 12s 内同输入框 `edit` 前缀与去重连续点击。
+- **Adapter 投影（Raw' → Typed Output）**：
+  - `session_digest`（内置 `builtin.session_digest`）：面向 Agent 阅读的高密度应用会话摘要，附带 `source_event_ids` 血缘指针；通过 `phone_events(action="digest")` / `phone_events(action="curated")` 或 `userinformation` 的 `interaction_digest` / `curated_events` 读取，需要原文时用 `phone_events(action="raw_range", start_id=..., end_id=...)` 钻取。
+  - `watch_event`（内置 `builtin.watch_sessions`）：对齐 `WATCH_EVENTS` 的宽类型事件（`source/title/text/url/at/state/key` + 宽 `tags`/`data`/`source_event_ids`），默认 `emit_to_watch=false`；可用 `phone_events(action="watch_events")` 或 `phone_pipeline(action="dispatch_watch", dry_run=true)` 预览，显式开启 `emit_to_watch=true` 后才可投递 Watch。
+  - 任意自定义 `output_kind`：Agent 通过 `phone_pipeline`（支持 `runtime="python"` 隔离 `python -I` 与 `runtime="shell"` 类 `feed` 脚本两种运行时）试跑、版本化保存、配置 `auto_materialize`、回滚与手动重建；详细用法见内置 `phone-stream` 技能（`skills/phone-stream/SKILL.md`）。

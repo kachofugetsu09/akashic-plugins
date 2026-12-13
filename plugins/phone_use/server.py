@@ -21,13 +21,29 @@ from core.common.file_io import run_file_io
 from core.common.unix_socket import prepare_unix_socket, socket_alias_path
 
 from .bridge import PhoneBridge, PhoneNodeError, _NodeSession
-from .events import PhoneEventStore, StoredPhoneEvent
+from .events import INTERACTION_DAYS, PhoneEventStore, StoredPhoneEvent
 
 logger = logging.getLogger(__name__)
 HEARTBEAT_SECONDS = 10.0
 MIN_SHELL_VERSION = "0.5.0"
 # /api/phone/apk 下发的版本；可高于协议下限。
-BUNDLED_SHELL_VERSION = "0.8.0"
+BUNDLED_SHELL_VERSION = "0.9.0"
+
+# Defense in depth for older shells. Never infer permission to collect interactions
+# from a server subscription: only the device owner can opt in locally.
+_PROTECTED = (
+    "com.ss.android.lark", "com.larksuite.suite", "com.bytedance.lark",
+    "com.volcengine.corplink", "com.arraynetworks.authentication",
+    "com.tencent.wework", "com.alibaba.android.rimet", "com.microsoft.teams",
+    "com.didi.es.psngr", "com.tencent.wemeet.app", "com.azure.authenticator",
+    "com.google.android.apps.authenticator2",
+)
+
+
+def _protected_event(item: Mapping[str, object]) -> bool:
+    package = str(item.get("package_name") or "").strip().partition(":")[0]
+    return any(package == p or package.startswith(p + ".") for p in _PROTECTED)
+
 
 
 class PhoneListenerServer(uvicorn.Server):
@@ -127,6 +143,7 @@ def create_phone_app(
     *,
     event_store: PhoneEventStore | None = None,
     on_events_ingested: Callable[[list[StoredPhoneEvent]], Awaitable[None]] | None = None,
+    on_interactions_ingested: Callable[[list[StoredPhoneEvent]], Awaitable[None]] | None = None,
 ) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     plugin_dir = Path(__file__).resolve().parent
@@ -138,6 +155,9 @@ def create_phone_app(
         }
         if event_store is not None and session.supports_events:
             payload.update(event_store.get_rules_payload())
+            payload["interaction_archive"] = True
+            payload["interaction_ack"] = 2
+            payload["interaction_days"] = INTERACTION_DAYS
         return payload
 
     @app.get("/api/phone/apk")
@@ -251,13 +271,32 @@ def create_phone_app(
         if len(raw_events) > 200:
             raise HTTPException(status_code=400, detail="单次上报事件数不能超过 200")
         normalized: list[Mapping[str, object]] = [item for item in raw_events if isinstance(item, dict)]
-        accepted = await run_file_io(lambda: event_store.ingest_events(device_id, normalized))
-        if accepted and on_events_ingested is not None:
-            await on_events_ingested(accepted)
+        receipts: dict[str, str] = {}
+        safe: list[Mapping[str, object]] = []
+        for item in normalized:
+            blocked = _protected_event(item)
+            if item.get("adapter") == "interaction":
+                key = str(item.get("event_id") or "")
+                if not key or len(key) > 128 or key.strip() != key:
+                    continue
+                if blocked or not str(item.get("package_name") or "").strip():
+                    receipts[key] = "rejected"
+                    continue
+            if not blocked:
+                safe.append(item)
+        accepted = await run_file_io(lambda: event_store.ingest_events(device_id, safe, receipts=receipts))
+        # Unknown rule IDs ordinarily fall through to Watch. Interactions must never do so.
+        dispatch = [ev for ev in accepted if ev.adapter != "interaction"]
+        if dispatch and on_events_ingested is not None:
+            await on_events_ingested(dispatch)
+        interactions = [ev for ev in accepted if ev.adapter == "interaction"]
+        if interactions and on_interactions_ingested is not None:
+            await on_interactions_ingested(interactions)
         rules_info = await run_file_io(event_store.get_rules_payload)
         return JSONResponse({
             "ok": True,
             "accepted": len(accepted),
+            "interaction_receipts": receipts,
             "rules_version": rules_info["rules_version"],
             "rules": rules_info["rules"],
         })
@@ -322,10 +361,16 @@ async def start_phone_listener(
     *,
     event_store: PhoneEventStore | None = None,
     on_events_ingested: Callable[[list[StoredPhoneEvent]], Awaitable[None]] | None = None,
+    on_interactions_ingested: Callable[[list[StoredPhoneEvent]], Awaitable[None]] | None = None,
 ) -> None:
     """启动 UDS 监听器并发布 /api/phone 端点；卸载或换代时先撤端点再关连接。"""
     path = socket_alias_path(ctx.runtime.workspace / "runtime", "phone-use.sock")
-    app = create_phone_app(bridge, event_store=event_store, on_events_ingested=on_events_ingested)
+    app = create_phone_app(
+        bridge,
+        event_store=event_store,
+        on_events_ingested=on_events_ingested,
+        on_interactions_ingested=on_interactions_ingested,
+    )
     server = PhoneListenerServer(
         uvicorn.Config(app, log_level="warning", lifespan="off", timeout_graceful_shutdown=5)
     )

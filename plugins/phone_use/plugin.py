@@ -31,6 +31,7 @@ from plugins.turn_projection.contract import TURN_PROJECTION, TurnProjection
 from .bridge import PhoneBridge, PhoneNodeError
 from .contract import PHONE_BRIDGE, PhoneDisplayTarget, PhoneScreenSnapshot
 from .events import PhoneEventStore, PhoneInformationProvider, StoredPhoneEvent
+from .pipeline import StreamPipeline
 from .server import device_views, start_phone_listener
 from plugins.operations.contract import OPERATIONS_V1, OperationRequest, OperationResult, OperationSpec
 from .tools import (
@@ -44,6 +45,8 @@ from .tools import (
     PhoneFileInput,
     PhoneFileTool,
     PhoneObserveInput,
+    PhonePipelineInput,
+    PhonePipelineTool,
     PhoneShellInput,
     PhoneShellTool,
     extract_turn_identity,
@@ -424,8 +427,8 @@ class _PhoneActionTool:
 
 api_version = 3
 name = "phone-use"
-version = "0.6.0"
-desc = "连接并操控在线的 Android 手机端侧设备（支持后台虚拟屏与亮屏前台主屏双模、多适配器低功耗事件订阅与查询）"
+version = "0.9.0"
+desc = "连接并操控在线的 Android 手机端侧设备（支持后台虚拟屏与亮屏前台主屏双模、多适配器低功耗事件订阅、可编程降噪 Filter/Adapter 与双形态读视图）"
 author = "Akashic"
 inject = (
     INSTALLED_ASSETS,
@@ -482,6 +485,7 @@ async def apply(ctx: Context) -> None:
     from datetime import datetime
     await ctx.require(INSTALLED_ASSETS).register(ctx, "skills", "skills")
     event_store = await run_file_io(lambda: PhoneEventStore(ctx.data_root))
+    stream_pipeline = await run_file_io(lambda: StreamPipeline(ctx.data_root))
     watch_port: list[tuple[Context, WatchEvents]] = []
 
     async def on_events_ingested(accepted: list[StoredPhoneEvent]) -> None:
@@ -510,6 +514,10 @@ async def apply(ctx: Context) -> None:
 
     wake_reconcile = asyncio.Event()
     pending_reconcile: dict[str, str] = {}
+    wake_stream = asyncio.Event()
+
+    async def on_interactions_ingested(_accepted: list[StoredPhoneEvent]) -> None:
+        wake_stream.set()
 
     def on_node_registered(session) -> None:
         if session.virtual_display_id is not None or session.pip_state in ("running", "needs_you"):
@@ -526,12 +534,34 @@ async def apply(ctx: Context) -> None:
         bridge,
         event_store=event_store,
         on_events_ingested=on_events_ingested,
+        on_interactions_ingested=on_interactions_ingested,
     )
 
     _ = await ctx.inject((OPERATIONS_V1,), lambda child: _register_operations(child, bridge), name="operations")
 
+    def _get_watch_emit():
+        if not watch_port:
+            return None
+        w_ctx, watch = watch_port[0]
+
+        async def _emit(
+            source: str,
+            *,
+            title: str = "",
+            text: str = "",
+            url: str = "",
+            at: datetime | None = None,
+            state: bool = False,
+            key: str = "",
+        ) -> str:
+            async with w_ctx.runtime_scope():
+                return await watch.emit(source, title=title, text=text, url=url, at=at, state=state, key=key)
+
+        return _emit
+
     devices_tool = PhoneDevicesTool(bridge)
-    events_tool = PhoneEventsTool(event_store)
+    events_tool = PhoneEventsTool(event_store, stream_pipeline)
+    pipeline_tool = PhonePipelineTool(event_store, stream_pipeline, watch_emit_getter=_get_watch_emit)
     subscribe_tool = DeviceSubscribeTool(event_store, bridge)
 
     @asynccontextmanager
@@ -541,6 +571,10 @@ async def apply(ctx: Context) -> None:
     @asynccontextmanager
     async def _open_events(_state: Mapping[str, object]) -> AsyncIterator[PhoneEventsTool]:
         yield events_tool
+
+    @asynccontextmanager
+    async def _open_pipeline(_state: Mapping[str, object]) -> AsyncIterator[PhonePipelineTool]:
+        yield pipeline_tool
 
     @asynccontextmanager
     async def _open_subscribe(_state: Mapping[str, object]) -> AsyncIterator[DeviceSubscribeTool]:
@@ -576,14 +610,27 @@ async def apply(ctx: Context) -> None:
         ctx,
         name="phone_events",
         description=(
-            "按需只读查询手机端侧收集到的事件流（通知、前台应用会话与时长、AppOps 定位/相机/麦克风使用、"
-            "媒体播放状态、Wi-Fi/亮屏/充电设备上下文）以及最近一次已知状态。"
+            "按需只读查询手机端侧原始事件流（recent_events / raw_range）、经 Filter+Adapter 降噪压缩后的 Agent 专用行为视图（digest）、"
+            "Watch 宽类型事件预览（watch_events）、前台应用会话（app_sessions）以及最近一次已知状态（current_state）。"
         ),
         parameters=PhoneEventsInput.model_json_schema(),
         open=_open_events,
         idempotent=True,
         parallel=True,
         icon="activity",
+    )
+    await catalog.register(
+        ctx,
+        name="phone_pipeline",
+        description=(
+            "管理手机原始交互流的流式 Filter（降噪/合并，入库自动增量落盘到 curated_events）与 Adapter（投影为 Agent 专用视图或 Watch 宽类型事件）责任链："
+            "支持 python 与 shell（类似 feed 脚本）两种运行时，提供 list / test / save / show / history / configure / remove / materialize / storage / dispatch_watch。"
+            "首次自定义前建议先阅读 phone-stream 技能。"
+        ),
+        parameters=PhonePipelineInput.model_json_schema(),
+        open=_open_pipeline,
+        idempotent=False,
+        icon="sliders",
     )
     await catalog.register(
         ctx,
@@ -654,6 +701,10 @@ async def apply(ctx: Context) -> None:
             _start_follower(ctx, bridge, wake_reconcile, pending_reconcile),
             name="phone-turn-follower",
         )
+        _ = await ctx.spawn(
+            _run_stream_worker(ctx, event_store, stream_pipeline, wake_stream),
+            name="phone-stream-filter",
+        )
 
     _ = await ctx.on(RUNTIME_STARTED, start_follower)
 
@@ -675,7 +726,9 @@ async def apply(ctx: Context) -> None:
     if user_info_key is not None:
         _ = await ctx.inject(
             (user_info_key,),
-            lambda child: child.require(user_info_key).register(child, PhoneInformationProvider(event_store)),
+            lambda child: child.require(user_info_key).register(
+                child, PhoneInformationProvider(event_store, stream_pipeline)
+            ),
             name="phone-user-information",
         )
 
@@ -950,3 +1003,27 @@ async def _mark_records(
             _ = tx.save(item_key, updated, expected_version=item_record.version)
 
     await state.transact_async(commit)
+
+
+async def _run_stream_worker(
+    ctx: Context,
+    event_store: PhoneEventStore,
+    stream_pipeline: StreamPipeline,
+    wake_stream: asyncio.Event,
+) -> None:
+    """后台流式过滤循环：手机原始交互事件 append-only 入库后，合并突发批次并增量落盘到 curated_events。"""
+
+    async def _run_once() -> None:
+        try:
+            res = await run_file_io(lambda: stream_pipeline.materialize_streaming(event_store))
+            if res.get("ok") is False:
+                ctx.report_incident("phone-stream-filter", f"流式过滤落盘存在失败视图: {res.get('views')}")
+        except Exception as error:  # noqa: BLE001 — 过滤失败不得中断后台循环或影响原始流
+            ctx.report_incident("phone-stream-filter", str(error))
+
+    await _run_once()
+    while True:
+        _ = await wake_stream.wait()
+        await asyncio.sleep(0.3)
+        wake_stream.clear()
+        await _run_once()

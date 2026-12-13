@@ -67,6 +67,7 @@
     "tool:phone_use/phone_events": {"reason": "模型查询手机端侧事件流进上下文；用户在手机上直接看到这些事件"},
     "tool:phone_use/phone_file": {"reason": "服务器与手机之间传文件的执行器，走工具授权"},
     "tool:phone_use/phone_observe": {"reason": "模型观察手机虚拟屏界面树的执行器；用户直接看自己的手机"},
+    "tool:phone_use/phone_pipeline": {"reason": "模型管理手机事件流降噪 Filter、视图 Adapter 及过滤事件落库；界面上没有对应动作"},
     "tool:phone_use/phone_shell": {"reason": "在手机上以 UID 2000 执行命令的执行器，走工具授权"},
     "tool:scheduler/'schedule' if action == 'schedule' else 'cancel_schedule'": {"reason": "模型为当前会话建立或取消定时任务，依赖调用所在会话作为投递目标"},
     "tool:scheduler/list_schedules": {"reason": "模型查看当前会话的定时任务，依赖调用所在会话"},
