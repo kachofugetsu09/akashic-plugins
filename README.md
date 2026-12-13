@@ -78,3 +78,14 @@ git -C "$out/release.git" ls-tree -r release/conversation
 
 1. 把 `CORE_REF` 改成新的 Core 提交，提 PR；CI 会用新版本重新跑门禁和构建。
 2. 如果产物的 tree 变了，合并后对应分支会自动推进；没变就什么都不发生。
+
+## 私有评测子模块
+
+`bench/watch` 指向维护者的私有 Watch 评测仓库，在 `.gitmodules` 中默认配置了 `update = none`：
+
+- 普通 `git clone` 与 `git clone --recurse-submodules` 都会自动跳过它，不影响插件构建、安装与发布。
+- 拥有仓库权限的维护者或 Agent 如需拉取评测套件，显式执行：
+
+```bash
+git submodule update --init --checkout bench/watch
+```
