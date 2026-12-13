@@ -161,10 +161,14 @@ def seed(root: Path, visits: Mapping[str, tuple[int, str, str]], today: date) ->
     talked = [day for day, text, _ in _done(root, SAID, date.min) if text != TALLY]
     if talked and not any(item.kind == SAID for item in rows) and max(talked) > max([day for day, text, _ in _done(root, SAID, date.min) if text == TALLY], default=date.min):
         added.append(_line(today, TALLY, 0, SAID))
-    if not any(item.kind == JOIN for item in rows):
-        added.append(_line(today, SIDE, 0, JOIN))
-    if added:
-        _ = path.write_text((_read(path) or "# 没想明白的事\n").rstrip("\n") + "\n" + "\n".join(added) + "\n", encoding="utf-8")
+    raw_text = _read(path)
+    lines = raw_text.splitlines()
+    kept_lines = [line for line in lines if f"][{JOIN}]" not in line]
+    removed_join = len(kept_lines) != len(lines)
+    if added or removed_join:
+        base = "\n".join(kept_lines).rstrip("\n") or "# 没想明白的事"
+        extra = ("\n" + "\n".join(added)) if added else ""
+        _ = path.write_text(base + extra + "\n", encoding="utf-8")
     return len(added)
 
 

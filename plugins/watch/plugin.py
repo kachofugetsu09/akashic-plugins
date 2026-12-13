@@ -135,8 +135,11 @@ async def apply(ctx: Context) -> None:
                 )
             if method == "run":
                 kind = str(payload.get("kind") or "")
-                if kind not in ("review", "dream", "inbox", "question") or not config.target:
-                    raise PluginUiRpcInvalidRequest("kind 只能是 review、dream、inbox、question，并且要先配置主对话")
+                enabled_loops = await runtime.enabled_loop_names(now)
+                target_loop = kind.removeprefix("loop:")
+                valid = kind in ("review", "dream", "inbox", "question", "loops") or target_loop in enabled_loops
+                if not valid or not config.target:
+                    raise PluginUiRpcInvalidRequest("kind 无效、对应 Loop 已停用，或尚未配置主对话")
                 return {"status": await runtime.kick(kind)}
             if method != "day":
                 raise PluginUiRpcInvalidRequest(f"不支持的查询：{method}")
@@ -148,8 +151,9 @@ async def apply(ctx: Context) -> None:
             lanes = await run_file_io(lambda: panel.read_lanes(runtime.root, day))
             ledger = await run_file_io(lambda: panel.read_ledger(runtime.root, now.date()))
             files = {name: runtime.files.text(f"watch/{name}") or "" for name in ("WATCH.md", "notes.md", "inbox.md", "questions.md")}
+            active_loops = await runtime.list_loops(now)
             return {"date": day.isoformat(), "today": now.date().isoformat(), "now": f"{now:%H:%M}", "interval": config.interval_minutes,
-                    "ticks": ticks, "lanes": lanes, "talk": talk, "files": files, "usage": usage, "ledger": ledger}
+                    "ticks": ticks, "lanes": lanes, "talk": talk, "files": files, "usage": usage, "ledger": ledger, "loops": active_loops}
 
         return await child.require(UI_SLOTS).register_plugin_ui(
             child, PluginUiDefinition(module="plugin_ui.js", stylesheet="plugin_ui.css", slots=("sidebar.panels",)), query=query)
