@@ -14,13 +14,13 @@
       "chart": {"1": "#4984bf", "2": "#af7033", "3": "#4a925c", "4": "#9d6aa9", "5": "#b9645e", "6": "#009393"},
       "material": {
         "primary": "#2a393c", "onPrimary": "#f2f0ec", "primaryContainer": "#d5d8d6", "onPrimaryContainer": "#132124",
-        "secondary": "#4f524e", "onSecondary": "#f7f5f0", "secondaryContainer": "#e2ded8", "onSecondaryContainer": "#232522",
+        "secondary": "#4f524e", "onSecondary": "#f7f5f0", "secondaryContainer": "#e6e3de", "onSecondaryContainer": "#232522",
         "tertiary": "#4a5658", "onTertiary": "#f7f5f0", "tertiaryContainer": "#dfe1dd", "onTertiaryContainer": "#202728",
-        "background": "#ede9e3", "onBackground": "#323430", "surface": "#ede9e3", "onSurface": "#323430",
-        "surfaceVariant": "#e2ded8", "onSurfaceVariant": "#4b4d49", "outline": "#5a5c58", "outlineVariant": "#d4d0ca",
+        "background": "#f3f1ed", "onBackground": "#323430", "surface": "#f3f1ed", "onSurface": "#323430",
+        "surfaceVariant": "#e6e3de", "onSurfaceVariant": "#4b4d49", "outline": "#5a5c58", "outlineVariant": "#d6d3cf",
         "shadow": "#1a1c19", "scrim": "#1a1c19", "inverseSurface": "#263132", "inverseOnSurface": "#ebe7e1",
-        "inversePrimary": "#a9c2c6", "surfaceDim": "#e2ded8", "surfaceBright": "#f4f1ec", "surfaceContainerLowest": "#f4f1ec",
-        "surfaceContainerLow": "#eae6e0", "surfaceContainer": "#e6e2dc", "surfaceContainerHigh": "#e2ded8", "surfaceContainerHighest": "#dad6d0",
+        "inversePrimary": "#a9c2c6", "surfaceDim": "#e6e3de", "surfaceBright": "#faf8f5", "surfaceContainerLowest": "#faf8f5",
+        "surfaceContainerLow": "#efede8", "surfaceContainer": "#ebe7e2", "surfaceContainerHigh": "#e6e3de", "surfaceContainerHighest": "#dddad6",
         "surfaceTint": "#2a393c", "error": "#8d4039", "onError": "#ffffff", "errorContainer": "#e4d0c8",
         "onErrorContainer": "#4a1310"
       },
