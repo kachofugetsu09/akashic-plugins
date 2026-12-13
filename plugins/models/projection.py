@@ -382,8 +382,6 @@ class MessageProjection:
     ) -> ModelRequest:
         """按日志重建协议；交错输入保留，工具观察只在请求视图中与调用成组。"""
         keep = set(self._keep_input_ids)
-        if (current_reminder is None) != (current_reminder_input_id is None):
-            raise ValueError("当前 reminder 与 Input 身份必须同时提供")
         # 编排折叠：不可变前缀的预扫描（abandon、facts、调用账与 continuation）
         # 只在追加尾部增量 apply；前缀身份变化或 abandon 进入尾部时整折叠重建，
         # 重建路径与原逐轮全量扫描逐行等价。参数（after_seq/keep/reminder/summary）
@@ -413,7 +411,8 @@ class MessageProjection:
         if current_reminder_input_id is not None:
             if current_reminder_input_id != latest_input:
                 raise ValueError("当前 reminder 必须属于本来源最新 Input")
-            assert current_reminder is not None
+            if current_reminder is None:
+                raise ValueError("指定 Input 身份时必须提供当前 reminder")
             current_reminder_identity = (
                 current_reminder_input_id,
                 hashlib.sha256(current_reminder.encode("utf-8")).hexdigest(),
@@ -491,14 +490,7 @@ class MessageProjection:
             previous = view.units.get(message.message_id)
             if previous is None:
                 index = len(view.units)
-                facts = fold.recorded.get(message.message_id)
-                reminder = None if facts is None else facts.get("reminder")
-                if reminder is not None and facts is not None and "reminder_input_id" in facts:
-                    identity = (cast(str, facts["reminder_input_id"]), cast(str, facts["reminder_sha256"]))
-                    if identity in view.reminders:
-                        reminder = None
-                    else:
-                        view.reminders[identity] = message.message_id
+                reminder = view.first_reminder(message)
             else:
                 index, reminder = previous.index, previous.reminder
             unit = self._compile_unit(message, fold, transform, position=index,
@@ -532,21 +524,24 @@ class MessageProjection:
                 if ref not in seen:
                     refs.append(ref)
                     seen.add(ref)
-        carrier = (view.reminders.get(current_reminder_identity)
-                   if current_reminder_identity is not None else fold.latest_input)
+        current = None
+        if current_reminder_identity is not None:
+            current = view.reminders.get(current_reminder_identity)
+        elif current_reminder is not None:
+            current = view.open_reminder(self._source, current_reminder)
+        # 实时材料每步重新读取，位置跟随当前提醒，不能写回历史。
+        carrier = current if current_reminder is not None else fold.latest_input
         context_unit = None if carrier is None else view.units.get(carrier)
         live: list[Mapping[str, Any]] = []
-        # 本轮提醒已随 Input 存过时在历史单元首行；它仍是本轮材料，由装配方按材料拆分。
-        current = view.reminders.get(current_reminder_identity) if current_reminder_identity is not None else None
-        if current is not None and current in view.units and view.units[current].rows:
+        if current is not None:
             live.append(view.units[current].rows[0])
         if current_context is not None and context_unit is not None:
-            position = 1 if current_reminder_identity is not None else len(context_unit.rows)
+            position = 1 if current is not None else len(context_unit.rows)
             unit_rows = context_unit.rows
             live.append({"role": "user", "content": current_context})
             groups[context_unit.index] = (*unit_rows[:position], live[-1], *unit_rows[position:])
         rows = list(chain.from_iterable(groups))
-        if current_reminder is not None and current_reminder_identity not in view.reminders:
+        if current_reminder is not None and current is None:
             live.append({"role": "user", "content": current_reminder})
             rows.append(live[-1])
         if current_context is not None and context_unit is None:
@@ -554,8 +549,8 @@ class MessageProjection:
             rows.append(live[-1])
         view.count = len(messages)
         injected = tuple(index for index, row in enumerate(rows) if any(row is item for item in live))
-        carriers = set(view.reminders.values()) - {current}
-        replayed = [unit.rows[0] for key, unit in view.units.items() if key in carriers and unit.rows]
+        replayed = [unit.rows[0] for key, unit in view.units.items()
+                    if key != current and unit.reminder is not None and unit.rows]
         return rows, tuple(refs), changed_content, _history_sources(rows, set(injected), replayed)
 
     def _compile_unit(
@@ -1077,7 +1072,38 @@ class _RenderView:
         self.count = 0
         self.units: dict[str, _RenderedMessage] = {}
         self.reminders: dict[tuple[str, str], str] = {}
+        self.open_reminders: dict[str, str] = {}
         self.dynamic: set[str] = set()
+
+    def open_reminder(self, source: str, reminder: str) -> str | None:
+        """无 Input 的工具序列只复用本来源仍在继续的相同提醒。"""
+        key = self.open_reminders.get(source)
+        return key if key is not None and self.units[key].reminder == reminder else None
+
+    def first_reminder(self, message: Message) -> str | None:
+        """按可见消息顺序登记提醒，只有首次使用它的消息需要渲染正文。"""
+        facts = self.fold.recorded.get(message.message_id)
+        # 1. 有 Input 的提醒沿用已记录的身份和摘要。
+        if facts is None or facts.get("reminder") is None:
+            self.open_reminders.pop(message.source, None)
+            return None
+        reminder = cast(str, facts["reminder"])
+        if "reminder_input_id" in facts:
+            self.open_reminders.pop(message.source, None)
+            identity = (cast(str, facts["reminder_input_id"]), cast(str, facts["reminder_sha256"]))
+            if identity in self.reminders:
+                return None
+            self.reminders[identity] = message.message_id
+            return reminder
+
+        # 2. 没有 Input 时，结算、放弃或材料变化都结束上一次复用。
+        previous = self.open_reminder(message.source, reminder)
+        if (isinstance(message.body, Output) and message.body.finish == "continue"
+                and message.message_id not in self.fold.abandoned):
+            self.open_reminders[message.source] = previous or message.message_id
+        else:
+            self.open_reminders.pop(message.source, None)
+        return None if previous is not None else reminder
 
 
 def _static_parts(message: Message, dynamic_kinds: frozenset[str] | None = None) -> bool:
