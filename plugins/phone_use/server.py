@@ -143,6 +143,7 @@ def create_phone_app(
     *,
     event_store: PhoneEventStore | None = None,
     on_events_ingested: Callable[[list[StoredPhoneEvent]], Awaitable[None]] | None = None,
+    on_interactions_ingested: Callable[[list[StoredPhoneEvent]], Awaitable[None]] | None = None,
 ) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     plugin_dir = Path(__file__).resolve().parent
@@ -288,6 +289,9 @@ def create_phone_app(
         dispatch = [ev for ev in accepted if ev.adapter != "interaction"]
         if dispatch and on_events_ingested is not None:
             await on_events_ingested(dispatch)
+        interactions = [ev for ev in accepted if ev.adapter == "interaction"]
+        if interactions and on_interactions_ingested is not None:
+            await on_interactions_ingested(interactions)
         rules_info = await run_file_io(event_store.get_rules_payload)
         return JSONResponse({
             "ok": True,
@@ -357,10 +361,16 @@ async def start_phone_listener(
     *,
     event_store: PhoneEventStore | None = None,
     on_events_ingested: Callable[[list[StoredPhoneEvent]], Awaitable[None]] | None = None,
+    on_interactions_ingested: Callable[[list[StoredPhoneEvent]], Awaitable[None]] | None = None,
 ) -> None:
     """启动 UDS 监听器并发布 /api/phone 端点；卸载或换代时先撤端点再关连接。"""
     path = socket_alias_path(ctx.runtime.workspace / "runtime", "phone-use.sock")
-    app = create_phone_app(bridge, event_store=event_store, on_events_ingested=on_events_ingested)
+    app = create_phone_app(
+        bridge,
+        event_store=event_store,
+        on_events_ingested=on_events_ingested,
+        on_interactions_ingested=on_interactions_ingested,
+    )
     server = PhoneListenerServer(
         uvicorn.Config(app, log_level="warning", lifespan="off", timeout_graceful_shutdown=5)
     )

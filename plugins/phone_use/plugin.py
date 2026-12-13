@@ -514,6 +514,10 @@ async def apply(ctx: Context) -> None:
 
     wake_reconcile = asyncio.Event()
     pending_reconcile: dict[str, str] = {}
+    wake_stream = asyncio.Event()
+
+    async def on_interactions_ingested(_accepted: list[StoredPhoneEvent]) -> None:
+        wake_stream.set()
 
     def on_node_registered(session) -> None:
         if session.virtual_display_id is not None or session.pip_state in ("running", "needs_you"):
@@ -530,6 +534,7 @@ async def apply(ctx: Context) -> None:
         bridge,
         event_store=event_store,
         on_events_ingested=on_events_ingested,
+        on_interactions_ingested=on_interactions_ingested,
     )
 
     _ = await ctx.inject((OPERATIONS_V1,), lambda child: _register_operations(child, bridge), name="operations")
@@ -618,8 +623,9 @@ async def apply(ctx: Context) -> None:
         ctx,
         name="phone_pipeline",
         description=(
-            "管理手机原始交互流的可编程 Filter（降噪/合并）与 Adapter（投影为 Agent 专用视图或 Watch 宽类型事件）责任链："
-            "支持 list / test（用真实历史原始流隔离试跑）/ save（试跑通过才存为新版本）/ show / history / configure / remove / dispatch_watch。"
+            "管理手机原始交互流的流式 Filter（降噪/合并，入库自动增量落盘到 curated_events）与 Adapter（投影为 Agent 专用视图或 Watch 宽类型事件）责任链："
+            "支持 python 与 shell（类似 feed 脚本）两种运行时，提供 list / test / save / show / history / configure / remove / materialize / storage / dispatch_watch。"
+            "首次自定义前建议先阅读 phone-stream 技能。"
         ),
         parameters=PhonePipelineInput.model_json_schema(),
         open=_open_pipeline,
@@ -694,6 +700,10 @@ async def apply(ctx: Context) -> None:
         _ = await ctx.spawn(
             _start_follower(ctx, bridge, wake_reconcile, pending_reconcile),
             name="phone-turn-follower",
+        )
+        _ = await ctx.spawn(
+            _run_stream_worker(ctx, event_store, stream_pipeline, wake_stream),
+            name="phone-stream-filter",
         )
 
     _ = await ctx.on(RUNTIME_STARTED, start_follower)
@@ -993,3 +1003,27 @@ async def _mark_records(
             _ = tx.save(item_key, updated, expected_version=item_record.version)
 
     await state.transact_async(commit)
+
+
+async def _run_stream_worker(
+    ctx: Context,
+    event_store: PhoneEventStore,
+    stream_pipeline: StreamPipeline,
+    wake_stream: asyncio.Event,
+) -> None:
+    """后台流式过滤循环：手机原始交互事件 append-only 入库后，合并突发批次并增量落盘到 curated_events。"""
+
+    async def _run_once() -> None:
+        try:
+            res = await run_file_io(lambda: stream_pipeline.materialize_streaming(event_store))
+            if res.get("ok") is False:
+                ctx.report_incident("phone-stream-filter", f"流式过滤落盘存在失败视图: {res.get('views')}")
+        except Exception as error:  # noqa: BLE001 — 过滤失败不得中断后台循环或影响原始流
+            ctx.report_incident("phone-stream-filter", str(error))
+
+    await _run_once()
+    while True:
+        _ = await wake_stream.wait()
+        await asyncio.sleep(0.3)
+        wake_stream.clear()
+        await _run_once()

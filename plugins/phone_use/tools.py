@@ -37,6 +37,7 @@ from .pipeline import (
     BUILTIN_WATCH_SESSIONS_ID,
     FILTERED_VIEW_ID,
     ModuleRole,
+    ModuleRuntime,
     StreamPipeline,
 )
 from .safety import format_screen_snapshot
@@ -639,11 +640,15 @@ class PhonePipelineInput(BaseModel):
     )
     role: ModuleRole | None = Field(
         default=None,
-        description="test/save 必填：filter（Raw->Raw'，定义 transform(events, context)）或 adapter（Raw'->Typed，定义 adapt(events, context)）",
+        description="test/save 必填：filter（Raw->Raw'）或 adapter（Raw'->Typed）",
+    )
+    runtime: ModuleRuntime = Field(
+        default="python",
+        description="test/save 可选：python（定义 transform/adapt 函数）或 shell（类似 feed 脚本，最后一行打印 JSON，可用 $PHONE_EVENTS_INPUT / $PHONE_EVENTS_DB）",
     )
     code: str | None = Field(
         default=None,
-        description="test/save 必填：完整 Python 模块源码",
+        description="test/save 必填：完整 Python 模块源码或 Shell 脚本内容",
     )
     order: int | None = Field(default=None, ge=0, le=10_000, description="执行顺序，越小越先执行（默认 200）")
     output_kind: str | None = Field(
@@ -651,6 +656,10 @@ class PhonePipelineInput(BaseModel):
         min_length=1,
         max_length=64,
         description="adapter 输出类型：session_digest / watch_event / 任意自定义类型（如 habit_trace）",
+    )
+    auto_materialize: bool | None = Field(
+        default=None,
+        description="save/configure（仅 adapter）：手机事件入库时是否自动流式增量落盘到 curated_events",
     )
     emit_to_watch: bool | None = Field(
         default=None,
@@ -730,6 +739,7 @@ class PhonePipelineTool:
                     cast(str, params.module_id),
                     enabled=params.enabled,
                     order=params.order,
+                    auto_materialize=params.auto_materialize,
                     emit_to_watch=params.emit_to_watch,
                     watch_source=params.watch_source,
                     version=params.version,
@@ -799,6 +809,7 @@ class PhonePipelineTool:
                     role=cast(ModuleRole, params.role),
                     code=cast(str, params.code),
                     raw_events=raw_events,
+                    runtime=params.runtime,
                     output_kind=params.output_kind or "custom",
                     watch_source=params.watch_source,
                     tz_name=self._store.tz.key,
@@ -817,8 +828,10 @@ class PhonePipelineTool:
                     role=cast(ModuleRole, params.role),
                     code=cast(str, params.code),
                     raw_events=raw_events,
+                    runtime=params.runtime,
                     order=params.order if params.order is not None else 200,
                     output_kind=params.output_kind or "custom",
+                    auto_materialize=bool(params.auto_materialize),
                     emit_to_watch=bool(params.emit_to_watch),
                     watch_source=params.watch_source,
                     description=params.description or "",

@@ -20,7 +20,7 @@ def _load_mods():
         pkg = importlib.util.module_from_spec(spec)
         sys.modules["phone_use_pipeline_test_pkg"] = pkg
         spec.loader.exec_module(pkg)
-        for mod in ("contract", "safety", "bridge", "events", "pipeline", "tools"):
+        for mod in ("contract", "safety", "bridge", "events", "pipeline", "tools", "server"):
             m_spec = importlib.util.spec_from_file_location(
                 f"phone_use_pipeline_test_pkg.{mod}",
                 root / f"{mod}.py",
@@ -30,13 +30,17 @@ def _load_mods():
             sys.modules[f"phone_use_pipeline_test_pkg.{mod}"] = m
             m_spec.loader.exec_module(m)
     return (
+        sys.modules["phone_use_pipeline_test_pkg.bridge"],
         sys.modules["phone_use_pipeline_test_pkg.events"],
         sys.modules["phone_use_pipeline_test_pkg.pipeline"],
         sys.modules["phone_use_pipeline_test_pkg.tools"],
+        sys.modules["phone_use_pipeline_test_pkg.server"],
     )
 
 
-_events, _pipeline, _tools = _load_mods()
+_bridge, _events, _pipeline, _tools, _server = _load_mods()
+PhoneBridge = _bridge.PhoneBridge
+create_phone_app = _server.create_phone_app
 PhoneEventStore = _events.PhoneEventStore
 PhoneInformationProvider = _events.PhoneInformationProvider
 BUILTIN_DENOISE_ID = _pipeline.BUILTIN_DENOISE_ID
@@ -45,6 +49,17 @@ BUILTIN_WATCH_SESSIONS_ID = _pipeline.BUILTIN_WATCH_SESSIONS_ID
 StreamPipeline = _pipeline.StreamPipeline
 PhoneEventsTool = _tools.PhoneEventsTool
 PhonePipelineTool = _tools.PhonePipelineTool
+
+
+def _make_ev(eid: str, ts_ms: int, pkg: str, etype: str, payload: dict[str, object]) -> dict[str, object]:
+    return {
+        "event_id": eid,
+        "ts_ms": ts_ms,
+        "adapter": "interaction",
+        "event_type": etype,
+        "package_name": pkg,
+        "payload": payload,
+    }
 
 
 def _seed_store(tmp_path: Path) -> PhoneEventStore:
@@ -469,3 +484,185 @@ def test_curated_persistence_and_raw_fallback(tmp_path: Path) -> None:
     ui_cur = asyncio.run(provider.query("curated_events", {"view_id": "filtered", "since_hours": 1.0}))
     assert ui_cur["ok"] is True
     assert ui_cur["mode"] == "raw_fallback"
+
+
+def test_shell_runtime_filter_and_adapter_and_rollback(tmp_path: Path):
+    store = PhoneEventStore(tmp_path)
+    pipeline = StreamPipeline(tmp_path)
+    pipe_tool = PhonePipelineTool(store, pipeline)
+    now_ms = int(time.time() * 1000)
+
+    store.ingest_events(
+        "pixel-9",
+        [
+            _make_ev("ui2:s1", now_ms - 30_000, "com.android.systemui", "click", {"control": "状态栏"}),
+            _make_ev("ui2:s2", now_ms - 20_000, "com.qidian.QDReader", "click", {"control": "定时关闭"}),
+            _make_ev("ui2:s3", now_ms - 10_000, "tv.danmaku.bili", "click", {"control": "播放"}),
+        ],
+    )
+
+    # 1. Shell Filter：前面输出调试日志，最后一行输出 {status, items}，并校验环境变量
+    shell_filter = r'''
+echo "debug: role=$PHONE_PIPELINE_ROLE db=$PHONE_EVENTS_DB"
+python3 - <<'PY'
+import json, os, pathlib
+assert os.environ["PHONE_PIPELINE_ROLE"] == "filter"
+assert pathlib.Path(os.environ["PHONE_EVENTS_DB"]).is_file()
+data = json.load(open(os.environ["PHONE_EVENTS_INPUT"], encoding="utf-8"))
+kept = [e for e in data["events"] if e.get("package_name") != "com.android.systemui"]
+print(json.dumps({"status": "ok", "items": kept, "note": "dropped systemui"}, ensure_ascii=False))
+PY
+'''
+    t_res = asyncio.run(
+        pipe_tool.invoke(
+            "sh-t1",
+            {"action": "test", "role": "filter", "runtime": "shell", "code": shell_filter, "since_hours": 1.0},
+        )
+    )
+    assert t_res.outcome == "success"
+    tb = json.loads(t_res.parts[0].value)
+    assert tb["ok"] is True
+    assert tb["runtime"] == "shell"
+    assert tb["stats"]["output_count"] == 2
+
+    # 2. 保存 v1 (python) -> 升级 v2 (shell) -> 回滚到 v1
+    py_v1 = "def transform(events, context):\n    return events\n"
+    s1 = asyncio.run(
+        pipe_tool.invoke(
+            "sh-s1",
+            {
+                "action": "save",
+                "module_id": "custom.drop_sysui",
+                "role": "filter",
+                "runtime": "python",
+                "order": 150,
+                "code": py_v1,
+                "note": "v1 python",
+                "since_hours": 1.0,
+            },
+        )
+    )
+    assert s1.outcome == "success"
+
+    s2 = asyncio.run(
+        pipe_tool.invoke(
+            "sh-s2",
+            {
+                "action": "save",
+                "module_id": "custom.drop_sysui",
+                "role": "filter",
+                "runtime": "shell",
+                "order": 150,
+                "code": shell_filter,
+                "note": "v2 shell",
+                "since_hours": 1.0,
+            },
+        )
+    )
+    assert s2.outcome == "success"
+    s2b = json.loads(s2.parts[0].value)
+    assert s2b["saved"]["version"] == 2
+    assert s2b["saved"]["runtime"] == "shell"
+
+    # 运行过滤链生效（systemui 被剔除）
+    raw = store.query_stream_events(adapter="interaction", since_hours=1.0)
+    filtered, ctx, _ = pipeline.run_filters(raw)
+    assert Path(ctx["db_path"]).is_file()
+    assert all(e["package_name"] != "com.android.systemui" for e in filtered)
+
+    # 回滚到 v1 自动切回 python runtime
+    rb = asyncio.run(
+        pipe_tool.invoke("sh-rb", {"action": "configure", "module_id": "custom.drop_sysui", "version": 1})
+    )
+    assert rb.outcome == "success"
+    assert json.loads(rb.parts[0].value)["module"]["runtime"] == "python"
+
+    # 3. Shell Adapter：status=empty 与 status=error 契约
+    empty_sh = 'echo "nothing"; echo \'{"status":"empty","items":[]}\''
+    t_empty = asyncio.run(
+        pipe_tool.invoke(
+            "sh-empty",
+            {"action": "test", "role": "adapter", "runtime": "shell", "code": empty_sh, "since_hours": 1.0},
+        )
+    )
+    assert t_empty.outcome == "success"
+    assert json.loads(t_empty.parts[0].value)["stats"]["output_count"] == 0
+
+    err_sh = 'echo \'{"status":"error","note":"boom"}\''
+    t_err = asyncio.run(
+        pipe_tool.invoke(
+            "sh-err",
+            {"action": "test", "role": "adapter", "runtime": "shell", "code": err_sh, "since_hours": 1.0},
+        )
+    )
+    assert t_err.outcome == "error"
+    assert "boom" in json.loads(t_err.parts[0].value)["error"]
+
+
+def test_streaming_ingest_writes_raw_append_only_and_filters_to_curated(tmp_path: Path):
+    from fastapi.testclient import TestClient
+
+    bridge = PhoneBridge()
+    store = PhoneEventStore(tmp_path)
+    pipeline = StreamPipeline(tmp_path)
+
+    # 开启 builtin.session_digest 的自动流式落盘
+    pipeline.configure_module(BUILTIN_DIGEST_ID, auto_materialize=True)
+
+    watch_received: list[str] = []
+    stream_triggers: list[int] = []
+
+    async def on_events_ingested(evs):
+        watch_received.extend(e.event_id for e in evs)
+
+    async def on_interactions_ingested(evs):
+        stream_triggers.append(len(evs))
+        pipeline.materialize_streaming(store, lookback_hours=1.0)
+
+    app = create_phone_app(
+        bridge,
+        event_store=store,
+        on_events_ingested=on_events_ingested,
+        on_interactions_ingested=on_interactions_ingested,
+    )
+    client = TestClient(app)
+    now_ms = int(time.time() * 1000)
+
+    resp = client.post(
+        "/api/phone/events",
+        json={
+            "device_id": "pixel-9",
+            "events": [
+                _make_ev("ui2:st1", now_ms - 20_000, "com.qidian.QDReader", "state", {"state": "50%"}),
+                _make_ev("ui2:st2", now_ms - 10_000, "com.qidian.QDReader", "click", {"control": "听书"}),
+            ],
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["accepted"] == 2
+    assert watch_received == []  # 交互流绝不自动进 Watch
+    assert stream_triggers == [2]
+
+    # 原始库 append-only 保留全部 2 条
+    raw = store.query_stream_events(adapter="interaction", since_hours=1.0)
+    assert len(raw) == 2
+
+    # 过滤库已自动流式落盘（filtered 仅剩 1 条 click，session_digest 也已自动落盘）
+    cur = pipeline.read_curated(store, view_id="filtered", since_hours=1.0)
+    assert cur["mode"] == "curated"
+    assert cur["curated_count"] == 1
+    assert cur["items"][0]["event_type"] == "click"
+
+    cur_dig = pipeline.read_curated(store, view_id=BUILTIN_DIGEST_ID, since_hours=1.0)
+    assert cur_dig["mode"] == "curated"
+    assert cur_dig["curated_count"] == 1
+
+
+def test_phone_stream_skill_exists():
+    skill_path = Path(__file__).resolve().parents[2] / "plugins" / "phone_use" / "skills" / "phone-stream" / "SKILL.md"
+    assert skill_path.is_file()
+    text = skill_path.read_text(encoding="utf-8")
+    assert "name: phone-stream" in text
+    assert "PHONE_EVENTS_INPUT" in text
+    assert "curated_events" in text

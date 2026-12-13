@@ -50,12 +50,12 @@ Shell 0.11.0 的 `ui2:` 交互使用 `interaction_ack=2`，`interaction_receipts
 
 Shell 0.9.0 在设置 → 应用事件 → 管理，逐应用选择「记录操作」。0.10.0 起还可在手机上开启「黑名单模式」，默认记录未屏蔽的普通应用（含新安装应用）。模式按服务器授权，切换服务器即重置，原有订阅不变。配合手机控制、无障碍及 `welcome.interaction_archive=true`，由端侧批量 POST `/api/phone/events`。`phone_events(adapter="interaction")` 查询；不是 `device_subscribe` 可远程开启的订阅。交互默认不进 Watch，主屏来源不等于用户亲手执行，控件状态不等于业务成功。飞书等已知工作包的事件在入口额外丢弃。其他来源、混用应用中的工作内容不在包名拦截保证内。
 
-## 原始流留存、可编程 Filter / Adapter 与双形态读视图（phone-use 0.9.0+）
+## 原始流留存、流式 Filter / Adapter 与双形态读视图（phone-use 0.9.0+）
 
-原始 `interaction` 流无损保存在 `events.sqlite3`（30 天留存），所有降噪与投影都是可重放的只读视图：
+手机上报的原始 `interaction` 流以 **append-only** 方式无损保存在 `events.sqlite3`（`events` 表，30 天留存）；同时后台流式过滤循环（`phone-stream-filter`）会在新事件入库后自动增量执行启用的 Filter 链并落盘到过滤库（`curated_events` + `pipeline_watermarks`）。未启用 Filter 或尚未覆盖尾部时，读取 `curated` 会自动回退原始事件流；交互流绝不默认推入 Watch。
 
 - **Filter 责任链（Raw → Raw'）**：按 `order` 串行执行；内置 `builtin.default_denoise` 自动过滤进度条/加载态 `state`、按帧文档频率抠除各 App 固定 UI 壳子、合并 12s 内同输入框 `edit` 前缀与去重连续点击。
 - **Adapter 投影（Raw' → Typed Output）**：
-  - `session_digest`（内置 `builtin.session_digest`）：面向 Agent 阅读的高密度应用会话摘要，附带 `source_event_ids` 血缘指针；通过 `phone_events(action="digest")` 或 `userinformation` 的 `interaction_digest` 读取，需要原文时用 `phone_events(action="raw_range", start_id=..., end_id=...)` 钻取。
+  - `session_digest`（内置 `builtin.session_digest`）：面向 Agent 阅读的高密度应用会话摘要，附带 `source_event_ids` 血缘指针；通过 `phone_events(action="digest")` / `phone_events(action="curated")` 或 `userinformation` 的 `interaction_digest` / `curated_events` 读取，需要原文时用 `phone_events(action="raw_range", start_id=..., end_id=...)` 钻取。
   - `watch_event`（内置 `builtin.watch_sessions`）：对齐 `WATCH_EVENTS` 的宽类型事件（`source/title/text/url/at/state/key` + 宽 `tags`/`data`/`source_event_ids`），默认 `emit_to_watch=false`；可用 `phone_events(action="watch_events")` 或 `phone_pipeline(action="dispatch_watch", dry_run=true)` 预览，显式开启 `emit_to_watch=true` 后才可投递 Watch。
-  - 任意自定义 `output_kind`：Agent 通过 `phone_pipeline(action="test"|"save"|"configure"|"show"|"history"|"remove")` 在隔离 Python 子进程（`python -I`）试跑、版本化保存并管理自己的 Filter 与 Adapter。
+  - 任意自定义 `output_kind`：Agent 通过 `phone_pipeline`（支持 `runtime="python"` 隔离 `python -I` 与 `runtime="shell"` 类 `feed` 脚本两种运行时）试跑、版本化保存、配置 `auto_materialize`、回滚与手动重建；详细用法见内置 `phone-stream` 技能（`skills/phone-stream/SKILL.md`）。

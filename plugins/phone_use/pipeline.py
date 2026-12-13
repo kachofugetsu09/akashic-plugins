@@ -16,8 +16,10 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import threading
 import time
 from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -28,6 +30,7 @@ from typing import Any, Literal, cast
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 ModuleRole = Literal["filter", "adapter"]
+ModuleRuntime = Literal["python", "shell"]
 
 FILTERED_VIEW_ID = "filtered"
 BUILTIN_DENOISE_ID = "builtin.default_denoise"
@@ -45,8 +48,9 @@ _SINGLE_SYM_RE = re.compile(r"^[\W_]{1,3}$")
 _A11Y_UI_RE = re.compile(r"(?:，按钮|,按钮|,标签|，标签|的资料卡|头像$|消息免打扰$)")
 
 _SUBPROCESS_TIMEOUT_S = 15
+_SHELL_TIMEOUT_S = 30
 _MAX_CODE_BYTES = 64 * 1024
-_MAX_OUTPUT_BYTES = 4 * 1024 * 1024
+_MAX_OUTPUT_BYTES = 32 * 1024 * 1024
 
 _RUNNER_WRAPPER = r"""
 import importlib.util
@@ -88,6 +92,10 @@ class PipelineModuleMeta(BaseModel):
 
     id: str = Field(min_length=2, max_length=64)
     role: ModuleRole
+    runtime: ModuleRuntime = Field(
+        default="python",
+        description="执行运行时：python（定义 transform/adapt 函数）或 shell（类似 feed 脚本，最后一行输出 JSON）。",
+    )
     enabled: bool = True
     order: int = Field(default=100, ge=0, le=10_000)
     output_kind: str = Field(
@@ -95,6 +103,10 @@ class PipelineModuleMeta(BaseModel):
         min_length=1,
         max_length=64,
         description="Filter 固定为 raw_events；Adapter 可为 session_digest / watch_event / 任意自定义类型。",
+    )
+    auto_materialize: bool = Field(
+        default=False,
+        description="仅 adapter 生效：手机事件入库时是否自动增量落盘到 curated_events（filtered 过滤流默认自动流式落盘）。",
     )
     emit_to_watch: bool = Field(
         default=False,
@@ -561,11 +573,14 @@ class StreamPipeline:
     """持久化管理 Filter/Adapter 责任链、隔离执行、离线回放测试与可选 Watch 投递。"""
 
     def __init__(self, data_root: Path) -> None:
+        self._data_root = data_root
+        self._db_path = data_root / "events.sqlite3"
         self._root = data_root / "stream_pipeline"
         self._root.mkdir(parents=True, exist_ok=True)
         self._modules_dir = self._root / "modules"
         self._modules_dir.mkdir(parents=True, exist_ok=True)
         self._registry_path = self._root / "registry.json"
+        self._materialize_lock = threading.Lock()
         self._ensure_registry()
 
     def _ensure_registry(self) -> None:
@@ -618,8 +633,20 @@ class StreamPipeline:
                 return m
         return None
 
-    def _module_file(self, module_id: str, version: int) -> Path:
-        return self._modules_dir / module_id / f"v{version}.py"
+    def _module_file(self, module_id: str, version: int, runtime: ModuleRuntime = "python") -> Path:
+        ext = "sh" if runtime == "shell" else "py"
+        return self._modules_dir / module_id / f"v{version}.{ext}"
+
+    def _find_module_file(
+        self, module_id: str, version: int, preferred_runtime: ModuleRuntime = "python"
+    ) -> tuple[Path | None, ModuleRuntime]:
+        first_rt: ModuleRuntime = preferred_runtime
+        second_rt: ModuleRuntime = "python" if preferred_runtime == "shell" else "shell"
+        for rt in (first_rt, second_rt):
+            candidate = self._module_file(module_id, version, rt)
+            if candidate.is_file():
+                return candidate, rt
+        return None, preferred_runtime
 
     def show_code(self, module_id: str, version: int | None = None) -> tuple[bool, str]:
         meta = self.get_module(module_id)
@@ -628,8 +655,8 @@ class StreamPipeline:
         if meta.builtin:
             return True, f"# 内置模块 {module_id}（role={meta.role}, output_kind={meta.output_kind}）\n# {meta.description}"
         ver = version if version is not None else meta.version
-        path = self._module_file(module_id, ver)
-        if not path.is_file():
+        path, _ = self._find_module_file(module_id, ver, meta.runtime)
+        if path is None:
             return False, f"未找到 {module_id!r} 的 v{ver} 源码"
         return True, path.read_text(encoding="utf-8")
 
@@ -640,10 +667,96 @@ class StreamPipeline:
         return True, {
             "id": meta.id,
             "role": meta.role,
+            "runtime": meta.runtime,
             "active_version": meta.version,
             "builtin": meta.builtin,
             "versions": meta.notes,
         }
+
+    def _run_shell_code(
+        self,
+        *,
+        role: ModuleRole,
+        code: str,
+        events: Sequence[Mapping[str, Any]],
+        context: Mapping[str, Any],
+    ) -> tuple[bool, list[dict[str, Any]], str, float]:
+        if len(code.encode("utf-8")) > _MAX_CODE_BYTES:
+            return False, [], f"代码超过 {_MAX_CODE_BYTES} 字节上限", 0.0
+        tmp_dir = self._root / ".tmp"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        input_file = tmp_dir / f"in_{os.getpid()}_{time.time_ns()}.json"
+        t0 = time.monotonic()
+        try:
+            input_payload = {
+                "events": list(events),
+                "context": dict(context),
+            }
+            input_file.write_text(
+                json.dumps(input_payload, ensure_ascii=False, separators=(",", ":")),
+                encoding="utf-8",
+            )
+            env = dict(os.environ)
+            env["PHONE_EVENTS_INPUT"] = str(input_file)
+            env["PHONE_EVENTS_DB"] = str(self._db_path)
+            env["PHONE_PIPELINE_ROLE"] = role
+            env["PHONE_PIPELINE_VIEW"] = str(context.get("view_id") or "")
+            shell_bin = shutil.which("bash") or "/bin/sh"
+            flag = "-lc" if shell_bin.endswith("bash") else "-c"
+            proc = subprocess.run(
+                [shell_bin, flag, code],
+                capture_output=True,
+                text=True,
+                timeout=_SHELL_TIMEOUT_S,
+                check=False,
+                env=env,
+            )
+            elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
+            if proc.returncode != 0:
+                err = (proc.stderr or proc.stdout or f"exit_code={proc.returncode}").strip()
+                return False, [], err[-1200:], elapsed_ms
+            if len(proc.stdout.encode("utf-8")) > _MAX_OUTPUT_BYTES:
+                return False, [], f"输出超过 {_MAX_OUTPUT_BYTES} 字节上限", elapsed_ms
+            lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+            if not lines:
+                return False, [], "shell 脚本未输出任何 JSON 行", elapsed_ms
+            last_line = lines[-1]
+            parsed = json.loads(last_line)
+            if isinstance(parsed, list):
+                for idx, item in enumerate(parsed):
+                    if not isinstance(item, dict):
+                        return False, [], f"最后一行 JSON 数组第 {idx} 项不是对象", elapsed_ms
+                return True, cast(list[dict[str, Any]], parsed), "", elapsed_ms
+            if isinstance(parsed, dict):
+                status = str(parsed.get("status") or "ok").strip().lower()
+                note = str(parsed.get("note") or parsed.get("error") or "").strip()
+                if status == "error":
+                    return False, [], note or "shell 脚本返回 status=error", elapsed_ms
+                if status == "empty":
+                    return True, [], "", elapsed_ms
+                if status != "ok":
+                    return False, [], f"不支持的 status={status!r}（仅允许 ok / empty / error）", elapsed_ms
+                raw_items = parsed.get("items")
+                if raw_items is None and "events" in parsed:
+                    raw_items = parsed.get("events")
+                if not isinstance(raw_items, list):
+                    return False, [], "status=ok 时必须提供 items（或 events）数组", elapsed_ms
+                for idx, item in enumerate(raw_items):
+                    if not isinstance(item, dict):
+                        return False, [], f"items 第 {idx} 项不是对象", elapsed_ms
+                return True, cast(list[dict[str, Any]], raw_items), "", elapsed_ms
+            return False, [], "最后一行必须是 JSON 数组或 {status, items} 对象", elapsed_ms
+        except subprocess.TimeoutExpired:
+            elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
+            return False, [], f"shell 脚本执行超时（超过 {_SHELL_TIMEOUT_S}s）", elapsed_ms
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
+            return False, [], f"shell 脚本解析失败：{exc}", elapsed_ms
+        finally:
+            try:
+                input_file.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def _run_custom_code(
         self,
@@ -652,7 +765,10 @@ class StreamPipeline:
         code: str,
         events: Sequence[Mapping[str, Any]],
         context: Mapping[str, Any],
+        runtime: ModuleRuntime = "python",
     ) -> tuple[bool, list[dict[str, Any]], str, float]:
+        if runtime == "shell":
+            return self._run_shell_code(role=role, code=code, events=events, context=context)
         if len(code.encode("utf-8")) > _MAX_CODE_BYTES:
             return False, [], f"代码超过 {_MAX_CODE_BYTES} 字节上限", 0.0
         tmp_dir = self._root / ".tmp"
@@ -714,11 +830,13 @@ class StreamPipeline:
             except (ValueError, TypeError, KeyError, RuntimeError) as exc:
                 elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
                 return False, [], str(exc), elapsed_ms
-        path = self._module_file(meta.id, meta.version)
-        if not path.is_file():
-            return False, [], f"缺少源码文件 {path.name}", 0.0
+        path, effective_rt = self._find_module_file(meta.id, meta.version, meta.runtime)
+        if path is None:
+            return False, [], f"缺少源码文件 v{meta.version}", 0.0
         code = path.read_text(encoding="utf-8")
-        return self._run_custom_code(role=meta.role, code=code, events=events, context=context)
+        return self._run_custom_code(
+            role=meta.role, code=code, events=events, context=context, runtime=effective_rt
+        )
 
     def run_filters(
         self,
@@ -740,6 +858,7 @@ class StreamPipeline:
             "tz": tz_name,
             "raw_count": len(raw_events),
             "window_hours": window_hours,
+            "db_path": str(self._db_path),
         }
         trace: list[dict[str, object]] = []
         for meta in selected:
@@ -785,6 +904,7 @@ class StreamPipeline:
         filtered, context, filter_trace = self.run_filters(
             raw_events, tz_name=tz_name, window_hours=window_hours, filter_ids=filter_ids
         )
+        context["view_id"] = meta.id
         if meta.watch_source:
             context["watch_source"] = meta.watch_source
 
@@ -823,6 +943,7 @@ class StreamPipeline:
         role: ModuleRole,
         code: str,
         raw_events: Sequence[Mapping[str, Any]],
+        runtime: ModuleRuntime = "python",
         output_kind: str = "custom",
         watch_source: str | None = None,
         tz_name: str = "Asia/Shanghai",
@@ -835,6 +956,7 @@ class StreamPipeline:
                 "tz": tz_name,
                 "raw_count": len(raw_events),
                 "window_hours": window_hours,
+                "db_path": str(self._db_path),
             }
             filter_trace: list[dict[str, object]] = []
         else:
@@ -845,12 +967,13 @@ class StreamPipeline:
                 context["watch_source"] = watch_source
 
         ok, items, err, elapsed_ms = self._run_custom_code(
-            role=role, code=code, events=base_events, context=context
+            role=role, code=code, events=base_events, context=context, runtime=runtime
         )
         if not ok:
             return {
                 "ok": False,
                 "role": role,
+                "runtime": runtime,
                 "error": err,
                 "elapsed_ms": elapsed_ms,
                 "raw_count": len(raw_events),
@@ -865,6 +988,7 @@ class StreamPipeline:
         return {
             "ok": not schema_errors,
             "role": role,
+            "runtime": runtime,
             "output_kind": "raw_events" if role == "filter" else output_kind,
             "schema_errors": schema_errors,
             "stats": {
@@ -887,8 +1011,10 @@ class StreamPipeline:
         role: ModuleRole,
         code: str,
         raw_events: Sequence[Mapping[str, Any]],
+        runtime: ModuleRuntime = "python",
         order: int = 200,
         output_kind: str = "custom",
+        auto_materialize: bool = False,
         emit_to_watch: bool = False,
         watch_source: str | None = None,
         description: str = "",
@@ -903,11 +1029,13 @@ class StreamPipeline:
             }
         effective_kind = "raw_events" if role == "filter" else output_kind
         effective_emit = bool(emit_to_watch) if (role == "adapter" and effective_kind == "watch_event") else False
+        effective_auto_mat = bool(auto_materialize) if role == "adapter" else False
 
         report = self.test_code(
             role=role,
             code=code,
             raw_events=raw_events,
+            runtime=runtime,
             output_kind=effective_kind,
             watch_source=watch_source,
             tz_name=tz_name,
@@ -924,18 +1052,22 @@ class StreamPipeline:
         next_version = 1 if existing is None else existing.version + 1
         mod_dir = self._modules_dir / module_id
         mod_dir.mkdir(parents=True, exist_ok=True)
-        (mod_dir / f"v{next_version}.py").write_text(code, encoding="utf-8")
+        self._module_file(module_id, next_version, runtime).write_text(code, encoding="utf-8")
 
         now_iso = datetime.now(UTC).isoformat()
         notes = list(existing.notes) if existing is not None else []
-        notes.append({"version": next_version, "at": now_iso, "note": note or "save"})
+        notes.append({"version": next_version, "runtime": runtime, "at": now_iso, "note": note or "save"})
 
         new_meta = PipelineModuleMeta(
             id=module_id,
             role=role,
+            runtime=runtime,
             enabled=True if existing is None else existing.enabled,
             order=order,
             output_kind=effective_kind,
+            auto_materialize=effective_auto_mat if existing is None else (
+                effective_auto_mat or existing.auto_materialize
+            ),
             emit_to_watch=effective_emit,
             watch_source=watch_source,
             description=description or (existing.description if existing else ""),
@@ -959,6 +1091,7 @@ class StreamPipeline:
         *,
         enabled: bool | None = None,
         order: int | None = None,
+        auto_materialize: bool | None = None,
         emit_to_watch: bool | None = None,
         watch_source: str | None = None,
         version: int | None = None,
@@ -973,6 +1106,10 @@ class StreamPipeline:
             updates["enabled"] = enabled
         if order is not None:
             updates["order"] = order
+        if auto_materialize is not None:
+            if auto_materialize and target.role != "adapter":
+                return {"ok": False, "error": "仅 adapter 允许配置 auto_materialize（filter 启用即自动流式落盘）"}
+            updates["auto_materialize"] = auto_materialize
         if emit_to_watch is not None:
             if emit_to_watch and (target.role != "adapter" or target.output_kind != "watch_event"):
                 return {"ok": False, "error": "仅 output_kind='watch_event' 的 adapter 允许开启 emit_to_watch"}
@@ -982,9 +1119,11 @@ class StreamPipeline:
         if version is not None:
             if target.builtin:
                 return {"ok": False, "error": "内置模块不支持版本回滚"}
-            if not self._module_file(module_id, version).is_file():
+            ver_path, ver_rt = self._find_module_file(module_id, version, target.runtime)
+            if ver_path is None:
                 return {"ok": False, "error": f"未找到 v{version} 源码文件"}
             updates["version"] = version
+            updates["runtime"] = ver_rt
 
         new_meta = target.model_copy(update=updates)
         updated = [new_meta if m.id == module_id else m for m in modules]
@@ -1088,7 +1227,13 @@ class StreamPipeline:
     def pipeline_hash(self, view_id: str = FILTERED_VIEW_ID) -> str:
         modules = self._read_modules()
         active_filters = [
-            {"id": m.id, "order": m.order, "version": m.version, "builtin": m.builtin}
+            {
+                "id": m.id,
+                "order": m.order,
+                "version": m.version,
+                "runtime": m.runtime,
+                "builtin": m.builtin,
+            }
             for m in modules
             if m.role == "filter" and m.enabled
         ]
@@ -1099,6 +1244,7 @@ class StreamPipeline:
                 adapter_sig = {
                     "id": adp.id,
                     "version": adp.version,
+                    "runtime": adp.runtime,
                     "builtin": adp.builtin,
                     "output_kind": adp.output_kind,
                     "watch_source": adp.watch_source,
@@ -1219,6 +1365,53 @@ class StreamPipeline:
         device_id: str | None = None,
     ) -> dict[str, object]:
         """将当前过滤链（view_id='filtered'）或指定 Adapter 的产出持久化写入 curated_events 表。"""
+        with self._materialize_lock:
+            return self._materialize_locked(
+                store,
+                view_id=view_id,
+                since_hours=since_hours,
+                rebuild=rebuild,
+                package_name=package_name,
+                device_id=device_id,
+            )
+
+    def materialize_streaming(
+        self,
+        store: Any,
+        *,
+        lookback_hours: float = 24.0,
+    ) -> dict[str, object]:
+        """流式入库触发：增量落盘 filtered 过滤库与启用了 auto_materialize 的 Adapter 视图。"""
+        modules = self._read_modules()
+        has_filters = any(m.role == "filter" and m.enabled for m in modules)
+        auto_adapters = [m.id for m in modules if m.role == "adapter" and m.enabled and m.auto_materialize]
+        if not has_filters and not auto_adapters:
+            return {"ok": True, "mode": "raw_passthrough", "views": []}
+
+        targets: list[str] = []
+        if has_filters:
+            targets.append(FILTERED_VIEW_ID)
+        targets.extend(auto_adapters)
+
+        results: list[dict[str, object]] = []
+        all_ok = True
+        for vid in targets:
+            res = self.materialize(store, view_id=vid, since_hours=lookback_hours, rebuild=False)
+            results.append(res)
+            if not res.get("ok"):
+                all_ok = False
+        return {"ok": all_ok, "mode": "streaming", "views": results}
+
+    def _materialize_locked(
+        self,
+        store: Any,
+        *,
+        view_id: str = FILTERED_VIEW_ID,
+        since_hours: float = 24.0,
+        rebuild: bool = False,
+        package_name: str | None = None,
+        device_id: str | None = None,
+    ) -> dict[str, object]:
         adapter_meta: PipelineModuleMeta | None = None
         if view_id != FILTERED_VIEW_ID:
             adapter_meta = self.get_module(view_id)
@@ -1269,6 +1462,7 @@ class StreamPipeline:
             output_kind = "filtered_event"
             output_items: list[dict[str, Any]] = filtered
         else:
+            context["view_id"] = view_id
             if adapter_meta.watch_source:
                 context["watch_source"] = adapter_meta.watch_source
             ok, adapted, err, _ = self._run_module(adapter_meta, filtered, context)
