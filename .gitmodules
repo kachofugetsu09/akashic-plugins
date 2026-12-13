@@ -1,0 +1,4 @@
+[submodule "bench/watch"]
+	path = bench/watch
+	url = git@github.com:kachofugetsu09/akashic-watch-bench.git
+	update = none
