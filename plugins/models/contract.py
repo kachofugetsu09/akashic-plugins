@@ -636,8 +636,8 @@ class ContextModel(Protocol):
         current_reminder 声明本次材料。提供 current_reminder_input_id 时按同一 Input
         保留首次使用位置；没有 Input 时仅在本来源连续的工具步骤间复用相同材料。
         新材料追加到本次请求末尾。
-        current_context 是不进入历史的实时材料，随当前 reminder 放置；没有 reminder
-        时放在本来源最新 Input 后。每次使用当前值，不从旧 Output 恢复。
+        current_context 以 user 角色放在可见历史之前，位置不随 Input 或提醒移动。
+        每次使用当前值，不写入历史，也不从旧 Output 恢复。
         """
         ...
 

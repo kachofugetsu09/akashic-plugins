@@ -513,45 +513,38 @@ class MessageProjection:
                 raise ValueError("工具结果缺少本次视图中的真实调用")
 
         # 4. 拼接已编译行与本轮首显证据；完整展示候选与持久 seen 分属不同事实。
-        groups: list[tuple[Mapping[str, Any], ...]] = []
-        refs: list[tuple[str, int]] = []
-        seen = set(fold.content_refs)
-        changed_content = False
-        for unit in view.units.values():
-            groups.append(unit.rows)
-            changed_content |= unit.transformed
-            for ref in unit.refs:
-                if ref not in seen:
-                    refs.append(ref)
-                    seen.add(ref)
         current = None
         if current_reminder_identity is not None:
             current = view.reminders.get(current_reminder_identity)
         elif current_reminder is not None:
             current = view.open_reminder(self._source, current_reminder)
-        # 实时材料每步重新读取，位置跟随当前提醒，不能写回历史。
-        carrier = current if current_reminder is not None else fold.latest_input
-        context_unit = None if carrier is None else view.units.get(carrier)
-        live: list[Mapping[str, Any]] = []
-        if current is not None:
-            live.append(view.units[current].rows[0])
-        if current_context is not None and context_unit is not None:
-            position = 1 if current is not None else len(context_unit.rows)
-            unit_rows = context_unit.rows
-            live.append({"role": "user", "content": current_context})
-            groups[context_unit.index] = (*unit_rows[:position], live[-1], *unit_rows[position:])
-        rows = list(chain.from_iterable(groups))
+        rows: list[Mapping[str, Any]] = []
+        injected: set[int] = set()
+        replayed: list[Mapping[str, Any]] = []
+        # 实时材料只出现在可见历史开头，避免新输入或新提醒移动已发送的前缀。
+        if current_context is not None:
+            injected.add(len(rows))
+            rows.append({"role": "user", "content": current_context})
+        refs: list[tuple[str, int]] = []
+        seen = set(fold.content_refs)
+        changed_content = False
+        for key, unit in view.units.items():
+            if unit.reminder is not None:
+                if key == current:
+                    injected.add(len(rows))
+                else:
+                    replayed.append(unit.rows[0])
+            rows.extend(unit.rows)
+            changed_content |= unit.transformed
+            for ref in unit.refs:
+                if ref not in seen:
+                    refs.append(ref)
+                    seen.add(ref)
         if current_reminder is not None and current is None:
-            live.append({"role": "user", "content": current_reminder})
-            rows.append(live[-1])
-        if current_context is not None and context_unit is None:
-            live.append({"role": "user", "content": current_context})
-            rows.append(live[-1])
+            injected.add(len(rows))
+            rows.append({"role": "user", "content": current_reminder})
         view.count = len(messages)
-        injected = tuple(index for index, row in enumerate(rows) if any(row is item for item in live))
-        replayed = [unit.rows[0] for key, unit in view.units.items()
-                    if key != current and unit.reminder is not None and unit.rows]
-        return rows, tuple(refs), changed_content, _history_sources(rows, set(injected), replayed)
+        return rows, tuple(refs), changed_content, _history_sources(rows, injected, replayed)
 
     def _compile_unit(
         self, message: Message, fold: _Fold, transform: ContentTransform | None, *,
