@@ -21,7 +21,7 @@ def _load_mods():
         pkg = importlib.util.module_from_spec(spec)
         sys.modules["phone_use_events_test_pkg"] = pkg
         spec.loader.exec_module(pkg)
-        for mod in ("contract", "safety", "bridge", "events", "tools", "server"):
+        for mod in ("contract", "safety", "bridge", "events", "pipeline", "tools", "server"):
             m_spec = importlib.util.spec_from_file_location(
                 f"phone_use_events_test_pkg.{mod}",
                 root / f"{mod}.py",

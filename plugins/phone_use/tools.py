@@ -4,10 +4,10 @@ from __future__ import annotations
 import difflib
 import json
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Literal
+from typing import Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
@@ -31,6 +31,12 @@ from .events import (
     PhoneEventStore,
     PhoneSubscriptionRule,
     QueryAdapter,
+)
+from .pipeline import (
+    BUILTIN_DIGEST_ID,
+    BUILTIN_WATCH_SESSIONS_ID,
+    ModuleRole,
+    StreamPipeline,
 )
 from .safety import format_screen_snapshot
 
@@ -384,15 +390,33 @@ class PhoneDevicesTool:
 
 class PhoneEventsInput(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=False)
-    action: Literal["recent_events", "app_sessions", "current_state"] = Field(
+    action: Literal["recent_events", "app_sessions", "current_state", "digest", "watch_events", "raw_range"] = Field(
         default="recent_events",
-        description="recent_events（查询最近事件）、app_sessions（前台应用会话时长）、current_state（最近一次前台/媒体/设备状态）",
+        description=(
+            "recent_events（查询最近原始事件）、app_sessions（前台应用会话时长）、current_state（最近一次前台/媒体/设备状态）、"
+            "digest（经已启用 Filter+Adapter 降噪压缩后的 Agent 专用视图，附 source_event_ids 血缘）、"
+            "watch_events（只读预览 Watch 宽类型事件产出，不投递）、"
+            "raw_range（按 start_id/end_id 或 event_ids 回查原始流原文）"
+        ),
     )
-    adapter: QueryAdapter | None = Field(default=None, description="按适配器过滤：notification / foreground / appops / media / device / interaction（仅归档）")
+    adapter: QueryAdapter | None = Field(default=None, description="按采集适配器过滤：notification / foreground / appops / media / device / interaction（仅归档）")
     package_name: str | None = Field(default=None, min_length=1, max_length=256)
     device_id: str | None = Field(default=None, min_length=1, max_length=128)
     since_hours: float = Field(default=24.0, gt=0, le=720.0)
     limit: int = Field(default=30, ge=1, le=100)
+    view_adapter: str | None = Field(
+        default=None,
+        min_length=2,
+        max_length=64,
+        description="digest / watch_events 使用的投影 Adapter ID（默认 builtin.session_digest / builtin.watch_sessions）",
+    )
+    filter_ids: list[str] | None = Field(
+        default=None,
+        description="可选：显式指定要运行的 Filter ID 列表；省略则按 order 运行全部已启用的 Filter",
+    )
+    start_id: int | None = Field(default=None, ge=1, description="raw_range：起始原始事件自增 id（含）")
+    end_id: int | None = Field(default=None, ge=1, description="raw_range：结束原始事件自增 id（含）")
+    event_ids: list[int] | None = Field(default=None, description="raw_range：显式指定原始事件自增 id 列表（最多 200 个）")
 
 
 class DeviceSubscribeInput(BaseModel):
@@ -414,12 +438,13 @@ class DeviceSubscribeInput(BaseModel):
 
 
 class PhoneEventsTool:
-    """按需只读查询手机端侧采集到的事件流与最新状态。"""
+    """按需只读查询手机端侧原始事件流、降噪 Agent 视图、Watch 预览与最新状态。"""
 
     idempotent = True
 
-    def __init__(self, store: PhoneEventStore) -> None:
+    def __init__(self, store: PhoneEventStore, pipeline: StreamPipeline | None = None) -> None:
         self._store = store
+        self._pipeline = pipeline
 
     async def prepare(
         self, arguments: Mapping[str, object], source: CallSource | None = None
@@ -443,8 +468,13 @@ class PhoneEventsTool:
         package_name = pkg_arg if isinstance(pkg_arg, str) else None
         dev_arg = arguments.get("device_id")
         device_id = dev_arg if isinstance(dev_arg, str) else None
+        view_arg = arguments.get("view_adapter")
+        view_adapter = view_arg if isinstance(view_arg, str) else None
+        raw_fids = arguments.get("filter_ids")
+        filter_ids = [str(x) for x in raw_fids] if isinstance(raw_fids, list) else None
+
         if action == "recent_events":
-            data = await run_file_io(
+            data: Mapping[str, object] = await run_file_io(
                 lambda: self._store.query_recent_events(
                     adapter=adapter,
                     package_name=package_name,
@@ -462,13 +492,270 @@ class PhoneEventsTool:
                     limit=limit,
                 )
             )
+        elif action == "raw_range":
+            raw_start = arguments.get("start_id")
+            start_id = raw_start if isinstance(raw_start, int) and not isinstance(raw_start, bool) else None
+            raw_end = arguments.get("end_id")
+            end_id = raw_end if isinstance(raw_end, int) and not isinstance(raw_end, bool) else None
+            raw_eids = arguments.get("event_ids")
+            event_ids = (
+                [int(x) for x in raw_eids if isinstance(x, int) and not isinstance(x, bool)]
+                if isinstance(raw_eids, list)
+                else None
+            )
+            data = await run_file_io(
+                lambda: self._store.query_raw_range(
+                    start_id=start_id,
+                    end_id=end_id,
+                    event_ids=event_ids,
+                    adapter=adapter or "interaction",
+                    package_name=package_name,
+                    device_id=device_id,
+                    limit=limit,
+                )
+            )
+        elif action in ("digest", "watch_events"):
+            if self._pipeline is None:
+                return Result("error", (ContentPart("text", "当前实例未初始化流式降噪管线"),))
+            target_adapter = view_adapter or (
+                BUILTIN_WATCH_SESSIONS_ID if action == "watch_events" else BUILTIN_DIGEST_ID
+            )
+            pipeline = self._pipeline
+
+            def _run_view() -> dict[str, object]:
+                raw = self._store.query_stream_events(
+                    adapter=adapter or "interaction",
+                    package_name=package_name,
+                    device_id=device_id,
+                    since_hours=since_hours,
+                )
+                return pipeline.run_view(
+                    raw,
+                    adapter_id=target_adapter,
+                    filter_ids=filter_ids,
+                    tz_name=self._store.tz.key,
+                    window_hours=since_hours,
+                )
+
+            data = await run_file_io(_run_view)
         else:
             data = await run_file_io(
                 lambda: self._store.query_current_state(
                     device_id=device_id,
                 )
             )
-        return Result("success", (ContentPart("text", json.dumps(data, ensure_ascii=False, indent=2)),))
+        ok = data.get("ok", True) is not False
+        return Result(
+            "success" if ok else "error",
+            (ContentPart("text", json.dumps(data, ensure_ascii=False, indent=2)),),
+        )
+
+    async def query(self, key: str) -> Result | None:
+        _ = key
+        return None
+
+
+class PhonePipelineInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=False)
+
+    action: Literal[
+        "list",
+        "test",
+        "save",
+        "show",
+        "history",
+        "configure",
+        "remove",
+        "dispatch_watch",
+    ] = Field(
+        description=(
+            "list（列出全部内置与自定义 Filter/Adapter）、"
+            "test（用真实历史原始流在隔离进程试跑 code，返回压缩比与样例）、"
+            "save（先试跑通过再保存为新版本并生效）、"
+            "show（查看源码）、history（版本历史）、"
+            "configure（启停 enabled、调优先级 order、切换 emit_to_watch 或回滚 version）、"
+            "remove（删除自定义模块）、"
+            "dispatch_watch（将 watch_event Adapter 产出投递到 Watch，支持 dry_run 预览）"
+        )
+    )
+    module_id: str | None = Field(
+        default=None,
+        min_length=2,
+        max_length=64,
+        description="模块 ID（save/show/history/configure/remove/dispatch_watch 必填；自定义不能以 builtin. 开头）",
+    )
+    role: ModuleRole | None = Field(
+        default=None,
+        description="test/save 必填：filter（Raw->Raw'，定义 transform(events, context)）或 adapter（Raw'->Typed，定义 adapt(events, context)）",
+    )
+    code: str | None = Field(
+        default=None,
+        description="test/save 必填：完整 Python 模块源码",
+    )
+    order: int | None = Field(default=None, ge=0, le=10_000, description="执行顺序，越小越先执行（默认 200）")
+    output_kind: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=64,
+        description="adapter 输出类型：session_digest / watch_event / 任意自定义类型（如 habit_trace）",
+    )
+    emit_to_watch: bool | None = Field(
+        default=None,
+        description="仅 output_kind=watch_event 的 adapter 可设为 true，默认 false",
+    )
+    watch_source: str | None = Field(default=None, max_length=100, description="投递 Watch 时的默认 source 名")
+    enabled: bool | None = Field(default=None, description="configure：启停模块")
+    version: int | None = Field(default=None, ge=1, description="show/configure：指定查看或回滚的版本号")
+    description: str | None = Field(default=None, max_length=400, description="save：模块用途说明")
+    note: str | None = Field(default=None, max_length=200, description="save：本版本变更备注")
+    since_hours: float = Field(default=6.0, gt=0, le=168.0, description="test/save/dispatch_watch 回放原始流的时间窗（小时）")
+    package_name: str | None = Field(default=None, min_length=1, max_length=256)
+    device_id: str | None = Field(default=None, min_length=1, max_length=128)
+    dry_run: bool = Field(default=True, description="dispatch_watch：默认 true 仅预览，设 false 才真正写入 Watch")
+
+    @model_validator(mode="after")
+    def _validate_pipeline(self) -> PhonePipelineInput:
+        if self.action in ("test", "save"):
+            if self.role is None:
+                raise ValueError(f"{self.action} 必须提供 role（filter 或 adapter）")
+            if not self.code or not self.code.strip():
+                raise ValueError(f"{self.action} 必须提供非空 code")
+        if self.action in ("save", "show", "history", "configure", "remove", "dispatch_watch") and not self.module_id:
+            raise ValueError(f"{self.action} 必须提供 module_id")
+        return self
+
+
+class PhonePipelineTool:
+    """管理面向 Agent 与 Watch 的手机事件流 Filter / Adapter 责任链。"""
+
+    idempotent = False
+
+    def __init__(
+        self,
+        store: PhoneEventStore,
+        pipeline: StreamPipeline,
+        watch_emit_getter: Callable[[], Callable[..., Awaitable[str]] | None] | None = None,
+    ) -> None:
+        self._store = store
+        self._pipeline = pipeline
+        self._watch_emit_getter = watch_emit_getter
+
+    async def prepare(
+        self, arguments: Mapping[str, object], source: CallSource | None = None
+    ) -> Mapping[str, object] | str:
+        _ = source
+        try:
+            return PhonePipelineInput.model_validate(json_value(arguments)).model_dump(mode="json")
+        except ValidationError as error:
+            return str(error)
+
+    async def invoke(self, key: str, arguments: Mapping[str, object]) -> Result:
+        _ = key
+        params = PhonePipelineInput.model_validate(json_value(arguments))
+        action = params.action
+
+        if action == "list":
+            res = await run_file_io(self._pipeline.list_modules)
+            return Result("success", (ContentPart("text", json.dumps(res, ensure_ascii=False, indent=2)),))
+
+        if action == "show":
+            ok, text = await run_file_io(
+                lambda: self._pipeline.show_code(cast(str, params.module_id), params.version)
+            )
+            return Result("success" if ok else "error", (ContentPart("text", text),))
+
+        if action == "history":
+            ok, data = await run_file_io(lambda: self._pipeline.history(cast(str, params.module_id)))
+            return Result(
+                "success" if ok else "error",
+                (ContentPart("text", json.dumps(data, ensure_ascii=False, indent=2)),),
+            )
+
+        if action == "configure":
+            res = await run_file_io(
+                lambda: self._pipeline.configure_module(
+                    cast(str, params.module_id),
+                    enabled=params.enabled,
+                    order=params.order,
+                    emit_to_watch=params.emit_to_watch,
+                    watch_source=params.watch_source,
+                    version=params.version,
+                )
+            )
+            return Result(
+                "success" if res.get("ok") else "error",
+                (ContentPart("text", json.dumps(res, ensure_ascii=False, indent=2)),),
+            )
+
+        if action == "remove":
+            res = await run_file_io(lambda: self._pipeline.remove_module(cast(str, params.module_id)))
+            return Result(
+                "success" if res.get("ok") else "error",
+                (ContentPart("text", json.dumps(res, ensure_ascii=False, indent=2)),),
+            )
+
+        raw_events = await run_file_io(
+            lambda: self._store.query_stream_events(
+                adapter="interaction",
+                package_name=params.package_name,
+                device_id=params.device_id,
+                since_hours=params.since_hours,
+            )
+        )
+
+        if action == "test":
+            res = await run_file_io(
+                lambda: self._pipeline.test_code(
+                    role=cast(ModuleRole, params.role),
+                    code=cast(str, params.code),
+                    raw_events=raw_events,
+                    output_kind=params.output_kind or "custom",
+                    watch_source=params.watch_source,
+                    tz_name=self._store.tz.key,
+                    window_hours=params.since_hours,
+                )
+            )
+            return Result(
+                "success" if res.get("ok") else "error",
+                (ContentPart("text", json.dumps(res, ensure_ascii=False, indent=2)),),
+            )
+
+        if action == "save":
+            res = await run_file_io(
+                lambda: self._pipeline.save_module(
+                    module_id=cast(str, params.module_id),
+                    role=cast(ModuleRole, params.role),
+                    code=cast(str, params.code),
+                    raw_events=raw_events,
+                    order=params.order if params.order is not None else 200,
+                    output_kind=params.output_kind or "custom",
+                    emit_to_watch=bool(params.emit_to_watch),
+                    watch_source=params.watch_source,
+                    description=params.description or "",
+                    note=params.note or "",
+                    tz_name=self._store.tz.key,
+                    window_hours=params.since_hours,
+                )
+            )
+            return Result(
+                "success" if res.get("ok") else "error",
+                (ContentPart("text", json.dumps(res, ensure_ascii=False, indent=2)),),
+            )
+
+        # dispatch_watch
+        watch_emit = self._watch_emit_getter() if self._watch_emit_getter is not None else None
+        res = await self._pipeline.dispatch_watch_events(
+            adapter_id=cast(str, params.module_id),
+            raw_events=raw_events,
+            watch_emit=watch_emit,
+            dry_run=params.dry_run,
+            tz_name=self._store.tz.key,
+            window_hours=params.since_hours,
+        )
+        return Result(
+            "success" if res.get("ok") else "error",
+            (ContentPart("text", json.dumps(res, ensure_ascii=False, indent=2)),),
+        )
 
     async def query(self, key: str) -> Result | None:
         _ = key

@@ -21,7 +21,7 @@ def _load_pkg():
     assert spec is not None and spec.loader is not None
     pkg = importlib.util.module_from_spec(spec)
     sys.modules["phone_fg_pkg"] = pkg
-    for mod in ("contract", "safety", "events", "bridge", "server", "tools", "plugin"):
+    for mod in ("contract", "safety", "events", "pipeline", "bridge", "server", "tools", "plugin"):
         m_spec = importlib.util.spec_from_file_location(f"phone_fg_pkg.{mod}", root / f"{mod}.py")
         assert m_spec is not None and m_spec.loader is not None
         module = importlib.util.module_from_spec(m_spec)

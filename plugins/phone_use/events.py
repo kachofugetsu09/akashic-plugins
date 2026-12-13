@@ -1,7 +1,7 @@
 """Phone 端侧通用事件流存储、声明式订阅规则与 Watch / UserInformation 适配。"""
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 import json
@@ -229,6 +229,14 @@ class CurrentStateParams(BaseModel):
 
 class EmptyParams(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class InteractionDigestParams(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    package_name: str | None = Field(default=None, min_length=1, max_length=256)
+    device_id: str | None = Field(default=None, min_length=1, max_length=128)
+    since_hours: float = Field(default=6.0, gt=0, le=168.0)
+    view_adapter: str = Field(default="builtin.session_digest", min_length=2, max_length=64)
 
 
 class PhoneEventStore:
@@ -547,7 +555,7 @@ class PhoneEventStore:
         bounded = max(1, min(limit, _MAX_QUERY_LIMIT))
         args.append(bounded)
         sql = (
-            "SELECT device_id, event_id, ts_ms, adapter, event_type, rule_id, "
+            "SELECT id, device_id, event_id, ts_ms, adapter, event_type, rule_id, "
             "package_name, title, summary, payload_json, received_at_ms "
             f"FROM events WHERE {' AND '.join(clauses)} "
             "ORDER BY ts_ms DESC, id DESC LIMIT ?"
@@ -556,6 +564,7 @@ class PhoneEventStore:
             rows = conn.execute(sql, args).fetchall()
         items = [
             {
+                "id": int(row["id"]),
                 "device_id": row["device_id"],
                 "event_id": row["event_id"],
                 "ts_ms": row["ts_ms"],
@@ -565,6 +574,134 @@ class PhoneEventStore:
                 "adapter": row["adapter"],
                 "event_type": row["event_type"],
                 "rule_id": row["rule_id"],
+                "package_name": row["package_name"],
+                "title": row["title"],
+                "summary": row["summary"],
+                "payload": json.loads(row["payload_json"]),
+            }
+            for row in rows
+        ]
+        return {
+            "queried_at": datetime.now(UTC).isoformat(),
+            "count": len(items),
+            "events": items,
+        }
+
+    def query_stream_events(
+        self,
+        *,
+        adapter: str | None = "interaction",
+        package_name: str | None = None,
+        device_id: str | None = None,
+        since_hours: float = 6.0,
+        after_id: int | None = None,
+        max_events: int = 15_000,
+    ) -> list[dict[str, object]]:
+        """按时间正序读取原始事件流，供 Filter / Adapter 管线消费（保留自增 id 血缘）。"""
+        self._expire_interactions()
+        cutoff_ms = int((time.time() - since_hours * 3600.0) * 1000)
+        clauses = ["ts_ms >= ?"]
+        args: list[Any] = [cutoff_ms]
+        clauses.append("(adapter != 'interaction' OR event_id NOT GLOB 'ui2:*' OR received_at_ms > ?)")
+        args.append(int((time.time() - INTERACTION_DAYS * 86400) * 1000))
+        if adapter:
+            clauses.append("adapter = ?")
+            args.append(adapter)
+        if package_name:
+            clauses.append("package_name = ?")
+            args.append(package_name)
+        if device_id:
+            clauses.append("device_id = ?")
+            args.append(device_id)
+        if after_id is not None:
+            clauses.append("id > ?")
+            args.append(after_id)
+        bounded = max(1, min(max_events, 50_000))
+        args.append(bounded)
+        sql = (
+            "SELECT id, device_id, event_id, ts_ms, adapter, event_type, rule_id, "
+            "package_name, title, summary, payload_json, received_at_ms "
+            f"FROM events WHERE {' AND '.join(clauses)} "
+            "ORDER BY ts_ms ASC, id ASC LIMIT ?"
+        )
+        with self._connect() as conn:
+            rows = conn.execute(sql, args).fetchall()
+        return [
+            {
+                "id": int(row["id"]),
+                "device_id": row["device_id"],
+                "event_id": row["event_id"],
+                "ts_ms": int(row["ts_ms"]),
+                "ts_iso": self._iso(int(row["ts_ms"])),
+                "received_at_ms": int(row["received_at_ms"]),
+                "adapter": row["adapter"],
+                "event_type": row["event_type"],
+                "rule_id": row["rule_id"],
+                "package_name": row["package_name"],
+                "title": row["title"],
+                "summary": row["summary"],
+                "payload": json.loads(row["payload_json"]),
+            }
+            for row in rows
+        ]
+
+    def query_raw_range(
+        self,
+        *,
+        start_id: int | None = None,
+        end_id: int | None = None,
+        event_ids: Sequence[int] | None = None,
+        adapter: str | None = "interaction",
+        package_name: str | None = None,
+        device_id: str | None = None,
+        limit: int = 100,
+    ) -> dict[str, object]:
+        """按自增 id 区间或显式 id 列表回溯原始事件原文。"""
+        self._expire_interactions()
+        clauses: list[str] = [
+            "(adapter != 'interaction' OR event_id NOT GLOB 'ui2:*' OR received_at_ms > ?)"
+        ]
+        args: list[Any] = [int((time.time() - INTERACTION_DAYS * 86400) * 1000)]
+        if event_ids:
+            bounded_ids = [int(x) for x in event_ids[:200]]
+            placeholders = ",".join("?" for _ in bounded_ids)
+            clauses.append(f"id IN ({placeholders})")
+            args.extend(bounded_ids)
+        else:
+            if start_id is not None:
+                clauses.append("id >= ?")
+                args.append(int(start_id))
+            if end_id is not None:
+                clauses.append("id <= ?")
+                args.append(int(end_id))
+        if adapter:
+            clauses.append("adapter = ?")
+            args.append(adapter)
+        if package_name:
+            clauses.append("package_name = ?")
+            args.append(package_name)
+        if device_id:
+            clauses.append("device_id = ?")
+            args.append(device_id)
+        bounded = max(1, min(limit, _MAX_QUERY_LIMIT))
+        args.append(bounded)
+        sql = (
+            "SELECT id, device_id, event_id, ts_ms, adapter, event_type, rule_id, "
+            "package_name, title, summary, payload_json, received_at_ms "
+            f"FROM events WHERE {' AND '.join(clauses)} "
+            "ORDER BY id ASC LIMIT ?"
+        )
+        with self._connect() as conn:
+            rows = conn.execute(sql, args).fetchall()
+        items = [
+            {
+                "id": int(row["id"]),
+                "device_id": row["device_id"],
+                "event_id": row["event_id"],
+                "ts_ms": int(row["ts_ms"]),
+                "ts_iso": self._iso(int(row["ts_ms"])),
+                "adapter": row["adapter"],
+                "event_type": row["event_type"],
                 "package_name": row["package_name"],
                 "title": row["title"],
                 "summary": row["summary"],
@@ -637,30 +774,35 @@ class PhoneEventStore:
 class PhoneInformationProvider:
     """暴露给 userinformation 的统一只读证据接口。"""
 
-    def __init__(self, store: PhoneEventStore) -> None:
+    def __init__(self, store: PhoneEventStore, pipeline: Any | None = None) -> None:
         self._store = store
+        self._pipeline = pipeline
 
     async def describe(self) -> Mapping[str, object]:
-        return {
-            "queries": {
-                "recent_events": {
-                    "description": "按适配器、包名或时间窗查询手机端侧采集到的事件（通知、前台会话、AppOps 传感器、媒体播放、网络/亮屏等）。",
-                    "parameters": RecentEventsParams.model_json_schema(),
-                },
-                "app_sessions": {
-                    "description": "查询手机前台应用会话切换记录（含停留时长，供时间日志与活动梳理参考）。",
-                    "parameters": AppSessionsParams.model_json_schema(),
-                },
-                "current_state": {
-                    "description": "读取手机最近一次上报的 foreground / media / device 状态；附 age_seconds 与 observed/stale 状态标记。",
-                    "parameters": CurrentStateParams.model_json_schema(),
-                },
-                "rules": {
-                    "description": "查看当前生效的端侧事件订阅规则列表。",
-                    "parameters": EmptyParams.model_json_schema(),
-                },
-            }
+        queries: dict[str, object] = {
+            "recent_events": {
+                "description": "按适配器、包名或时间窗查询手机端侧采集到的事件（通知、前台会话、AppOps 传感器、媒体播放、网络/亮屏等）。",
+                "parameters": RecentEventsParams.model_json_schema(),
+            },
+            "app_sessions": {
+                "description": "查询手机前台应用会话切换记录（含停留时长，供时间日志与活动梳理参考）。",
+                "parameters": AppSessionsParams.model_json_schema(),
+            },
+            "current_state": {
+                "description": "读取手机最近一次上报的 foreground / media / device 状态；附 age_seconds 与 observed/stale 状态标记。",
+                "parameters": CurrentStateParams.model_json_schema(),
+            },
+            "rules": {
+                "description": "查看当前生效的端侧事件订阅规则列表。",
+                "parameters": EmptyParams.model_json_schema(),
+            },
         }
+        if self._pipeline is not None:
+            queries["interaction_digest"] = {
+                "description": "读取经当前启用的降噪 Filter 与视图 Adapter 压缩后的手机行为摘要（含 source_event_ids 可回查原始流）。",
+                "parameters": InteractionDigestParams.model_json_schema(),
+            }
+        return {"queries": queries}
 
     async def query(self, query: str, arguments: Mapping[str, object]) -> Mapping[str, object]:
         try:
@@ -690,6 +832,23 @@ class PhoneInformationProvider:
             if query == "rules":
                 _ = EmptyParams.model_validate(dict(arguments))
                 return self._store.list_rules()
+            if query == "interaction_digest" and self._pipeline is not None:
+                p = InteractionDigestParams.model_validate(dict(arguments))
+                raw = self._store.query_stream_events(
+                    adapter="interaction",
+                    package_name=p.package_name,
+                    device_id=p.device_id,
+                    since_hours=p.since_hours,
+                )
+                return cast(
+                    Mapping[str, object],
+                    self._pipeline.run_view(
+                        raw,
+                        adapter_id=p.view_adapter,
+                        tz_name=self._store.tz.key,
+                        window_hours=p.since_hours,
+                    ),
+                )
         except ValidationError:
             return {"error": "Invalid query arguments; see provider schema"}
         return {"error": f"Unknown query: {query}"}
