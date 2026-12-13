@@ -174,10 +174,7 @@ class ContextBuilder:
         reminder = self._reminder_content(decoded_materials)
         if reminder is None:
             current_reminder_input_id = None
-        replay_reminder = reminder if current_reminder_input_id is not None else None
         current_context = self._reminder_content(decoded_materials, replay=False)
-        # 无 Input 身份的调用者仍自行追加材料，不能把它认成已保存的 replay。
-        projected_context = current_context if reminder is None or replay_reminder is not None else None
         if window_start is not None:
             if decoded_materials.summary is not None:
                 raise ValueError("已有摘要的请求不能重新选择首次窗口")
@@ -192,17 +189,17 @@ class ContextBuilder:
                 snapshot,
                 after_seq=cutoff,
                 fresh=True,
-                current_reminder=replay_reminder,
+                current_reminder=reminder,
                 current_reminder_input_id=current_reminder_input_id,
-                current_context=projected_context,
+                current_context=current_context,
             )
         else:
             rendered = model.render(
                 snapshot, after_seq=-1, covered_message_ids=covered,
                 summary_reference=None if decoded_materials.summary is None else decoded_materials.summary.reference,
-                current_reminder=replay_reminder,
+                current_reminder=reminder,
                 current_reminder_input_id=current_reminder_input_id,
-                current_context=projected_context,
+                current_context=current_context,
             )
         if any(
             row["role"] not in {"user", "assistant", "tool"}
@@ -229,11 +226,6 @@ class ContextBuilder:
             )
         summary_rows = tuple(rows[1:] if decoded_materials.system_prompt else rows)
         rows.extend(rendered.messages)
-        if reminder is not None and replay_reminder is None:
-            rows.append({"role": "user", "content": reminder})
-        if current_context is not None and projected_context is None:
-            # Live materials never enter replay facts or overwrite a user Input.
-            rows.append({"role": "user", "content": current_context})
         request = replace(
             rendered,
             messages=rows,

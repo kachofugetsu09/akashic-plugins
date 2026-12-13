@@ -633,8 +633,9 @@ class ContextModel(Protocol):
         fresh 明确从选定近期窗口开始新请求，不接续旧 opaque 状态。
         summary_reference 明确要求从这份摘要开始新请求；只有同一摘要下的
         后续成功响应才接续 opaque state。只给 after_seq 不授权丢弃 replay。
-        current_reminder 与 current_reminder_input_id 成对声明本次材料；同一 Input
-        的相同材料保留首次使用位置，新材料追加到本次请求末尾。
+        current_reminder 声明本次材料。提供 current_reminder_input_id 时按同一 Input
+        保留首次使用位置；没有 Input 时仅在本来源连续的工具步骤间复用相同材料。
+        新材料追加到本次请求末尾。
         current_context 是不进入历史的实时材料，随当前 reminder 放置；没有 reminder
         时放在本来源最新 Input 后。每次使用当前值，不从旧 Output 恢复。
         """
