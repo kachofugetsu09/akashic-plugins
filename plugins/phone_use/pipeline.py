@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -28,6 +29,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 ModuleRole = Literal["filter", "adapter"]
 
+FILTERED_VIEW_ID = "filtered"
 BUILTIN_DENOISE_ID = "builtin.default_denoise"
 BUILTIN_DIGEST_ID = "builtin.session_digest"
 BUILTIN_WATCH_SESSIONS_ID = "builtin.watch_sessions"
@@ -1076,4 +1078,385 @@ class StreamPipeline:
             "emitted": len(emitted_ids),
             "failed": failed[:10],
             "stats": view.get("stats"),
+        }
+
+    # --- 过滤/投影结果落库与未过滤自动回退原始流 ---
+
+    def has_active_filters(self) -> bool:
+        return any(m.role == "filter" and m.enabled for m in self._read_modules())
+
+    def pipeline_hash(self, view_id: str = FILTERED_VIEW_ID) -> str:
+        modules = self._read_modules()
+        active_filters = [
+            {"id": m.id, "order": m.order, "version": m.version, "builtin": m.builtin}
+            for m in modules
+            if m.role == "filter" and m.enabled
+        ]
+        adapter_sig: dict[str, object] | None = None
+        if view_id != FILTERED_VIEW_ID:
+            adp = next((m for m in modules if m.id == view_id and m.role == "adapter"), None)
+            if adp is not None:
+                adapter_sig = {
+                    "id": adp.id,
+                    "version": adp.version,
+                    "builtin": adp.builtin,
+                    "output_kind": adp.output_kind,
+                    "watch_source": adp.watch_source,
+                }
+        blob = json.dumps(
+            {"view_id": view_id, "filters": active_filters, "adapter": adapter_sig},
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+
+    @staticmethod
+    def _parse_iso_ms(val: object) -> int:
+        if not isinstance(val, str) or not val.strip():
+            return 0
+        try:
+            return int(datetime.fromisoformat(val.strip()).timestamp() * 1000)
+        except ValueError:
+            return 0
+
+    @classmethod
+    def _normalize_curated_row(
+        cls,
+        item: Mapping[str, Any],
+        *,
+        view_id: str,
+        output_kind: str,
+        idx: int,
+        raw_ts_by_id: Mapping[int, int] | None = None,
+    ) -> dict[str, Any]:
+        # 提取血缘 ID 区间
+        source_ids: list[int] = []
+        raw_merged = item.get("_merged_ids")
+        if isinstance(raw_merged, list):
+            source_ids.extend(int(x) for x in raw_merged if isinstance(x, int))
+        raw_src = item.get("source_event_ids")
+        if isinstance(raw_src, list):
+            source_ids.extend(int(x) for x in raw_src if isinstance(x, int))
+        raw_id = item.get("id")
+        if isinstance(raw_id, int):
+            source_ids.append(raw_id)
+
+        source_start_id = min(source_ids) if source_ids else 0
+        source_end_id = max(source_ids) if source_ids else 0
+
+        # 提取时间戳
+        ts_ms = 0
+        for key in ("ts_ms", "start_ts_ms"):
+            v = item.get(key)
+            if isinstance(v, int) and v > 0:
+                ts_ms = v
+                break
+        if ts_ms == 0:
+            ts_ms = cls._parse_iso_ms(
+                item.get("start_iso") or item.get("start") or item.get("at") or item.get("ts_iso")
+            )
+        if ts_ms == 0 and raw_ts_by_id and source_start_id > 0:
+            ts_ms = raw_ts_by_id.get(source_start_id, 0)
+        if ts_ms == 0:
+            ts_ms = int(time.time() * 1000)
+
+        end_ts_ms = 0
+        for key in ("end_ts_ms",):
+            v = item.get(key)
+            if isinstance(v, int) and v > 0:
+                end_ts_ms = v
+                break
+        if end_ts_ms == 0:
+            end_ts_ms = cls._parse_iso_ms(item.get("end_iso") or item.get("end"))
+        if end_ts_ms == 0 and raw_ts_by_id and source_end_id > 0:
+            end_ts_ms = raw_ts_by_id.get(source_end_id, 0)
+        if end_ts_ms == 0:
+            end_ts_ms = ts_ms
+
+        pkg = str(item.get("package_name") or item.get("app") or item.get("package") or "")
+        if not pkg and isinstance(item.get("data"), Mapping):
+            pkg = str(item["data"].get("package") or item["data"].get("package_name") or "")
+        ev_type = str(item.get("event_type") or item.get("kind") or item.get("source") or output_kind)
+        summary = str(item.get("summary") or item.get("title") or item.get("text") or "")[:300]
+        device_id = str(item.get("device_id") or "")
+
+        if view_id == FILTERED_VIEW_ID and isinstance(raw_id, int):
+            item_key = f"raw:{raw_id}"
+        elif isinstance(item.get("key"), str) and str(item["key"]).strip():
+            item_key = str(item["key"]).strip()
+        elif source_start_id > 0:
+            item_key = f"{output_kind}:{pkg}:{source_start_id}:{source_end_id}:{ts_ms}"
+        else:
+            digest = hashlib.sha256(
+                json.dumps(item, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            ).hexdigest()[:12]
+            item_key = f"{output_kind}:{ts_ms}:{idx}:{digest}"
+
+        return {
+            "item_key": item_key,
+            "output_kind": output_kind,
+            "device_id": device_id,
+            "ts_ms": ts_ms,
+            "end_ts_ms": end_ts_ms,
+            "package_name": pkg,
+            "event_type": ev_type,
+            "summary": summary,
+            "source_start_id": source_start_id,
+            "source_end_id": source_end_id,
+            "source_ids": sorted(set(source_ids))[:64],
+            "payload": dict(item),
+        }
+
+    def materialize(
+        self,
+        store: Any,
+        *,
+        view_id: str = FILTERED_VIEW_ID,
+        since_hours: float = 24.0,
+        rebuild: bool = False,
+        package_name: str | None = None,
+        device_id: str | None = None,
+    ) -> dict[str, object]:
+        """将当前过滤链（view_id='filtered'）或指定 Adapter 的产出持久化写入 curated_events 表。"""
+        adapter_meta: PipelineModuleMeta | None = None
+        if view_id != FILTERED_VIEW_ID:
+            adapter_meta = self.get_module(view_id)
+            if adapter_meta is None or adapter_meta.role != "adapter":
+                return {"ok": False, "error": f"未找到 adapter {view_id!r}"}
+
+        if view_id == FILTERED_VIEW_ID and not self.has_active_filters():
+            cleared = store.clear_curated_view(FILTERED_VIEW_ID)
+            return {
+                "ok": True,
+                "view_id": FILTERED_VIEW_ID,
+                "mode": "raw_passthrough",
+                "cleared_stale": cleared,
+                "note": "当前没有启用的 Filter，读取 curated 时会直接回退使用原始 events 表，无需重复落库。",
+            }
+
+        p_hash = self.pipeline_hash(view_id)
+        wm = store.get_pipeline_watermark(view_id)
+        need_reset = rebuild or wm is None or str(wm.get("pipeline_hash") or "") != p_hash
+        after_id = None if (need_reset or wm is None) else int(wm["last_raw_id"])
+
+        raw_events = store.query_stream_events(
+            adapter="interaction",
+            package_name=package_name,
+            device_id=device_id,
+            since_hours=since_hours,
+            after_id=after_id,
+        )
+        if not raw_events:
+            return {
+                "ok": True,
+                "view_id": view_id,
+                "rebuilt": need_reset,
+                "raw_processed": 0,
+                "written": 0,
+                "pipeline_hash": p_hash,
+                "watermark": store.get_pipeline_watermark(view_id),
+            }
+
+        max_raw_id = max(int(e["id"]) for e in raw_events)
+        filtered, context, filter_trace = self.run_filters(
+            raw_events,
+            tz_name=store.tz.key,
+            window_hours=since_hours,
+        )
+
+        if adapter_meta is None:
+            output_kind = "filtered_event"
+            output_items: list[dict[str, Any]] = filtered
+        else:
+            if adapter_meta.watch_source:
+                context["watch_source"] = adapter_meta.watch_source
+            ok, adapted, err, _ = self._run_module(adapter_meta, filtered, context)
+            if not ok:
+                return {
+                    "ok": False,
+                    "view_id": view_id,
+                    "error": err,
+                    "filter_trace": filter_trace,
+                }
+            output_kind = adapter_meta.output_kind
+            output_items = adapted
+
+        raw_ts_by_id = {int(e["id"]): int(e["ts_ms"]) for e in raw_events if isinstance(e.get("id"), int)}
+        normalized = [
+            self._normalize_curated_row(
+                item, view_id=view_id, output_kind=output_kind, idx=i, raw_ts_by_id=raw_ts_by_id
+            )
+            for i, item in enumerate(output_items)
+        ]
+        counts = store.upsert_curated_events(
+            view_id,
+            normalized,
+            last_raw_id=max_raw_id,
+            pipeline_hash=p_hash,
+            raw_processed=len(raw_events),
+            reset=need_reset,
+        )
+        return {
+            "ok": True,
+            "view_id": view_id,
+            "output_kind": output_kind,
+            "rebuilt": need_reset,
+            "raw_processed": len(raw_events),
+            "filtered_count": len(filtered),
+            "written": counts["written"],
+            "total_stored": counts["total_stored"],
+            "last_raw_id": max_raw_id,
+            "pipeline_hash": p_hash,
+            "filter_trace": filter_trace,
+        }
+
+    @staticmethod
+    def _wrap_raw_fallback(ev: Mapping[str, Any]) -> dict[str, object]:
+        eid = int(ev.get("id") or 0)
+        return {
+            "origin": "raw_fallback",
+            "id": eid,
+            "event_id": str(ev.get("event_id") or ""),
+            "device_id": str(ev.get("device_id") or ""),
+            "adapter": str(ev.get("adapter") or ""),
+            "event_type": str(ev.get("event_type") or ""),
+            "ts_ms": int(ev.get("ts_ms") or 0),
+            "ts_iso": str(ev.get("ts_iso") or ""),
+            "package_name": str(ev.get("package_name") or ""),
+            "title": str(ev.get("title") or ""),
+            "summary": str(ev.get("summary") or ""),
+            "source_event_ids": [eid, eid] if eid > 0 else [],
+            "payload": ev.get("payload") if isinstance(ev.get("payload"), Mapping) else {},
+        }
+
+    def read_curated(
+        self,
+        store: Any,
+        *,
+        view_id: str = FILTERED_VIEW_ID,
+        adapter: str | None = None,
+        package_name: str | None = None,
+        device_id: str | None = None,
+        since_hours: float = 24.0,
+        limit: int = 50,
+        auto_materialize: bool = False,
+    ) -> dict[str, object]:
+        """读取已落库的过滤/投影事件；未做过滤、未落库或尚未同步的尾部事件自动回退使用原始 event。"""
+        # 1. 非 interaction 适配器（如 notification / foreground / media / device）未经过滤链，直接回退原始 event
+        if adapter is not None and adapter != "interaction":
+            raw = store.query_stream_events(
+                adapter=adapter,
+                package_name=package_name,
+                device_id=device_id,
+                since_hours=since_hours,
+                max_events=max(limit, 200),
+            )[-limit:]
+            items = [self._wrap_raw_fallback(e) for e in raw]
+            return {
+                "ok": True,
+                "view_id": view_id,
+                "adapter": adapter,
+                "mode": "raw_fallback",
+                "fallback_reason": "unfiltered_adapter",
+                "curated_count": 0,
+                "raw_fallback_count": len(items),
+                "items": items,
+            }
+
+        # 2. 若请求默认 filtered 视图且当前没有启用任何 Filter，直接回退原始 interaction event
+        if view_id == FILTERED_VIEW_ID and not self.has_active_filters():
+            raw = store.query_stream_events(
+                adapter="interaction",
+                package_name=package_name,
+                device_id=device_id,
+                since_hours=since_hours,
+                max_events=max(limit, 200),
+            )[-limit:]
+            items = [self._wrap_raw_fallback(e) for e in raw]
+            return {
+                "ok": True,
+                "view_id": view_id,
+                "adapter": "interaction",
+                "mode": "raw_fallback",
+                "fallback_reason": "no_active_filters",
+                "curated_count": 0,
+                "raw_fallback_count": len(items),
+                "items": items,
+            }
+
+        if auto_materialize:
+            mat = self.materialize(
+                store,
+                view_id=view_id,
+                since_hours=since_hours,
+                package_name=package_name,
+                device_id=device_id,
+            )
+            if not mat.get("ok"):
+                return mat
+
+        p_hash = self.pipeline_hash(view_id)
+        wm = store.get_pipeline_watermark(view_id)
+        if wm is None or str(wm.get("pipeline_hash") or "") != p_hash:
+            reason = "not_materialized" if wm is None else "pipeline_changed"
+            raw = store.query_stream_events(
+                adapter="interaction",
+                package_name=package_name,
+                device_id=device_id,
+                since_hours=since_hours,
+                max_events=max(limit, 200),
+            )[-limit:]
+            items = [self._wrap_raw_fallback(e) for e in raw]
+            return {
+                "ok": True,
+                "view_id": view_id,
+                "adapter": "interaction",
+                "mode": "raw_fallback",
+                "fallback_reason": reason,
+                "curated_count": 0,
+                "raw_fallback_count": len(items),
+                "watermark": wm,
+                "items": items,
+            }
+
+        curated = store.query_curated_events(
+            view_id=view_id,
+            package_name=package_name,
+            device_id=device_id,
+            since_hours=since_hours,
+            limit=limit,
+        )
+        # 尾部尚未落库的新原始事件自动回退拼接
+        tail_raw = store.query_stream_events(
+            adapter="interaction",
+            package_name=package_name,
+            device_id=device_id,
+            since_hours=since_hours,
+            after_id=int(wm["last_raw_id"]),
+            max_events=max(limit, 200),
+        )
+        tail_items = [self._wrap_raw_fallback(e) for e in tail_raw]
+
+        def _ts_key(row: dict[str, object]) -> int:
+            val = row.get("ts_ms")
+            return val if isinstance(val, int) else 0
+
+        merged: list[dict[str, object]] = list(curated) + tail_items
+        merged.sort(key=_ts_key)
+        if len(merged) > limit:
+            merged = merged[-limit:]
+
+        cur_cnt = sum(1 for x in merged if x.get("origin") == "curated")
+        raw_cnt = sum(1 for x in merged if x.get("origin") == "raw_fallback")
+        mode = "hybrid" if (cur_cnt > 0 and raw_cnt > 0) else ("curated" if cur_cnt > 0 else "raw_fallback")
+        return {
+            "ok": True,
+            "view_id": view_id,
+            "adapter": "interaction",
+            "mode": mode,
+            "curated_count": cur_cnt,
+            "raw_fallback_count": raw_cnt,
+            "watermark": wm,
+            "items": merged,
         }

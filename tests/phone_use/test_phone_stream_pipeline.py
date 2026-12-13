@@ -324,3 +324,148 @@ def adapt(events, context):
         pipe_tool.invoke("k7", {"action": "configure", "module_id": BUILTIN_DENOISE_ID, "enabled": False})
     )
     assert res_dis_builtin.outcome == "success"
+
+
+def test_curated_persistence_and_raw_fallback(tmp_path: Path) -> None:
+    store = PhoneEventStore(tmp_path)
+    pipeline = StreamPipeline(tmp_path)
+    events_tool = PhoneEventsTool(store, pipeline)
+    pipe_tool = PhonePipelineTool(store, pipeline)
+
+    now_ms = int(time.time() * 1000)
+
+    def _ev(eid: str, ts_ms: int, pkg: str, et: str, payload: dict[str, object]) -> dict[str, object]:
+        return {
+            "event_id": eid,
+            "ts_ms": ts_ms,
+            "adapter": "interaction",
+            "event_type": et,
+            "rule_id": "",
+            "package_name": pkg,
+            "title": et,
+            "summary": et,
+            "payload": payload,
+        }
+
+    store.ingest_events(
+        "pixel-9",
+        [
+            _ev("ui2:p1", now_ms - 60_000, "com.qidian.QDReader", "state", {"state": "20%"}),
+            _ev("ui2:p2", now_ms - 50_000, "com.qidian.QDReader", "click", {"control": "定时关闭", "minutes": 60}),
+            _ev("ui2:p3", now_ms - 40_000, "tv.danmaku.bili", "edit", {"control_id": "search", "text": "cs2"}),
+            _ev("ui2:p4", now_ms - 39_000, "tv.danmaku.bili", "edit", {"control_id": "search", "text": "cs2 major"}),
+            {
+                "event_id": "notif:1",
+                "ts_ms": now_ms - 35_000,
+                "adapter": "notification",
+                "event_type": "posted",
+                "rule_id": "wechat-notifications",
+                "package_name": "com.tencent.mm",
+                "title": "群聊",
+                "summary": "晚上打球吗",
+                "payload": {"text": "晚上打球吗"},
+            },
+        ],
+    )
+
+    # 1. 尚未落库前读 curated -> 自动回退原始流
+    r0 = asyncio.run(events_tool.invoke("c0", {"action": "curated", "since_hours": 1.0}))
+    assert r0.outcome == "success"
+    b0 = json.loads(r0.parts[0].value)
+    assert b0["mode"] == "raw_fallback"
+    assert b0["fallback_reason"] == "not_materialized"
+    assert b0["curated_count"] == 0
+    assert b0["raw_fallback_count"] == 4
+    assert all(x["origin"] == "raw_fallback" for x in b0["items"])
+
+    # 2. 落库 filtered 视图 + session_digest 视图
+    m1 = asyncio.run(pipe_tool.invoke("m1", {"action": "materialize", "view_id": "filtered", "since_hours": 1.0}))
+    assert m1.outcome == "success"
+    mb1 = json.loads(m1.parts[0].value)
+    assert mb1["ok"] is True
+    assert mb1["raw_processed"] == 4
+    assert mb1["written"] == 2  # state 20% 被滤掉，两条 edit 合并为 1 条
+    assert mb1["total_stored"] == 2
+
+    m2 = asyncio.run(
+        pipe_tool.invoke("m2", {"action": "materialize", "view_id": BUILTIN_DIGEST_ID, "since_hours": 1.0})
+    )
+    assert m2.outcome == "success"
+    mb2 = json.loads(m2.parts[0].value)
+    assert mb2["ok"] is True
+    assert mb2["total_stored"] == 2
+
+    r_dig = asyncio.run(events_tool.invoke("c1d", {"action": "curated", "view_id": BUILTIN_DIGEST_ID, "since_hours": 1.0}))
+    b_dig = json.loads(r_dig.parts[0].value)
+    assert b_dig["mode"] == "curated"
+    assert b_dig["curated_count"] == 2
+    assert b_dig["items"][0]["package_name"] in ("com.qidian.QDReader", "tv.danmaku.bili")
+
+    # 幂等增量重跑应为 0 新增
+    m1_again = asyncio.run(pipe_tool.invoke("m1b", {"action": "materialize", "view_id": "filtered", "since_hours": 1.0}))
+    assert json.loads(m1_again.parts[0].value)["raw_processed"] == 0
+
+    # 读取已落库的 curated 视图
+    r1 = asyncio.run(events_tool.invoke("c1", {"action": "curated", "view_id": "filtered", "since_hours": 1.0}))
+    b1 = json.loads(r1.parts[0].value)
+    assert b1["mode"] == "curated"
+    assert b1["curated_count"] == 2
+    assert b1["raw_fallback_count"] == 0
+    assert all(x["origin"] == "curated" for x in b1["items"])
+
+    # 3. 落库后再来新原始事件 -> 混合返回：历史走 curated，新增尾部自动回退 raw_fallback
+    store.ingest_events(
+        "pixel-9",
+        [
+            _ev("ui2:p5", now_ms - 5_000, "tv.danmaku.bili", "click", {"control": "播放"}),
+        ],
+    )
+    r2 = asyncio.run(events_tool.invoke("c2", {"action": "curated", "view_id": "filtered", "since_hours": 1.0}))
+    b2 = json.loads(r2.parts[0].value)
+    assert b2["mode"] == "hybrid"
+    assert b2["curated_count"] == 2
+    assert b2["raw_fallback_count"] == 1
+    assert b2["items"][-1]["origin"] == "raw_fallback"
+    assert b2["items"][-1]["event_id"] == "ui2:p5"
+
+    # storage 统计能看到 gap > 0
+    st = json.loads(asyncio.run(pipe_tool.invoke("s1", {"action": "storage"})).parts[0].value)
+    filtered_stat = next(v for v in st["materialized_views"] if v["view_id"] == "filtered")
+    assert filtered_stat["pending_raw_id_gap"] > 0
+    assert filtered_stat["up_to_date"] is False
+
+    # 增量同步吸收尾部事件
+    m3 = asyncio.run(pipe_tool.invoke("m3", {"action": "materialize", "view_id": "filtered", "since_hours": 1.0}))
+    mb3 = json.loads(m3.parts[0].value)
+    assert mb3["raw_processed"] == 1
+    assert mb3["total_stored"] == 3
+
+    # 4. 非 interaction 适配器未做过滤 -> 直接回退原始 notification event
+    r_notif = asyncio.run(
+        events_tool.invoke("c3", {"action": "curated", "adapter": "notification", "since_hours": 1.0})
+    )
+    b_notif = json.loads(r_notif.parts[0].value)
+    assert b_notif["mode"] == "raw_fallback"
+    assert b_notif["fallback_reason"] == "unfiltered_adapter"
+    assert b_notif["raw_fallback_count"] == 1
+    assert b_notif["items"][0]["package_name"] == "com.tencent.mm"
+
+    # 5. 禁用所有 Filter -> 自动回退原始流，且 materialize 不重复落库
+    pipeline.configure_module(BUILTIN_DENOISE_ID, enabled=False)
+    r_nofilter = asyncio.run(events_tool.invoke("c4", {"action": "curated", "view_id": "filtered", "since_hours": 1.0}))
+    b_nofilter = json.loads(r_nofilter.parts[0].value)
+    assert b_nofilter["mode"] == "raw_fallback"
+    assert b_nofilter["fallback_reason"] == "no_active_filters"
+    assert b_nofilter["raw_fallback_count"] == 5
+
+    m_pass = asyncio.run(pipe_tool.invoke("m4", {"action": "materialize", "view_id": "filtered", "since_hours": 1.0}))
+    mb_pass = json.loads(m_pass.parts[0].value)
+    assert mb_pass["mode"] == "raw_passthrough"
+
+    # 6. PhoneInformationProvider 也能直接读 curated_events
+    provider = PhoneInformationProvider(store, pipeline)
+    desc = asyncio.run(provider.describe())
+    assert "curated_events" in desc["queries"]
+    ui_cur = asyncio.run(provider.query("curated_events", {"view_id": "filtered", "since_hours": 1.0}))
+    assert ui_cur["ok"] is True
+    assert ui_cur["mode"] == "raw_fallback"

@@ -35,6 +35,7 @@ from .events import (
 from .pipeline import (
     BUILTIN_DIGEST_ID,
     BUILTIN_WATCH_SESSIONS_ID,
+    FILTERED_VIEW_ID,
     ModuleRole,
     StreamPipeline,
 )
@@ -390,11 +391,20 @@ class PhoneDevicesTool:
 
 class PhoneEventsInput(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=False)
-    action: Literal["recent_events", "app_sessions", "current_state", "digest", "watch_events", "raw_range"] = Field(
+    action: Literal[
+        "recent_events",
+        "app_sessions",
+        "current_state",
+        "curated",
+        "digest",
+        "watch_events",
+        "raw_range",
+    ] = Field(
         default="recent_events",
         description=(
             "recent_events（查询最近原始事件）、app_sessions（前台应用会话时长）、current_state（最近一次前台/媒体/设备状态）、"
-            "digest（经已启用 Filter+Adapter 降噪压缩后的 Agent 专用视图，附 source_event_ids 血缘）、"
+            "curated（读取已落库保存的过滤/投影事件，未过滤或未落库的新增尾部事件自动回退返回原始 event）、"
+            "digest（经已启用 Filter+Adapter 实时降噪压缩后的 Agent 专用视图，附 source_event_ids 血缘）、"
             "watch_events（只读预览 Watch 宽类型事件产出，不投递）、"
             "raw_range（按 start_id/end_id 或 event_ids 回查原始流原文）"
         ),
@@ -404,6 +414,16 @@ class PhoneEventsInput(BaseModel):
     device_id: str | None = Field(default=None, min_length=1, max_length=128)
     since_hours: float = Field(default=24.0, gt=0, le=720.0)
     limit: int = Field(default=30, ge=1, le=100)
+    view_id: str | None = Field(
+        default=None,
+        min_length=2,
+        max_length=64,
+        description="curated 读取的落库视图 ID（默认 'filtered'，也可填已落库的 Adapter ID 如 'builtin.session_digest'）",
+    )
+    auto_materialize: bool = Field(
+        default=False,
+        description="curated：是否在读取前顺带把增量原始事件落库同步到 curated_events（默认 false，未落库部分自动回退原始流）",
+    )
     view_adapter: str | None = Field(
         default=None,
         min_length=2,
@@ -514,6 +534,25 @@ class PhoneEventsTool:
                     limit=limit,
                 )
             )
+        elif action == "curated":
+            if self._pipeline is None:
+                return Result("error", (ContentPart("text", "当前实例未初始化流式降噪管线"),))
+            view_id_arg = arguments.get("view_id")
+            target_view = view_id_arg if isinstance(view_id_arg, str) else FILTERED_VIEW_ID
+            auto_mat = bool(arguments.get("auto_materialize", False))
+            pipeline = self._pipeline
+            data = await run_file_io(
+                lambda: pipeline.read_curated(
+                    self._store,
+                    view_id=target_view,
+                    adapter=adapter,
+                    package_name=package_name,
+                    device_id=device_id,
+                    since_hours=since_hours,
+                    limit=limit,
+                    auto_materialize=auto_mat,
+                )
+            )
         elif action in ("digest", "watch_events"):
             if self._pipeline is None:
                 return Result("error", (ContentPart("text", "当前实例未初始化流式降噪管线"),))
@@ -566,6 +605,8 @@ class PhonePipelineInput(BaseModel):
         "history",
         "configure",
         "remove",
+        "materialize",
+        "storage",
         "dispatch_watch",
     ] = Field(
         description=(
@@ -575,6 +616,8 @@ class PhonePipelineInput(BaseModel):
             "show（查看源码）、history（版本历史）、"
             "configure（启停 enabled、调优先级 order、切换 emit_to_watch 或回滚 version）、"
             "remove（删除自定义模块）、"
+            "materialize（将过滤后事件或指定 Adapter 产出持久化落库到 curated_events，支持增量与 rebuild）、"
+            "storage（查看原始流与 curated_events 落库统计和水位线）、"
             "dispatch_watch（将 watch_event Adapter 产出投递到 Watch，支持 dry_run 预览）"
         )
     )
@@ -583,6 +626,16 @@ class PhonePipelineInput(BaseModel):
         min_length=2,
         max_length=64,
         description="模块 ID（save/show/history/configure/remove/dispatch_watch 必填；自定义不能以 builtin. 开头）",
+    )
+    view_id: str | None = Field(
+        default=None,
+        min_length=2,
+        max_length=64,
+        description="materialize 目标视图 ID（默认 'filtered' 保存过滤后事件；也可填 Adapter ID 如 'builtin.session_digest'）",
+    )
+    rebuild: bool = Field(
+        default=False,
+        description="materialize：是否清空旧落库并按 since_hours 全量重算（默认 false 走增量水位线）",
     )
     role: ModuleRole | None = Field(
         default=None,
@@ -689,6 +742,43 @@ class PhonePipelineTool:
 
         if action == "remove":
             res = await run_file_io(lambda: self._pipeline.remove_module(cast(str, params.module_id)))
+            return Result(
+                "success" if res.get("ok") else "error",
+                (ContentPart("text", json.dumps(res, ensure_ascii=False, indent=2)),),
+            )
+
+        if action == "storage":
+            def _storage_report() -> dict[str, object]:
+                stats = self._store.curated_storage_stats()
+                views = stats.get("materialized_views")
+                if isinstance(views, list):
+                    for item in views:
+                        if isinstance(item, dict):
+                            vid = str(item.get("view_id") or "")
+                            cur_hash = self._pipeline.pipeline_hash(vid)
+                            item["current_pipeline_hash"] = cur_hash
+                            item["up_to_date"] = (
+                                str(item.get("pipeline_hash") or "") == cur_hash
+                                and int(item.get("pending_raw_id_gap") or 0) == 0
+                            )
+                stats["has_active_filters"] = self._pipeline.has_active_filters()
+                return stats
+
+            res = await run_file_io(_storage_report)
+            return Result("success", (ContentPart("text", json.dumps(res, ensure_ascii=False, indent=2)),))
+
+        if action == "materialize":
+            target_view = params.view_id or params.module_id or FILTERED_VIEW_ID
+            res = await run_file_io(
+                lambda: self._pipeline.materialize(
+                    self._store,
+                    view_id=target_view,
+                    since_hours=params.since_hours,
+                    rebuild=params.rebuild,
+                    package_name=params.package_name,
+                    device_id=params.device_id,
+                )
+            )
             return Result(
                 "success" if res.get("ok") else "error",
                 (ContentPart("text", json.dumps(res, ensure_ascii=False, indent=2)),),
