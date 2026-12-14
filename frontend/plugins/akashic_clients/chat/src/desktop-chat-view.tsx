@@ -226,7 +226,7 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
           {hasMessages ? <ThreadFind {...find} host={findHost} revision={`${timelineMessages.length}:${timelineMessages.at(-1)?.id ?? ""}`} /> : null}
           {hasMessages ? <MessageSelectionLayer sessionId={activeSessionId} /> : null}
           {hasMessages ? <MessageMenuHost /> : null}
-          <NarrowReadingChrome />
+          <NarrowReadingChrome key={activeSessionId} />
           <ToggleKeepsPlace />
           <ReadingReturnButton generating={isGeneratingChatStatus(status)} inHistory={!!historyWindow}
             onReturn={() => { find.session.setOpen(false); controller.historyWindow.close(); }} />

@@ -654,23 +654,38 @@ export function NarrowReadingChrome() {
 
     let last = scroller.scrollTop;
     let touchedAt = Number.NEGATIVE_INFINITY;
-    // 只认用户手势带来的滚动（含松手后的惯性）；贴底跟随、加载定位等程序滚动不收起标题栏。
-    const onInput = () => { touchedAt = performance.now(); };
+    let direction = 0;
+    let touchY = 0;
+    // 在顶部补页时 scrollTop 会增加一整页，即使手势一直在向上翻。只认与手势同向的滚动。
+    const intent = (delta: number) => {
+      if (!delta) return;
+      direction = Math.sign(delta);
+      touchedAt = performance.now();
+    };
+    const wheel = (event: WheelEvent) => intent(event.deltaY);
+    const touch = (event: TouchEvent) => {
+      if (event.touches.length !== 1) return;
+      const y = event.touches[0].clientY;
+      if (event.type === "touchmove") intent(touchY - y);
+      touchY = y;
+    };
     const onScroll = () => {
       const top = scroller.scrollTop;
       const delta = top - last;
       last = top;
       if (!isNarrowSurface(main) || top < 64) main.classList.remove("is-reading");
-      else if (performance.now() - touchedAt > 1200) return;
-      else if (delta > 8) main.classList.add("is-reading");
-      else if (delta < -8) main.classList.remove("is-reading");
+      else if (performance.now() - touchedAt <= 1200 && delta * direction > 8) {
+        main.classList.toggle("is-reading", direction > 0);
+      }
     };
-    // 轻点没有 touchmove，不会把随后到来的程序滚动误认为用户在下滑。
-    const inputs = ["touchmove", "wheel"] as const;
-    inputs.forEach((type) => scroller.addEventListener(type, onInput, { passive: true }));
+    scroller.addEventListener("wheel", wheel, { passive: true });
+    scroller.addEventListener("touchstart", touch, { passive: true });
+    scroller.addEventListener("touchmove", touch, { passive: true });
     scroller.addEventListener("scroll", onScroll, { passive: true });
     return () => {
-      inputs.forEach((type) => scroller.removeEventListener(type, onInput));
+      scroller.removeEventListener("wheel", wheel);
+      scroller.removeEventListener("touchstart", touch);
+      scroller.removeEventListener("touchmove", touch);
       scroller.removeEventListener("scroll", onScroll);
       ro?.disconnect();
       main.classList.remove("is-reading");

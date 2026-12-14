@@ -456,6 +456,20 @@ async function measureDesktopResponsive(browserInstance, origin) {
     || metric.composerVisible !== 1) {
     throw new Error(`narrow desktop interaction contract failed: ${JSON.stringify(metric)}`);
   }
+  // 向上滚动触发自动补页。锚点补偿会增大 scrollTop，不能因此藏起导航。
+  const scroller = page.locator(".conversation-scroll");
+  await scroller.hover();
+  await page.mouse.wheel(0, -await scroller.evaluate((node) => node.scrollHeight));
+  await page.locator('[data-message-id="desktop-rich-0"]').waitFor({ state: "attached" });
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  if (!await navigationTrigger.evaluate((node) => node.getBoundingClientRect().top >= 0)) {
+    throw new Error("上翻补页后导航入口移出了视口");
+  }
+  await page.locator('.reading-return[data-state="open"]').click();
+  await page.waitForFunction(() => {
+    const top = document.querySelector('[data-message-id="desktop-rich-98"]')?.getBoundingClientRect().top;
+    return top >= 0 && top < window.innerHeight / 2;
+  });
   await context.close();
   return metric;
 }
