@@ -254,26 +254,31 @@ async function measureDesktopLongHistory(browserInstance, desktopOutput) {
   try {
     const page = await context.newPage();
     await installPerformanceProbe(page);
-    // 直达链接恢复中，输入框须一直留在底部。逐帧检查，避免漏掉只闪一帧的首页。
-    await page.addInitScript(() => {
-      const check = () => {
-        if (document.querySelector(".composer-wrap.home")) performance.mark("chat-home-flash");
-        else if (!document.querySelector(".web-message-anchor")) requestAnimationFrame(check);
-      };
-      requestAnimationFrame(check);
-    });
+    // 直达时逐帧检查，不能先闪回新会话首页或先显示回答末尾。
+    const latestSelector = '[data-message-seq="9998"]';
+    await page.addInitScript((selector) => {
+      window.__firstQuestionTop = new Promise((resolve) => {
+        const check = () => {
+          const question = document.querySelector(selector);
+          if (document.querySelector(".composer-wrap.home")) resolve(null);
+          else if (question) resolve(question.getBoundingClientRect().top);
+          else requestAnimationFrame(check);
+        };
+        requestAnimationFrame(check);
+      });
+    }, latestSelector);
     await page.goto(`${server.origin}/chat?akashic_perf=1&session=perf-session-plain`, { waitUntil: "domcontentloaded" });
-    const latest = page.locator('[data-message-seq="9998"]');
+    const latest = page.locator(latestSelector);
     await latest.locator(".user-bubble").waitFor();
-    if (await page.evaluate(() => performance.getEntriesByName("chat-home-flash").length)) {
-      throw new Error("直达已有会话时闪现了新会话首页");
-    }
+    const firstTop = await page.evaluate(() => window.__firstQuestionTop);
+    if (firstTop === null) throw new Error("直达已有会话时闪现了新会话首页");
     const metric = await readPerformanceProbe(page, 0, ".web-message-anchor");
     // 1. 不动滚轮，最近一百轮也应当可达。短回答仍从最新提问开始读。
     await page.locator(".web-message-anchor[data-user-input]").nth(99).waitFor({ state: "attached" });
     const top = (row) => row.evaluate((node) => node.getBoundingClientRect().top);
     const latestTop = await top(latest);
     if (latestTop <= 0 || latestTop >= 100) throw new Error("预读后最新提问偏离阅读区");
+    if (Math.abs(firstTop - latestTop) > 2) throw new Error("最新提问从首帧到预读完成发生跳动");
     const first = Number(await page.locator("[data-message-seq]").first().getAttribute("data-message-seq"));
     if (first === 0) throw new Error("打开会话不应整段拉取一万条消息");
     // 2. 请求发出后继续向下读，直到上一轮真的排版完再比较当前消息的位置。
@@ -296,7 +301,7 @@ async function measureDesktopLongHistory(browserInstance, desktopOutput) {
     if (Math.abs(await top(anchor) - before) > 2) throw new Error("补页覆盖了用户在等待期间的滚动");
     // 3. 经过远距离跳转，最新一轮的落点应和打开时一致。
     await page.getByRole("button", { name: "回到最新一轮开头" }).click();
-    await page.waitForFunction((y) => Math.abs(document.querySelector('[data-message-seq="9998"]').getBoundingClientRect().top - y) < 2, latestTop);
+    await page.waitForFunction(([selector, y]) => Math.abs(document.querySelector(selector).getBoundingClientRect().top - y) < 2, [latestSelector, latestTop]);
     return metric;
   } finally {
     resume.resolve();

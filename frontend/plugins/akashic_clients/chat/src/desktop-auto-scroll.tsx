@@ -928,7 +928,7 @@ export function SessionReadingMemory({ sessionId, ready }: { sessionId: string; 
       const anchor = latestTurnStart(scroller);
       return anchor ? { scroller, anchor } : null;
     };
-    // 2. 同一次提交里贴底逻辑还拿着"正在贴底"的旧状态会再调一次 scrollToBottom；定位放到之后的帧里逐帧压回。
+    // 2. 定位之后仍可能有排版变化，逐帧校正，直到用户接管滚动。
     let frames = 0;
     let touched = false;
     let cancelled = false;
@@ -968,7 +968,9 @@ export function SessionReadingMemory({ sessionId, ready }: { sessionId: string; 
       }
       frame = window.requestAnimationFrame(step);
     };
-    frame = window.requestAnimationFrame(step);
+    // 首次打开在绘制前定位。恢复旧行可能需要同步挂载正文，等提交结束再做。
+    if (target.kind === "last-turn") step();
+    else frame = window.requestAnimationFrame(step);
     return () => {
       cancelled = true;
       window.cancelAnimationFrame(frame);

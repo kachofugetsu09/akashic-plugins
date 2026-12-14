@@ -1136,8 +1136,9 @@ export function useDesktopChatController() {
     // 空白页只订阅目录，没有旧正文跟随；首次进入会话可以复用已有连接。
     // 连接健康时会话间切换也只换跟随：服务端收到新 session.follow 会先排空上一会话的订阅
     // （web_chat._follow_session），整链重连会把目录刷新、插件基线与活动订阅全部重取一遍。
-    if (activeSessionRef.current) {
-      if (socketRef.current?.readyState === WebSocket.OPEN) invalidatePluginUiSession(activeSessionRef.current);
+    const previous = activeSessionRef.current;
+    if (previous) {
+      if (socketRef.current?.readyState === WebSocket.OPEN) invalidatePluginUiSession(previous);
       else closeConnection();
     }
     activeSessionRef.current = sessionId;
@@ -1164,11 +1165,8 @@ export function useDesktopChatController() {
     const initialAvailable = reuseReply ? cachedReply.available : null;
     replyActivitiesRef.current = initialActivities;
     setStopPending(false);
-    // 点击侧栏当帧仅同步更新 pendingSessionId（立即给侧栏加载/选中反馈）并发起网络请求；
-    // activeSessionId 与消息树、replyTarget、deleted、分页游标在同一 transition 原子提交，
-    // 既避免大 DOM 同步卸载阻塞 DIV.onclick（#2317），又确保不会把旧会话操作误发到新会话。
     setPendingSessionId(sessionId);
-    startTransition(() => {
+    const showSession = () => {
       // 直达链接和消息树一起提交。提前清掉请求会让输入框短暂回到新会话首页。
       setRequestedSessionId("");
       setActiveSessionId(sessionId);
@@ -1183,7 +1181,11 @@ export function useDesktopChatController() {
       setHistoryBeforeSeq(cached?.beforeSeq ?? null);
       setHistoryHasMore(cached?.hasMore ?? false);
       setReplyTarget(replyTargetsRef.current.get(sessionId) ?? null);
-    });
+    };
+    // 切换时延后卸载旧消息，先让侧栏响应点击（#2317）。首次打开没有旧树，
+    // 直接提交会话，避免快速响应赶在路由之前显示，先贴底再跳回提问。
+    if (previous) startTransition(showSession);
+    else showSession();
     void (cachedFollowable ? Promise.resolve() : loadMessages(sessionId))
       .catch(reportHistoryError)
       .finally(() => {
