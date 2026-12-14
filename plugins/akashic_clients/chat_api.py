@@ -45,7 +45,32 @@ from .services import ArtifactStorePort as ChannelAttachmentArtifactStore
 from .web_chat import MAX_UPLOAD_BYTES, WebChatChannel
 
 
-_BYTE_RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
+_BYTE_RANGE_RE = re.compile(r"^bytes=(\d{0,18})-(\d{0,18})$", re.IGNORECASE)
+
+
+def _etag_matches_if_none_match(header: str, etag: str) -> bool:
+    """Weak ETag comparison for HTTP If-None-Match (RFC 9110 §13.1.2)."""
+    if not header:
+        return False
+    for raw_item in header.split(","):
+        item = raw_item.strip()
+        if item == "*":
+            return True
+        if item.startswith("W/"):
+            item = item[2:].strip()
+        if item == etag:
+            return True
+    return False
+
+
+def _if_range_allows_range(header: str | None, etag: str) -> bool:
+    """Strong ETag comparison for HTTP If-Range (RFC 9110 §13.1.5)."""
+    if header is None or not header.strip():
+        return True
+    candidate = header.strip()
+    if candidate.startswith("W/"):
+        return False
+    return candidate == etag
 
 
 def _parse_single_byte_range(
@@ -667,15 +692,15 @@ def create_chat_app(
         etag = f'"{artifact_id}"'
         headers["Cache-Control"] = "private, no-cache"
         headers["ETag"] = etag
-        range_header = request.headers.get("range")
-        if not range_header and etag in (item.strip() for item in request.headers.get("if-none-match", "").split(",")):
+        if _etag_matches_if_none_match(request.headers.get("if-none-match", ""), etag):
             return Response(
                 status_code=304,
                 headers={"Accept-Ranges": "bytes", "Cache-Control": headers["Cache-Control"], "ETag": etag},
             )
         content_type = media_type or "application/octet-stream"
         total = len(data)
-        if range_header:
+        range_header = request.headers.get("range")
+        if range_header and _if_range_allows_range(request.headers.get("if-range"), etag):
             parsed = _parse_single_byte_range(range_header, total)
             if parsed == "unsatisfiable":
                 return Response(

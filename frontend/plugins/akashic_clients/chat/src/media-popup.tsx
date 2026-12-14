@@ -1,4 +1,5 @@
 import { useEffect } from "react";
+import { claimActiveMedia, releaseActiveMedia } from "./audio-attachment";
 import { chatPortalRoot } from "./chat-layout";
 
 export interface MediaPopupItem {
@@ -58,6 +59,10 @@ export function openMediaPopup(item: MediaPopupItem): void {
     media.controls = true;
     media.playsInline = true;
     media.autoplay = true;
+    media.addEventListener("play", () => claimActiveMedia(media));
+    media.addEventListener("pause", () => releaseActiveMedia(media));
+    media.addEventListener("ended", () => releaseActiveMedia(media));
+    claimActiveMedia(media);
   } else {
     media.alt = item.label;
   }
@@ -72,11 +77,15 @@ export function openMediaPopup(item: MediaPopupItem): void {
     dialog.close();
   });
   dialog.addEventListener("close", () => {
-    if (media instanceof HTMLVideoElement) media.pause();
+    if (media instanceof HTMLVideoElement) {
+      media.pause();
+      releaseActiveMedia(media);
+    }
     dialog.remove();
   }, { once: true });
   chatPortalRoot().append(dialog);
   dialog.showModal();
+  closeBtn.focus();
 }
 
 const REPLY_IMAGE_SCOPE = ".agent-content, .process-markdown";

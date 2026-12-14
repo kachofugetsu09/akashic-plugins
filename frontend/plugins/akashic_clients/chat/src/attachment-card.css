@@ -548,7 +548,7 @@ video.ak-attachment__image { opacity: 1; }
   align-items: center;
   border-radius: var(--ak-radius-xs);
   cursor: pointer;
-  touch-action: none;
+  touch-action: pan-y pinch-zoom;
   user-select: none;
 }
 .ak-audio-card[data-broken] .ak-audio-card__wave { cursor: default; opacity: 0.45; }
@@ -565,7 +565,7 @@ video.ak-attachment__image { opacity: 1; }
   flex: 1;
   height: 100%;
   border-radius: var(--ak-radius-full);
-  background: color-mix(in oklab, var(--ak-ink-primary) 24%, transparent);
+  background: color-mix(in oklab, var(--ak-ink-primary) 32%, transparent);
   transform-origin: center;
   transition: transform var(--ak-sys-duration-expand) var(--ak-sys-motion-standard);
 }
@@ -573,7 +573,15 @@ video.ak-attachment__image { opacity: 1; }
   background: var(--ak-rule-focus);
 }
 .ak-audio-card__bar[data-state="hover"] {
-  background: color-mix(in oklab, var(--ak-rule-focus) 48%, color-mix(in oklab, var(--ak-ink-primary) 24%, transparent));
+  background: color-mix(in oklab, var(--ak-rule-focus) 52%, color-mix(in oklab, var(--ak-ink-primary) 32%, transparent));
+}
+
+@media (pointer: coarse) {
+  .ak-audio-card__rate,
+  .ak-audio-card__download {
+    min-width: 34px;
+    min-height: 34px;
+  }
 }
 
 .ak-audio-card__cursor {

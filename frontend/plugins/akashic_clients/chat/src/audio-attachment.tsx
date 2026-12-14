@@ -10,26 +10,58 @@ import {
 } from "react";
 
 const BAR_COUNT = 44;
-const MAX_WAVEFORM_BYTES = 20 * 1024 * 1024;
+const MAX_WAVEFORM_BYTES = 12 * 1024 * 1024;
+const MAX_WAVEFORM_CACHE_ENTRIES = 128;
+const MAX_DECODE_CONCURRENCY = 2;
 const PLAYBACK_RATES = [1, 1.25, 1.5, 2] as const;
 
-// 全局单活协调器：在消息流里连续试听多段语音时，播放新的一段自动暂停前一段。
-let activeAudio: HTMLAudioElement | null = null;
+// 全局单活媒体协调器：消息流里连续试听多段语音，或打开视频灯箱时，新起播的媒体自动暂停前一个。
+let activeMedia: HTMLMediaElement | null = null;
 
-function claimActiveAudio(element: HTMLAudioElement): void {
-  if (activeAudio && activeAudio !== element && !activeAudio.paused) {
-    activeAudio.pause();
+export function claimActiveMedia(element: HTMLMediaElement): void {
+  if (activeMedia && activeMedia !== element && !activeMedia.paused) {
+    activeMedia.pause();
   }
-  activeAudio = element;
+  activeMedia = element;
 }
 
-function releaseActiveAudio(element: HTMLAudioElement): void {
-  if (activeAudio === element) activeAudio = null;
+export function releaseActiveMedia(element: HTMLMediaElement): void {
+  if (activeMedia === element) activeMedia = null;
 }
 
-// 解码缓存：同一音频地址只算一次波形，切会话或重渲染直接复用。
+// 解码缓存（LRU 上限）与并发队列：同一音频地址只算一次波形，限制峰值解码并发。
 const waveformCache = new Map<string, number[]>();
 const waveformInflight = new Map<string, Promise<number[] | null>>();
+let activeDecodes = 0;
+const decodeWaiters: Array<() => void> = [];
+
+function acquireDecodeSlot(): Promise<void> {
+  if (activeDecodes < MAX_DECODE_CONCURRENCY) {
+    activeDecodes += 1;
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    decodeWaiters.push(() => {
+      activeDecodes += 1;
+      resolve();
+    });
+  });
+}
+
+function releaseDecodeSlot(): void {
+  activeDecodes = Math.max(0, activeDecodes - 1);
+  const next = decodeWaiters.shift();
+  if (next) next();
+}
+
+function rememberWaveform(url: string, bars: number[]): void {
+  if (waveformCache.has(url)) waveformCache.delete(url);
+  waveformCache.set(url, bars);
+  if (waveformCache.size > MAX_WAVEFORM_CACHE_ENTRIES) {
+    const oldest = waveformCache.keys().next().value;
+    if (oldest !== undefined) waveformCache.delete(oldest);
+  }
+}
 
 function fallbackWaveform(seedKey: string): number[] {
   let hash = 2166136261;
@@ -50,7 +82,7 @@ function fallbackWaveform(seedKey: string): number[] {
   return bars;
 }
 
-async function decodeWaveform(url: string): Promise<number[] | null> {
+async function decodeWaveform(url: string, signal: AbortSignal): Promise<number[] | null> {
   const cached = waveformCache.get(url);
   if (cached) return cached;
   let pending = waveformInflight.get(url);
@@ -59,44 +91,50 @@ async function decodeWaveform(url: string): Promise<number[] | null> {
       const AudioCtx = window.AudioContext
         ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
       if (!AudioCtx) return null;
-      const response = await fetch(url);
-      if (!response.ok) return null;
-      const contentLength = Number(response.headers.get("content-length") ?? "0");
-      if (contentLength > MAX_WAVEFORM_BYTES) return null;
-      const buffer = await response.arrayBuffer();
-      if (buffer.byteLength === 0 || buffer.byteLength > MAX_WAVEFORM_BYTES) return null;
-      const context = new AudioCtx();
+      await acquireDecodeSlot();
       try {
-        const decoded = await context.decodeAudioData(buffer.slice(0));
-        const channel = decoded.getChannelData(0);
-        if (channel.length === 0) return null;
-        const step = Math.max(1, Math.floor(channel.length / BAR_COUNT));
-        const raw: number[] = [];
-        let peak = 0;
-        for (let i = 0; i < BAR_COUNT; i += 1) {
-          const start = i * step;
-          const end = Math.min(channel.length, start + step);
-          let sumSq = 0;
-          const stride = Math.max(1, Math.floor((end - start) / 256));
-          let count = 0;
-          for (let j = start; j < end; j += stride) {
-            const sample = channel[j];
-            sumSq += sample * sample;
-            count += 1;
+        if (signal.aborted) return null;
+        const response = await fetch(url, { signal });
+        if (!response.ok) return null;
+        const contentLength = Number(response.headers.get("content-length") ?? "0");
+        if (contentLength > MAX_WAVEFORM_BYTES) return null;
+        const buffer = await response.arrayBuffer();
+        if (signal.aborted || buffer.byteLength === 0 || buffer.byteLength > MAX_WAVEFORM_BYTES) return null;
+        const context = new AudioCtx();
+        try {
+          const decoded = await context.decodeAudioData(buffer.slice(0));
+          const channel = decoded.getChannelData(0);
+          if (channel.length === 0) return null;
+          const step = Math.max(1, Math.floor(channel.length / BAR_COUNT));
+          const raw: number[] = [];
+          let peak = 0;
+          for (let i = 0; i < BAR_COUNT; i += 1) {
+            const start = i * step;
+            const end = Math.min(channel.length, start + step);
+            let sumSq = 0;
+            const stride = Math.max(1, Math.floor((end - start) / 256));
+            let count = 0;
+            for (let j = start; j < end; j += stride) {
+              const sample = channel[j];
+              sumSq += sample * sample;
+              count += 1;
+            }
+            const rms = count > 0 ? Math.sqrt(sumSq / count) : 0;
+            raw.push(rms);
+            if (rms > peak) peak = rms;
           }
-          const rms = count > 0 ? Math.sqrt(sumSq / count) : 0;
-          raw.push(rms);
-          if (rms > peak) peak = rms;
+          const scale = peak > 0.001 ? peak : 1;
+          const normalized = raw.map((value) => {
+            const shaped = Math.pow(Math.min(1, value / scale), 0.72);
+            return Number((0.16 + shaped * 0.84).toFixed(3));
+          });
+          rememberWaveform(url, normalized);
+          return normalized;
+        } finally {
+          await context.close().catch(() => undefined);
         }
-        const scale = peak > 0.001 ? peak : 1;
-        const normalized = raw.map((value) => {
-          const shaped = Math.pow(Math.min(1, value / scale), 0.72);
-          return Number((0.16 + shaped * 0.84).toFixed(3));
-        });
-        waveformCache.set(url, normalized);
-        return normalized;
       } finally {
-        await context.close().catch(() => undefined);
+        releaseDecodeSlot();
       }
     })().catch(() => null).finally(() => {
       waveformInflight.delete(url);
@@ -140,10 +178,11 @@ export function AudioAttachmentCard({
   const cardRef = useRef<HTMLDivElement>(null);
   const audioRef = useRef<HTMLAudioElement>(null);
   const waveRef = useRef<HTMLDivElement>(null);
+  const activePointerIdRef = useRef<number | null>(null);
 
   const [playing, setPlaying] = useState(false);
   const [loading, setLoading] = useState(false);
-  const [broken, setBroken] = useState(false);
+  const [brokenUrl, setBrokenUrl] = useState<string | null>(null);
   const [duration, setDuration] = useState<number>(0);
   const [currentTime, setCurrentTime] = useState<number>(0);
   const [rateIndex, setRateIndex] = useState(0);
@@ -151,6 +190,7 @@ export function AudioAttachmentCard({
   const [draggingRatio, setDraggingRatio] = useState<number | null>(null);
   const [decodedWave, setDecodedWave] = useState<{ url: string; bars: number[] } | null>(null);
 
+  const broken = brokenUrl === url;
   const placeholderBars = useMemo(() => fallbackWaveform(`${name}|${url}`), [name, url]);
   const bars = decodedWave && decodedWave.url === url ? decodedWave.bars : placeholderBars;
   const waveReady = decodedWave !== null && decodedWave.url === url;
@@ -173,18 +213,18 @@ export function AudioAttachmentCard({
     }
     const host = cardRef.current;
     if (!host) return;
-    let cancelled = false;
+    const controller = new AbortController();
     let started = false;
     const startDecode = () => {
-      if (started || cancelled) return;
+      if (started || controller.signal.aborted) return;
       started = true;
-      void decodeWaveform(url).then((result) => {
-        if (!cancelled && result) setDecodedWave({ url, bars: result });
+      void decodeWaveform(url, controller.signal).then((result) => {
+        if (!controller.signal.aborted && result) setDecodedWave({ url, bars: result });
       });
     };
     if (typeof IntersectionObserver === "undefined") {
       startDecode();
-      return () => { cancelled = true; };
+      return () => { controller.abort(); };
     }
     const observer = new IntersectionObserver((entries) => {
       if (entries.some((entry) => entry.isIntersecting)) {
@@ -194,33 +234,41 @@ export function AudioAttachmentCard({
     }, { rootMargin: "200px" });
     observer.observe(host);
     return () => {
-      cancelled = true;
+      controller.abort();
       observer.disconnect();
     };
   }, [url, pending, broken, sizeBytes]);
 
-  // 卸载时释放全局活跃播放槽位。
+  // 卸载时显式暂停并释放全局活跃播放槽位。
   useEffect(() => {
     const audio = audioRef.current;
     return () => {
-      if (audio) releaseActiveAudio(audio);
+      if (audio) {
+        audio.pause();
+        releaseActiveMedia(audio);
+      }
     };
   }, []);
 
   const togglePlay = async () => {
     const audio = audioRef.current;
-    if (!audio || pending || broken) return;
+    if (!audio || pending) return;
     if (!audio.paused) {
       audio.pause();
       return;
     }
-    claimActiveAudio(audio);
+    if (broken) {
+      setBrokenUrl(null);
+      audio.load();
+    }
+    claimActiveMedia(audio);
     audio.playbackRate = rate;
     setLoading(true);
     try {
       await audio.play();
     } catch {
       setLoading(false);
+      releaseActiveMedia(audio);
     }
   };
 
@@ -244,26 +292,35 @@ export function AudioAttachmentCard({
     setCurrentTime(next);
   };
 
+  const clearScrub = () => {
+    activePointerIdRef.current = null;
+    setDraggingRatio(null);
+  };
+
   const onWavePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (pending || broken || duration <= 0) return;
+    if (!event.isPrimary) return;
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+    activePointerIdRef.current = event.pointerId;
     event.currentTarget.setPointerCapture(event.pointerId);
     const ratio = ratioFromClientX(event.clientX);
     setDraggingRatio(ratio);
   };
 
   const onWavePointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (!event.isPrimary) return;
     const ratio = ratioFromClientX(event.clientX);
-    setHoverRatio(ratio);
-    if (draggingRatio !== null) setDraggingRatio(ratio);
+    if (event.pointerType === "mouse") setHoverRatio(ratio);
+    if (activePointerIdRef.current === event.pointerId) setDraggingRatio(ratio);
   };
 
   const onWavePointerUp = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (draggingRatio === null) return;
+    if (activePointerIdRef.current !== event.pointerId) return;
     const ratio = ratioFromClientX(event.clientX);
     if (event.currentTarget.hasPointerCapture(event.pointerId)) {
       event.currentTarget.releasePointerCapture(event.pointerId);
     }
-    setDraggingRatio(null);
+    clearScrub();
     seekToRatio(ratio);
   };
 
@@ -285,7 +342,12 @@ export function AudioAttachmentCard({
       seekToRatio(1);
       return;
     }
-    const delta = event.key === "ArrowRight" ? 5 : event.key === "ArrowLeft" ? -5 : 0;
+    const step = duration <= 15 ? 1 : 5;
+    const delta = event.key === "ArrowRight" || event.key === "ArrowUp"
+      ? step
+      : event.key === "ArrowLeft" || event.key === "ArrowDown"
+        ? -step
+        : 0;
     if (delta === 0) return;
     event.preventDefault();
     const next = Math.min(duration, Math.max(0, currentTime + delta));
@@ -295,9 +357,11 @@ export function AudioAttachmentCard({
   const metaParts: string[] = [];
   if (ext) metaParts.push(ext.toUpperCase());
   if (sizeLabel) metaParts.push(sizeLabel);
-  if (broken) metaParts.push("无法播放");
+  if (broken) metaParts.push("加载失败，点播放重试");
 
   const hoverTime = hoverRatio !== null && duration > 0 ? formatMediaDuration(hoverRatio * duration) : null;
+  const hoverTipLeft = hoverRatio !== null ? Math.min(91, Math.max(9, hoverRatio * 100)) : 50;
+  const sliderDisabled = pending || broken || duration <= 0;
 
   return (
     <div
@@ -321,7 +385,8 @@ export function AudioAttachmentCard({
           if (Number.isFinite(d) && d > 0) setDuration(d);
         }}
         onTimeUpdate={(event) => setCurrentTime(event.currentTarget.currentTime)}
-        onPlay={() => {
+        onPlay={(event) => {
+          claimActiveMedia(event.currentTarget);
           setPlaying(true);
           setLoading(false);
         }}
@@ -330,29 +395,30 @@ export function AudioAttachmentCard({
           setLoading(false);
         }}
         onWaiting={() => setLoading(true)}
-        onPause={() => {
+        onPause={(event) => {
           setPlaying(false);
           setLoading(false);
-          if (audioRef.current) releaseActiveAudio(audioRef.current);
+          releaseActiveMedia(event.currentTarget);
         }}
-        onEnded={() => {
+        onEnded={(event) => {
           setPlaying(false);
           setLoading(false);
           setCurrentTime(0);
-          if (audioRef.current) releaseActiveAudio(audioRef.current);
+          releaseActiveMedia(event.currentTarget);
         }}
-        onError={() => {
-          setBroken(true);
+        onError={(event) => {
+          setBrokenUrl(url);
           setPlaying(false);
           setLoading(false);
+          releaseActiveMedia(event.currentTarget);
         }}
       />
 
       <button
         type="button"
         className="ak-audio-card__play"
-        disabled={pending || broken}
-        aria-label={playing ? `暂停 ${name}` : `播放 ${name}`}
+        disabled={pending}
+        aria-label={playing ? `暂停 ${name}` : broken ? `重试播放 ${name}` : `播放 ${name}`}
         onClick={() => void togglePlay()}
       >
         {loading ? (
@@ -396,7 +462,8 @@ export function AudioAttachmentCard({
           ref={waveRef}
           className="ak-audio-card__wave"
           role="slider"
-          tabIndex={pending || broken ? -1 : 0}
+          tabIndex={sliderDisabled ? -1 : 0}
+          aria-disabled={sliderDisabled || undefined}
           aria-label={`${name} 播放进度`}
           aria-valuemin={0}
           aria-valuemax={Math.round(duration)}
@@ -405,7 +472,8 @@ export function AudioAttachmentCard({
           onPointerDown={onWavePointerDown}
           onPointerMove={onWavePointerMove}
           onPointerUp={onWavePointerUp}
-          onPointerCancel={() => setDraggingRatio(null)}
+          onPointerCancel={clearScrub}
+          onLostPointerCapture={clearScrub}
           onPointerLeave={() => setHoverRatio(null)}
           onKeyDown={onWaveKeyDown}
         >
@@ -425,9 +493,14 @@ export function AudioAttachmentCard({
             })}
           </div>
           {hoverRatio !== null && duration > 0 ? (
-            <span className="ak-audio-card__cursor" style={{ left: `${hoverRatio * 100}%` }} aria-hidden="true">
-              {hoverTime ? <span className="ak-audio-card__cursor-tip">{hoverTime}</span> : null}
-            </span>
+            <>
+              <span className="ak-audio-card__cursor" style={{ left: `${hoverRatio * 100}%` }} aria-hidden="true" />
+              {hoverTime ? (
+                <span className="ak-audio-card__cursor-tip" style={{ left: `${hoverTipLeft}%` }} aria-hidden="true">
+                  {hoverTime}
+                </span>
+              ) : null}
+            </>
           ) : null}
         </div>
 

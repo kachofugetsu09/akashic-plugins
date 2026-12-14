@@ -34,9 +34,12 @@ const VIDEO_EXT_PATTERN = /\.(?:mp4|webm|mov|m4v|ogv)$/iu;
 
 export function attachmentCardKind(mediaType: string | undefined, name: string): AttachmentCardKind {
   if (PASTED_PATTERN.test(name)) return "paste";
+  // 显式 MIME 优先，避免 audio/webm、audio/mp4 被扩展名误判成视频。
   if (mediaType?.startsWith("image/")) return "image";
-  if (mediaType?.startsWith("video/") || VIDEO_EXT_PATTERN.test(name)) return "video";
-  if (mediaType?.startsWith("audio/") || AUDIO_EXT_PATTERN.test(name)) return "audio";
+  if (mediaType?.startsWith("audio/")) return "audio";
+  if (mediaType?.startsWith("video/")) return "video";
+  if (AUDIO_EXT_PATTERN.test(name)) return "audio";
+  if (VIDEO_EXT_PATTERN.test(name)) return "video";
   return "file";
 }
 
@@ -114,7 +117,8 @@ const LAZY_VIDEO = { loading: "lazy" } as Record<string, string>;
 
 export function AttachmentCard({ data, pending = false, onOpen, openVerb = "预览", onRemove, onEdit, onSurfaceKeyDown, style }: AttachmentCardProps) {
   // 浏览器解不了的图（HEIC、损坏文件）按文件卡显示，写"无法预览"，不露破图。
-  const [broken, setBroken] = useState(false);
+  const [brokenUrl, setBrokenUrl] = useState<string | null>(null);
+  const broken = brokenUrl !== null && brokenUrl === (data.url ?? data.id);
   const media = (data.kind === "image" || data.kind === "video") && Boolean(data.url) && !broken;
   const label = data.kind === "paste" ? `粘贴的文本${data.lines !== undefined ? `，${data.lines} 行` : ""}` : data.name;
   const description = describe(data, broken);
@@ -124,7 +128,7 @@ export function AttachmentCard({ data, pending = false, onOpen, openVerb = "预�
       aria-label={`${media ? "查看 " : onOpen ? `${openVerb} ` : ""}${label}${description ? `（${description}）` : ""}`}
       data-static={!media && !onOpen ? "" : undefined}
       onClick={media ? () => openMediaPopup({ url: data.url ?? "", kind: data.kind === "video" ? "video" : "image", label }) : onOpen} onKeyDown={onSurfaceKeyDown}>
-      {media ? <AttachmentThumb data={data} onBroken={() => setBroken(true)} /> : <>
+      {media ? <AttachmentThumb data={data} onBroken={() => setBrokenUrl(data.url ?? data.id)} /> : <>
         <span className="ak-attachment__tile" aria-hidden="true">
           {data.kind === "paste" && data.previewText ? <span className="ak-attachment__paste">{data.previewText}</span>
             : data.kind === "audio" ? <AudioLines size={18} />
@@ -241,7 +245,7 @@ function SentAttachment({ item, pending, onPreview }: {
   };
   return <AttachmentCard pending={pending}
     data={{ id: item.id, name: item.name, kind, mediaType: item.mediaType, url: item.url, sizeBytes: item.sizeBytes }}
-    onOpen={media ? undefined : textual ? () => onPreview({ name: item.name, url: item.url, sizeBytes: item.sizeBytes }) : download}
+    onOpen={textual ? () => onPreview({ name: item.name, url: item.url, sizeBytes: item.sizeBytes }) : download}
     openVerb={textual ? "预览" : "下载"} />;
 }
 
