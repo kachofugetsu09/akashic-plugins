@@ -277,7 +277,7 @@ export function useDesktopChatController() {
     const controller = new AbortController();
     const previous = tailCacheRef.current.get(sessionId);
     const endpoint = `/api/chat/sessions/${encodeURIComponent(sessionId)}/messages`;
-    const promise = fetchChatJson<unknown>(`${endpoint}?page_size=50`, { signal: controller.signal, priority: "high" } as RequestInit)
+    const promise = fetchChatJson<unknown>(`${endpoint}?page_size=50&align_turns=true`, { signal: controller.signal, priority: "high" } as RequestInit)
       .then((payload) => {
         const page = chatHistoryPage(payload, endpoint);
         if (page.items.some((row) => row.session_id !== sessionId)) throw new Error("历史页属于其他会话");
@@ -416,7 +416,7 @@ export function useDesktopChatController() {
     const endpoint = `/api/chat/sessions/${encodeURIComponent(sessionId)}/messages`;
     try {
       const page = chatHistoryPage(await fetchChatJson<unknown>(
-        `${endpoint}?page_size=50&before_seq=${historyBeforeSeq}&through_seq=${historyThroughSeq}`,
+        `${endpoint}?page_size=50&align_turns=true&before_seq=${historyBeforeSeq}&through_seq=${historyThroughSeq}`,
         { signal: controller.signal },
       ), endpoint);
       if (controller.signal.aborted || activeSessionRef.current !== sessionId) return;
@@ -444,7 +444,10 @@ export function useDesktopChatController() {
   const adoptHistory = useCallback((items: TimelineMessage[], beforeSeq: number | null) => {
     const sessionId = activeSessionRef.current;
     if (!sessionId || items.some((row) => row.session_id !== sessionId)) return;
+    // 查找和上翻可能同时补同一段。合并较长窗口后，旧的上翻响应不能把游标推回去。
+    olderMessagesRequestRef.current?.abort();
     const merged = mergeTimelineMessages(timelineRef.current, items);
+    if (merged[0]?.id === timelineRef.current[0]?.id) return;
     setTimelineMessages(merged);
     setHistoryBeforeSeq(beforeSeq);
     setHistoryHasMore(beforeSeq !== null);

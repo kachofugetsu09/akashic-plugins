@@ -466,10 +466,14 @@ function anchorableAnswer(scroller: HTMLElement, anchored: string) {
 }
 
 // 每一轮提问的锚点；"最新一轮"按钮与提问目录共用。
-const TURN_START = ".web-message-anchor.timeline-input, .web-message-anchor.user";
+const TURN_START = ".web-message-anchor[data-user-input], .web-message-anchor.user";
 
-function latestTurnStart(scroller: HTMLElement): HTMLElement | undefined {
-  return Array.from(scroller.querySelectorAll<HTMLElement>(TURN_START)).at(-1);
+function latestTurnStart(root: HTMLElement): HTMLElement | undefined {
+  // 工具过程收在回复行内，往回找通常只跨一两行。滚动记录阅读位置时无需查询整段历史。
+  const content = root.classList.contains("conversation-content") ? root : root.querySelector(".conversation-content");
+  for (let node = content?.lastElementChild; node; node = node.previousElementSibling) {
+    if (node instanceof HTMLElement && node.matches(TURN_START)) return node;
+  }
 }
 
 function lastVisibleContentElement(content: HTMLElement): HTMLElement | null {
@@ -488,14 +492,6 @@ function readingBottomEdge(scroller: HTMLElement): number {
     return composer.top;
   }
   return box.bottom;
-}
-
-function hasUnseenContentBelow(scroller: HTMLElement, content: HTMLElement | null): boolean {
-  const target = content ?? scroller.querySelector<HTMLElement>(".conversation-content");
-  if (!target) return false;
-  const last = lastVisibleContentElement(target);
-  if (!last) return false;
-  return last.getBoundingClientRect().bottom > readingBottomEdge(scroller) + 12;
 }
 
 // 新一轮提问先给回答留出一屏（参考 Claude Desktop 的 turn room）：内容区的最小高度刚好让提问停在阅读区顶缘。
@@ -517,53 +513,53 @@ function holdTurnRoom(scroller: HTMLElement, content: HTMLElement): void {
 }
 
 /** 离开底部后的返回入口：生成中提示还在写；翻回历史时先回到最新一轮开头，再到底部。 */
-export function ReadingReturnButton({ generating }: { generating: boolean }) {
-  const { contentRef, isAtBottom, scrollRef, scrollToBottom } = useStickToBottomContext();
-  const [{ latestBelow, unseenBelow, anchored }, setScrollState] = useState({
-    latestBelow: false,
-    unseenBelow: false,
-    anchored: false,
-  });
+export function ReadingReturnButton({ generating, inHistory = false, onReturn }: {
+  generating: boolean;
+  inHistory?: boolean;
+  onReturn?: () => void;
+}) {
+  const { contentRef, scrollRef, scrollToBottom, stopScroll } = useStickToBottomContext();
+  const [{ latestBelow, unseenBelow }, setScrollState] = useState({ latestBelow: false, unseenBelow: false });
 
-  // 必要 effect：订阅滚动与内容几何，判断最新一轮与真实内容是否还在可视区下方
+  // 查找窗口与实时尾部相隔时始终提供返回入口。普通阅读按真实正文和输入区边界判断，
+  // 不让贴底容差吞掉最后几行，也不把给新一轮预留的空位当成未读内容。
   useEffect(() => {
     const scroller = scrollRef.current;
     const content = contentRef.current;
-    if (!scroller) return;
+    if (!scroller || !content || inHistory) return;
     let frame = 0;
     const measure = () => {
       frame = 0;
-      const start = latestTurnStart(scroller);
-      const nextLatestBelow = Boolean(start && start.getBoundingClientRect().top > scroller.getBoundingClientRect().bottom);
-      const nextUnseenBelow = hasUnseenContentBelow(scroller, content);
-      const nextAnchored = Boolean(scroller.dataset.turnAnchored);
-      setScrollState((current) =>
-        current.latestBelow === nextLatestBelow
-        && current.unseenBelow === nextUnseenBelow
-        && current.anchored === nextAnchored
-          ? current
-          : { latestBelow: nextLatestBelow, unseenBelow: nextUnseenBelow, anchored: nextAnchored },
-      );
+      const bottom = readingBottomEdge(scroller);
+      const start = latestTurnStart(content);
+      const last = lastVisibleContentElement(content);
+      const nextLatest = Boolean(start && start.getBoundingClientRect().top >= bottom);
+      const nextUnseen = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop > 2
+        && Boolean(last && last.getBoundingClientRect().bottom > bottom + 2);
+      setScrollState((state) => state.latestBelow === nextLatest && state.unseenBelow === nextUnseen
+        ? state : { latestBelow: nextLatest, unseenBelow: nextUnseen });
     };
     const schedule = () => { if (!frame) frame = window.requestAnimationFrame(measure); };
     schedule();
     scroller.addEventListener("scroll", schedule, { passive: true });
     const resizeObserver = new ResizeObserver(schedule);
     resizeObserver.observe(scroller);
-    if (content) resizeObserver.observe(content);
-    const mutationObserver = content ? new MutationObserver(schedule) : null;
-    mutationObserver?.observe(content!, { childList: true, subtree: true, characterData: true });
+    resizeObserver.observe(content);
+    const composer = scroller.closest(".chat-main")?.querySelector(".composer-wrap");
+    if (composer) resizeObserver.observe(composer);
+    const mutationObserver = new MutationObserver(schedule);
+    mutationObserver.observe(content, { childList: true, subtree: true, characterData: true });
     return () => {
       scroller.removeEventListener("scroll", schedule);
       resizeObserver.disconnect();
-      mutationObserver?.disconnect();
+      mutationObserver.disconnect();
       window.cancelAnimationFrame(frame);
     };
-  }, [contentRef, generating, scrollRef]);
+  }, [contentRef, inHistory, scrollRef]);
 
-  const visible = !((isAtBottom && !anchored) || !unseenBelow);
+  const visible = inHistory || unseenBelow;
   const presence = useExitPresence(visible, 180);
-  const toTurnStart = latestBelow && !generating;
+  const toTurnStart = (inHistory || latestBelow) && !generating;
   const label = generating ? "还在生成" : toTurnStart ? "最新一轮" : "";
   const [lastSnap, setLastSnap] = useState({ generating, label });
   if (visible && (lastSnap.generating !== generating || lastSnap.label !== label)) {
@@ -580,14 +576,24 @@ export function ReadingReturnButton({ generating }: { generating: boolean }) {
     onTransitionEnd={presence.onTransitionEnd}
     onClick={() => {
       if (!visible) return;
-      const scroller = scrollRef.current;
-      const start = scroller ? latestTurnStart(scroller) : undefined;
-      if (toTurnStart && scroller && start) {
-        scroller.scrollTo({ top: scroller.scrollTop + offsetToReadingTop(scroller, start), behavior: "smooth" });
-      } else {
-        if (scroller) turnAnchorReleasers.get(scroller)?.();
-        void scrollToBottom();
-      }
+      onReturn?.();
+      // 先退出查找窗口，等实时尾部重新挂载后再取锚点。不要在两段不相邻的历史之间做滚动动画。
+      const jump = () => {
+        const scroller = scrollRef.current;
+        if (!scroller) return;
+        const start = latestTurnStart(scroller);
+        if (toTurnStart && start) {
+          stopScroll();
+          const instant = inHistory || media("(prefers-reduced-motion: reduce)").matches;
+          scroller.scrollTo({ top: scroller.scrollTop + offsetToReadingTop(scroller, start), behavior: instant ? "instant" : "smooth" });
+        } else {
+          turnAnchorReleasers.get(scroller)?.();
+          if (inHistory) void scrollToBottom("instant");
+          else void scrollToBottom();
+        }
+      };
+      if (inHistory) requestAnimationFrame(jump);
+      else jump();
     }}>
     {shown.generating ? <i className="reading-return__live" aria-hidden="true" /> : null}
     {shown.label ? <span>{shown.label}</span> : null}
@@ -881,8 +887,7 @@ export function SessionReadingMemory({ sessionId, ready }: { sessionId: string; 
         const anchor = scroller.querySelector<HTMLElement>(`.web-message-anchor[data-message-id="${CSS.escape(target.position.id)}"]`);
         return anchor ? { scroller, anchor } : null;
       }
-      const userInputs = scroller.querySelectorAll<HTMLElement>(".web-message-anchor.timeline-input:not(.timeline-automatic)");
-      const anchor = userInputs.length ? userInputs[userInputs.length - 1] : latestTurnStart(scroller) ?? null;
+      const anchor = latestTurnStart(scroller);
       return anchor ? { scroller, anchor } : null;
     };
     // 2. 同一次提交里贴底逻辑还拿着"正在贴底"的旧状态会再调一次 scrollToBottom；定位放到之后的帧里逐帧压回。

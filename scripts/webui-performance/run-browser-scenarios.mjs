@@ -202,7 +202,10 @@ async function measureDesktopHistory(browserInstance, origin) {
   const startedAt = await page.evaluate(() => performance.now());
   await page.getByText("性能基线会话", { exact: true }).click();
   await page.locator(".web-message-anchor").nth(49).waitFor();
-  await page.evaluate(() => document.querySelector(".desktop-history-loader button")?.click());
+  // 直接滚动到上沿，只有自动补页正常工作才能读到上一页。
+  const scroller = page.locator(".conversation-scroll");
+  await scroller.hover();
+  await page.mouse.wheel(0, -await scroller.evaluate((node) => node.scrollHeight));
   await page.locator(".web-message-anchor").nth(99).waitFor();
   await page.locator(".web-message-anchor .message-row").nth(99).waitFor();
   const metric = await readPerformanceProbe(page, startedAt, ".web-message-anchor");

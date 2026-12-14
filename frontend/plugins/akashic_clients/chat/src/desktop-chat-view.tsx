@@ -29,7 +29,7 @@ import { PluginUiSlot } from "./plugin-ui-runtime";
 import { HeaderActions } from "./header-actions";
 import { NewChatIcon } from "./new-chat-icon";
 import { Conversation, ConversationContent, ConversationEmptyState } from "@/components/ai-elements/conversation";
-import { DesktopHistoryLoader, HistoryWindowEnd } from "./history-paging";
+import { HistoryBoundary } from "./history-paging";
 import { ReplyActivityView } from "./message-view";
 import { ThinkingPlaceholder } from "./thinking-placeholder";
 import { DesktopAutoScroll, NarrowReadingChrome, ReadingReturnButton, SessionReadingMemory, ToggleKeepsPlace, TurnRail } from "./desktop-auto-scroll";
@@ -197,18 +197,15 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
               : !hasMessages && sessionOpening ? <p className="history-switch-loading" role="status">正在读取消息</p>
               : !hasMessages ? <DesktopEmptyState shellStatus={shellStatus} sendProblem={sendProblem} assistantName={assistantName} /> : (
               <MessageRendererErrorBoundary>
-                <DesktopHistoryLoader
-                  firstMessageId={shownTimeline[0]?.id ?? messages[0]?.id}
-                  hasMore={shownHasMore}
+                <HistoryBoundary key={historyWindow?.id ?? "timeline"} direction="older"
+                  edgeId={shownTimeline[0]?.id} hasMore={shownHasMore}
                   loading={historyWindow ? historyWindow.loadingOlder : historyLoadingOlder}
-                  onLoadOlder={() => (historyWindow ? controller.historyWindow.loadOlder() : loadOlderMessages()).catch(reportError)}
-                />
+                  onLoad={historyWindow ? controller.historyWindow.loadOlder : loadOlderMessages} />
                 <DesktopTimelineMessages messages={pagedTimeline} activities={shownActivities} replySynced={replyAvailable !== null} refresh={controller.timelineRefresh} actionsEnabled={timelineActionsEnabled}
                   messageElementsRef={messageElementsRef} copiedMessageId={copiedMessageId}
                   onReply={replyTo} onEditInput={editInput} onRetry={retryTurn} onAbandon={abandonTurn} onCopied={handleCopiedMessage} onError={reportError} />
-                {historyWindow ? <HistoryWindowEnd loading={historyWindow.loadingNewer}
-                  onLoadNewer={() => controller.historyWindow.loadNewer().catch(reportError)}
-                  onLatest={controller.historyWindow.close} /> : <>
+                {historyWindow ? <HistoryBoundary direction="newer" edgeId={shownTimeline.at(-1)?.id}
+                  hasMore loading={historyWindow.loadingNewer} onLoad={controller.historyWindow.loadNewer} /> : <>
                 <DesktopConversationMessages
                   messages={messages} status={status}
                   carryDayKey={timelineMessages.length
@@ -231,12 +228,13 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
           {hasMessages ? <MessageMenuHost /> : null}
           <NarrowReadingChrome />
           <ToggleKeepsPlace />
-          {historyWindow ? null : <ReadingReturnButton generating={isGeneratingChatStatus(status)} />}
+          <ReadingReturnButton generating={isGeneratingChatStatus(status)} inHistory={!!historyWindow}
+            onReturn={() => { find.session.setOpen(false); controller.historyWindow.close(); }} />
           {hasMessages ? <SelectionQuote onQuote={editInput} /> : null}
           <SessionReadingMemory sessionId={activeSessionId}
             ready={!historyLoading && !historyWindow && timelineMessages.at(-1)?.session_id === activeSessionId
               ? `${timelineMessages.length}:${timelineMessages[0]?.id ?? ""}` : ""} />
-          <TurnRail revision={`${activeSessionId}:${timelineMessages.length}:${messages.length}:${timelineMessages[0]?.id ?? ""}`} />
+          <TurnRail revision={`${activeSessionId}:${shownTimeline.length}:${messages.length}:${shownTimeline[0]?.id ?? ""}`} />
         </Conversation>
 
         <div ref={composerWrapRef} className={`composer-wrap ${!conversationLayout ? "home" : ""}`}>

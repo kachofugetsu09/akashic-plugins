@@ -153,14 +153,20 @@ export function writeTailSnapshot(sessionId: string, payload: unknown): void {
   } catch { /* 存储不可用时下次照常等网络 */ }
 }
 
-// 实时追加的消息行与历史页同一格式：接到快照尾部，重新打开时连刚才这一轮一起显示；只留最近 50 条，游标随之前移。
+// 实时追加只在用户提问处裁掉旧轮次，避免重开时退回半截工具记录。过大的快照仍由写入上限淘汰。
 export function appendTailSnapshot(sessionId: string, rows: readonly unknown[], throughSeq: number): void {
   const snapshot = readTailSnapshot();
   const body = recordValue(snapshot?.payload);
   if (!snapshot || snapshot.sessionId !== sessionId || !body || !Array.isArray(body.items)) return;
   const seq = (row: unknown) => Number(recordValue(row)?.seq);
   const merged = [...body.items, ...rows.filter((row) => seq(row) > Number(body.through_seq))];
-  const items = merged.slice(-50);
+  let start = Math.max(0, merged.length - 50);
+  while (start > 0) {
+    const row = recordValue(merged[start]);
+    if (row?.actor === "user" && recordValue(row.body)?.kind === "input") break;
+    start -= 1;
+  }
+  const items = merged.slice(start);
   const hasMore = body.has_more === true || items.length < merged.length;
   writeTailSnapshot(sessionId, { ...body, items, through_seq: throughSeq, has_more: hasMore, before_seq: hasMore ? seq(items[0]) : null });
 }
