@@ -49,7 +49,13 @@
   min-height: 34px; align-items: center; padding: 6px 8px; border: 0; border-radius: var(--ak-radius-sm);
   background: transparent; color: var(--chat-ink); font: inherit; text-align: start;
 }
-button.usage-item { cursor: pointer; }
+button.usage-item, .usage-group summary { cursor: pointer; }
+.usage-group { display: grid; min-width: 0; }
+.usage-group .usage-item { width: 100%; }
+.usage-group button.usage-item { padding-inline-start: 18px; }
+.usage-group summary .t::before { content: "▸ "; }
+.usage-group[open] summary .t::before { content: "▾ "; }
+.usage-detail details { overflow-wrap: anywhere; }
 .usage-item .t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .usage-item .n { color: var(--chat-muted); font-family: var(--ak-type-technical); font-size: var(--chat-type-caption); text-align: end; }
 .usage-item .s { overflow: hidden; color: var(--chat-faint); font-size: var(--chat-type-caption); text-overflow: ellipsis; white-space: nowrap; }

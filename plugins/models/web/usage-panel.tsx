@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { render, type PluginUiSidebarPanelContext, type SidebarPanelProvider } from "@akashic/chat-ui-v1";
 import { CompositionBar, CompositionLegend, ContextTrend, Donut, type ComposedTurn, type Composition } from "./usage-composition";
 import "./usage-panel.css";
@@ -36,7 +36,40 @@ const pct = (ratio: number | null) => ratio === null ? "—" : `${Math.round(rat
 const rate = (item: Pick<Totals, "prompt_tokens" | "hit_tokens">) => item.prompt_tokens ? item.hit_tokens / item.prompt_tokens : null;
 const fill = (row: Pick<SessionRow, "context_tokens" | "context_window">) => row.context_window ? row.context_tokens / row.context_window : null;
 const sourceLabel = (source: string) => SOURCE_LABEL[source] ?? source;
-const sessionTitle = (row: SessionRow) => row.title || "未命名会话";
+// 只给值班创建的后台会话取短名。普通对话即使引用了提示词也不归入值班。
+const WATCH_LABEL: Record<string, string> = { wake: "事件提醒", inbox: "待看列表", review: "每日复盘", dream: "整理记忆", question: "回看问题", "loop-memory": "整理记忆", "loop-explore": "每日复盘" };
+const watchKind = (row: SessionRow) => /^programmatic:watch-\d{8}-\d{6}-(.+)$/.exec(row.session_id)?.[1];
+function watchTask(row: SessionRow): string {
+  const kind = watchKind(row);
+  return kind ? `值班 · ${WATCH_LABEL[kind] ?? kind.replace(/^loop-/, "")}` : "";
+}
+const sessionTitle = (row: SessionRow) => {
+  const task = watchTask(row);
+  return task ? `${task} · ${stamp(row.last_at)}` : row.title || "未命名会话";
+};
+
+/** 只合计本次列出的行，命中率按输入量加权。展开仍可选中每一个原会话。 */
+function SessionRows({ rows, active, limit, renderRow }: {
+  rows: SessionRow[]; active?: string; limit?: number; renderRow: (row: SessionRow) => ReactNode;
+}) {
+  const buckets = new Map<string, SessionRow[]>();
+  for (const row of rows) {
+    const key = watchKind(row) ? `watch:${watchKind(row)}` : `session:${row.session_id}`;
+    const group = buckets.get(key);
+    if (group) group.push(row);
+    else buckets.set(key, [row]);
+  }
+  const groups = Array.from(buckets, ([label, items]) => ({
+    label, items, prompt: items.reduce((sum, item) => sum + item.recent.prompt_tokens, 0),
+    hit: items.reduce((sum, item) => sum + item.recent.hit_tokens, 0),
+  })).sort((a, b) => b.prompt - a.prompt);
+  return <>{groups.slice(0, limit).map(({ label, items, prompt, hit }) => items.length === 1 ? renderRow(items[0]) :
+    <details className="usage-group" key={label} open={items.some((item) => item.session_id === active)}>
+      <summary className="usage-item"><span className="t">{watchTask(items[0])} · {items.length} 项</span>
+        <span className="n">{fmt(prompt)}</span><span className="n">{pct(prompt ? hit / prompt : null)}</span></summary>
+      {items.map(renderRow)}
+    </details>)}</>;
+}
 
 // 本地零点往前推 days-1 天；小时桶按 UTC 存，这里换成本地时间再归桶。
 function rangeStart(days: number): Date {
@@ -95,7 +128,7 @@ function useQuery<T>(
   }, [key, enabled]);
   if (!enabled) return { data: null, error: "" };
   if (state.key === key) return state;
-  return { data: recent.has(key) ? recent.get(key) as T : state.data, error: "" };
+  return { data: recent.has(key) ? recent.get(key) as T : null, error: "" };
 }
 
 function Bars({ items, label, turns = false }: { items: { hit: number; miss: number; title?: string; hot?: boolean }[]; label: string; turns?: boolean }) {
@@ -166,7 +199,7 @@ function Summary({ query, sessionId, open, sheet }: { query: Query; sessionId?: 
 
 function Overview({ query, days, setDays, onPick }: { query: Query; days: number; setDays: (days: number) => void; onPick: (id: string) => void }) {
   const start = rangeStart(days);
-  const { data, error } = useQuery<Insights>(query, "usage.insights", { since: start.toISOString(), limit: 6 }, "");
+  const { data, error } = useQuery<Insights>(query, "usage.insights", { since: start.toISOString(), limit: SESSION_ROWS, order: "input" }, "");
   const [group, setGroup] = useState<"source" | "model">("source");
   if (!data) return <p className="usage-note">{error || "正在读取…"}</p>;
   const total = since(data.hours, start);
@@ -200,10 +233,10 @@ function Overview({ query, days, setDays, onPick }: { query: Query; days: number
         </div>)}
       </div>
       <div className="usage-list">
-        <div className="usage-row muted"><span>最耗会话</span><span>输入 · 命中</span></div>
-        {data.sessions.slice(0, 6).map((row) => <button key={row.session_id} type="button" className="usage-item" onClick={() => onPick(row.session_id)}>
+        <div className="usage-row muted"><span>输入排行{data.total_sessions > data.sessions.length ? ` · 前 ${data.sessions.length} 个会话内` : ""}</span><span>输入 · 命中</span></div>
+        <SessionRows rows={data.sessions} limit={6} renderRow={(row) => <button key={row.session_id} type="button" className="usage-item" onClick={() => onPick(row.session_id)}>
           <span className="t">{sessionTitle(row)}</span><span className="n">{fmt(row.recent.prompt_tokens)}</span><span className="n">{pct(rate(row.recent))}</span>
-        </button>)}
+        </button>} />
       </div>
     </div>
   </div>;
@@ -243,21 +276,28 @@ function SessionsPage({ query, days, setDays, selected, setSelected, sheet, cont
   const [filter, setFilter] = useState("");
   const [pushed, setPushed] = useState(false);
   const needle = filter.trim().toLowerCase();
-  const rows = (data?.sessions ?? []).filter((row) => !needle || sessionTitle(row).toLowerCase().includes(needle) || row.sources.some((source) => sourceLabel(source).includes(needle)));
-  const active = selected || rows[0]?.session_id || "";
-  const list = <div className="usage-pane">
-    {context ? null : <RangeSwitch days={days} setDays={setDays} />}
-    <input className="usage-filter" type="search" value={filter} placeholder="按标题或来源筛选" aria-label="筛选会话" onChange={(event) => setFilter(event.target.value)} />
-    {!data ? <p className="usage-note">{error || "正在读取…"}</p> : null}
-    {data && data.total_sessions > data.sessions.length ? <p className="usage-note">只列出{context ? "最近活跃" : "输入最多"}的 {data.sessions.length} 个会话（共 {data.total_sessions} 个），筛选只在其中查找。</p> : null}
-    {rows.map((row) => <button key={row.session_id} type="button" className="usage-item" aria-current={row.session_id === active || undefined}
+  const rows = (data?.sessions ?? []).filter((row) => !needle ||
+    [row.title, sessionTitle(row), ...row.sources.map(sourceLabel)].some((value) => value.toLowerCase().includes(needle)));
+  const active = rows.some((row) => row.session_id === selected) ? selected : rows[0]?.session_id ?? "";
+  const renderRow = (row: SessionRow) => <button key={row.session_id} type="button" className="usage-item" aria-current={row.session_id === active || undefined}
       onClick={() => { setSelected(row.session_id); setPushed(true); }}>
       <span className="t">{sessionTitle(row)}</span>
       <span className="n">{context ? pct(fill(row)) : fmt(row.recent.prompt_tokens)}</span>
       <span className="s">{row.sources.map(sourceLabel).join(" · ")} · {context ? row.model || "未知模型" : `${row.recent.turns} 轮`}</span>
       <span className="n">{context ? `压缩 ${row.compactions}` : pct(rate(row.recent))}</span>
       {row.composition ? <span className="usage-item-bar"><CompositionBar parts={row.composition} window={context ? row.context_window : 0} /></span> : null}
-    </button>)}
+    </button>;
+  const list = <div className="usage-pane">
+    {context ? null : <RangeSwitch days={days} setDays={setDays} />}
+    <div className="usage-row muted">{context ? "近 30 天活跃 · 当前上下文" : `${days === 1 ? "今天" : `近 ${days} 天`} · 输入与缓存命中`}</div>
+    <input className="usage-filter" type="search" value={filter} placeholder="按标题或来源筛选" aria-label="筛选会话" onChange={(event) => setFilter(event.target.value)} />
+    {!data ? <p className="usage-note">{error || "正在读取…"}</p> : null}
+    {data && data.total_sessions > data.sessions.length ? <p className="usage-note">只列出{context ? "最近活跃" : "输入最多"}的 {data.sessions.length} 个会话（共 {data.total_sessions} 个），筛选只在其中查找。</p> : null}
+    {data && !rows.length && <div className="usage-row" role="status">
+      <span>{needle ? "没有匹配的会话" : "这段时间没有会话用量"}</span>
+      {needle && <button type="button" onClick={() => setFilter("")}>清除筛选</button>}
+    </div>}
+    {context ? rows.map(renderRow) : <SessionRows rows={rows} active={selected} renderRow={renderRow} />}
   </div>;
   const detail = active ? <SessionDetailView key={active} query={query} sessionId={active} context={context} /> : null;
   if (sheet) return pushed && detail ? <div className="usage-pane"><button type="button" className="usage-back" onClick={() => setPushed(false)}>← 返回列表</button>{detail}</div> : list;
@@ -298,7 +338,9 @@ function SessionDetailView({ query, sessionId, context }: { query: Query; sessio
   const turns = data.turns;
   return <div className="usage-detail">
     <div><div className="usage-title">{sessionTitle(row)}</div>
-      <div className="usage-note">{row.sources.map(sourceLabel).join(" · ")} · {row.model || "未知模型"}</div></div>
+      <div className="usage-note">所选会话 · 全部时间 · 最近一轮 {stamp(row.last_at)}</div>
+      <div className="usage-note">{row.sources.map(sourceLabel).join(" · ")} · {row.model || "未知模型"}</div>
+      {watchTask(row) && <details className="usage-note"><summary>原始标题与来源</summary>{row.title} · {row.session_id}</details>}</div>
     {context ? <>
       <div className="usage-context-head">
         {turns.at(-1)?.composition ? <Donut parts={turns.at(-1)!.composition!} center={fmt(row.context_tokens)} sub="最近一轮" /> : null}
@@ -314,11 +356,12 @@ function SessionDetailView({ query, sessionId, context }: { query: Query; sessio
         <Metric value={String(row.totals.turns)} label={`轮 · ${row.totals.calls} 次调用`} />
         <Metric value={String(row.compactions)} label="次压缩（累计）" />
       </div>
+      <div className="usage-note">最近 {turns.length} 轮</div>
       <Bars turns label="逐轮输入" items={turns.map((turn) => ({ hit: turn.hit_tokens, miss: turn.prompt_tokens - turn.hit_tokens }))} />
       <LatestComposition query={query} sessionId={sessionId} data={data} />
       <div className="usage-list">
         {turns.slice().reverse().map((turn) => <div key={turn.recorded_at} className="usage-item">
-          <span className="t">{turn.preview || "（无文字）"}{turn.compacted ? <em>压缩</em> : null}</span>
+          <span className="t">{watchTask(row) || turn.preview || "（无文字）"}{turn.compacted ? <em>压缩</em> : null}</span>
           <span className="n">{fmt(turn.prompt_tokens)}</span>
           <span className="s">{new Date(turn.recorded_at).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })} · 输出 {fmt(turn.output_tokens)}</span>
           <span className="n">{pct(rate(turn))}</span>

@@ -116,14 +116,14 @@ export function PluginInventory({ http, inventory, active }: {
 
   return <div className="shell-inventory">
     <div className="shell-inventory-toolbar">
-      <input type="search" placeholder="搜索插件" aria-label="搜索插件" value={query} onChange={(event) => setQuery(event.target.value)} />
+      <input type="search" placeholder="搜索已安装插件" aria-label="搜索已安装插件" value={query} onChange={(event) => setQuery(event.target.value)} />
       {attention > 0 && <div className="shell-inventory-filter" role="group" aria-label="筛选">
         <button type="button" aria-pressed={filter === "all"} onClick={() => setFilter("all")}>全部</button>
         <button type="button" aria-pressed={filter === "attention"} onClick={() => setFilter("attention")}>需要处理 {attention}</button>
       </div>}
     </div>
     {loadError && <p className="shell-inventory-error" role="alert">{loadError}</p>}
-    <PluginUpdates http={http} active={active} onDone={load} />
+    <div hidden={searching}><PluginUpdates http={http} active={active} onDone={load} /></div>
     {main.length > 0 && <section className="shell-inventory-group">
       <h4>插件 <span>{main.length}</span></h4>
       {list(main)}
@@ -135,9 +135,9 @@ export function PluginInventory({ http, inventory, active }: {
       </button>
       <ShellDisclosure open={searching || infraOpen} instant={searching}>{list(system)}</ShellDisclosure>
     </div>}
-    <InstallablePackages http={http} active={active} onInstalled={load} />
-    {visible.length === 0 && <div className="shell-inventory-empty">
-      <p>{query.trim() ? `没有匹配“${query.trim()}”的插件` : "没有需要处理的插件"}</p>
+    <div hidden={searching}><InstallablePackages http={http} active={active} onInstalled={load} /></div>
+    {visible.length === 0 && <div className="shell-inventory-empty" role="status">
+      <p>{query.trim() ? `没有匹配“${query.trim()}”的已安装插件` : "没有需要处理的插件"}</p>
       <button type="button" onClick={() => { setQuery(""); setFilter("all"); }}>显示全部插件</button>
     </div>}
   </div>;

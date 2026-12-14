@@ -69,7 +69,7 @@ function quotaCard(quota, name, mode) {
   card.className = "usage-quota-card";
   card.innerHTML = `<header><strong></strong><small></small></header><div class="usage-quota-windows"></div><p class="usage-quota-note"></p>`;
   card.querySelector("strong").textContent = name;
-  card.querySelector("small").textContent = [quota.plan, quota.account].filter(Boolean).join(" · ");
+  card.querySelector("small").textContent = [quota.plan, !quota.error && quota.account].filter(Boolean).join(" · ");
   const rows = card.querySelector(".usage-quota-windows");
   for (const span of quota.windows) {
     const used = Math.max(0, Math.min(100, Math.round(span.usedPercent)));
@@ -86,7 +86,34 @@ function quotaCard(quota, name, mode) {
   }
   if (quota.balance) rows.insertAdjacentHTML("afterbegin", `<p class="usage-quota-balance"></p>`);
   if (quota.balance) rows.firstElementChild.textContent = `余额 ${quota.balance}`;
-  card.querySelector(".usage-quota-note").textContent = [quota.note, quota.error && `最近一次读取失败：${quota.error}`].filter(Boolean).join("；");
+  const note = card.querySelector(".usage-quota-note");
+  if (!quota.error) note.textContent = quota.note || "";
+  else {
+    const auth = /\b(401|403)\b|unauthorized|expired|过期/i.test(quota.error);
+    note.textContent = auth ? "额度验证失败，请检查授权或密钥。" : "最近一次读取额度失败，请检查连接后刷新。";
+    const link = document.createElement("a");
+    link.href = `#models/${encodeURIComponent(quota.connectionId)}`;
+    link.textContent = "查看服务商";
+    note.append(link);
+    const details = document.createElement("details");
+    details.className = "usage-diagnostic";
+    details.innerHTML = '<summary>诊断详情</summary><pre></pre><button type="button" class="settings-text-button">复制诊断</button>';
+    const text = details.querySelector("pre");
+    text.textContent = [quota.account, quota.note, quota.error].filter(Boolean).join("\n");
+    const copy = details.querySelector("button");
+    copy.onclick = async () => {
+      // 局域网 HTTP 可能没有 Clipboard API，选区也可供用户手动复制。
+      window.getSelection().selectAllChildren(text);
+      try {
+        if (navigator.clipboard) await navigator.clipboard.writeText(text.textContent);
+        else if (!document.execCommand("copy")) throw new Error("复制被拒绝");
+        copy.textContent = "已复制";
+      } catch {
+        copy.textContent = "请手动复制已选文字";
+      }
+    };
+    card.append(details);
+  }
   return card;
 }
 

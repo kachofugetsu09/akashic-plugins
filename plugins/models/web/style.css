@@ -613,8 +613,8 @@ dialog.settings-scrim::backdrop { background: transparent; }
   .usage-toggle button { min-width: 44px; }
 }
 .usage-toggle button[aria-pressed="true"] { color: var(--ak-ink-primary); background: var(--ak-paper-quiet); font-weight: 600; }
-.usage-quota-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(17rem, 1fr)); gap: 0.625rem; }
-.usage-quota-card { display: grid; gap: 0.5rem; border: 1px solid var(--ak-rule-subtle); border-radius: var(--ak-radius-md); padding: 0.75rem 0.875rem; background: var(--ak-paper-sheet); }
+.usage-quota-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 17rem), 1fr)); gap: 0.625rem; }
+.usage-quota-card { display: grid; min-width: 0; grid-template-columns: minmax(0, 1fr); overflow-wrap: anywhere; gap: 0.5rem; border: 1px solid var(--ak-rule-subtle); border-radius: var(--ak-radius-md); padding: 0.75rem 0.875rem; background: var(--ak-paper-sheet); }
 .usage-quota-card header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.25rem 0.5rem; }
 .usage-quota-card header strong { font-size: var(--models-type-body); font-weight: 600; }
 .usage-quota-card header small, .usage-quota-note, .usage-quota-window small { color: var(--ak-ink-secondary); font-size: var(--models-type-caption); }
@@ -627,6 +627,11 @@ dialog.settings-scrim::backdrop { background: transparent; }
 .usage-quota-window small:empty, .usage-quota-note:empty { display: none; }
 .usage-quota-balance { margin: 0; font-size: var(--models-type-body); font-weight: 600; }
 .usage-quota-note { margin: 0; }
+.usage-quota-note a { color: var(--ak-ink-primary); text-decoration: underline; }
+.usage-diagnostic { min-width: 0; font-size: var(--models-type-caption); }
+.usage-diagnostic summary { cursor: pointer; }
+.usage-diagnostic pre { white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+.usage-status { overflow-wrap: anywhere; }
 .usage-status { margin: 0 0 0.5rem; color: var(--ak-ink-secondary); font-size: var(--models-type-caption); }
 .usage-status:empty { display: none; }
 .usage-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); overflow: hidden; border: 1px solid var(--ak-rule-subtle); border-radius: var(--ak-radius-md); background: var(--ak-paper-sheet); }

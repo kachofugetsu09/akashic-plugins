@@ -68,6 +68,8 @@ export interface ShellSettingsRenderProps {
   pages: WebMountView;
   railActions: readonly ShellRailAction[];
   embedded?: boolean;
+  /** 深链中分节路由之后的路径，由分节解释。 */
+  subroute?: string;
   renderRoute?: RenderSettingsRoute;
   /** 关闭整个设置工作区；未保存草稿的守卫与 Shell 自己的关闭按钮一致。 */
   close?: () => void;

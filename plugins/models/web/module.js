@@ -118,6 +118,7 @@ function registerModels(ctx, mount, catalogResource) {
       let activeEditor = null;
       // 新建成功后要展开的连接；目录读到它之前先记着。
       let openAfterCreate = "";
+      let requested = props.subroute;
       const closeActiveEditor = (force = false) => {
         const editor = activeEditor;
         if (!editor) return true;
@@ -232,6 +233,12 @@ function registerModels(ctx, mount, catalogResource) {
         renderBindings(chatModels);
         loadQuotas().catch(() => {});
         openCreated();
+        if (requested) {
+          const connection = chatConnections.find((item) => encodeURIComponent(item.id) === requested);
+          requested = undefined;
+          if (connection) openExisting(connection);
+          else showNotice("找不到该服务商，请检查连接列表。");
+        }
       }
 
       // 仿 magpie：连接建好即打开它的详情，账号额度、模型勾选与参数都在那里完成。

@@ -100,19 +100,24 @@ class ChatService:
                 "before_seq": page.messages[0].seq if page.has_more else None}
 
     # 会话内查找：按完整历史匹配正文，返回命中消息的位置与摘要；空查询只建好索引。
-    async def search_messages(self, session_key: str, *, q: str = "", limit: int = 200) -> dict[str, object]:
+    async def search_messages(
+        self, session_key: str, *, q: str = "", limit: int = 200,
+        tools: bool = False, offset: int = 0, through_seq: int | None = None,
+    ) -> dict[str, object]:
         if len(q) > 200:
             raise ChatRequestError(422, "q 超过 200 字")
         bounded = _bounded("limit", limit, 1, 500)
         async with self._open_catalog() as catalog:
             try:
-                found = await catalog.reader(session_key).find_text_async(q, limit=bounded)
+                found = await catalog.reader(session_key).find_text_async(
+                    q, limit=bounded, tools=tools, offset=offset, through_seq=through_seq,
+                )
             except KeyError as error:
                 raise ChatRequestError(404, "会话不存在") from error
         return {"version": 1, "query": q, "total": found.total, "capped": found.capped,
                 "through_seq": found.through_seq,
                 "items": [{"message_id": hit.message_id, "seq": hit.seq, "kind": hit.kind,
-                           "timestamp": hit.timestamp, "count": hit.count,
+                           "timestamp": hit.timestamp, "count": hit.count, "part_index": hit.part_index,
                            "before": hit.before, "match": hit.match, "after": hit.after} for hit in found.hits]}
 
     # 侧栏目录的可见性：本通道前缀 + listed；软删会话仍可只读查看。

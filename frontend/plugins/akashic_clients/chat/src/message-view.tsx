@@ -252,6 +252,7 @@ function FlowItemView({ item, onCopyToolDetail, partView }: {
     : partView ? <TimelinePartView part={item.part} origin={item.origin} {...partView} /> : null;
   return (
     <div className={`flow-item flow-${item.kind}`} data-process-message-id={item.origin.id}
+      data-find-body={item.part.kind === "text" && (item.kind === "part" || item.kind === "narration") ? item.origin.id : undefined}
       data-part-index={item.index} tabIndex={-1}>
       {content}
     </div>
@@ -655,7 +656,7 @@ export function TimelineMessageView({ message, lookupMessage, toolResults, onNav
   const parts = body.kind === "control" || hasFlow ? null : <UserTextClamp enabled={body.kind === "input"}>{body.parts.map((part, index) => ({ part, index })).sort((left, right) =>
           flowRank(right.part) + Number(right.part.kind === "history.transcript")
           - flowRank(left.part) - Number(left.part.kind === "history.transcript"))
-          .map(({ part, index }) => isTimelinePartVisible(part) && !(input && part.kind === "artifact_ref") && !((hideBody || (attachmentResult && !renderAttachment)) && part.kind === "text") && !((hideProcess || inlineReply) && (("display" in part && part.display === "thinking") || part.kind === "tool_call")) && !(hideProcess && part.kind === "history.transcript") ? <div key={index} data-part-index={index} tabIndex={-1}>
+          .map(({ part, index }) => isTimelinePartVisible(part) && !(input && part.kind === "artifact_ref") && !((hideBody || (attachmentResult && !renderAttachment)) && part.kind === "text") && !((hideProcess || inlineReply) && (("display" in part && part.display === "thinking") || part.kind === "tool_call")) && !(hideProcess && part.kind === "history.transcript") ? <div key={index} data-part-index={index} data-find-body={part.kind === "text" ? message.id : undefined} tabIndex={-1}>
           <TimelinePartView part={part} origin={message} toolResult={body.kind === "tool_result" && !attachmentResult} userInput={input} attachment={attachment} lookupMessage={lookupMessage} canLoadReferences={canLoadReferences}
             onNavigate={onNavigate} onError={onError} processStartContent={leadingContent} hideTranscriptProcess={inlineReply} />
         </div> : null)}</UserTextClamp>;

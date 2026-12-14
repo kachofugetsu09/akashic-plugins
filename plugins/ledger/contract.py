@@ -652,6 +652,7 @@ class TextHit:
     before: str
     match: str
     after: str
+    part_index: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -884,7 +885,9 @@ class MessageReader(Protocol):
 
     def get(self, message_id: str) -> Message | None: ...
 
-    async def find_text_async(self, query: str, *, limit: int = 200) -> TextSearch: ...
+    async def find_text_async(
+        self, query: str, *, limit: int = 200, tools: bool = False, offset: int = 0, through_seq: int | None = None,
+    ) -> TextSearch: ...
 
     def attachments(self, message_id: str) -> tuple[AttachmentRef, ...]: ...
 

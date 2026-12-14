@@ -148,6 +148,7 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
             surface={surface} sessions={sidebarSessions}
             activeSessionId={activeSessionId} pendingSessionId={pendingSessionId} chatReady={chatReady}
             groups={navigationGroups} navigationPins={controller.navigationPins} destination={controller.destination} onSelectSession={activateSession}
+            onFindHere={hasMessages && activeSessionId ? find.openFind : undefined}
             onPrefetchSession={prefetchSessionTail}
             onNewChat={startNewChat} rail={rail} initialSessionRows={28}
             onDeleteSession={deleteSession}
@@ -164,6 +165,7 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
             surface={surface} sessions={sidebarSessions}
             activeSessionId={activeSessionId} pendingSessionId={pendingSessionId} chatReady={chatReady}
             groups={navigationGroups} navigationPins={controller.navigationPins} destination={controller.destination} onSelectSession={activateSession}
+            onFindHere={hasMessages && activeSessionId ? find.openFind : undefined}
             onPrefetchSession={prefetchSessionTail}
             onNewChat={startNewChat}
             onDeleteSession={deleteSession}
@@ -181,7 +183,7 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
             refreshToken={liveToolToken} quiet /> : null}
           {/* 查找与宿主动作（工作台）在宽屏逐个出现，紧凑外壳收进「⋯」；查找是手机上唯一的入口（没有 Ctrl/⌘F）。 */}
           {/* 窄屏没有常驻侧栏：新会话留在拇指可达的标题行，不必先打开抽屉；继承当前会话所在的分组。 */}
-          <HeaderActions onFind={hasMessages ? find.openFind : undefined} newChat={conversationLayout
+          <HeaderActions onFind={hasMessages ? () => find.openFind() : undefined} newChat={conversationLayout
             ? <button type="button" className="conversation-heading__new"
               aria-label={activeGroup ? `在 ${activeGroup.label} 中新建会话` : "新会话"} data-tip="新会话"
               onClick={() => activeGroup ? navigationGroups.startChat(activeGroup) : startNewChat()}>
