@@ -569,12 +569,21 @@ function mount(host, context) {
       return node;
     });
     state.redraw = draw;
-    const running = allRounds(data).some((round) => round.status === "进行中");
-    const runs = data.date === data.today ? h("div", "watch-runs", null, [["review", "现在复盘"], ["dream", "整理记忆"], ["inbox", "过一眼待看"], ["question", "回看一行"]].map(([kind, label]) => {
+    const running = Boolean(data.busy) || allRounds(data).some((round) => round.status === "进行中");
+    const watchEnabled = data.watch_enabled !== false;
+    const hasLoopsField = Array.isArray(data.loops);
+    const loopButtons = (hasLoopsField ? data.loops : [])
+      .filter((loop) => loop && loop.enabled && loop.name)
+      .map((loop) => [loop.name, loop.label || loop.name]);
+    const runTargets = hasLoopsField
+      ? [...loopButtons, ...(loopButtons.length ? [["loops", "全链重跑"]] : []), ["inbox", "过一眼待看"], ["question", "回看一行"]]
+      : [["review", "现在复盘"], ["dream", "整理记忆"], ["inbox", "过一眼待看"], ["question", "回看一行"]];
+    const runNote = state.note || (!watchEnabled ? "值班未开启" : (data.busy && data.running_kind ? `正在运行：${data.running_kind}` : ""));
+    const runs = data.date === data.today ? h("div", "watch-runs", null, runTargets.map(([kind, label]) => {
       const node = button("watch-run", label, () => kick(kind));
-      node.disabled = running || state.kicking;
+      node.disabled = !watchEnabled || running || state.kicking;
       return node;
-    }).concat(state.note ? [h("span", "watch-why", state.note)] : [])) : null;
+    }).concat(runNote ? [h("span", "watch-why", runNote)] : [])) : null;
     const body = state.tab === "today" ? [h("p", "watch-lede", lede(data)), runs, ledgerView(data, context.query), section("用量", "", [usageView(data)])]
       : state.tab === "ledger" ? ledgerTabView(data, state)
       : state.tab === "WATCH.md" ? ordersView(data, state)
@@ -595,7 +604,7 @@ function mount(host, context) {
     draw();
     // 有回合在跑、而且没有哪一行被点开在看时，隔几秒重读一次，让"进行中"自己变成结果
     clearTimeout(state.timer);
-    if (state.data?.date === state.data?.today && allRounds(state.data ?? { ticks: [] }).some((round) => round.status === "进行中")) {
+    if (state.data?.date === state.data?.today && (Boolean(state.data?.busy) || allRounds(state.data ?? { ticks: [] }).some((round) => round.status === "进行中"))) {
       state.timer = setTimeout(() => { if (!host.querySelector("details.watch-r[open]")) void load(); else state.timer = setTimeout(() => void load(), 15000); }, 6000);
     }
   }

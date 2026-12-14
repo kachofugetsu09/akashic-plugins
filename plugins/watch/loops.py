@@ -16,7 +16,7 @@ from .events import read_day
 logger = logging.getLogger(__name__)
 
 BUILTIN_DIR = Path(__file__).resolve().parent / "loops"
-BUILTIN_ORDER = ("curate", "meta", "explore", "memory")
+BUILTIN_ORDER = ("curate", "explore", "memory", "meta")
 RESERVED_NAMES = frozenset({"wake", "review", "dream", "inbox", "question", "loops"})
 VALID_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 CLOCK_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
@@ -39,6 +39,7 @@ VALID_CONTEXTS = frozenset({
     "stream_stats",
     "expiring",
     "side",
+    "journal",
 })
 VALID_FRONTMATTER_KEYS = frozenset({"name", "label", "schedule", "enabled", "context", "expires"})
 
@@ -205,12 +206,51 @@ def _sort_key(spec: LoopSpec) -> tuple[int, str]:
         return (len(BUILTIN_ORDER), spec.name)
 
 
+def _cycle_members(specs: Mapping[str, LoopSpec]) -> set[str]:
+    """返回 after: 依赖图中位于环上的所有 loop 名称。"""
+    in_cycle: set[str] = set()
+    for start in specs:
+        seen_order: list[str] = []
+        seen_idx: dict[str, int] = {}
+        cur: str | None = start
+        while cur and cur in specs:
+            if cur in seen_idx:
+                in_cycle.update(seen_order[seen_idx[cur]:])
+                break
+            seen_idx[cur] = len(seen_order)
+            seen_order.append(cur)
+            m_after = AFTER_RE.fullmatch(specs[cur].schedule.strip().lower())
+            cur = m_after.group(1) if m_after else None
+    return in_cycle
+
+
+def _topo_sort(specs: Mapping[str, LoopSpec]) -> list[LoopSpec]:
+    """按 after: 依赖拓扑排序，同层保持 _sort_key 稳定顺序。"""
+    remaining = dict(specs)
+    ordered: list[LoopSpec] = []
+    while remaining:
+        ready = []
+        for spec in remaining.values():
+            m_after = AFTER_RE.fullmatch(spec.schedule.strip().lower())
+            dep = m_after.group(1) if m_after else None
+            if not dep or dep not in remaining:
+                ready.append(spec)
+        if not ready:
+            ordered.extend(sorted(remaining.values(), key=_sort_key))
+            break
+        ready.sort(key=_sort_key)
+        pick = ready[0]
+        ordered.append(pick)
+        del remaining[pick.name]
+    return ordered
+
+
 def load_loops(
     workspace_watch_root: Path,
     today: date,
     builtin_dir: Path = BUILTIN_DIR,
 ) -> tuple[list[LoopSpec], list[str]]:
-    """双层加载：内置默认 + workspace/watch/loops/*.md 同名覆盖/新增，坏文件安全回退。"""
+    """双层加载：内置默认 + workspace/watch/loops/*.md 同名覆盖/新增，坏文件与成环覆写安全回退。"""
     specs: dict[str, LoopSpec] = {}
     warnings: list[str] = []
 
@@ -222,13 +262,15 @@ def load_loops(
             elif err:
                 warnings.append(f"内置 loop {path.name} 解析失败：{err}")
 
+    builtins = dict(specs)
+
     override_dir = workspace_watch_root / "loops"
     if override_dir.is_dir():
         for path in sorted(override_dir.glob("*.md")):
             if path.name.startswith("."):
                 continue
             stem_key = path.stem.strip().lower()
-            builtin_spec = specs.get(stem_key)
+            builtin_spec = builtins.get(stem_key)
             is_builtin = builtin_spec is not None
             spec, err = parse_loop_file(
                 path,
@@ -259,7 +301,52 @@ def load_loops(
                 continue
             specs[spec.name] = spec
 
-    ordered = sorted(specs.values(), key=_sort_key)
+    # 升级兼容与死环保护：检测 after: 成环，先将涉环工作区覆写回退到内置默认，再停用剩余成环自定义项
+    for _ in range(len(specs) + 1):
+        cycle = _cycle_members(specs)
+        if not cycle:
+            break
+        fixed = False
+        for name in sorted(cycle):
+            cur_spec = specs[name]
+            if cur_spec.source == "override" and name in builtins:
+                msg = f"工作区覆写 {name}（schedule: {cur_spec.schedule}）与现有调度形成 after 依赖环，已回退到内置默认"
+                warnings.append(msg)
+                logger.warning("[watch/loops] %s", msg)
+                specs[name] = builtins[name]
+                fixed = True
+        if fixed:
+            continue
+        disabled_any = False
+        for name in sorted(cycle):
+            cur_spec = specs[name]
+            if cur_spec.source == "custom" and (cur_spec.enabled or AFTER_RE.fullmatch(cur_spec.schedule.strip().lower())):
+                msg = f"工作区 loop {name}（schedule: {cur_spec.schedule}）形成 after 依赖环，已自动停用"
+                warnings.append(msg)
+                logger.warning("[watch/loops] %s", msg)
+                specs[name] = LoopSpec(
+                    name=cur_spec.name,
+                    label=cur_spec.label,
+                    schedule="manual",
+                    enabled=False,
+                    context=cur_spec.context,
+                    body=cur_spec.body,
+                    source=cur_spec.source,
+                    path=cur_spec.path,
+                    expires=cur_spec.expires,
+                )
+                disabled_any = True
+        if not disabled_any:
+            break
+
+    for spec in specs.values():
+        if not spec.enabled:
+            continue
+        m_after = AFTER_RE.fullmatch(spec.schedule.strip().lower())
+        if m_after and m_after.group(1) not in specs:
+            warnings.append(f"Loop {spec.name} 依赖不存在的上游 {m_after.group(1)}，不会自动触发")
+
+    ordered = _topo_sort(specs)
     return ordered, warnings
 
 
@@ -459,6 +546,7 @@ def record_loop_run(
     changed_files: Sequence[str],
     pushed: bool,
     session_id: str,
+    run_id: str = "",
 ) -> None:
     """记录单次 Loop 运行的纯客观指标，每个 Loop 仅保留最近 14 条。"""
     entry: dict[str, object] = {
@@ -471,6 +559,8 @@ def record_loop_run(
         "effective": bool(changed_files or pushed),
         "session": session_id,
     }
+    if run_id:
+        entry["run_id"] = run_id
     bucket = list(runs.get(name) or [])
     bucket.append(entry)
     runs[name] = bucket[-RUN_HISTORY_KEEP:]
