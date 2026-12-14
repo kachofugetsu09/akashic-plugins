@@ -126,6 +126,7 @@ export function readTimelineMessage(value: unknown): TimelineMessage {
   const body = object(row.body);
   if (row.metadata !== undefined && !object(row.metadata)) throw new Error("消息 metadata 必须是对象");
   if (!body) throw new Error("历史消息缺少正文");
+  let message = row.metadata === undefined ? { ...row, metadata: {} } : row;
   if (body.kind === "control") {
     if (!["pause", "resume", "abandon", "failure"].includes(String(body.action))
       || !integer(body.through_seq) || !nullableText(body.reason)) throw new Error("控制记录无效");
@@ -150,9 +151,13 @@ export function readTimelineMessage(value: unknown): TimelineMessage {
     if (body.parts.some((part) => object(part)?.kind === "artifact_ref" && !ids.has(object(part)?.value as string))) {
       throw new Error("历史消息附件引用缺少元数据");
     }
-    body.parts = body.parts.map(ownerPart);
+    // 3. 尾页和实时帧还要按原协议保存快照。展示标记只加到给组件的副本上。
+    if (body.parts.some(isOwnerPart)) {
+      const parts = body.parts.map((part) => isOwnerPart(part) ? { ...part, display: "part" } : part);
+      message = { ...message, body: { ...body, parts } };
+    }
   }
-  return (row.metadata === undefined ? { ...row, metadata: {} } : row) as unknown as TimelineMessage;
+  return message as unknown as TimelineMessage;
 }
 
 /** 保持 seq 顺序并发现跨页身份冲突；正常重叠只保留一份。 */
@@ -256,9 +261,9 @@ function validPart(value: unknown): boolean {
 const HOST_PARTS = new Set(["text", "artifact_ref", "reply_ref", "tool_call", "context.notice"]);
 
 // owner 公开的部件统一标成 display: "part"，宿主按这一类交给 message.part 插槽，不再逐个认识 kind。
-function ownerPart(value: unknown): unknown {
+function isOwnerPart(value: unknown): boolean {
   const part = object(value)!;
-  return "display" in part || "archive" in part || HOST_PARTS.has(String(part.kind)) ? part : { ...part, display: "part" };
+  return !("display" in part) && !("archive" in part) && !HOST_PARTS.has(String(part.kind));
 }
 
 function validAttachment(value: unknown): boolean {

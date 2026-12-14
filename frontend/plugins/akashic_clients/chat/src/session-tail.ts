@@ -9,6 +9,8 @@ export interface SessionTail {
   hasMore: boolean;
   deleted: boolean;
   fetchedAt: number;
+  /** 已读取的尾页和上翻页的 JSON 长度，切回会话时沿用预读预算。 */
+  historyCharacters: number;
 }
 
 export const SESSION_TAIL_CACHE_LIMIT = 8;
@@ -21,7 +23,7 @@ export function seedTailCache(): Map<string, SessionTail> {
     const page = chatHistoryPage(snapshot.payload, "本机会话快照");
     if (page.items.some((row) => row.session_id !== snapshot.sessionId)) return new Map();
     return new Map([[snapshot.sessionId, { items: page.items, throughSeq: page.throughSeq, beforeSeq: page.beforeSeq,
-      hasMore: page.hasMore, deleted: page.deleted, fetchedAt: 0 }]]);
+      hasMore: page.hasMore, deleted: page.deleted, fetchedAt: 0, historyCharacters: 0 }]]);
   } catch { return new Map(); }
 }
 // 新鲜快照激活时不再重复拉尾页；超过窗口或实时跟随断档仍回到权威分页。

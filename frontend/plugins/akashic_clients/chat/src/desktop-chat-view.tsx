@@ -1,5 +1,5 @@
 import type { DesktopChatController } from "./use-desktop-chat-controller";
-import React, { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef } from "react";
 import { DesktopComposer, type ComposerApi } from "./desktop-composer";
 import { useSidebarRail } from "./use-sidebar-rail";
 import { useReplyImagePopup } from "./media-popup";
@@ -65,12 +65,12 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
   const shownActivities = historyWindow ? NO_ACTIVITIES : controller.replyActivities;
   const replyGroups = useMemo(() => timelineReplyGroups(shownTimeline, shownActivities), [shownTimeline, shownActivities]);
   const inputStarts = useMemo(() => timelineInputStarts(shownTimeline), [shownTimeline]);
-  const refreshTokens = timelineSourceRefreshTokens(shownTimeline, shownActivities, controller.timelineRefresh);
+  const refreshTokens = useMemo(() => timelineSourceRefreshTokens(shownTimeline, shownActivities, controller.timelineRefresh),
+    [shownTimeline, shownActivities, controller.timelineRefresh]);
   const toolResults = useMemo(() => timelineToolResults(shownTimeline), [shownTimeline]);
-  const liveToolToken = useLiveToolResultToken(controller.activeSessionId, toolResults, controller.historyLoading);
   const {
     surface, sidebarSessions, activeSessionId, pendingSessionId, chatReady, messages, timelineMessages, replyActivities, replyAvailable, status,
-    streamStore, messageElementsRef, copiedMessageId, shellState, stopPending,
+    streamStore, messageElementsRef, copiedMessageId, shellState, stopPending, liveToolToken,
     replyTarget, error, steers, steerMessage, withdrawSteer, reclaimSteers,
     canSend, sendProblem, draftKey,
     historyHasMore, historyLoading, historyLoadingOlder, loadOlderMessages, sessionRequested,
@@ -125,7 +125,7 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
   const find = useThreadFind();
   const findHost = useMemo(() => ({ sessionId: activeSessionId, reveal: controller.historyWindow.reveal }),
     [activeSessionId, controller.historyWindow.reveal]);
-  const committed = new Set(timelineMessages.map((message) => message.id));
+  const committed = useMemo(() => new Set(timelineMessages.map((message) => message.id)), [timelineMessages]);
   const hasMessages = messages.length + timelineMessages.length + replyActivities.length > 0;
   // 读取已有会话期间就按会话版式摆放：输入区停在底部，消息到达时不从屏幕中央跳下来。
   // 刷新或通知入口带着会话打开时，会话要等聊天就绪才开始读取；外壳需要配置、启动中或不可用时让给引导页。
@@ -199,11 +199,13 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
               : !hasMessages && sessionOpening ? <p className="history-switch-loading" role="status">正在读取消息</p>
               : !hasMessages ? <DesktopEmptyState shellStatus={shellStatus} sendProblem={sendProblem} assistantName={assistantName} /> : (
               <MessageRendererErrorBoundary>
-                <HistoryBoundary key={historyWindow?.id ?? "timeline"} direction="older"
+                <HistoryBoundary key={historyWindow?.id ?? activeSessionId} direction="older"
+                  preload={!historyWindow && !historyLoading && status === "idle" && !find.snapshot.open ? timelineMessages : undefined}
                   edgeId={shownTimeline[0]?.id} hasMore={shownHasMore}
                   loading={historyWindow ? historyWindow.loadingOlder : historyLoadingOlder}
                   onLoad={historyWindow ? controller.historyWindow.loadOlder : loadOlderMessages} />
                 <DesktopTimelineMessages messages={pagedTimeline} activities={shownActivities} replySynced={replyAvailable !== null} refresh={controller.timelineRefresh} actionsEnabled={timelineActionsEnabled}
+                  hasMore={shownHasMore} findMessageId={find.snapshot.hits[find.snapshot.active]?.messageId}
                   messageElementsRef={messageElementsRef} copiedMessageId={copiedMessageId}
                   onReply={replyTo} onEditInput={editInput} onRetry={retryTurn} onAbandon={abandonTurn} onCopied={handleCopiedMessage} onError={reportError} />
                 {historyWindow ? <HistoryBoundary direction="newer" edgeId={shownTimeline.at(-1)?.id}
@@ -233,10 +235,10 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
           <ReadingReturnButton generating={isGeneratingChatStatus(status)} inHistory={!!historyWindow}
             onReturn={() => { find.session.setOpen(false); controller.historyWindow.close(); }} />
           {hasMessages ? <SelectionQuote onQuote={editInput} /> : null}
-          <SessionReadingMemory sessionId={activeSessionId}
-            ready={!historyLoading && !historyWindow && timelineMessages.at(-1)?.session_id === activeSessionId
+          <SessionReadingMemory sessionId={activeSessionId} loading={historyLoading}
+            ready={!historyWindow && timelineMessages.at(-1)?.session_id === activeSessionId
               ? `${timelineMessages.length}:${timelineMessages[0]?.id ?? ""}` : ""} />
-          <TurnRail revision={`${activeSessionId}:${shownTimeline.length}:${messages.length}:${shownTimeline[0]?.id ?? ""}`} />
+          <TurnRail timeline={shownTimeline} revision={`${activeSessionId}:${messages.length}`} />
         </Conversation>
 
         <div ref={composerWrapRef} className={`composer-wrap ${!conversationLayout ? "home" : ""}`}>
@@ -336,22 +338,6 @@ function DesktopEmptyState({ shellStatus, sendProblem, assistantName }: { shellS
       </div>
     )}
   </ConversationEmptyState>;
-}
-
-// 标题行插件只在会话里出现新的工具结果时重新读取；切到会话后随历史加载出现的结果算基线，不触发重读。
-// 基线只在提交后推进（layout effect）：被放弃的并发渲染不能把真实新增的结果吞进基线。
-function useLiveToolResultToken(sessionId: string, toolResults: ReadonlyMap<string, unknown>, historyLoading: boolean): string {
-  const [baseline, setBaseline] = useState<{ sessionId: string; keys: ReadonlySet<string> } | null>(null);
-  const latest = useRef(toolResults);
-  useLayoutEffect(() => { latest.current = toolResults; });
-  useLayoutEffect(() => {
-    // 1. 加载中不设基线；加载完或换会话后，以提交时已有的结果为基线。
-    if (historyLoading) setBaseline(null);
-    else setBaseline((current) => current?.sessionId === sessionId ? current : { sessionId, keys: new Set(latest.current.keys()) });
-  }, [historyLoading, sessionId]);
-  // 2. 基线未就绪或属于别的会话时不出令牌；之后只把基线之外的新结果编进令牌。
-  if (!baseline || baseline.sessionId !== sessionId || historyLoading) return "";
-  return Array.from(toolResults.keys()).filter((key) => !baseline.keys.has(key)).join("|");
 }
 
 class MessageRendererErrorBoundary extends React.Component<

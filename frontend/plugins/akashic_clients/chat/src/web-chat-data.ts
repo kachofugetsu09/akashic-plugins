@@ -89,7 +89,9 @@ export async function takeStartupResponse(url: string, signal?: AbortSignal | nu
 // 超时以 TimeoutError 失败（不是 AbortError），调用方照常报错、重试。
 const READ_DEADLINE_MS = 30_000;
 
-export async function fetchChatJson<T>(url: string, options: RequestInit = {}): Promise<T> {
+export async function fetchChatJson<T>(
+  url: string, options: RequestInit = {}, measure?: (characters: number) => void,
+): Promise<T> {
   const read = !options.method || options.method === "GET";
   const signal = read ? AbortSignal.any([options.signal ?? new AbortController().signal, AbortSignal.timeout(READ_DEADLINE_MS)])
     : options.signal;
@@ -97,6 +99,7 @@ export async function fetchChatJson<T>(url: string, options: RequestInit = {}): 
   const text = await response.text();
   // 预热响应的正文读取不受 signal 约束：读完再核一次，中止后的结果不交给调用方。
   signal?.throwIfAborted();
+  measure?.(text.length);
   let payload: unknown = null;
   if (text) {
     try {
