@@ -23,6 +23,7 @@ from plugins.userinformation.contract import USER_INFORMATION
 from . import panel
 from .contract import WATCH_EVENTS
 from .runtime import Runtime, count_items, count_notes
+from .sessions import SessionExplorer
 from .settings import Config, register_settings, register_setup, watch_enabled_in
 from .tools import register_watch_tools
 
@@ -41,7 +42,7 @@ POINTER = (
 
 api_version = 3
 name = "watch"
-version = "1.19.1"
+version = "1.20.0"
 desc = "值班（默认关闭）：便宜的模型看着事件流，只在该叫的时候叫醒主 Agent；找不到低价或免费 token 时不建议开启"
 inject = (PLUGIN_CONFIG, CHAT_MODELS, MODEL_CATALOG, MESSAGE_CATALOG, PROGRAMMATIC, PROCESSES)
 workspace_roots = ("watch",)
@@ -79,10 +80,12 @@ async def apply(ctx: Context) -> None:
     # 机制说明是普通技能，主 Agent 需要时用 load_skill 读取。
     _ = await ctx.inject((INSTALLED_ASSETS,), lambda child: child.require(INSTALLED_ASSETS).register(child, "skills", "skills"),
                          name="skills")
-    # 直接调用与查询各后台 Loop 的工具接口（需 load_tools("watch@release") 按需加载）。
+    explorer = SessionExplorer(ctx.require(MESSAGE_CATALOG), config.target)
+
+    # 直接调用与查询各后台 Loop 及跨会话只读目录的工具接口（需 load_tools("watch@release") 按需加载）。
     _ = await ctx.inject(
         (TOOLS,),
-        lambda child: register_watch_tools(child, runtime, config, description=desc),
+        lambda child: register_watch_tools(child, runtime, config, description=desc, explorer=explorer),
         name="tools",
     )
 
