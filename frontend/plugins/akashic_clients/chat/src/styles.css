@@ -2914,15 +2914,18 @@ form.composer:focus-within [data-slot="input-group"] {
 
   .turn-rail__ticks i {
     flex: none;
-    width: 12px;
+    /* 只缩短绘制出来的刻度，滚过每一轮时目录不必重新排版。 */
+    width: 18px;
     height: 2px;
+    transform-origin: right center;
+    transform: scaleX(calc(12 / 18));
     border-radius: 1px;
     background: color-mix(in srgb, var(--ak-ink-muted) 35%, transparent);
   }
 
   .turn-rail:hover .turn-rail__ticks i { background: color-mix(in srgb, var(--ak-ink-muted) 60%, transparent); }
   .turn-rail__ticks i[data-active],
-  .turn-rail:hover .turn-rail__ticks i[data-active] { width: 18px; background: color-mix(in srgb, var(--ak-ink-primary) 70%, transparent); }
+  .turn-rail:hover .turn-rail__ticks i[data-active] { transform: scaleX(1); background: color-mix(in srgb, var(--ak-ink-primary) 70%, transparent); }
 
   .turn-rail__list {
     position: absolute;
@@ -2966,7 +2969,7 @@ form.composer:focus-within [data-slot="input-group"] {
   }
 
   .turn-rail__list button:hover { color: var(--ak-ink-primary); background: var(--ak-paper-quiet); }
-  .turn-rail__list button[aria-current] { color: var(--ak-ink-primary); font-weight: 600; }
+  .turn-rail[data-open] .turn-rail__list button[aria-current] { color: var(--ak-ink-primary); font-weight: 600; }
   .turn-rail__list button:focus-visible { outline: 2px solid var(--ak-rule-focus); outline-offset: -2px; }
 } }
 
