@@ -474,6 +474,7 @@ function latestTurnStart(root: HTMLElement): HTMLElement | undefined {
   for (let node = content?.lastElementChild; node; node = node.previousElementSibling) {
     if (node instanceof HTMLElement && node.matches(TURN_START)) return node;
   }
+  return undefined;
 }
 
 function lastVisibleContentElement(content: HTMLElement): HTMLElement | null {
