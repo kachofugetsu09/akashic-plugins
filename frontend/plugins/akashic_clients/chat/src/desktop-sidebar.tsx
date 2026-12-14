@@ -64,6 +64,7 @@ export interface DesktopSidebarProps {
   /** 手机抽屉里打开目的地对话框：抽屉先关再弹；常驻侧栏不带此 prop，就地打开。 */
   onOpenDestinationForm?: (form: DestinationForm) => void;
   onSelectSession: (sessionId: string) => void;
+  onFindHere?: (query: string) => void;
   onPrefetchSession?: (sessionId: string) => void;
   onNewChat: () => void;
   /** 会话软删：行内两步确认后调用；Promise 拒绝时行保持原位。 */
@@ -96,6 +97,7 @@ export const DesktopSidebar = memo(function DesktopSidebar({
   onOpenDestinationForm,
   onSelectSession,
   onPrefetchSession,
+  onFindHere,
   onNewChat,
   onDeleteSession,
   onRenameSession,
@@ -417,7 +419,7 @@ export const DesktopSidebar = memo(function DesktopSidebar({
           if (onRailAction) onRailAction(run);
           else run();
         }} />
-        <SidebarSearchBar open={searchOpen} query={query} inputRef={searchRef} triggerRef={searchTriggerRef}
+        <SidebarSearchBar placeholder="搜索会话标题或分组" open={searchOpen} query={query} inputRef={searchRef} triggerRef={searchTriggerRef}
           onChange={setQuery} onOpen={openSearch} onClose={closeSearch} onNew={newChat}
           onNavigate={(event) => {
             // 回车只打开会话，跳过项目标题行；↓ 落到列表首行（可能是项目）。
@@ -439,7 +441,14 @@ export const DesktopSidebar = memo(function DesktopSidebar({
       <SidebarScrollArea searching={searching}
         hasStickyGroup={searching || navigationPins.expandedGroups.size > 0 || undefined}
         onKeyDown={(event) => moveSessionFocus(event, completeRowsForEnd)}>
-      {searching && !hasMatches ? <p className="navigation-search-empty" role="status">没有匹配的会话或分组</p> : null}
+      {searching && !hasMatches ? <p className="navigation-search-empty" role="status">没有匹配的会话标题或分组
+        {onFindHere && <button type="button" onClick={() => {
+          const run = () => onFindHere(query.trim());
+          closeSearch(false);
+          if (onRailAction) onRailAction(run);
+          else run();
+        }}>在当前对话中查找“{query.trim()}”</button>}
+      </p> : null}
       {navigationPins.error ? <div className="navigation-pins-error" role="alert">
         <span>{navigationPins.error}</span>
         <button type="button" disabled={navigationPins.pending} onClick={() => { void navigationPins.reload(); }}>刷新置顶列表</button>

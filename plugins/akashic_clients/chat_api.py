@@ -590,8 +590,13 @@ def create_chat_app(
         request: Request,
         q: str = Query(default="", max_length=200),
         limit: int = Query(200, ge=1, le=500),
+        tools: bool = False,
+        offset: int = Query(0, ge=0),
+        through_seq: int | None = Query(None, ge=-1),
     ) -> Response:
-        payload = await service.search_messages(session_key, q=q, limit=limit)
+        payload = await service.search_messages(
+            session_key, q=q, limit=limit, tools=tools, offset=offset, through_seq=through_seq,
+        )
         return await _json_response(request, payload)
 
     @app.websocket("/ws")

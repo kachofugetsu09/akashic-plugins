@@ -259,6 +259,7 @@ export function chatNewerPage(payload: unknown, endpoint: string): { items: Time
 }
 
 export interface ChatSearchHit {
+  partIndex?: number;
   messageId: string;
   seq: number;
   kind: string;
@@ -269,22 +270,24 @@ export interface ChatSearchHit {
   after: string;
 }
 
-export interface ChatSearchResult { hits: ChatSearchHit[]; total: number; capped: boolean }
+export interface ChatSearchResult { throughSeq: number; hits: ChatSearchHit[]; total: number; capped: boolean }
 
 /** 会话内查找结果：按 seq 升序的命中消息与第一处摘要。 */
 export function chatSearchResult(payload: unknown, endpoint: string): ChatSearchResult {
   const body = recordValue(payload);
-  if (!body || body.version !== 1 || !Number.isSafeInteger(body.total) || typeof body.capped !== "boolean") {
+  if (!body || body.version !== 1 || !Number.isSafeInteger(body.total) || !Number.isSafeInteger(body.through_seq) || typeof body.capped !== "boolean") {
     throw new Error(`${endpoint} 返回了无效查找结果`);
   }
   const hits = responseItems(payload, endpoint).map((item): ChatSearchHit => {
     if (typeof item.message_id !== "string" || !Number.isSafeInteger(item.seq) || typeof item.kind !== "string"
       || typeof item.timestamp !== "string" || !Number.isSafeInteger(item.count) || typeof item.before !== "string"
       || typeof item.match !== "string" || typeof item.after !== "string") throw new Error(`${endpoint} 返回了无效查找结果`);
+    if (item.kind === "tool" && (!Number.isSafeInteger(item.part_index) || Number(item.part_index) < 0)) throw new Error(`${endpoint} 缺少工具位置`);
     return { messageId: item.message_id, seq: Number(item.seq), kind: item.kind, timestamp: item.timestamp,
+      partIndex: item.kind === "tool" ? Number(item.part_index) : undefined,
       count: Number(item.count), before: item.before, match: item.match, after: item.after };
   });
-  return { hits, total: Number(body.total), capped: body.capped };
+  return { hits, throughSeq: Number(body.through_seq), total: Number(body.total), capped: body.capped };
 }
 
 export function webShellState(payload: unknown): WebShellState {

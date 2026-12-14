@@ -1725,10 +1725,12 @@ class MessageReader:
             lambda: self.read_tail(before_seq=before_seq, through_seq=through_seq, limit=limit)
         )
 
-    async def find_text_async(self, query: str, *, limit: int = 200) -> TextSearch:
+    async def find_text_async(
+        self, query: str, *, limit: int = 200, tools: bool = False, offset: int = 0, through_seq: int | None = None,
+    ) -> TextSearch:
         """会话内正文查找：首次建该会话的正文索引，之后只追加新消息；读取与匹配都在 worker 内。"""
-        if not 1 <= limit <= 500:
-            raise InvalidPage("查找结果 limit 无效")
+        if not 1 <= limit <= 500 or offset < 0 or (through_seq is not None and through_seq < -1):
+            raise InvalidPage("查找结果分页范围无效")
         self._check_async_snapshot()
 
         def find() -> TextSearch:
@@ -1742,6 +1744,7 @@ class MessageReader:
                 ).fetchone()[0]
                 return log._text_indexes.search(
                     connection, self._session_id, query=query, head=head, revision=revision, limit=limit,
+                    tools=tools, offset=offset, through_seq=through_seq,
                 )
 
         return await run_file_io(find)
