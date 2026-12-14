@@ -3057,7 +3057,7 @@ button.tool-step-summary:active {
   opacity: 1;
 }
 
-/* 页内看图：原生 dialog 铺满视口，媒体等比居中，点任意处关闭。压暗层在深浅主题都是暗的，和所有看图器一样不随主题翻转。 */
+/* 页内看图/播视频：原生 dialog 铺满视口，顶部轻工具条，媒体等比居中，点空白或 Esc 关闭。压暗层在深浅主题都是暗的。 */
 .media-popup {
   width: 100vw;
   max-width: none;
@@ -3065,8 +3065,8 @@ button.tool-step-summary:active {
   max-height: none;
   margin: 0;
   border: 0;
-  padding: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right))
-    max(12px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+  padding: max(12px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right))
+    max(16px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
   background: transparent;
   cursor: zoom-out;
   touch-action: pan-x pan-y pinch-zoom;
@@ -3074,11 +3074,69 @@ button.tool-step-summary:active {
 
 .media-popup[open] {
   display: grid;
-  place-items: center;
+  grid-template-rows: auto 1fr;
+  gap: 10px;
 }
 
 .media-popup::backdrop {
   background: rgb(var(--ak-color-shadow-rgb) / 0.88);
+  backdrop-filter: blur(10px);
+}
+
+.media-popup__bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+  cursor: default;
+}
+
+.media-popup__title {
+  overflow: hidden;
+  color: rgb(255 255 255 / 0.9);
+  font-size: 0.875rem;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.media-popup__actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+}
+
+.media-popup__btn {
+  display: grid;
+  width: 36px;
+  height: 36px;
+  place-items: center;
+  border: 0;
+  border-radius: var(--ak-radius-full);
+  padding: 0;
+  color: rgb(255 255 255 / 0.9);
+  background: rgb(255 255 255 / 0.12);
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.media-popup__btn:focus-visible {
+  outline: 2px solid #fff;
+  outline-offset: 2px;
+}
+
+@media (hover: hover) {
+  .media-popup__btn:hover {
+    background: rgb(255 255 255 / 0.22);
+  }
+}
+
+.media-popup__stage {
+  display: grid;
+  min-height: 0;
+  place-items: center;
 }
 
 .media-popup__media {
@@ -3087,6 +3145,7 @@ button.tool-step-summary:active {
   max-height: 100%;
   object-fit: contain;
   border-radius: var(--ak-radius-md);
+  cursor: default;
 }
 
 /* 回复正文里的图片可点开看大图（useReplyImagePopup 委托点击）。 */

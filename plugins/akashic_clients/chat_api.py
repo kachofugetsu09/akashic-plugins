@@ -45,6 +45,36 @@ from .services import ArtifactStorePort as ChannelAttachmentArtifactStore
 from .web_chat import MAX_UPLOAD_BYTES, WebChatChannel
 
 
+_BYTE_RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
+
+
+def _parse_single_byte_range(
+    header: str,
+    total: int,
+) -> tuple[int, int] | Literal["unsatisfiable"] | None:
+    """Parse a single HTTP byte Range header (`bytes=start-end`)."""
+    match = _BYTE_RANGE_RE.match(header.strip())
+    if match is None:
+        return None
+    raw_start, raw_end = match.groups()
+    if not raw_start and not raw_end:
+        return None
+    if total <= 0:
+        return "unsatisfiable"
+    if not raw_start:
+        suffix = int(raw_end)
+        if suffix <= 0:
+            return "unsatisfiable"
+        return (max(0, total - suffix), total - 1)
+    start = int(raw_start)
+    if start >= total:
+        return "unsatisfiable"
+    end = int(raw_end) if raw_end else total - 1
+    if end < start:
+        return None
+    return (start, min(end, total - 1))
+
+
 class WebPluginUiQueryPayload(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -619,7 +649,7 @@ def create_chat_app(
     async def read_artifact(artifact_id: str, request: Request) -> Response:
         artifact = await service.read_artifact(artifact_id)
         data, media_type, filename = artifact.data, artifact.media_type, artifact.filename
-        headers: dict[str, str] = {}
+        headers: dict[str, str] = {"Accept-Ranges": "bytes"}
         if filename:
             safe_filename = Path(filename).name.replace('"', "").replace("\r", "").replace("\n", "")
             if safe_filename:
@@ -637,11 +667,40 @@ def create_chat_app(
         etag = f'"{artifact_id}"'
         headers["Cache-Control"] = "private, no-cache"
         headers["ETag"] = etag
-        if etag in (item.strip() for item in request.headers.get("if-none-match", "").split(",")):
-            return Response(status_code=304, headers={"Cache-Control": headers["Cache-Control"], "ETag": etag})
+        range_header = request.headers.get("range")
+        if not range_header and etag in (item.strip() for item in request.headers.get("if-none-match", "").split(",")):
+            return Response(
+                status_code=304,
+                headers={"Accept-Ranges": "bytes", "Cache-Control": headers["Cache-Control"], "ETag": etag},
+            )
+        content_type = media_type or "application/octet-stream"
+        total = len(data)
+        if range_header:
+            parsed = _parse_single_byte_range(range_header, total)
+            if parsed == "unsatisfiable":
+                return Response(
+                    status_code=416,
+                    headers={
+                        "Accept-Ranges": "bytes",
+                        "Content-Range": f"bytes */{total}",
+                        "Cache-Control": headers["Cache-Control"],
+                        "ETag": etag,
+                    },
+                )
+            if parsed is not None:
+                start, end = parsed
+                chunk = data[start : end + 1]
+                headers["Content-Range"] = f"bytes {start}-{end}/{total}"
+                headers["Content-Length"] = str(len(chunk))
+                return Response(
+                    content=chunk,
+                    status_code=206,
+                    media_type=content_type,
+                    headers=headers,
+                )
         return Response(
             content=data,
-            media_type=media_type or "application/octet-stream",
+            media_type=content_type,
             headers=headers,
         )
 
