@@ -16,7 +16,7 @@ from plugins.models.contract import CHAT_MODELS, MODEL_CALL_STATS, MODEL_CATALOG
 from plugins.onboarding.contract import ONBOARDING
 from plugins.plugin_settings.contract import SETTINGS_FORMS
 from plugins.programmatic.contract import PROGRAMMATIC
-from plugins.tools.contract import TOOL_DISPLAY
+from plugins.tools.contract import TOOL_DISPLAY, TOOLS
 from plugins.ui.contract import UI_SLOTS, PluginUiDefinition, PluginUiRpcInvalidRequest
 from plugins.userinformation.contract import USER_INFORMATION
 
@@ -24,6 +24,7 @@ from . import panel
 from .contract import WATCH_EVENTS
 from .runtime import Runtime, count_items, count_notes
 from .settings import Config, register_settings, register_setup, watch_enabled_in
+from .tools import register_watch_tools
 
 POINTER = (
     "你在后台留着 {notes} 行便签（watch/notes.md），待看里有 {inbox} 条（watch/inbox.md）。那是你自己的事，不是这次对话的议程。你在后台各轮去过哪、留下了什么，系统记在 watch/trail.md，他问起你背地里做了什么就照它说。"
@@ -40,7 +41,7 @@ POINTER = (
 
 api_version = 3
 name = "watch"
-version = "1.18.0"
+version = "1.19.0"
 desc = "值班（默认关闭）：便宜的模型看着事件流，只在该叫的时候叫醒主 Agent；找不到低价或免费 token 时不建议开启"
 inject = (PLUGIN_CONFIG, CHAT_MODELS, MODEL_CATALOG, MESSAGE_CATALOG, PROGRAMMATIC, PROCESSES)
 workspace_roots = ("watch",)
@@ -68,8 +69,9 @@ class Current:
 async def apply(ctx: Context) -> None:
     """事件入口始终可用；只有配置了主对话，值班循环才启动。"""
     config = Config.model_validate(ctx.config)
-    active = watch_enabled_in(ctx.config) and bool(config.target)
-    runtime = Runtime(ctx, config)
+    watch_enabled = watch_enabled_in(ctx.config)
+    active = watch_enabled and bool(config.target)
+    runtime = Runtime(ctx, config, watch_enabled=watch_enabled)
     _ = await ctx.provide(WATCH_EVENTS, runtime)
     _ = await ctx.inject((SETTINGS_FORMS, PLUGIN_CONFIG, MODEL_CATALOG),
                          register_settings, name="settings")
@@ -77,6 +79,12 @@ async def apply(ctx: Context) -> None:
     # 机制说明是普通技能，主 Agent 需要时用 load_skill 读取。
     _ = await ctx.inject((INSTALLED_ASSETS,), lambda child: child.require(INSTALLED_ASSETS).register(child, "skills", "skills"),
                          name="skills")
+    # 直接调用与查询各后台 Loop 的工具接口（需 load_tools("watch@release") 按需加载）。
+    _ = await ctx.inject(
+        (TOOLS,),
+        lambda child: register_watch_tools(child, runtime, config, description=desc),
+        name="tools",
+    )
 
     # 用户来主对话聊天时给主 Agent 的一段提醒：后台攒下的东西不是这次对话的议程，先回应他这句话。
     async def pointer(snapshot: tuple[Message, ...], _source: str) -> dict[str, object]:
@@ -133,14 +141,23 @@ async def apply(ctx: Context) -> None:
                 return await run_file_io(
                     lambda: panel.read_log_verdicts(runtime.root, day, start=start, end=end, offset=offset, limit=limit)
                 )
+            if method == "loops":
+                return await runtime.loop_status(now)
             if method == "run":
                 kind = str(payload.get("kind") or "")
-                enabled_loops = await runtime.enabled_loop_names(now)
-                target_loop = kind.removeprefix("loop:")
-                valid = kind in ("review", "dream", "inbox", "question", "loops") or target_loop in enabled_loops
-                if not valid or not config.target:
-                    raise PluginUiRpcInvalidRequest("kind 无效、对应 Loop 已停用，或尚未配置主对话")
-                return {"status": await runtime.kick(kind)}
+                resolved, err = await runtime.validate_run_target(kind, now)
+                if err is not None or resolved is None:
+                    raise PluginUiRpcInvalidRequest(err or "kind 无效、对应 Loop 已停用，或值班未开启/未配置主对话")
+                state = await runtime.kick(resolved)
+                loop_state = await runtime.loop_status(now)
+                return {
+                    "status": state,
+                    "name": resolved,
+                    "busy": loop_state["busy"],
+                    "running_kind": loop_state["running_kind"],
+                    "running_run_id": loop_state["running_run_id"],
+                    "running_session_id": loop_state["running_session_id"],
+                }
             if method != "day":
                 raise PluginUiRpcInvalidRequest(f"不支持的查询：{method}")
             day = panel.parse_day(payload, now.date())
@@ -151,9 +168,26 @@ async def apply(ctx: Context) -> None:
             lanes = await run_file_io(lambda: panel.read_lanes(runtime.root, day))
             ledger = await run_file_io(lambda: panel.read_ledger(runtime.root, now.date()))
             files = {name: runtime.files.text(f"watch/{name}") or "" for name in ("WATCH.md", "notes.md", "inbox.md", "questions.md")}
-            active_loops = await runtime.list_loops(now)
-            return {"date": day.isoformat(), "today": now.date().isoformat(), "now": f"{now:%H:%M}", "interval": config.interval_minutes,
-                    "ticks": ticks, "lanes": lanes, "talk": talk, "files": files, "usage": usage, "ledger": ledger, "loops": active_loops}
+            loop_state = await runtime.loop_status(now)
+            return {
+                "date": day.isoformat(),
+                "today": now.date().isoformat(),
+                "now": f"{now:%H:%M}",
+                "interval": config.interval_minutes,
+                "ticks": ticks,
+                "lanes": lanes,
+                "talk": talk,
+                "files": files,
+                "usage": usage,
+                "ledger": ledger,
+                "loops": loop_state["loops"],
+                "busy": loop_state["busy"],
+                "running_kind": loop_state["running_kind"],
+                "running_since": loop_state["running_since"],
+                "running_run_id": loop_state["running_run_id"],
+                "running_session_id": loop_state["running_session_id"],
+                "watch_enabled": active,
+            }
 
         return await child.require(UI_SLOTS).register_plugin_ui(
             child, PluginUiDefinition(module="plugin_ui.js", stylesheet="plugin_ui.css", slots=("sidebar.panels",)), query=query)

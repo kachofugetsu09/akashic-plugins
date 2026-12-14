@@ -7,8 +7,10 @@ from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
 import hashlib
+import re
 import time
 from pathlib import Path
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from agent.plugin_composition import Context
@@ -44,6 +46,8 @@ class State:
     orders_checked: str | None = None
     review_day: str | None = None
     last_agent: str | None = None
+    last_digest_at: str | None = None
+    last_recap_until: str | None = None
     review_tries: int = 0
     dream_day: str | None = None
     # 上一次专门回看问题是什么时候
@@ -60,9 +64,10 @@ class State:
 
 
 class Runtime:
-    def __init__(self, ctx: Context, config: Config) -> None:
+    def __init__(self, ctx: Context, config: Config, *, watch_enabled: bool = True) -> None:
         self.ctx = ctx
         self.config = config
+        self.watch_enabled = watch_enabled
         self.root = ctx.workspace_root("watch")
         self.zone = ZoneInfo(config.timezone)
         self.log = EventLog(self.root)
@@ -72,6 +77,11 @@ class Runtime:
         self._save_lock = asyncio.Lock()
         saved = load_json(self._state_path, {}, domain="watch")
         self.state = State(**{key: value for key, value in saved.items() if key in State.__slots__})
+        # 旧版 state.json 一次性兼容迁移：独立待看/对话收尾游标继承历史 last_agent
+        if "last_digest_at" not in saved and self.state.last_agent:
+            self.state.last_digest_at = self.state.last_agent
+        if "last_recap_until" not in saved and self.state.last_agent:
+            self.state.last_recap_until = self.state.last_agent
         # 旧版 state.json 一次性兼容迁移：避免升级当天重复执行整条夜间链
         if not self.state.loop_days:
             if self.state.review_day:
@@ -85,7 +95,14 @@ class Runtime:
         self._nightly: asyncio.Task[None] | None = None
         self._manual: asyncio.Task[None] | None = None
         self._starting = False
+        self._running_kind: str | None = None
+        self._running_since: str | None = None
+        self._running_run_id: str | None = None
+        self._running_session_id: str | None = None
+        self._last_agent_tick: str | None = None
+        self._digest_failed_at: datetime | None = None
         self._rules_revision = 0
+        self._skip_contract_active = 0
 
     def _sync_keys(self, log_keys: dict[tuple[str, str], str], live_ids: set[str]) -> None:
         cleaned_aliases: dict[str, dict[str, str]] = {}
@@ -390,40 +407,76 @@ class Runtime:
         shown, rest = verdicts[:WAKE_EVENTS], verdicts[WAKE_EVENTS:]
         # 叫醒的事件也记进待看：主 Agent 处理完自己删掉；它这一轮没跑成或中途断了，事情还留在待看里
         await run_file_io(lambda: (_inbox(self.root, now, shown, "已为这件事叫醒你，处理完请删掉这一行"), _inbox(self.root, now, rest, "同批叫醒")))
-        prompt = wake.event_prompt(await self._scene(now), [(verdict.event, verdict.why) for verdict in shown], len(rest), await self._owed(now))
+        owed = await self._owed(now)
+        prompt = wake.event_prompt(await self._scene(now), [(verdict.event, verdict.why) for verdict in shown], len(rest), owed)
         if any(not _timed(verdict) for verdict in verdicts):
             self.state.wakes = [*recent_wakes, now.isoformat()]
         await self._save()
-        _ = await self._run_agent(now, "wake", prompt, "叫醒主 Agent（" + "、".join("#" + verdict.event.id for verdict in shown) + "）")
+        status = await self._run_agent(
+            now,
+            "wake",
+            prompt,
+            "叫醒主 Agent（" + "、".join("#" + verdict.event.id for verdict in shown) + "）",
+            touches_inbox=True,
+        )
+        if status == "complete" and owed:
+            self.state.last_recap_until = now.isoformat()
+            await self._save()
 
-    # 上次后台回合之后他说过话、现在已经停了半小时：那段对话还没人收尾。
+    # 上次完成对话收尾之后他说过话、现在已经停了半小时：那段对话还没人收尾。
     async def _owed(self, now: datetime) -> bool:
         said = [turn.at for turn in await self._turns(now) if turn.kind == "user"]
-        last = datetime.fromisoformat(self.state.last_agent) if self.state.last_agent else None
+        last = datetime.fromisoformat(self.state.last_recap_until) if self.state.last_recap_until else None
         return bool(said) and (last is None or said[-1] > last) and now - said[-1] >= timedelta(minutes=30)
 
-    # 待看列表和没收尾的对话都不能只等复盘：攒了新条目或他说过话，主 Agent 又很久没醒，就叫它过一眼。
+    # 待看列表和没收尾的对话由独立游标驱动，不被 wake 提前冲掉；digest_hours=0 时在每日复盘时刻后保留一次兜底。
     async def _digest(self, now: datetime) -> None:
-        last = datetime.fromisoformat(self.state.last_agent) if self.state.last_agent else None
-        if not self.config.digest_hours or (last is not None and now - last < timedelta(hours=self.config.digest_hours)):
+        if self._digest_failed_at is not None and now - self._digest_failed_at < timedelta(hours=1):
             return
-        fresh = await run_file_io(lambda: _fresh(self.root / "inbox.md", last))
-        # 过目和收尾是主 Agent 的例行功课，间隔已经由 digest_hours 管住，不占叫醒额度
-        if not fresh and not await self._owed(now):
+        last_digest = datetime.fromisoformat(self.state.last_digest_at) if self.state.last_digest_at else None
+        if self.config.digest_hours > 0:
+            if last_digest is not None and now - last_digest < timedelta(hours=self.config.digest_hours):
+                return
+        else:
+            if self.config.review_at == "off":
+                return
+            target_min = watch_loops._resolve_daily_minutes(self.config.review_at, self.config.review_at)
+            if target_min is None or now.hour * 60 + now.minute < target_min:
+                return
+            if last_digest is not None and last_digest.date() >= now.date():
+                return
+        fresh = await run_file_io(lambda: _fresh(self.root / "inbox.md", last_digest))
+        owed = await self._owed(now)
+        # 过目和收尾是主 Agent 的例行功课，间隔已经由 digest_hours / 每日兜底管住，不占叫醒额度
+        if not fresh and not owed:
             return
-        _ = await self._run_agent(now, "inbox", wake.digest_prompt(await self._scene(now), fresh), "待看列表过一眼" if fresh else "对话收尾")
+        status = await self._run_agent(
+            now,
+            "inbox",
+            wake.digest_prompt(await self._scene(now), fresh),
+            "待看列表过一眼" if fresh else "对话收尾",
+            touches_inbox=True,
+        )
+        if status == "complete":
+            self.state.last_digest_at = now.isoformat()
+            if owed:
+                self.state.last_recap_until = now.isoformat()
+            self._digest_failed_at = None
+            await self._save()
+        else:
+            self._digest_failed_at = now
 
     # 没想明白的事到了回来看的日子：单独起一轮，只办最该看的那一个；这一次轻唤醒已经叫醒过主 Agent 就等下一次。
     async def _question(self, now: datetime) -> None:
         last = datetime.fromisoformat(self.state.question_at) if self.state.question_at else None
-        if not self.config.question_hours or self.state.last_agent == now.isoformat() \
+        if not self.config.question_hours or self._last_agent_tick == now.isoformat() \
                 or (last is not None and now - last < timedelta(hours=self.config.question_hours)):
             return
         if await self._look(now, ""):
             self.state.question_at = now.isoformat()
 
     # 办账本里到期的一行：only 给了就只办那一种（并排回看接在每日复盘后面，不和别的行抢）。
-    async def _look(self, now: datetime, only: str) -> bool:
+    async def _look(self, now: datetime, only: str, *, track_running: bool = False) -> bool:
         today = now.date()
         _ = await run_file_io(lambda: questions.seed(self.root, trail.visits(self.root), today))
         asked, known = await run_file_io(lambda: questions.due(self.root, today, only))
@@ -439,6 +492,7 @@ class Runtime:
             "回看一行",
             free_rules=asked.kind in (questions.SAID, questions.CHANGE),
             touches_inbox=False,
+            track_running=track_running,
         )
         if status == "complete":
             result = await run_file_io(lambda: questions.settle(self.root, asked, today, known))
@@ -458,10 +512,40 @@ class Runtime:
                 "schedule": spec.schedule,
                 "enabled": spec.enabled,
                 "source": spec.source,
+                "context": list(spec.context),
                 "expires": spec.expires,
             }
             for spec in specs
         ]
+
+    async def loop_status(self, now: datetime | None = None) -> dict[str, object]:
+        cur = now or datetime.now(self.zone)
+        specs, warnings = await run_file_io(lambda: watch_loops.load_loops(self.root, cur.date()))
+        items: list[dict[str, object]] = []
+        for spec in specs:
+            runs = self.state.loop_runs.get(spec.name) or []
+            last_run = dict(runs[-1]) if runs else None
+            items.append({
+                "name": spec.name,
+                "label": spec.label,
+                "schedule": spec.schedule,
+                "enabled": spec.enabled,
+                "source": spec.source,
+                "context": list(spec.context),
+                "expires": spec.expires,
+                "last_day": self.state.loop_days.get(spec.name),
+                "last_run": last_run,
+            })
+        return {
+            "watch_enabled": self.watch_enabled,
+            "busy": self._busy(),
+            "running_kind": self._running_kind if self._busy() else None,
+            "running_since": self._running_since if self._busy() else None,
+            "running_run_id": self._running_run_id if self._busy() else None,
+            "running_session_id": self._running_session_id if self._busy() else None,
+            "warnings": warnings,
+            "loops": items,
+        }
 
     async def known_loop_names(self, now: datetime | None = None) -> set[str]:
         cur = now or datetime.now(self.zone)
@@ -473,19 +557,66 @@ class Runtime:
         specs, _ = await run_file_io(lambda: watch_loops.load_loops(self.root, cur.date()))
         return {spec.name for spec in specs if spec.enabled}
 
+    async def validate_run_target(self, kind: str, now: datetime | None = None) -> tuple[str | None, str | None]:
+        """工具与面板 RPC 共用的准入校验：统一校验 watch_enabled、target 与别名目标启用状态。"""
+        if not self.watch_enabled:
+            return None, "错误：值班当前未开启（watch_enabled=false），无法启动 Loop"
+        if not self.config.target:
+            return None, "错误：尚未配置值班主对话（target），无法启动 Loop"
+        cur = now or datetime.now(self.zone)
+        specs, _ = await run_file_io(lambda: watch_loops.load_loops(self.root, cur.date()))
+        by_name = {spec.name: spec for spec in specs}
+        raw = kind.strip()
+        if not raw:
+            return None, "错误：缺少目标名称"
+        if raw == "review" and "explore" in by_name:
+            resolved = "explore"
+        elif raw == "dream" and "memory" in by_name:
+            resolved = "memory"
+        else:
+            resolved = raw.removeprefix("loop:")
+
+        if raw in ("inbox", "question"):
+            return raw, None
+        if raw == "loops":
+            if not any(spec.enabled and spec.schedule != "manual" for spec in specs):
+                return None, "错误：当前没有可按链执行的已启用 Loop"
+            return "loops", None
+        if raw in ("review", "dream") and resolved == raw:
+            return raw, None
+        if resolved in by_name:
+            if not by_name[resolved].enabled:
+                return None, f"错误：Loop `{resolved}` 当前已停用，无法启动"
+            return resolved, None
+        available = [spec.name for spec in specs if spec.enabled] + ["loops", "inbox", "question"]
+        return None, f"错误：未找到 Loop `{raw}`；可调用项：{', '.join(available)}"
+
     # 手动入口：支持 review / dream / inbox / question / loops 以及任意已启用的声明式 loop 名称。
     async def kick(self, kind: str) -> str:
         if self._busy():
             return "busy"
+        now = datetime.now(self.zone)
+        run_id = f"run-{now:%Y%m%d-%H%M%S}-{uuid4().hex[:6]}"
         self._starting = True
+        self._running_kind = kind
+        self._running_since = now.isoformat()
+        self._running_run_id = run_id
+        self._running_session_id = None
         try:
             self._manual = await self.ctx.spawn(self._kick(kind), name="watch-manual")
             return "started"
+        except Exception:
+            self._running_kind = None
+            self._running_since = None
+            self._running_run_id = None
+            self._running_session_id = None
+            raise
         finally:
             self._starting = False
 
     async def _kick(self, kind: str) -> None:
         now = datetime.now(self.zone)
+        run_id = self._running_run_id or ""
         try:
             orders = await run_file_io(lambda: watch_orders.maintain(self.root, now.date()))
             specs, warnings = await run_file_io(lambda: watch_loops.load_loops(self.root, now.date()))
@@ -501,45 +632,77 @@ class Runtime:
                         )
                         latest_spec = next((s for s in latest_specs if s.name == spec.name), None)
                         if latest_spec is not None and latest_spec.enabled:
+                            self._running_kind = latest_spec.name
                             cur_orders = await run_file_io(lambda c=cur: watch_orders.maintain(self.root, c.date()))
                             _ = await self._execute_loop(
-                                cur, latest_spec, cur_orders, latest_specs, latest_warnings, manual=True
+                                cur, latest_spec, cur_orders, latest_specs, latest_warnings, manual=True, run_id=run_id
                             )
             elif target_loop in by_name:
                 spec = by_name[target_loop]
                 if spec.enabled:
-                    _ = await self._execute_loop(now, spec, orders, specs, warnings, manual=True)
+                    _ = await self._execute_loop(now, spec, orders, specs, warnings, manual=True, run_id=run_id)
                 else:
                     await run_file_io(lambda: _note(self.root, now, f"手动触发跳过：Loop `{spec.name}` 当前已停用"))
             elif kind == "review":
                 if "explore" in by_name:
                     if by_name["explore"].enabled:
-                        _ = await self._execute_loop(now, by_name["explore"], orders, specs, warnings, manual=True)
+                        _ = await self._execute_loop(now, by_name["explore"], orders, specs, warnings, manual=True, run_id=run_id)
                     else:
                         await run_file_io(lambda: _note(self.root, now, "手动复盘跳过：Loop `explore` 当前已停用"))
                 else:
                     soon = [order.raw for order in watch_orders.expiring(orders, now.date())]
-                    _ = await self._run_agent(now, "review", wake.review_prompt(await self._scene(now), soon, self.config.profile_file), "每日复盘（手动）")
+                    _ = await self._run_agent(
+                        now,
+                        "review",
+                        wake.review_prompt(await self._scene(now), soon, self.config.profile_file),
+                        "每日复盘（手动）",
+                        track_running=True,
+                    )
             elif kind == "dream":
                 if "memory" in by_name:
                     if by_name["memory"].enabled:
-                        _ = await self._execute_loop(now, by_name["memory"], orders, specs, warnings, manual=True)
+                        _ = await self._execute_loop(now, by_name["memory"], orders, specs, warnings, manual=True, run_id=run_id)
                     else:
                         await run_file_io(lambda: _note(self.root, now, "手动整理记忆跳过：Loop `memory` 当前已停用"))
                 else:
-                    _ = await self._run_agent(now, "dream", wake.dream_prompt(await self._scene(now), self.config.profile_file), "整理记忆（手动）")
+                    _ = await self._run_agent(
+                        now,
+                        "dream",
+                        wake.dream_prompt(await self._scene(now), self.config.profile_file),
+                        "整理记忆（手动）",
+                        touches_inbox=False,
+                        track_running=True,
+                    )
             elif kind == "question":
-                if not await self._look(now, ""):
+                if not await self._look(now, "", track_running=True):
                     await run_file_io(lambda: _note(self.root, now, "回看一行：眼下没有到期的账本行"))
             elif kind == "inbox":
                 fresh = await run_file_io(lambda: _fresh(self.root / "inbox.md", None))
-                _ = await self._run_agent(now, "inbox", wake.digest_prompt(await self._scene(now), fresh), "待看列表过一眼（手动）")
+                owed = await self._owed(now)
+                status = await self._run_agent(
+                    now,
+                    "inbox",
+                    wake.digest_prompt(await self._scene(now), fresh),
+                    "待看列表过一眼（手动）",
+                    touches_inbox=True,
+                    track_running=True,
+                )
+                if status == "complete":
+                    self.state.last_digest_at = now.isoformat()
+                    if owed:
+                        self.state.last_recap_until = now.isoformat()
+                    self._digest_failed_at = None
             else:
                 await run_file_io(lambda: _note(self.root, now, f"手动触发跳过：未找到 Loop `{kind}`"))
             await self._save()
         except Exception as error:
             logger.exception("[paused] 手动触发的后台回合中途失败")
             _ = self.ctx.report_incident("watch_agent_failed", f"{type(error).__name__}: {error}"[:500])
+        finally:
+            self._running_kind = None
+            self._running_since = None
+            self._running_run_id = None
+            self._running_session_id = None
 
     async def _loops_due(self, now: datetime, chain_day: str | None = None) -> bool:
         specs, _ = await run_file_io(lambda: watch_loops.load_loops(self.root, now.date()))
@@ -554,6 +717,10 @@ class Runtime:
         return bool(due)
 
     async def _run_due_loops(self, now: datetime, orders: list[watch_orders.Order]) -> None:
+        run_id = f"chain-{now:%Y%m%d-%H%M%S}-{uuid4().hex[:6]}"
+        self._running_since = now.isoformat()
+        self._running_run_id = run_id
+        self._running_session_id = None
         try:
             # 整条自动调度链锁定启动归属日，避免跨午夜后下游 after: 断链
             chain_day = f"{now:%Y-%m-%d}"
@@ -577,14 +744,20 @@ class Runtime:
                     break
                 spec = due[0]
                 ran.add(spec.name)
+                self._running_kind = spec.name
                 cur_orders = await run_file_io(lambda c=cur: watch_orders.maintain(self.root, c.date()))
                 _ = await self._execute_loop(
-                    cur, spec, cur_orders, specs, warnings, manual=False, chain_day=chain_day
+                    cur, spec, cur_orders, specs, warnings, manual=False, chain_day=chain_day, run_id=run_id
                 )
             await self._save()
         except Exception as error:
             logger.exception("[paused] 声明式后台 Loop 执行中途失败")
             _ = self.ctx.report_incident("watch_agent_failed", f"{type(error).__name__}: {error}"[:500])
+        finally:
+            self._running_kind = None
+            self._running_since = None
+            self._running_run_id = None
+            self._running_session_id = None
 
     def _watched_fingerprints(self, now: datetime, *, include_inbox: bool = False) -> dict[str, str]:
         workspace_root = self.root.parent
@@ -639,6 +812,25 @@ class Runtime:
                     continue
         return result
 
+    def _read_journal_handoff(self, now: datetime, chain_day: str | None) -> tuple[str, str]:
+        today_key = f"{now:%Y-%m-%d}"
+        if chain_day and chain_day != today_key:
+            first_rel = f"watch/journal/{chain_day}.md"
+            second_rel = f"watch/journal/{today_key}.md"
+            first = self._read_raw(first_rel).strip()
+            second = self._read_raw(second_rel).strip()
+            chunks: list[str] = []
+            refs: list[str] = []
+            if first:
+                chunks.append(f"### {chain_day}\n" + _clip_lines(first, 3200, from_tail=True))
+                refs.append(first_rel)
+            if second:
+                chunks.append(f"### {today_key}\n" + _clip_lines(second, 3200, from_tail=True))
+                refs.append(second_rel)
+            return "\n\n".join(chunks), "、".join(refs)
+        rel = f"watch/journal/{today_key}.md"
+        return _clip_lines(self._read_raw(rel), 6000, from_tail=True), rel
+
     async def _execute_loop(
         self,
         now: datetime,
@@ -649,10 +841,12 @@ class Runtime:
         *,
         manual: bool,
         chain_day: str | None = None,
+        run_id: str = "",
     ) -> str:
         day_key = chain_day or f"{now:%Y-%m-%d}"
         ctx_set = set(spec.context)
-        include_inbox = "inbox" in ctx_set
+        inject_inbox = "inbox" in ctx_set
+        tracks_inbox = inject_inbox or spec.name == "meta"
         stream_stats = ""
         t0 = time.monotonic()
         before_fp: dict[str, str] = {}
@@ -690,9 +884,12 @@ class Runtime:
             raw_side = await run_file_io(lambda: questions.side(self.root, now.date())) if "side" in ctx_set else ""
             side_text = _clip_side(raw_side, 18000) if raw_side else ""
             orders_text = (self.files.text("watch/WATCH.md") or "") if "orders" in ctx_set else ""
-            inbox_text = _clip_lines(self._read_raw("watch/inbox.md"), 8000, from_tail=True) if include_inbox else ""
+            inbox_text = _clip_lines(self._read_raw("watch/inbox.md"), 8000, from_tail=True) if inject_inbox else ""
             notes_text = _clip_lines(self._read_raw("watch/notes.md"), 4000, from_tail=True) if "notes" in ctx_set else ""
-            questions_text = _clip_lines(self._read_raw("watch/questions.md"), 12000, from_tail=True) if "questions" in ctx_set else ""
+            questions_text = _clip_questions(self._read_raw("watch/questions.md"), 16000) if "questions" in ctx_set else ""
+            journal_text, journal_label = (
+                self._read_journal_handoff(now, chain_day) if "journal" in ctx_set else ("", "")
+            )
 
             prompt = wake.loop_prompt(
                 await self._scene(now),
@@ -705,10 +902,14 @@ class Runtime:
                 inbox_text=inbox_text,
                 notes_text=notes_text,
                 questions_text=questions_text,
+                journal_text=journal_text,
+                journal_label=journal_label,
+                manual=manual,
                 profile=self.config.profile_file,
                 memory=self.config.memory_file,
             )
-            before_fp = await run_file_io(lambda: self._watched_fingerprints(now, include_inbox=include_inbox))
+            inbox_before_meta = self._read_raw("watch/inbox.md") if (spec.name == "meta" and not inject_inbox) else ""
+            before_fp = await run_file_io(lambda: self._watched_fingerprints(now, include_inbox=tracks_inbox))
             label = f"{spec.label}（手动）" if manual else spec.label
             status, pushed, session_id = await self._run_agent_detail(
                 now,
@@ -717,9 +918,12 @@ class Runtime:
                 label,
                 skip_contract=(spec.name == "meta"),
                 free_rules=(spec.name == "meta"),
-                touches_inbox=include_inbox,
+                touches_inbox=inject_inbox,
+                track_running=True,
             )
-            after_fp = await run_file_io(lambda: self._watched_fingerprints(now, include_inbox=include_inbox))
+            if spec.name == "meta" and not inject_inbox:
+                await run_file_io(lambda: _normalize_added_inbox(self.root / "inbox.md", inbox_before_meta, now))
+            after_fp = await run_file_io(lambda: self._watched_fingerprints(now, include_inbox=tracks_inbox))
             changed = sorted(
                 key for key in set(before_fp) | set(after_fp)
                 if before_fp.get(key) != after_fp.get(key)
@@ -747,6 +951,7 @@ class Runtime:
             changed_files=changed,
             pushed=pushed,
             session_id=session_id,
+            run_id=run_id,
         )
 
         if not manual:
@@ -808,6 +1013,7 @@ class Runtime:
         *,
         free_rules: bool = False,
         touches_inbox: bool = True,
+        track_running: bool = False,
     ) -> str:
         status, _, _ = await self._run_agent_detail(
             now,
@@ -816,6 +1022,7 @@ class Runtime:
             label,
             free_rules=free_rules,
             touches_inbox=touches_inbox,
+            track_running=track_running,
         )
         return status
 
@@ -829,14 +1036,16 @@ class Runtime:
         skip_contract: bool = False,
         free_rules: bool = False,
         touches_inbox: bool = True,
+        track_running: bool = False,
     ) -> tuple[str, bool, str]:
         selection = await self.ctx.require(CHAT_MODELS).resolve(WAKE_MODEL, self.config.model)
         session_id = f"programmatic:watch-{datetime.now(self.zone):%Y%m%d-%H%M%S}-{kind}"
         previous = datetime.fromisoformat(self.state.last_agent) if self.state.last_agent else None
         free = free_rules or any(turn.kind == "user" and (previous is None or turn.at > previous) for turn in await self._turns(now))
         if touches_inbox:
-            self.state.last_agent = now.isoformat()
-            await self._save()
+            self._last_agent_tick = now.isoformat()
+        if track_running:
+            self._running_session_id = session_id
         rev_before = self._rules_revision
         memory_before, orders_before, rows_before, inbox_before = (self.files.text(name) or "" for name in (self.config.memory_file, "watch/WATCH.md", "watch/questions.md", "watch/inbox.md"))
 
@@ -846,39 +1055,55 @@ class Runtime:
             with (self.root / "log" / f"{now:%Y-%m-%d}.md").open("a", encoding="utf-8") as file:
                 file.write(f"- {now:%H:%M} {label}：进行中（会话 {session_id}）\n")
         await run_file_io(begin)
-        try:
-            status = await wake.run(self.ctx.require(PROGRAMMATIC), session_id, prompt, model_id=selection.model_id,
-                                    reasoning_effort=selection.reasoning_effort, timeout=1800)
-        except Exception as error:
-            # 主 Agent 这一轮没跑起来：记下来，不影响后面的值班
-            status = f"没有跑起来（{type(error).__name__}）"
-            logger.warning("[paused] 主 Agent %s 回合没有跑起来，这一轮放弃：%s", kind, type(error).__name__)
-            _ = self.ctx.report_incident("watch_agent_failed", f"{type(error).__name__}: {error}"[:500])
-
-        def write() -> None:
-            (self.root / "log").mkdir(parents=True, exist_ok=True)
-            with (self.root / "log" / f"{now:%Y-%m-%d}.md").open("a", encoding="utf-8") as file:
-                file.write(f"- {now:%H:%M} {label}：{status}（会话 {session_id}）\n")
-                # 记忆会被之后每一轮值班读到：它这一轮改了哪几行，留一行让人能翻到
-                for mark, line in _changed(memory_before, self.files.text(self.config.memory_file) or ""):
-                    file.write(f"- {now:%H:%M} 记忆改动：{mark} {clip(line, 300)}\n")
-        await run_file_io(write)
-        looked, pushed, edited_paths = await self._leave_trail(now, label, status, session_id)
         if skip_contract:
-            # meta 元反思轮校准 WATCH.md 后推进修订号，避免并发 wake 凭旧快照把校准结果退回
-            if (self.files.text("watch/WATCH.md") or "") != orders_before:
-                self._rules_revision += 1
-            contract_outcome = ""
-        elif rev_before != self._rules_revision and "WATCH.md" not in edited_paths:
-            # 并发 meta 修改了规矩且本轮自己并未编辑 WATCH.md，不按旧快照回滚
-            contract_outcome = ""
-        else:
-            contract_outcome = await run_file_io(
-                lambda: questions.contract(self.root, orders_before, rows_before, now.date(), free)
-            )
-            if contract_outcome and "已存下改动前后的样子" in contract_outcome:
-                self._rules_revision += 1
-        shelve_outcome = await run_file_io(lambda: questions.shelve(self.root, inbox_before, looked, now.date()))
+            self._skip_contract_active += 1
+        try:
+            try:
+                status = await wake.run(self.ctx.require(PROGRAMMATIC), session_id, prompt, model_id=selection.model_id,
+                                        reasoning_effort=selection.reasoning_effort, timeout=1800)
+            except Exception as error:
+                # 主 Agent 这一轮没跑起来：记下来，不影响后面的值班
+                status = f"没有跑起来（{type(error).__name__}）"
+                logger.warning("[paused] 主 Agent %s 回合没有跑起来，这一轮放弃：%s", kind, type(error).__name__)
+                _ = self.ctx.report_incident("watch_agent_failed", f"{type(error).__name__}: {error}"[:500])
+
+            if touches_inbox and status == "complete":
+                self.state.last_agent = now.isoformat()
+                await self._save()
+
+            def write() -> None:
+                (self.root / "log").mkdir(parents=True, exist_ok=True)
+                with (self.root / "log" / f"{now:%Y-%m-%d}.md").open("a", encoding="utf-8") as file:
+                    file.write(f"- {now:%H:%M} {label}：{status}（会话 {session_id}）\n")
+                    # 记忆会被之后每一轮值班读到：它这一轮改了哪几行，留一行让人能翻到
+                    for mark, line in _changed(memory_before, self.files.text(self.config.memory_file) or ""):
+                        file.write(f"- {now:%H:%M} 记忆改动：{mark} {clip(line, 300)}\n")
+            await run_file_io(write)
+            looked, pushed, edited_paths = await self._leave_trail(now, label, status, session_id)
+            if skip_contract:
+                # meta 元反思轮校准 WATCH.md 后推进修订号，避免并发 wake 凭旧快照把校准结果退回
+                if (self.files.text("watch/WATCH.md") or "") != orders_before:
+                    self._rules_revision += 1
+                contract_outcome = ""
+            elif (self._skip_contract_active > 0 or rev_before != self._rules_revision) and "WATCH.md" not in edited_paths:
+                # 并发 meta 正在或刚刚修改了规矩且本轮自己并未编辑 WATCH.md，不按旧快照回滚
+                contract_outcome = ""
+            else:
+                contract_outcome = await run_file_io(
+                    lambda: questions.contract(self.root, orders_before, rows_before, now.date(), free)
+                )
+                if contract_outcome and "已存下改动前后的样子" in contract_outcome:
+                    self._rules_revision += 1
+        finally:
+            if skip_contract:
+                self._skip_contract_active -= 1
+            if track_running and self._running_session_id == session_id:
+                self._running_session_id = None
+        shelve_outcome = (
+            await run_file_io(lambda: questions.shelve(self.root, inbox_before, looked, now.date(), now=now))
+            if touches_inbox
+            else ""
+        )
         for outcome in (contract_outcome, shelve_outcome):
             if outcome:
                 await run_file_io(lambda out=outcome: _note(self.root, now, out))
@@ -919,6 +1144,35 @@ def _clip_lines(text: str, limit: int, *, from_tail: bool = True) -> str:
         picked.reverse()
         return "（已省略部分早期条目）\n" + "\n".join(picked)
     return "\n".join(picked) + "\n（已省略后续条目）"
+
+
+def _clip_questions(text: str, limit: int = 16000) -> str:
+    """按分节截断 questions.md：保住顶部「我在数的」摘要，同时从尾部保留最新开放押注行。"""
+    stripped = text.strip()
+    if len(stripped) <= limit:
+        return stripped
+    own_lines: list[str] = []
+    ledger_lines: list[str] = []
+    in_own = False
+    for line in stripped.splitlines():
+        if line.startswith("#"):
+            in_own = "我在数的" in line
+        if in_own:
+            own_lines.append(line)
+        else:
+            ledger_lines.append(line)
+    if not own_lines or not ledger_lines:
+        return _clip_lines(stripped, limit, from_tail=True)
+    own_text = "\n".join(own_lines).strip()
+    ledger_text = "\n".join(ledger_lines).strip()
+    own_budget = min(len(own_text), max(2000, limit // 3))
+    kept_own = _clip_lines(own_text, own_budget, from_tail=True) if len(own_text) > own_budget else own_text
+    # 若顶部「我在数的」标题在尾截断中丢失，补回节标题
+    if "我在数的" not in kept_own.splitlines()[0]:
+        kept_own = f"{own_lines[0]}\n{kept_own}"
+    rem = max(2000, limit - len(kept_own) - 2)
+    kept_ledger = _clip_lines(ledger_text, rem, from_tail=True)
+    return kept_own + "\n\n" + kept_ledger
 
 
 def _clip_side(text: str, limit: int = 18000) -> str:
@@ -989,12 +1243,63 @@ def _inbox(root: Path, now: datetime, verdicts: Sequence[Verdict], note: str = "
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-# 上次主 Agent 醒来之后新进待看列表的条数。
+_INBOX_DATE_RE = re.compile(r"^- \[(\d{4}-\d{2}-\d{2})(?: (\d{2}:\d{2}))?\]")
+_INBOX_CHECKBOX_RE = re.compile(r"^- \[[ xX]\]\s*")
+_INBOX_EVENT_ID_RE = re.compile(r"(?:^|\s)#(\w+)\b")
+
+
+def _normalize_added_inbox(path: Path, before: str, now: datetime) -> None:
+    """规范 meta 等非标准写入的 inbox 新增行：补全标准入队时间戳并按事件 ID 去重。"""
+    if not path.is_file():
+        return
+    after = path.read_text(encoding="utf-8")
+    if after == before:
+        return
+    before_set = {line.strip() for line in before.splitlines() if line.strip()}
+    stamp = f"- [{now:%Y-%m-%d %H:%M}]"
+    out: list[str] = []
+    seen_ids: dict[str, int] = {}
+    changed = False
+
+    for raw in after.splitlines():
+        line = raw
+        if raw.strip() and raw.strip() not in before_set and raw.lstrip().startswith("- "):
+            stripped = raw.lstrip()
+            if not re.match(r"^- \[\d{4}-\d{2}-\d{2} \d{2}:\d{2}\]", stripped):
+                body = _INBOX_CHECKBOX_RE.sub("", stripped)
+                if body == stripped:
+                    body = stripped[2:].strip()
+                body = re.sub(r"^\[?\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2})?\]?\s*", "", body).strip()
+                line = f"{stamp} {body}" if body else stripped
+                changed = True
+        m_id = _INBOX_EVENT_ID_RE.search(line)
+        if m_id is not None:
+            eid = m_id.group(1)
+            if eid in seen_ids:
+                out[seen_ids[eid]] = line
+                changed = True
+                continue
+            seen_ids[eid] = len(out)
+        out.append(line)
+
+    if changed:
+        path.write_text("\n".join(out) + ("\n" if out else ""), encoding="utf-8")
+
+
+# 上次待看消化之后新进待看列表的条数。
 def _fresh(path: Path, since: datetime | None) -> int:
     if not path.exists():
         return 0
-    floor = f"- [{since:%Y-%m-%d %H:%M}]" if since else ""
-    return sum(1 for line in path.read_text(encoding="utf-8").splitlines() if line.startswith("- [20") and line[:20] > floor)
+    floor = f"{since:%Y-%m-%d %H:%M}" if since else ""
+    count = 0
+    for line in path.read_text(encoding="utf-8").splitlines():
+        match = _INBOX_DATE_RE.match(line)
+        if match is None:
+            continue
+        stamp = f"{match.group(1)} {match.group(2) or '23:59'}"
+        if not floor or stamp > floor:
+            count += 1
+    return count
 
 
 def _tail(path: Path, count: int) -> str:
@@ -1019,9 +1324,16 @@ def count_items(path: Path) -> int:
 def _prune_dated(path: Path, now: datetime, days: int) -> None:
     if not path.exists():
         return
-    floor = f"- [{now - timedelta(days=days):%Y-%m-%d %H:%M}]"
+    floor = f"{now - timedelta(days=days):%Y-%m-%d %H:%M}"
     lines = path.read_text(encoding="utf-8").splitlines()
-    kept = [line for line in lines if not (line.startswith("- [20") and line[:20] < floor)]
+    kept: list[str] = []
+    for line in lines:
+        match = _INBOX_DATE_RE.match(line)
+        if match is not None:
+            stamp = f"{match.group(1)} {match.group(2) or '00:00'}"
+            if stamp < floor:
+                continue
+        kept.append(line)
     if len(kept) != len(lines):
         path.write_text("\n".join(kept) + ("\n" if kept else ""), encoding="utf-8")
 

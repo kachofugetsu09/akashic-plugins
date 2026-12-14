@@ -21,8 +21,11 @@ _TAG = re.compile(r"\[([^\]]*)\]")
 _DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
 _DONE = re.compile(r"^- (\d{4}-\d{2}-\d{2}) \[(.)\] (.*) → (\S+)$")
 _SAID = re.compile(r"^(\S+) (\d\d-\d\d) (\d\d):\d\d「(.*)」$")
-# 不是押注的那一节：它自己定的要数的东西
+# 不是押注的那一节：它自己定的要数的东西；账本节用于承载押注行
 _OWN = "我在数的"
+LEDGER_SECTION = "## 账本"
+_INBOX_EVENT_ID = re.compile(r"\] #(\w+)\b")
+_INBOX_STAMP = re.compile(r"^- \[\d{4}-\d{2}-\d{2}(?: \d{2}:\d{2})?\]")
 WAITING, CHANGES = "waiting.md", "changes.md"
 TALLY = "对一次开口的去向"
 SIDE = "把这几天各处的行并排看一遍"
@@ -167,7 +170,14 @@ def seed(root: Path, visits: Mapping[str, tuple[int, str, str]], today: date) ->
     removed_join = len(kept_lines) != len(lines)
     if added or removed_join:
         base = "\n".join(kept_lines).rstrip("\n") or "# 没想明白的事"
-        extra = ("\n" + "\n".join(added)) if added else ""
+        if added:
+            last_heading = next((line for line in reversed(kept_lines) if line.startswith("#")), "")
+            if _OWN in last_heading:
+                extra = f"\n\n{LEDGER_SECTION}\n" + "\n".join(added)
+            else:
+                extra = "\n" + "\n".join(added)
+        else:
+            extra = ""
         _ = path.write_text(base + extra + "\n", encoding="utf-8")
     return len(added)
 
@@ -259,14 +269,37 @@ def opaque(text: str) -> bool:
     return bool(_HOLE.search(text)) and len(re.sub(r"\W", "", _HOLE.sub("", text))) <= 6
 
 
-# 待看里标着只有占位的行，这一轮没看到任何画面就被划掉了：头一回放回待看，再有一回记进 unseen.md，留给并排回看。
-def shelve(root: Path, inbox_before: str, looked: bool, today: date) -> str:
+# 待看里标着只有占位的行，这一轮没看到任何画面就被划掉了：头一回放回待看（并刷新入队时间），再有一回记进 unseen.md，留给并排回看。
+def _refresh_inbox_stamp(row: str, now: datetime | None) -> str:
+    if now is None:
+        return row
+    stamp = f"- [{now:%Y-%m-%d %H:%M}]"
+    if _INBOX_STAMP.match(row):
+        return _INBOX_STAMP.sub(stamp, row, count=1)
+    if row.startswith("- "):
+        return f"{stamp} {row[2:]}"
+    return f"{stamp} {row}"
+
+
+def shelve(root: Path, inbox_before: str, looked: bool, today: date, *, now: datetime | None = None) -> str:
     path = root / "inbox.md"
     left = _read(path)
-    gone = [row for row in inbox_before.splitlines() if OPAQUE in row and row.split("] #", 1)[-1].split(" ", 1)[0] not in left]
+    left_lines = left.splitlines()
+    gone: list[str] = []
+    for row in inbox_before.splitlines():
+        if OPAQUE not in row:
+            continue
+        m_id = _INBOX_EVENT_ID.search(row)
+        if m_id is not None:
+            marker = f"#{m_id.group(1)}"
+            still_there = any(re.search(rf"{re.escape(marker)}(?:\s|$)", line) for line in left_lines)
+        else:
+            still_there = row in left_lines
+        if not still_there:
+            gone.append(row)
     if looked or not gone:
         return ""
-    back = [row + _RETURNED for row in gone if _RETURNED not in row]
+    back = [_refresh_inbox_stamp(row, now) + _RETURNED for row in gone if _RETURNED not in row]
     if back:
         _ = path.write_text((left or "# 待看\n").rstrip("\n") + "\n" + "\n".join(back) + "\n", encoding="utf-8")
     with (root / "unseen.md").open("a", encoding="utf-8") as file:

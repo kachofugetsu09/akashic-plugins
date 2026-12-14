@@ -299,6 +299,9 @@ def loop_prompt(
     inbox_text: str = "",
     notes_text: str = "",
     questions_text: str = "",
+    journal_text: str = "",
+    journal_label: str = "",
+    manual: bool = False,
     profile: str = PROFILE,
     memory: str = MEMORY,
 ) -> str:
@@ -321,28 +324,34 @@ def loop_prompt(
     if "stream_stats" in ctx and stream_stats:
         parts.append("近期事件流统计：\n" + stream_stats)
     if "ledger" in ctx and ledger:
-        parts.append("Loop 客观运行账本（watch/loop_ledger.md）：\n" + ledger)
+        parts.append("Loop 客观运行账本（watch/loop_ledger.md，已附完整当前内容，无需重读）：\n" + ledger)
     if "orders" in ctx and orders:
-        parts.append("当前嘱托（watch/WATCH.md）：\n" + orders)
+        parts.append("当前嘱托（watch/WATCH.md，已附当前内容，仅需修改定位时再重读）：\n" + orders)
     if "expiring" in ctx and expiring:
         parts.append("将要到期的嘱托（三天内）：\n" + "\n".join(expiring))
     if "inbox" in ctx:
         if inbox_text:
-            parts.append("待看列表（watch/inbox.md）：\n" + inbox_text)
+            parts.append("待看列表（watch/inbox.md，已附当前内容）：\n" + inbox_text)
         elif scene.inbox:
             parts.append(f"待看列表（watch/inbox.md）当前有 {scene.inbox} 条。")
     if "notes" in ctx:
         if notes_text:
-            parts.append("便签（watch/notes.md）：\n" + notes_text)
+            parts.append("便签（watch/notes.md，已附当前内容，仅需修改定位时再重读）：\n" + notes_text)
         elif scene.notes:
             parts.append(f"便签（watch/notes.md）当前有 {scene.notes} 行。")
     if "questions" in ctx:
         if questions_text:
-            parts.append("开放问题账本（watch/questions.md）：\n" + questions_text)
+            parts.append("开放问题与自测账本（watch/questions.md，已附当前内容，仅需修改定位时再重读）：\n" + questions_text)
         elif scene.questions:
             parts.append(f"开放问题账本（watch/questions.md）当前有 {scene.questions} 条。")
     if "side" in ctx and side:
         parts.append("近期跨源并排摘要：\n" + side)
+    if "journal" in ctx and journal_text:
+        j_ref = journal_label or f"watch/journal/{scene.now:%Y-%m-%d}.md"
+        if manual:
+            parts.append(f"当日见闻（{j_ref}，手动触发附带当前内容，无需先整篇重读）：\n" + journal_text)
+        else:
+            parts.append(f"今日见闻交接（{j_ref}，前一环刚记录的内容，无需先整篇重读）：\n" + journal_text)
     if "trail" in ctx and scene.trail:
         parts.append(scene.trail)
 
