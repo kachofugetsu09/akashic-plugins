@@ -11,7 +11,17 @@ from types import SimpleNamespace
 import pytest
 
 from plugins.watch import loops, questions, wake
-from plugins.watch.runtime import Runtime, State, _clip_lines, _clip_questions, _clip_side, _fresh, _prune_dated
+from plugins.watch.runtime import (
+    LOOP_CONTEXT_BUDGET,
+    Runtime,
+    State,
+    _clip_lines,
+    _clip_questions,
+    _clip_side,
+    _fit_loop_context,
+    _fresh,
+    _prune_dated,
+)
 from plugins.watch.settings import Config
 
 CST = timezone(timedelta(hours=8))
@@ -844,3 +854,32 @@ async def test_watch_loop_tool_busy_error_alias_disabled_and_watch_disabled(
 
     gate.set()
     await asyncio.sleep(0.02)
+
+
+def test_fit_loop_context_caps_total_budget_and_preserves_high_priority_sections() -> None:
+    huge_side = (
+        "他这几天说过的话：\n"
+        + "\n".join(f"- [2026-12-14 10:{i:02d}] 他说：第 {i} 句 " + ("a" * 80) for i in range(60))
+        + "\n\n各来源记录：\n"
+        + "\n".join(f"- 12-14 10:{i:02d} [rss] 事件 {i} " + ("b" * 120) for i in range(120))
+    )
+    huge_orders = "## 叫醒我\n- [长期] 核心叫醒\n\n## 留意\n" + "\n".join(
+        f"- 留意规则 {i} " + ("c" * 100) for i in range(120)
+    )
+    huge_questions = "## 我在数的\n- 2026-12-14：基线\n\n## 账本\n" + "\n".join(
+        f"- [2026-12-20][猜] 问题 {i} " + ("d" * 100) for i in range(100)
+    )
+    huge_journal = "\n".join(f"- 12:{i:02d} 见闻 {i} " + ("e" * 100) for i in range(80))
+
+    fitted = _fit_loop_context(
+        orders=huge_orders,
+        questions=huge_questions,
+        side=huge_side,
+        journal=huge_journal,
+    )
+    total = sum(len(v) for v in fitted.values())
+    assert total <= LOOP_CONTEXT_BUDGET + 500
+    assert "## 叫醒我" in fitted["orders"]
+    assert "## 我在数的" in fitted["questions"]
+    assert len(fitted["side"]) <= 3000  # 优先压缩冗余度最高的 side
+    assert "见闻 79" in fitted["journal"]  # journal 保留最新尾部
