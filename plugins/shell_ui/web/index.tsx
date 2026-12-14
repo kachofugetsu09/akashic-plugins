@@ -64,7 +64,7 @@ const SETTINGS_ICON = '<svg xmlns="http://www.w3.org/2000/svg" width="24" height
 
 /** 设置工作区的当前位置：顶层分节、插件列表（memberId 为 null）、插件详情页，或系统版本与更新页。 */
 type SettingsTarget =
-  | { kind: "section"; id: string }
+  | { kind: "section"; id: string; subroute?: string }
   | { kind: "plugins"; memberId: string | null }
   | { kind: "version" };
 
@@ -113,7 +113,9 @@ function settingsTargetForRoute(
   if (route === SETTINGS_VERSION_ROUTE) return { kind: "version" };
   // 带子路径的深链（#plugin-settings/<插件 ID>）落到所属的插件配置分节。
   const slash = route.indexOf("/");
-  return slash > 0 ? settingsTargetForRoute(sections, plugins, route.slice(0, slash)) : undefined;
+  if (slash <= 0) return undefined;
+  const parent = settingsTargetForRoute(sections, plugins, route.slice(0, slash));
+  return parent?.kind === "section" ? { ...parent, subroute: route.slice(slash + 1) } : parent;
 }
 
 /** 对话框留在 Shell 组件内；底栏动作与快捷键经这个模块级入口打开它。 */
@@ -551,7 +553,7 @@ function Shell({ pages, railActions, settings, settingsPlugins, http, navigation
       host.className = "shell-settings-entry";
       container.replaceChildren(host);
       const dispose = settings.render(currentTarget.id, host, {
-        pages: settings, railActions: railActionEntries, embedded: true, renderRoute: renderSettingsRoute, close: () => closeSettingsRef.current(),
+        pages: settings, railActions: railActionEntries, embedded: true, subroute: currentTarget.subroute, renderRoute: renderSettingsRoute, close: () => closeSettingsRef.current(),
       });
       return () => queueMicrotask(() => { dispose(); host.remove(); });
     }
