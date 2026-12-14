@@ -7,13 +7,14 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Literal, cast
 
+from agent.plugin_composition import Context
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from agent.plugin_composition import Context
 from plugins.ledger.contract import ContentPart
 from plugins.tools.contract import TOOLS, CallSource, Result, ToolRef
 
 from .runtime import Runtime
+from .sessions import SessionExplorer
 from .settings import Config
 
 
@@ -98,14 +99,71 @@ class WatchLoopTool:
         return None
 
 
+class WatchSessionsArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["list", "read"] = Field(
+        description="list 列出近期可学习的 Akashic 其他会话标题目录；read 按需读取单个会话去噪后的人话骨架",
+    )
+    hours: int = Field(default=72, ge=0, le=720, description="action=list 回溯小时数（默认 72，0 表示不限）")
+    limit: int = Field(default=20, ge=1, le=50, description="action=list 最多返回条数（默认 20）")
+    session_id: str = Field(default="", description="action=read 时必填：目标会话 ID")
+    max_turns: int = Field(default=12, ge=2, le=40, description="action=read 最多保留的人话轮数（默认 12）")
+    max_chars: int = Field(default=3500, ge=400, le=12000, description="action=read 返回人话骨架的最大字符数（默认 3500）")
+
+
+class WatchSessionsTool:
+    """只读按需查阅 Akashic 其他可学习会话的目录与人话骨架。"""
+
+    def __init__(self, runtime: Runtime, explorer: SessionExplorer) -> None:
+        self._runtime = runtime
+        self._explorer = explorer
+        self.idempotent = True
+
+    async def prepare(
+        self, arguments: Mapping[str, object], source: CallSource | None = None,
+    ) -> Mapping[str, object] | str:
+        try:
+            parsed = WatchSessionsArgs.model_validate(dict(arguments))
+        except ValidationError as error:
+            return f"参数错误：{error}"
+        if parsed.action == "read" and not parsed.session_id.strip():
+            return "参数错误：action=read 时必须提供 session_id"
+        return parsed.model_dump()
+
+    async def invoke(self, key: str, arguments: Mapping[str, object]) -> Result:
+        parsed = WatchSessionsArgs.model_validate(dict(arguments))
+        now = datetime.now(self._runtime.zone)
+        try:
+            if parsed.action == "list":
+                payload = await self._explorer.list_sessions(
+                    now,
+                    hours=float(parsed.hours),
+                    limit=parsed.limit,
+                )
+            else:
+                payload = await self._explorer.read_session(
+                    now,
+                    session_id=parsed.session_id,
+                    max_turns=parsed.max_turns,
+                    max_chars=parsed.max_chars,
+                )
+        except Exception as error:  # noqa: BLE001 - 工具统一把只读异常转错误回执
+            return Result("error", (ContentPart("text", f"错误：{error}"),))
+        return Result("success", (ContentPart("text", json.dumps(payload, ensure_ascii=False, indent=2)),))
+
+    async def query(self, key: str) -> Result | None:
+        return None
+
+
 async def register_watch_tools(
     ctx: Context,
     runtime: Runtime,
     config: Config,
     *,
     description: str,
+    explorer: SessionExplorer | None = None,
 ) -> ToolRef:
-    """声明值班工具组并注册 watch_loop 直接调用入口。"""
+    """声明值班工具组并注册 watch_loop 与 watch_sessions 直接调用入口。"""
     tools = ctx.require(TOOLS)
     await tools.declare_group(ctx, description=description, icon="eye")
 
@@ -113,7 +171,7 @@ async def register_watch_tools(
     async def open_tool(_options: Mapping[str, object]) -> AsyncIterator[WatchLoopTool]:
         yield WatchLoopTool(runtime, config)
 
-    return await tools.register(
+    loop_ref = await tools.register(
         ctx,
         name="watch_loop",
         description=(
@@ -125,3 +183,23 @@ async def register_watch_tools(
         open=open_tool,
         idempotent=False,
     )
+
+    if explorer is not None:
+        @asynccontextmanager
+        async def open_sessions(_options: Mapping[str, object]) -> AsyncIterator[WatchSessionsTool]:
+            yield WatchSessionsTool(runtime, explorer)
+
+        _ = await tools.register(
+            ctx,
+            name="watch_sessions",
+            description=(
+                "按需只读浏览近期 Akashic 其他可学习会话目录与去噪人话骨架："
+                "action=list 仅返回轻量标题与项目索引（自动排除主会话、无记忆、非公开、已删除与后台内部会话）；"
+                "action=read 按需提取单个会话的首条目标与近期人话结论（剥离系统注入并跳过工具流与中间输出）。"
+            ),
+            parameters=cast(Mapping[str, object], WatchSessionsArgs.model_json_schema()),
+            open=open_sessions,
+            idempotent=True,
+        )
+
+    return loop_ref
