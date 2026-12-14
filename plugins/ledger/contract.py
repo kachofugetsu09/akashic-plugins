@@ -629,6 +629,10 @@ class SessionPage:
     next_cursor: tuple[str, str] | None
 
 
+# 连续的工具调用或后台消息可能一直没有用户输入，单页必须有界。
+TURN_PAGE_MAX_MESSAGES = 800
+
+
 @dataclass(frozen=True, slots=True)
 class MessagePage:
     """同一读取快照中的有序消息、引用和固定上界，不保存副本或消费进度。"""
@@ -869,6 +873,10 @@ class MessageReader(Protocol):
     ) -> _T: ...
 
     def snapshot(self, *, after_seq: int = -1, through_seq: int | None = None) -> tuple[Message, ...]: ...
+
+    def read_turn_page(
+        self, *, before_seq: int | None, after_seq: int | None, through_seq: int | None, target: int,
+    ) -> MessagePage: ...
 
     def read_page(
         self, *, after_seq: int = -1, through_seq: int | None = None, limit: int = 50,

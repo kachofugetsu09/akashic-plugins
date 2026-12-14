@@ -572,6 +572,7 @@ def create_chat_app(
         before_seq: int | None = Query(default=None, ge=0),
         through_seq: int | None = Query(default=None, ge=-1),
         after_seq: int | None = Query(default=None, ge=-1),
+        align_turns: bool = Query(False, description="按用户提问补齐页面，超长轮次由游标续读"),
     ) -> Response:
         payload = await service.list_messages(
             session_key,
@@ -579,6 +580,7 @@ def create_chat_app(
             before_seq=before_seq,
             through_seq=through_seq,
             after_seq=after_seq,
+            align_turns=align_turns,
         )
         return await _json_response(request, payload)
 
