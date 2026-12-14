@@ -882,27 +882,31 @@ class Runtime:
 
             soon = [order.raw for order in watch_orders.expiring(orders, now.date())] if "expiring" in ctx_set else []
             raw_side = await run_file_io(lambda: questions.side(self.root, now.date())) if "side" in ctx_set else ""
-            side_text = _clip_side(raw_side, 18000) if raw_side else ""
-            orders_text = (self.files.text("watch/WATCH.md") or "") if "orders" in ctx_set else ""
-            inbox_text = _clip_lines(self._read_raw("watch/inbox.md"), 8000, from_tail=True) if inject_inbox else ""
-            notes_text = _clip_lines(self._read_raw("watch/notes.md"), 4000, from_tail=True) if "notes" in ctx_set else ""
-            questions_text = _clip_questions(self._read_raw("watch/questions.md"), 16000) if "questions" in ctx_set else ""
-            journal_text, journal_label = (
+            raw_journal, journal_label = (
                 self._read_journal_handoff(now, chain_day) if "journal" in ctx_set else ("", "")
+            )
+            fitted = _fit_loop_context(
+                ledger=ledger_text if "ledger" in ctx_set else "",
+                orders=(self.files.text("watch/WATCH.md") or "") if "orders" in ctx_set else "",
+                inbox=self._read_raw("watch/inbox.md") if inject_inbox else "",
+                notes=self._read_raw("watch/notes.md") if "notes" in ctx_set else "",
+                questions=self._read_raw("watch/questions.md") if "questions" in ctx_set else "",
+                side=raw_side,
+                journal=raw_journal,
             )
 
             prompt = wake.loop_prompt(
                 await self._scene(now),
                 spec,
-                ledger=ledger_text if "ledger" in ctx_set else "",
+                ledger=fitted["ledger"],
                 stream_stats=stream_stats if "stream_stats" in ctx_set else "",
                 expiring=soon,
-                side=side_text,
-                orders=orders_text,
-                inbox_text=inbox_text,
-                notes_text=notes_text,
-                questions_text=questions_text,
-                journal_text=journal_text,
+                side=fitted["side"],
+                orders=fitted["orders"],
+                inbox_text=fitted["inbox"],
+                notes_text=fitted["notes"],
+                questions_text=fitted["questions"],
+                journal_text=fitted["journal"],
                 journal_label=journal_label,
                 manual=manual,
                 profile=self.config.profile_file,
@@ -1165,17 +1169,17 @@ def _clip_questions(text: str, limit: int = 16000) -> str:
         return _clip_lines(stripped, limit, from_tail=True)
     own_text = "\n".join(own_lines).strip()
     ledger_text = "\n".join(ledger_lines).strip()
-    own_budget = min(len(own_text), max(2000, limit // 3))
+    own_budget = min(len(own_text), max(1200, limit // 3))
     kept_own = _clip_lines(own_text, own_budget, from_tail=True) if len(own_text) > own_budget else own_text
     # 若顶部「我在数的」标题在尾截断中丢失，补回节标题
     if "我在数的" not in kept_own.splitlines()[0]:
         kept_own = f"{own_lines[0]}\n{kept_own}"
-    rem = max(2000, limit - len(kept_own) - 2)
+    rem = max(1200, limit - len(kept_own) - 2)
     kept_ledger = _clip_lines(ledger_text, rem, from_tail=True)
     return kept_own + "\n\n" + kept_ledger
 
 
-def _clip_side(text: str, limit: int = 18000) -> str:
+def _clip_side(text: str, limit: int = 9000) -> str:
     """按分段截断跨源并排摘要：保留首段近期用户原话，剩余预算保留最新尾部事件行。"""
     stripped = text.strip()
     if len(stripped) <= limit:
@@ -1185,9 +1189,82 @@ def _clip_side(text: str, limit: int = 18000) -> str:
         return _clip_lines(stripped, limit, from_tail=True)
     head_budget = min(len(head), limit // 3)
     kept_head = _clip_lines(head, head_budget, from_tail=True) if len(head) > head_budget else head
-    rem = max(1000, limit - len(kept_head) - 2)
+    rem = max(800, limit - len(kept_head) - 2)
     kept_tail = _clip_lines(tail, rem, from_tail=True)
     return kept_head + "\n\n" + kept_tail
+
+
+LOOP_CONTEXT_BUDGET = 20000
+
+
+def _fit_loop_context(
+    *,
+    ledger: str = "",
+    orders: str = "",
+    inbox: str = "",
+    notes: str = "",
+    questions: str = "",
+    side: str = "",
+    journal: str = "",
+    budget: int = LOOP_CONTEXT_BUDGET,
+) -> dict[str, str]:
+    """控制单轮 Loop 注入上下文总字符预算，防止多切片叠加撑爆下游模型/embedding 输入上限。"""
+    clippers = {
+        "side": _clip_side,
+        "journal": lambda t, n: _clip_lines(t, n, from_tail=True),
+        "questions": _clip_questions,
+        "orders": lambda t, n: _clip_lines(t, n, from_tail=False),
+        "inbox": lambda t, n: _clip_lines(t, n, from_tail=True),
+        "notes": lambda t, n: _clip_lines(t, n, from_tail=True),
+        "ledger": lambda t, n: _clip_lines(t, n, from_tail=False),
+    }
+    raw = {
+        "ledger": ledger.strip(),
+        "orders": orders.strip(),
+        "inbox": inbox.strip(),
+        "notes": notes.strip(),
+        "questions": questions.strip(),
+        "side": side.strip(),
+        "journal": journal.strip(),
+    }
+    initial_caps = {
+        "side": 9000,
+        "orders": 10000,
+        "questions": 8000,
+        "journal": 4500,
+        "inbox": 6000,
+        "notes": 3000,
+        "ledger": 4000,
+    }
+    # 按优先级从低到高压缩（优先压冗余度最高的 side，再依次压 journal/questions/orders）
+    shrink_order = (
+        ("side", 2000),
+        ("journal", 2000),
+        ("inbox", 2000),
+        ("questions", 3000),
+        ("orders", 4000),
+        ("notes", 1500),
+        ("ledger", 1500),
+    )
+    fitted = {
+        key: (clippers[key](text, initial_caps[key]) if text else "")
+        for key, text in raw.items()
+    }
+    total = sum(len(v) for v in fitted.values())
+    if total <= budget:
+        return fitted
+    for key, floor in shrink_order:
+        if total <= budget:
+            break
+        cur = fitted[key]
+        if len(cur) <= floor:
+            continue
+        excess = total - budget
+        target = max(floor, len(cur) - excess)
+        updated = clippers[key](raw[key], target)
+        total -= len(cur) - len(updated)
+        fitted[key] = updated
+    return fitted
 
 def _format_usage(stat: ModelStats) -> str:
     model = stat.model.replace("｜", "|").replace("\n", " ").strip() or "default"
