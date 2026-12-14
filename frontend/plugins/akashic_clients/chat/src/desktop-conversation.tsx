@@ -1,4 +1,5 @@
 import { focusMessagePart } from "./message-actions";
+import { HistoryRow, showHistoryMessage, useHistoryRows } from "./history-row";
 import { registerFindNavigation } from "./thread-find";
 import { copyText } from "./copy-text";
 import { timelineDeliversAttachment, timelineVisibleMessages, timelineFailureRetries, timelineToolResults, timelineReplyGroups, timelineAnchorIndexes, timelineInputStarts, timelineSourceKey, timelineSourceRefreshTokens, needsBeforeReasoningFallback, isPartOnlyMessage, type ReplyActivity } from "./message-timeline";
@@ -18,7 +19,9 @@ import type { ChatStatus } from "./web-chat-status";
 import { chatLayout } from "./chat-layout";
 import { webTurnTrace } from "./web-turn-trace";
 
-const LIVE_TAIL_MESSAGES = 120;
+const EAGER_MESSAGES = 120;
+const LIVE_TAIL_MESSAGES = 12;
+const FIND_CONTEXT_MESSAGES = 40;
 
 type ProjectedChatMessageViewProps = React.ComponentProps<typeof ChatMessageView> & {
   streamStore: StreamProjectionStore<ChatMessage>;
@@ -331,6 +334,8 @@ function DaySeparator({ label }: { label: string }) {
 
 interface TimelineProps {
   messages: TimelineMessage[];
+  hasMore?: boolean;
+  findMessageId?: string;
   activities: ReplyActivity[];
   /** 本会话的回复状态已同步（收到 reply.status）：之后没有实时活动的未收尾轮次按已结束显示。 */
   replySynced: boolean;
@@ -357,7 +362,7 @@ export function DesktopTimelineMessages(props: TimelineProps) {
 
 /** 展示完整日志，引用只定位原消息，不给工具结果补造助手身份。 */
 const TimelineRows = React.memo(function TimelineRows({
-  messages, activities, replySynced, refresh = 0, actionsEnabled, messageElementsRef, copiedMessageId,
+  messages, hasMore, findMessageId, activities, replySynced, refresh = 0, actionsEnabled, messageElementsRef, copiedMessageId,
   onReply, onEditInput, onRetry, onAbandon, onCopied, onError, standalone = false, renderAttachment, stopScroll, scrollRef,
 }: TimelineProps & Pick<StickToBottomContext, "stopScroll" | "scrollRef">) {
   const byId = useMemo(() => new Map(messages.map((message) => [message.id, message])), [messages]);
@@ -427,7 +432,10 @@ const TimelineRows = React.memo(function TimelineRows({
     const activity = index === undefined ? undefined : activities[index - visibleMessages.length];
     const row = messageElementsRef.current.get(visibleMessages[index ?? -1]?.id)
       ?? (activity ? document.querySelector<HTMLElement>(`[data-reply-handle="${CSS.escape(activity.handle)}"]`) : null);
-    if (row) focusMessagePart(row, id, partIndex);
+    if (row) {
+      showHistoryMessage(row);
+      focusMessagePart(row, id, partIndex);
+    }
   }, [activities, anchorIndexes, groups.completed, groups.inline.leading, messageElementsRef, stopScroll, visibleMessages]);
   // 查找跳到收在别的轮次过程里的消息时，借这里的定位展开持有它的那一轮。
   useEffect(() => {
@@ -435,56 +443,54 @@ const TimelineRows = React.memo(function TimelineRows({
     registerFindNavigation(onNavigate);
     return () => registerFindNavigation(null);
   }, [onNavigate, standalone]);
-  // 末尾一段不跳过渲染：新插入或刚切到 content-visibility:auto 的元素首帧按 160px 占位布局，
-  // 一轮落定时正式回复会先塌成占位高度、滚动被夹紧，下一帧再弹回，形成整屏闪跳。
-  // 窗口取得足够宽，切换只发生在远离视口的上方，由原生滚动锚定吸收。
-  // 宽度约两页历史：content-visibility 每次解锁都要一帧布局，用户最常滚动的近段不锁更省；
-  // 更早的历史仍然锁住，改窗口宽度、开合侧栏时重排的范围有上限。
-  const settledFrom = visibleMessages.length - LIVE_TAIL_MESSAGES;
+  // 短对话和独立阅读页沿用原来的两页范围。长会话只强制排版还在落定的尾部。
+  const watch = useHistoryRows();
+  const short = !hasMore && visibleMessages.length <= EAGER_MESSAGES;
+  const settledFrom = visibleMessages.length - (standalone || short ? EAGER_MESSAGES : LIVE_TAIL_MESSAGES);
+  const findIndex = findMessageId ? anchorIndexes.get(findMessageId) : undefined;
   return <>{visibleMessages.map((message, index) => {
     const partOnly = isPartOnlyMessage(message);
+    // 给查找命中的上下文先排好版，避免居中后占位高度改变，命中跑出屏幕。
+    const isolated = index < settledFrom && (findIndex === undefined || Math.abs(index - findIndex) > FIND_CONTEXT_MESSAGES);
     return <React.Fragment key={message.id}>
-    {dayBreaks.has(message.id) ? <DaySeparator label={dayBreaks.get(message.id)!} /> : null}
-    <div
-    className={`web-message-anchor${index < settledFrom ? " history-isolated" : ""} timeline-${message.body.kind}${partOnly ? " is-part-only" : ""}`}
-    tabIndex={-1} data-message-id={message.id} data-message-kind={message.body.kind} data-message-seq={message.seq}
-    data-user-input={userInput(message) || undefined}
-    data-copied={copiedMessageId === message.id || undefined}
-    ref={(element) => {
-      if (element) messageElementsRef.current.set(message.id, element);
-      else messageElementsRef.current.delete(message.id);
-    }}>
-    <TimelineMessageView message={message} turnStartedAt={turnStarts.get(message.id)} hideBody={groups.hiddenBodies.has(message.id) || groups.moved.has(message.id)} processMessages={groups.completed.get(message.id)} turnOpen={groups.unsettled.has(message.id)}
-      inlineReply={groups.inline.outputs.has(message.id)} leadingProcess={groups.inline.leading.get(message.id)}
-      hideProcess={groups.moved.has(message.id)} renderAttachment={renderAttachment} lookupMessage={lookupMessage} toolResults={toolResults} onNavigate={onNavigate} onError={onError}
-      beforeReasoning={partOnly ? undefined : (origin) => recallHosts.has(message.id) ? recallSlot(recallHosts.get(message.id)!)
-        : needsBeforeReasoningFallback(origin, inputStarts) ? recallSlot(origin) : null}
-      afterBody={partOnly ? undefined
-        : !standalone && message.body.kind === "output" && message.body.finish === "complete" ? <PluginUiSlot
-        name="turn.after_answer" sessionId={message.session_id} messageId={message.id} />
-        : message.body.kind === "control" && message.body.action === "failure" ? <FailureRetry
-          inputId={failures.retryable.get(message.id)} earlier={failures.earlier.get(message.id)}
-          disabled={!actionsEnabled} onRetry={onRetry} /> : undefined} />
-    {isEngineAbandon(message) || failures.abandonable.has(message.id) ? <TimelineAbandon disabled={!actionsEnabled} onAbandon={onAbandon} /> : null}
-    {/* 轮次未结束的输出还会接着长，时间与复制等落定后挂在末条上，和实时视图一致。 */}
-    {!partOnly && !groups.hiddenBodies.has(message.id) && !groups.moved.has(message.id) && !groups.joined.has(message.id) && !groups.unsettled.has(message.id) ? <MessageInfo
-      role={message.body.kind === "input" ? "user" : "assistant"} timestamp={message.timestamp}
-      lead={<time dateTime={message.timestamp}>{formatMessageTime(message.timestamp)}</time>}
-      slots={!standalone && message.body.kind === "output" && message.body.finish === "complete" ? { sessionId: message.session_id, messageId: message.id } : undefined}
-      copied={copiedMessageId === message.id}
-      onReply={!standalone && actionsEnabled && (message.body.kind === "input" || message.body.kind === "output") ? () => onReply(timelineReply(message)) : undefined}
-      onEdit={!standalone && userInput(message) && timelineText(message) ? () => onEditInput(timelineText(message)) : undefined}
-      hideMoreMenu={Boolean(standalone)}
-      onCopy={timelineText(message) ? () => { void copyText(timelineReplyText(messages, message)).then(() => onCopied(message.id)).catch(onError); } : undefined} /> : null}
-    {!standalone && userInput(message) && !hostedInputs.has(message.id) ? <div className="message-row agent-row">
-      <div className="agent-content">{recallSlot(message)}</div>
-    </div> : null}
-  </div>
-  </React.Fragment>;
+      {dayBreaks.has(message.id) ? <DaySeparator label={dayBreaks.get(message.id)!} /> : null}
+      <HistoryRow watch={watch} message={message} partOnly={partOnly} isolated={isolated} eager={standalone || !isolated}
+        copied={copiedMessageId === message.id} messageElementsRef={messageElementsRef}>
+        {() => <>
+          <TimelineMessageView message={message} turnStartedAt={turnStarts.get(message.id)} hideBody={groups.hiddenBodies.has(message.id) || groups.moved.has(message.id)} processMessages={groups.completed.get(message.id)} turnOpen={groups.unsettled.has(message.id)}
+            inlineReply={groups.inline.outputs.has(message.id)} leadingProcess={groups.inline.leading.get(message.id)}
+            hideProcess={groups.moved.has(message.id)} renderAttachment={renderAttachment} lookupMessage={lookupMessage} toolResults={toolResults} onNavigate={onNavigate} onError={onError}
+            beforeReasoning={partOnly ? undefined : (origin) => recallHosts.has(message.id) ? recallSlot(recallHosts.get(message.id)!)
+              : needsBeforeReasoningFallback(origin, inputStarts) ? recallSlot(origin) : null}
+            afterBody={partOnly ? undefined
+              : !standalone && message.body.kind === "output" && message.body.finish === "complete" ? <PluginUiSlot
+              name="turn.after_answer" sessionId={message.session_id} messageId={message.id} />
+              : message.body.kind === "control" && message.body.action === "failure" ? <FailureRetry
+                inputId={failures.retryable.get(message.id)} earlier={failures.earlier.get(message.id)}
+                disabled={!actionsEnabled} onRetry={onRetry} /> : undefined} />
+          {isEngineAbandon(message) || failures.abandonable.has(message.id) ? <TimelineAbandon disabled={!actionsEnabled} onAbandon={onAbandon} /> : null}
+          {/* 轮次未结束的输出还会接着长，时间与复制等落定后挂在末条上，和实时视图一致。 */}
+          {!partOnly && !groups.hiddenBodies.has(message.id) && !groups.moved.has(message.id) && !groups.joined.has(message.id) && !groups.unsettled.has(message.id) ? <MessageInfo
+            role={message.body.kind === "input" ? "user" : "assistant"} timestamp={message.timestamp}
+            lead={<time dateTime={message.timestamp}>{formatMessageTime(message.timestamp)}</time>}
+            slots={!standalone && message.body.kind === "output" && message.body.finish === "complete" ? { sessionId: message.session_id, messageId: message.id } : undefined}
+            copied={copiedMessageId === message.id}
+            onReply={!standalone && actionsEnabled && (message.body.kind === "input" || message.body.kind === "output") ? () => onReply(timelineReply(message)) : undefined}
+            onEdit={!standalone && userInput(message) && timelineText(message) ? () => onEditInput(timelineText(message)) : undefined}
+            hideMoreMenu={Boolean(standalone)}
+            onCopy={timelineText(message) ? () => { void copyText(timelineReplyText(messages, message)).then(() => onCopied(message.id)).catch(onError); } : undefined} /> : null}
+          {!standalone && userInput(message) && !hostedInputs.has(message.id) ? <div className="message-row agent-row">
+            <div className="agent-content">{recallSlot(message)}</div>
+          </div> : null}
+        </>}
+      </HistoryRow>
+    </React.Fragment>;
   })}</>;
 }, (previous, next) => {
   // 草稿正文只更新活动行；身份/活动阶段变化才让稳定输入槽位重新读取事实。
   return previous.messages === next.messages
+    && previous.hasMore === next.hasMore
+    && previous.findMessageId === next.findMessageId
     && previous.stopScroll === next.stopScroll
     && previous.scrollRef === next.scrollRef
     && previous.standalone === next.standalone

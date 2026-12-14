@@ -1,4 +1,5 @@
 import { useChatFactories } from "./chat-factories";
+import { showHistoryMessage } from "./history-row";
 import { ArrowDown } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useStickToBottomContext } from "use-stick-to-bottom";
@@ -7,7 +8,7 @@ import type { ChatMessage } from "./chat-message";
 import type { StreamProjectionStore } from "./stream-projection";
 import { isGeneratingChatStatus, type ChatStatus } from "./web-chat-status";
 import { chatLayout, subscribeChatLayout } from "./chat-layout";
-import type { ReplyActivity, TimelineMessage } from "./message-timeline";
+import { timelineReply, userInput, type ReplyActivity, type TimelineMessage } from "./message-timeline";
 import { useExitPresence } from "./presence";
 
 // 每个滚动容器对应当前锚定回合的释放函数；点击「回到底部 / 还在生成」时解除锁定。
@@ -498,7 +499,7 @@ function readingBottomEdge(scroller: HTMLElement): number {
 // 新一轮提问先给回答留出一屏（参考 Claude Desktop 的 turn room）：内容区的最小高度刚好让提问停在阅读区顶缘。
 // 回答在留白里长出，滚动高度不变，贴底跟随无事可做，屏幕不再随每一行上跳；写满后内容照常增高。
 // 留白保留到下一轮提问或换会话：回答落定时撤掉会让滚动区变矮、整屏往下掉。
-function holdTurnRoom(scroller: HTMLElement, content: HTMLElement): void {
+export function holdTurnRoom(scroller: HTMLElement, content: HTMLElement): void {
   const start = latestTurnStart(scroller);
   if (!start) {
     content.style.minHeight = "";
@@ -585,8 +586,13 @@ export function ReadingReturnButton({ generating, inHistory = false, onReturn }:
         const start = latestTurnStart(scroller);
         if (toTurnStart && start) {
           stopScroll();
-          const instant = inHistory || media("(prefers-reduced-motion: reduce)").matches;
-          scroller.scrollTo({ top: scroller.scrollTop + offsetToReadingTop(scroller, start), behavior: instant ? "instant" : "smooth" });
+          // 长会话切回时，旧窗口的留白不够。先给本轮留足空间，再让短回答也能停在阅读区顶缘。
+          showHistoryMessage(start);
+          if (contentRef.current) holdTurnRoom(scroller, contentRef.current);
+          const offset = offsetToReadingTop(scroller, start);
+          if (inHistory || Math.abs(offset) > scroller.clientHeight * 2 || media("(prefers-reduced-motion: reduce)").matches) {
+            settleAtReadingTop(scroller, start);
+          } else scroller.scrollBy({ top: offset, behavior: "smooth" });
         } else {
           turnAnchorReleasers.get(scroller)?.();
           if (inHistory) void scrollToBottom("instant");
@@ -696,19 +702,20 @@ export function NarrowReadingChrome() {
   return null;
 }
 
-// 视口外的消息先按估算高度占位，靠近视口才换成完整内容；一次算好的目标会随之漂移。
-// 瞬时跳到目标后逐帧复测并校正，连续两帧稳定或 12 帧后停止。
+/** 目录和回到最新都能跨过占位行。等附近消息排完版再结束定位，期间用户一操作就让出滚动。 */
 function settleAtReadingTop(scroller: HTMLElement, anchor: HTMLElement) {
+  const input = new AbortController();
+  const stop = () => input.abort();
+  for (const type of ["wheel", "touchmove", "keydown", "pointerdown"]) {
+    window.addEventListener(type, stop, { signal: input.signal, capture: true, passive: true });
+  }
   let frames = 0;
-  let stable = 0;
   const step = () => {
+    if (input.signal.aborted || !anchor.isConnected) return stop();
     const offset = offsetToReadingTop(scroller, anchor);
-    if (Math.abs(offset) > 1) {
-      scroller.scrollTop += offset;
-      stable = 0;
-    } else stable += 1;
-    frames += 1;
-    if (stable < 2 && frames < 12 && anchor.isConnected) window.requestAnimationFrame(step);
+    if (Math.abs(offset) > 1) scroller.scrollTop += offset;
+    if (++frames < 20) window.requestAnimationFrame(step);
+    else stop();
   };
   step();
 }
@@ -729,12 +736,14 @@ function subscribeTurnRailMedia(onChange: () => void): () => void {
   return () => { list.removeEventListener("change", onChange); stopLayout(); };
 }
 
-// 当前已载入的每一轮提问，按文档顺序；预览取气泡文字的第一行。
-function turnSegments(scroller: HTMLElement): TurnSegment[] {
+// 远处的正文还没挂载，目录直接用提问预览。临时消息仍取正在显示的气泡。
+function turnSegments(scroller: HTMLElement, timeline?: TimelineMessage[]): TurnSegment[] {
+  const previews = new Map(timeline?.filter(userInput).map((item) => [item.id, timelineReply(item).preview.slice(0, 80)]));
   return Array.from(scroller.querySelectorAll<HTMLElement>(TURN_START))
     .map((anchor) => ({
       id: anchor.dataset.messageId ?? "",
-      preview: (anchor.querySelector(".user-bubble")?.textContent ?? "").trim().replace(/\s+/g, " ").slice(0, 80),
+      preview: previews.get(anchor.dataset.messageId ?? "")
+        ?? (anchor.querySelector(".user-bubble")?.textContent ?? "").trim().replace(/\s+/g, " ").slice(0, 80),
       anchor,
     }))
     .filter((segment) => segment.id && segment.preview);
@@ -760,7 +769,7 @@ function activeTurn(scroller: HTMLElement, segments: TurnSegment[]): string {
 }
 
 /** 宽屏右侧的提问目录：每轮一道刻度，悬停或聚焦展开为提问列表，点选停到那一轮开头。 */
-export function TurnRail({ revision }: { revision: string }) {
+export function TurnRail({ revision, timeline }: { revision: string; timeline?: TimelineMessage[] }) {
   const { MarqueeText } = useChatFactories();
   const { scrollRef, stopScroll } = useStickToBottomContext();
   const [segments, setSegments] = useState<TurnSegment[]>([]);
@@ -780,7 +789,7 @@ export function TurnRail({ revision }: { revision: string }) {
       setActive(activeTurn(scroller, current));
     };
     const collect = window.requestAnimationFrame(() => {
-      current = turnSegments(scroller);
+      current = turnSegments(scroller, timeline);
       setSegments(current);
       sync();
     });
@@ -791,9 +800,19 @@ export function TurnRail({ revision }: { revision: string }) {
       window.cancelAnimationFrame(frame);
       scroller.removeEventListener("scroll", onScroll);
     };
-  }, [revision, scrollRef, wide]);
+  }, [revision, scrollRef, timeline, wide]);
   useEffect(() => () => window.clearTimeout(closeTimer.current), []);
   const listRef = useRef<HTMLOListElement>(null);
+  const ticksRef = useRef<HTMLDivElement>(null);
+  // 长会话的刻度可能超出栏高，当前提问始终可见。
+  useLayoutEffect(() => {
+    const ticks = ticksRef.current;
+    const current = ticks?.querySelector<HTMLElement>("[data-active]");
+    if (!ticks || !current || ticks.scrollHeight <= ticks.clientHeight) return;
+    const track = ticks.getBoundingClientRect();
+    const mark = current.getBoundingClientRect();
+    if (mark.top < track.top || mark.bottom > track.bottom) ticks.scrollTop += mark.top - track.top - track.height / 2;
+  }, [active, segments]);
   // 必要 effect：展开时把当前一轮滚进列表视野（长会话的列表超过 60vh）
   useEffect(() => {
     if (open) listRef.current?.querySelector("[aria-current]")?.scrollIntoView({ block: "nearest" });
@@ -809,6 +828,7 @@ export function TurnRail({ revision }: { revision: string }) {
     if (!scroller || !anchor) return;
     // 离开贴底跟随，否则生成中的回答会把视图拉回底部。
     stopScroll();
+    showHistoryMessage(anchor);
     settleAtReadingTop(scroller, anchor);
     setActive(segment.id);
     setOpen(false);
@@ -824,11 +844,12 @@ export function TurnRail({ revision }: { revision: string }) {
       if (composer) composer.focus({ preventScroll: true });
       else (document.activeElement as HTMLElement | null)?.blur();
     }}>
-    <div className="turn-rail__ticks" aria-hidden="true">
+    <div ref={ticksRef} className="turn-rail__ticks" aria-hidden="true">
       {segments.map((segment) => <i key={segment.id} data-active={segment.id === active || undefined} />)}
     </div>
     <ol ref={listRef} className="turn-rail__list">
-      {segments.map((segment) => <li key={segment.id}>
+      {/* 收起时只保留当前提问作为键盘入口，避免为整段历史测量不可见的标题。 */}
+      {(open ? segments : segments.filter((segment) => segment.id === active)).map((segment) => <li key={segment.id}>
         <button type="button" aria-current={segment.id === active ? "true" : undefined}
           tabIndex={open ? 0 : segment.id === active ? 0 : -1} onClick={() => jump(segment)}><MarqueeText>{segment.preview}</MarqueeText></button>
       </li>)}
@@ -856,7 +877,7 @@ function rememberReading(sessionId: string, position: ReadingPosition): void {
 
 // 阅读区顶缘下的第一条消息：用 elementFromPoint 取，不逐条扫描；落在消息间隙时往下多探两次。
 // 横坐标取阅读列中线而不是滚动区中线：超宽屏阅读列偏左，滚动区中线会落在列外空白。
-function readingPosition(scroller: HTMLElement): ReadingPosition | null {
+export function readingPosition(scroller: HTMLElement): ReadingPosition | null {
   const box = scroller.getBoundingClientRect();
   const column = scroller.querySelector(".conversation-content")?.getBoundingClientRect() ?? box;
   const x = column.left + column.width / 2;
@@ -901,6 +922,7 @@ export function SessionReadingMemory({ sessionId, ready }: { sessionId: string; 
       if (!scroller?.isConnected) return null;
       if (target.kind === "saved") {
         const anchor = scroller.querySelector<HTMLElement>(`.web-message-anchor[data-message-id="${CSS.escape(target.position.id)}"]`);
+        if (anchor) showHistoryMessage(anchor);
         return anchor ? { scroller, anchor } : null;
       }
       const anchor = latestTurnStart(scroller);

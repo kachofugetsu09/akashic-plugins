@@ -61,6 +61,7 @@ try {
         scenarios: {
           desktopStartup: await measure("desktopStartup", () => measureDesktopStartup(browser, desktopServer.origin)),
           desktopHistory: await measure("desktopHistory", () => measureDesktopHistory(browser, desktopServer.origin)),
+          desktopLongHistory: await measure("desktopLongHistory", () => measureDesktopLongHistory(browser, desktopOutput)),
           desktopSessionSwitch: await measure("desktopSessionSwitch", () => measureDesktopSessionSwitch(browser, desktopServer.origin)),
           desktopModelPicker: await measure("desktopModelPicker", () => measureDesktopModelPicker(browser, desktopServer.origin)),
           desktopComposer: await measure("desktopComposer", () => measureDesktopComposer(browser, desktopServer.origin)),
@@ -205,12 +206,21 @@ async function measureDesktopHistory(browserInstance, origin) {
   // 直接滚动到上沿，只有自动补页正常工作才能读到上一页。
   const scroller = page.locator(".conversation-scroll");
   await scroller.hover();
-  await page.mouse.wheel(0, -await scroller.evaluate((node) => node.scrollHeight));
+  const edge = await scroller.evaluate((node) => {
+    const first = node.querySelector(".web-message-anchor");
+    return { height: node.scrollHeight, id: first.dataset.messageId, top: first.getBoundingClientRect().top + node.scrollTop };
+  });
+  await page.mouse.wheel(0, -edge.height);
   await page.locator(".web-message-anchor").nth(99).waitFor();
   await page.locator(".web-message-anchor .message-row").nth(99).waitFor();
   const metric = await readPerformanceProbe(page, startedAt, ".web-message-anchor");
   await page.waitForTimeout(1_000);
   const settled = await readPerformanceProbe(page, startedAt, ".web-message-anchor");
+  // 补页时位置正确还不够，上方占位换成不同高度的富文本后也要留在原处。
+  const anchor = page.locator(`[data-message-id="${edge.id}"]`);
+  if (Math.abs(await anchor.evaluate((node) => node.getBoundingClientRect().top) - edge.top) > 2) {
+    throw new Error("富文本排版后，原页第一条消息偏离了阅读位置");
+  }
   metric.settledLongTaskMaxMs = settled.longTaskMaxMs;
   metric.settledFrameGapMaxMs = settled.frameGapMaxMs;
   metric.settledLayoutShift = settled.layoutShift;
@@ -227,6 +237,55 @@ async function measureDesktopHistory(browserInstance, origin) {
   });
   await context.close();
   return metric;
+}
+
+/** 长会话先读最新一轮。模拟慢速补页，确认等待期间的滚动和回到最新都不会丢失。 */
+async function measureDesktopLongHistory(browserInstance, desktopOutput) {
+  const server = await startDesktopFixtureServer(desktopOutput, { historyCount: 10_000 });
+  const context = await browserInstance.newContext({ viewport: { width: 1440, height: 900 } });
+  const resume = Promise.withResolvers();
+  try {
+    const page = await context.newPage();
+    await installPerformanceProbe(page);
+    // 直达链接的首个响应可能早于会话切换提交，仍须展示最新一轮。
+    await page.goto(`${server.origin}/chat?akashic_perf=1&session=perf-session-plain`, { waitUntil: "domcontentloaded" });
+    const latest = page.locator('[data-message-seq="9998"]');
+    await latest.locator(".user-bubble").waitFor();
+    const metric = await readPerformanceProbe(page, 0, ".web-message-anchor");
+    // 1. 不动滚轮，最近一百轮也应当可达。短回答仍从最新提问开始读。
+    await page.locator(".web-message-anchor[data-user-input]").nth(99).waitFor({ state: "attached" });
+    const top = (row) => row.evaluate((node) => node.getBoundingClientRect().top);
+    const latestTop = await top(latest);
+    if (latestTop <= 0 || latestTop >= 100) throw new Error("预读后最新提问偏离阅读区");
+    const first = Number(await page.locator("[data-message-seq]").first().getAttribute("data-message-seq"));
+    if (first === 0) throw new Error("打开会话不应整段拉取一万条消息");
+    // 2. 请求发出后继续向下读，直到上一轮真的排版完再比较当前消息的位置。
+    await page.route("**/api/chat/sessions/*/messages?**", async (route) => {
+      await resume.promise;
+      await route.continue();
+    });
+    const scroll = page.locator(".conversation-scroll");
+    await scroll.hover();
+    const pending = page.waitForRequest((r) => new URL(r.url()).searchParams.get("before_seq") === String(first));
+    await page.mouse.wheel(0, -await scroll.evaluate((node) => node.scrollHeight));
+    await pending;
+    const anchor = page.locator(`[data-message-seq="${first + 2}"]`);
+    await anchor.locator(".user-bubble").waitFor();
+    await page.mouse.wheel(0, 210);
+    await page.waitForFunction(() => document.querySelector(".conversation-scroll").scrollTop >= 200);
+    const before = await top(anchor);
+    resume.resolve();
+    await page.locator(`[data-message-seq="${first - 2}"] .user-bubble`).waitFor();
+    if (Math.abs(await top(anchor) - before) > 2) throw new Error("补页覆盖了用户在等待期间的滚动");
+    // 3. 经过远距离跳转，最新一轮的落点应和打开时一致。
+    await page.getByRole("button", { name: "回到最新一轮开头" }).click();
+    await page.waitForFunction((y) => Math.abs(document.querySelector('[data-message-seq="9998"]').getBoundingClientRect().top - y) < 2, latestTop);
+    return metric;
+  } finally {
+    resume.resolve();
+    await context.close();
+    await server.close();
+  }
 }
 
 async function measureDesktopSessionSwitch(browserInstance, origin) {
