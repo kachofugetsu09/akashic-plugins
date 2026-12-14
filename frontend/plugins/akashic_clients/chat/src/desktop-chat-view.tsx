@@ -235,8 +235,8 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
           <ReadingReturnButton generating={isGeneratingChatStatus(status)} inHistory={!!historyWindow}
             onReturn={() => { find.session.setOpen(false); controller.historyWindow.close(); }} />
           {hasMessages ? <SelectionQuote onQuote={editInput} /> : null}
-          <SessionReadingMemory sessionId={activeSessionId}
-            ready={!historyLoading && !historyWindow && timelineMessages.at(-1)?.session_id === activeSessionId
+          <SessionReadingMemory sessionId={activeSessionId} loading={historyLoading}
+            ready={!historyWindow && timelineMessages.at(-1)?.session_id === activeSessionId
               ? `${timelineMessages.length}:${timelineMessages[0]?.id ?? ""}` : ""} />
           <TurnRail timeline={shownTimeline} revision={`${activeSessionId}:${messages.length}`} />
         </Conversation>

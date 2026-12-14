@@ -287,8 +287,9 @@ export function useDesktopChatController() {
         if (page.items.some((row) => row.session_id !== sessionId)) throw new Error("历史页属于其他会话");
         const tail = { items: page.items, throughSeq: page.throughSeq, historyCharacters,
           beforeSeq: page.beforeSeq, hasMore: page.hasMore, deleted: page.deleted, fetchedAt: Date.now() };
-        if (activeSessionRef.current === sessionId) writeTailSnapshot(sessionId, payload);
         if (!controller.signal.aborted && tailCacheRef.current.get(sessionId) === previous) {
+          // 直达时尾页可能先于会话激活返回。只保存用户要看的那一页，悬停预读不覆盖它。
+          if ((activeSessionRef.current || requestedSessionId) === sessionId) writeTailSnapshot(sessionId, payload);
           cacheSessionTail(sessionId, tail);
         }
         return tailCacheRef.current.get(sessionId) ?? tail;
@@ -299,7 +300,7 @@ export function useDesktopChatController() {
     const request = { controller, promise };
     tailRequestsRef.current.set(sessionId, request);
     return request;
-  }, [cacheSessionTail]);
+  }, [cacheSessionTail, requestedSessionId]);
 
   // 预取失败由正式激活路径报告；已经结束的失败不会阻止下一次读取。
   const prefetchSessionTail = useCallback((sessionId: string) => {

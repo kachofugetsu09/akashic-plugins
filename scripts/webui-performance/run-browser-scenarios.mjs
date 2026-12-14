@@ -251,9 +251,18 @@ async function measureDesktopLongHistory(browserInstance, desktopOutput) {
   const server = await startDesktopFixtureServer(desktopOutput, { historyCount: 10_000 });
   const context = await browserInstance.newContext({ viewport: { width: 1440, height: 900 } });
   const resume = Promise.withResolvers();
+  const refresh = Promise.withResolvers();
   try {
     const page = await context.newPage();
     await installPerformanceProbe(page);
+    // 尾页含插件部件。刷新时快照仍需通过与网络响应相同的校验。
+    const history = "**/api/chat/sessions/*/messages?**";
+    await page.route(history, async (route) => {
+      const response = await route.fetch();
+      const json = await response.json();
+      json.items.at(-1).body.parts.push({ kind: "fixture.note", value: "附注" });
+      await route.fulfill({ response, json });
+    }, { times: 1 });
     // 直达时逐帧检查，不能先闪回新会话首页或先显示回答末尾。
     const latestSelector = '[data-message-seq="9998"]';
     await page.addInitScript((selector) => {
@@ -282,7 +291,7 @@ async function measureDesktopLongHistory(browserInstance, desktopOutput) {
     const first = Number(await page.locator("[data-message-seq]").first().getAttribute("data-message-seq"));
     if (first === 0) throw new Error("打开会话不应整段拉取一万条消息");
     // 2. 请求发出后继续向下读，直到上一轮真的排版完再比较当前消息的位置。
-    await page.route("**/api/chat/sessions/*/messages?**", async (route) => {
+    await page.route(history, async (route) => {
       await resume.promise;
       await route.continue();
     });
@@ -302,9 +311,22 @@ async function measureDesktopLongHistory(browserInstance, desktopOutput) {
     // 3. 经过远距离跳转，最新一轮的落点应和打开时一致。
     await page.getByRole("button", { name: "回到最新一轮开头" }).click();
     await page.waitForFunction(([selector, y]) => Math.abs(document.querySelector(selector).getBoundingClientRect().top - y) < 2, [latestSelector, latestTop]);
+    // 4. 刷新时先用本机快照阅读。即使新尾页仍在路上，第一帧也不能停在回答底部。
+    await page.route(history, async (route) => {
+      await refresh.promise;
+      await route.continue();
+    });
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await latest.locator(".user-bubble").waitFor({ timeout: 5_000 });
+    const cachedTop = await page.evaluate(() => window.__firstQuestionTop);
+    if (cachedTop === null || Math.abs(cachedTop - latestTop) > 2) throw new Error("刷新时本机快照没有从最新提问开始显示");
+    refresh.resolve();
+    await page.locator(".web-message-anchor[data-user-input]").nth(99).waitFor({ state: "attached" });
+    if (Math.abs(await top(latest) - latestTop) > 2) throw new Error("刷新后收到历史页时最新提问发生跳动");
     return metric;
   } finally {
     resume.resolve();
+    refresh.resolve();
     await context.close();
     await server.close();
   }

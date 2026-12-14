@@ -894,7 +894,7 @@ type RestoreTarget =
   | { kind: "last-turn" };
 
 /** 切走再切回会话时：有明确上翻阅读位置则回到原位，否则与发完消息后一致，停留在用户最后一条消息顶部而非对话底部。 */
-export function SessionReadingMemory({ sessionId, ready }: { sessionId: string; ready: string }) {
+export function SessionReadingMemory({ sessionId, ready, loading = false }: { sessionId: string; ready: string; loading?: boolean }) {
   const { contentRef, scrollRef, stopScroll } = useStickToBottomContext();
   const restoringRef = useRef<RestoreTarget | null>(null);
   // 逐帧恢复进行中：压回位置产生的滚动不是用户在读，不能记成阅读位置。
@@ -930,27 +930,22 @@ export function SessionReadingMemory({ sessionId, ready }: { sessionId: string; 
     };
     // 2. 定位之后仍可能有排版变化，逐帧校正，直到用户接管滚动。
     let frames = 0;
-    let touched = false;
     let cancelled = false;
-    const onInput = () => {
-      touched = true;
-      if (restoringRef.current === target) restoringRef.current = null;
-    };
     const inputs = ["wheel", "touchmove", "keydown", "pointerdown"] as const;
-    inputs.forEach((type) => window.addEventListener(type, onInput, { passive: true, capture: true }));
     let located = false;
     let frame = 0;
     const finish = (done: boolean) => {
+      cancelled = true;
+      window.cancelAnimationFrame(frame);
       applyingRef.current = false;
       if (done && restoringRef.current === target) restoringRef.current = null;
       inputs.forEach((type) => window.removeEventListener(type, onInput, { capture: true }));
     };
+    const onInput = () => finish(true);
+    inputs.forEach((type) => window.addEventListener(type, onInput, { passive: true, capture: true }));
     const step = () => {
       frame = 0;
-      // 3. 用户一有输入就把滚动交还给用户；最多尝试 20 帧。
-      if (cancelled) return finish(false);
-      if (touched || frames >= 20) return finish(true);
-      frames += 1;
+      if (cancelled) return;
       const found = find();
       if (found) {
         if (target.kind === "last-turn") {
@@ -958,7 +953,7 @@ export function SessionReadingMemory({ sessionId, ready }: { sessionId: string; 
           if (content) holdTurnRoom(found.scroller, content);
           found.scroller.dataset.turnAnchored = "true";
         }
-        // 4. 第一次找到锚点时离开贴底跟随，之后的内容增长不再把视图拉回底部。
+        // 3. 第一次找到锚点时离开贴底跟随，之后的内容增长不再把视图拉回底部。
         if (!located) stopScroll();
         located = true;
         const delta = target.kind === "saved"
@@ -966,17 +961,15 @@ export function SessionReadingMemory({ sessionId, ready }: { sessionId: string; 
           : offsetToReadingTop(found.scroller, found.anchor);
         if (Math.abs(delta) > 1) found.scroller.scrollTop = Math.max(0, found.scroller.scrollTop + delta);
       }
-      frame = window.requestAnimationFrame(step);
+      // 4. 本机快照先定位。若尾页还没到，只监听用户操作。未接管滚动时再按新内容校正。
+      if (++frames < 20) frame = window.requestAnimationFrame(step);
+      else if (!loading) finish(true);
     };
     // 首次打开在绘制前定位。恢复旧行可能需要同步挂载正文，等提交结束再做。
     if (target.kind === "last-turn") step();
     else frame = window.requestAnimationFrame(step);
-    return () => {
-      cancelled = true;
-      window.cancelAnimationFrame(frame);
-      finish(false);
-    };
-  }, [contentRef, ready, scrollRef, stopScroll]);
+    return () => finish(false);
+  }, [contentRef, loading, ready, scrollRef, stopScroll]);
 
   // 必要 effect：随滚动记录阅读位置（合并到每帧一次）；等待恢复与逐帧恢复期间都不覆盖。
   // 切换期间旧消息被清空时会话 id 可能还没变；只在消息确实属于当前会话（ready）时记录，免得清空引起的滚动抹掉旧位置。
