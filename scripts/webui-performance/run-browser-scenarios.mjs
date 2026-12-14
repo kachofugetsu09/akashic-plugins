@@ -202,7 +202,10 @@ async function measureDesktopHistory(browserInstance, origin) {
   const startedAt = await page.evaluate(() => performance.now());
   await page.getByText("性能基线会话", { exact: true }).click();
   await page.locator(".web-message-anchor").nth(49).waitFor();
-  await page.evaluate(() => document.querySelector(".desktop-history-loader button")?.click());
+  // 直接滚动到上沿，只有自动补页正常工作才能读到上一页。
+  const scroller = page.locator(".conversation-scroll");
+  await scroller.hover();
+  await page.mouse.wheel(0, -await scroller.evaluate((node) => node.scrollHeight));
   await page.locator(".web-message-anchor").nth(99).waitFor();
   await page.locator(".web-message-anchor .message-row").nth(99).waitFor();
   const metric = await readPerformanceProbe(page, startedAt, ".web-message-anchor");
@@ -453,6 +456,20 @@ async function measureDesktopResponsive(browserInstance, origin) {
     || metric.composerVisible !== 1) {
     throw new Error(`narrow desktop interaction contract failed: ${JSON.stringify(metric)}`);
   }
+  // 向上滚动触发自动补页。锚点补偿会增大 scrollTop，不能因此藏起导航。
+  const scroller = page.locator(".conversation-scroll");
+  await scroller.hover();
+  await page.mouse.wheel(0, -await scroller.evaluate((node) => node.scrollHeight));
+  await page.locator('[data-message-id="desktop-rich-0"]').waitFor({ state: "attached" });
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  if (!await navigationTrigger.evaluate((node) => node.getBoundingClientRect().top >= 0)) {
+    throw new Error("上翻补页后导航入口移出了视口");
+  }
+  await page.locator('.reading-return[data-state="open"]').click();
+  await page.waitForFunction(() => {
+    const top = document.querySelector('[data-message-id="desktop-rich-98"]')?.getBoundingClientRect().top;
+    return top >= 0 && top < window.innerHeight / 2;
+  });
   await context.close();
   return metric;
 }

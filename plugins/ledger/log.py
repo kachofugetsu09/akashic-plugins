@@ -37,6 +37,7 @@ from plugins.ledger.contract import (
     SessionPage,
     SourceHeadConflict,
     TextSearch,
+    TURN_PAGE_MAX_MESSAGES,
     WriterExpired,
 )
 from plugins.ledger.contract import AttachmentKind, AttachmentRef
@@ -55,6 +56,7 @@ from plugins.ledger.contract import (
     ToolResult,
     freeze_json,
     freeze_metadata,
+    is_user_input,
 )
 from plugins.ledger.contract import (
     decode_body, encode_body, json_value, mark_process_call_output, resolve_process_call_output,
@@ -1701,6 +1703,17 @@ class MessageReader:
         """固定上界后读取完整区间；无需完整正文的消费者应使用 scan。"""
         return self.scan(tuple, after_seq=after_seq, through_seq=through_seq)
 
+    def read_turn_page(
+        self, *, before_seq: int | None, after_seq: int | None, through_seq: int | None, target: int,
+    ) -> MessagePage:
+        """先读目标行数，再沿翻页方向补到用户提问边界。只影响展示窗口，原始游标仍按消息计。"""
+        if before_seq is not None and after_seq is not None:
+            raise InvalidPage("after_seq 与 before_seq 不能同时使用")
+        return self._page(
+            after_seq=-1 if after_seq is None else after_seq, before_seq=before_seq, through_seq=through_seq,
+            limit=target, tail=after_seq is None, align_turns=True,
+        )
+
     def read_page(
         self, *, after_seq: int = -1, through_seq: int | None = None, limit: int = 50,
     ) -> MessagePage:
@@ -1761,6 +1774,7 @@ class MessageReader:
 
     def _page(
         self, *, after_seq: int, before_seq: int | None, through_seq: int | None, limit: int, tail: bool,
+        align_turns: bool = False,
     ) -> MessagePage:
         """消息与其附件、binding 在一个短读取事务内批量取得。"""
         if not 1 <= limit <= 200 or after_seq < -1 or before_seq is not None and before_seq < 0:
@@ -1780,18 +1794,31 @@ class MessageReader:
             before = through + 1 if before_seq is None else before_seq
             if before > through + 1:
                 raise InvalidPage("消息页 before_seq 超过快照上界")
+            # 2. 聊天界面把 limit 当作目标行数，向外读到用户提问边界。长时间无人输入的会话
+            #    仍有单页硬上限，游标从实际边界继续。普通读取保持原来的严格条数。
+            maximum = TURN_PAGE_MAX_MESSAGES if align_turns else limit
             rows = connection.execute(
                 "SELECT * FROM messages WHERE session_key=? AND seq>? AND seq<=? AND seq<? "
                 + ("ORDER BY seq DESC LIMIT ?" if tail else "ORDER BY seq ASC LIMIT ?"),
-                (self._session_id, after_seq, through, before, limit + 1),
-            ).fetchall()
-            selected = rows[:limit]
+                (self._session_id, after_seq, through, before, maximum + 1),
+            )
+            selected: list[Message] = []
+            has_more = True
+            for row in rows:
+                if len(selected) == maximum or (tail and len(selected) >= limit and is_user_input(selected[-1])):
+                    break
+                message = self._log._decode(row)
+                if not tail and len(selected) >= limit and is_user_input(message):
+                    break
+                selected.append(message)
+            else:
+                has_more = False
             if tail:
                 selected.reverse()
-            messages = tuple(self._log._decode(row) for row in selected)
-            # 2. 只取该页引用，不逐消息查询，也不启动归档目标或执行任何能力。
+            messages = tuple(selected)
+            # 3. 只取该页引用，不逐消息查询，也不启动归档目标或执行任何能力。
             attachments, bindings = _page_references(connection, messages)
-        return MessagePage(messages, attachments, bindings, through, len(rows) > limit)
+        return MessagePage(messages, attachments, bindings, through, has_more)
 
     def get(self, message_id: str) -> Message | None:
         """按不可变身份读取消息，不能跨 reader 获授的 Session。"""

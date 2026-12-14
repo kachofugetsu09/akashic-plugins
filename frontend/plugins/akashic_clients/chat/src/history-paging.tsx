@@ -1,114 +1,88 @@
 import { useStickToBottomContext } from "use-stick-to-bottom";
-import { useCallback, useEffect, useLayoutEffect, useRef } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
-// 滚动到顶部附近时自动补载更早消息；文字按钮保留给键盘与不触发滚动的场景。
-// 隐藏行（如被归组的工具结果）没有 DOM，取第一条实际渲染的消息作锚。
-function pinFirstMessage(scroller: HTMLElement): { id: string; top: number } | null {
-  const anchor = scroller.querySelector<HTMLElement>("[data-message-id]");
+// 工具结果等隐藏行没有 DOM。只在补页期间跟踪第一个真实消息的位置。
+function pinFirstMessage(scroller: HTMLElement) {
+  const anchor = scroller.querySelector<HTMLElement>(".web-message-anchor[data-message-id]");
   const id = anchor?.dataset.messageId;
   return anchor && id ? { id, top: anchor.getBoundingClientRect().top - scroller.getBoundingClientRect().top } : null;
 }
 
-export function DesktopHistoryLoader({
-  firstMessageId,
-  hasMore,
-  loading,
-  onLoadOlder,
-}: {
-  firstMessageId: string | undefined;
+/** 两端共用预读规则。折叠步骤不一定撑高页面，每次边界前进后都重新判断是否仍在预读区。 */
+export function HistoryBoundary({ direction, edgeId, hasMore, loading, onLoad }: {
+  direction: "older" | "newer";
+  edgeId: string | undefined;
   hasMore: boolean;
   loading: boolean;
-  onLoadOlder: () => Promise<void>;
+  onLoad: () => Promise<void>;
 }) {
+  const older = direction === "older";
   const { scrollRef } = useStickToBottomContext();
   const rowRef = useRef<HTMLDivElement>(null);
-  const busyRef = useRef(false);
-  const latest = useRef({ onLoadOlder, loading });
-  latest.current = { onLoadOlder, loading };
-  // 首条消息在滚动区里的最新位置；请求期间用户继续滚动也随之更新。
-  const pinRef = useRef<{ id: string; top: number } | null>(null);
+  const latest = useRef({ onLoad, loading });
+  latest.current = { onLoad, loading };
+  const busy = useRef<string | null>(null);
+  const pin = useRef<ReturnType<typeof pinFirstMessage>>(null);
+  const [failure, setFailure] = useState<{ id: string; reason: string } | null>(null);
+  const failed = failure && failure.id === edgeId;
 
   const load = useCallback(async () => {
-    if (busyRef.current) return;
-    busyRef.current = true;
+    if (!edgeId || busy.current === edgeId || latest.current.loading) return;
+    busy.current = edgeId;
+    setFailure(null);
     const scroller = scrollRef.current;
-    if (scroller) pinRef.current = pinFirstMessage(scroller);
+    if (older && scroller) pin.current = pinFirstMessage(scroller);
     try {
-      await latest.current.onLoadOlder();
+      await latest.current.onLoad();
+    } catch (error) {
+      if (error instanceof DOMException && error.name === "AbortError") return;
+      setFailure({ id: edgeId, reason: error instanceof Error ? error.message : String(error) });
+      pin.current = null;
     } finally {
-      busyRef.current = false;
+      if (busy.current === edgeId) busy.current = null;
     }
-  }, [scrollRef]);
+  }, [edgeId, older, scrollRef]);
 
-  // 1. 请求期间每次滚动都更新原首条消息离滚动区顶部的距离，而不是只在请求发出时记一次。
-  //    没有请求时不读：滚动事件里同步读几何会逐次强制布局，长会话滚动时是主要的脚本开销。
+  // 请求发出后继续滚动，以用户最后读到的位置为准。空闲滚动不读取布局。
   useEffect(() => {
     const scroller = scrollRef.current;
-    if (!scroller || !firstMessageId) return;
+    if (!scroller || !older || !hasMore) return;
     const record = () => {
-      if (busyRef.current || latest.current.loading) pinRef.current = pinFirstMessage(scroller);
+      if (busy.current || latest.current.loading) pin.current = pinFirstMessage(scroller);
     };
     scroller.addEventListener("scroll", record, { passive: true });
     return () => scroller.removeEventListener("scroll", record);
-  }, [firstMessageId, scrollRef]);
+  }, [older, hasMore, scrollRef]);
 
-  // 2. 更早的消息插入后、浏览器绘制前，把原首条放回最后一次滚动时的位置；原生滚动锚定已生效时差值为 0。
+  // 浏览器绘制前只补偿插入造成的偏移。原生滚动锚定已生效时差值为零。
   useLayoutEffect(() => {
     const scroller = scrollRef.current;
-    const pin = pinRef.current;
-    if (!scroller || !pin) return;
-    const anchor = scroller.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(pin.id)}"]`);
-    if (anchor && anchor !== scroller.querySelector("[data-message-id]")) scroller.scrollTop += anchor.getBoundingClientRect().top - scroller.getBoundingClientRect().top - pin.top;
-  }, [firstMessageId, scrollRef]);
+    const previous = pin.current;
+    pin.current = null;
+    if (!scroller || !previous) return;
+    const anchor = scroller.querySelector<HTMLElement>(`.web-message-anchor[data-message-id="${CSS.escape(previous.id)}"]`);
+    if (anchor) scroller.scrollTop += anchor.getBoundingClientRect().top - scroller.getBoundingClientRect().top - previous.top;
+  }, [edgeId, scrollRef]);
 
-  // 3. 行进入顶部 240px 预读范围时自动加载；只在相交状态变化时触发，失败不会循环重试。
   useEffect(() => {
     const row = rowRef.current;
     const root = scrollRef.current;
     if (!hasMore || !row || !root || typeof IntersectionObserver === "undefined") return;
+    // 在抵达边缘之前留出接近一屏的加载时间。失败时边界不变，留给用户显式重试。
+    const margin = Math.max(240, Math.round(root.clientHeight * 0.8));
     const observer = new IntersectionObserver((entries) => {
       if (entries.some((entry) => entry.isIntersecting)) void load();
-    }, { root, rootMargin: "240px 0px 0px 0px" });
+    }, { root, rootMargin: older ? `${margin}px 0px 0px` : `0px 0px ${margin}px` });
     observer.observe(row);
     return () => observer.disconnect();
-  }, [hasMore, load, scrollRef]);
+  }, [hasMore, load, older, scrollRef]);
 
-  // 4. 已到对话开头时给出安静的终点标记，而不是让入口凭空消失。
   if (!hasMore) return <p className="desktop-history-start">对话开头</p>;
-  return <div ref={rowRef} className="desktop-history-loader" data-loading={loading || undefined}>
-    {loading
-      ? <span role="status"><i className="desktop-history-loader__spinner" aria-hidden="true" />正在加载更早消息</span>
-      : <button type="button" onClick={() => void load()}>↑ 更早的消息</button>}
-  </div>;
-}
-
-// 查找窗口的下沿：滚到附近自动往新的方向读，读到与最新消息相接时窗口并回时间线；也可以直接回到最新。
-export function HistoryWindowEnd({ loading, onLoadNewer, onLatest }: {
-  loading: boolean;
-  onLoadNewer: () => Promise<void>;
-  onLatest: () => void;
-}) {
-  const { scrollRef, scrollToBottom } = useStickToBottomContext();
-  const rowRef = useRef<HTMLDivElement>(null);
-  const latest = useRef(onLoadNewer);
-  latest.current = onLoadNewer;
-  useEffect(() => {
-    const row = rowRef.current;
-    const root = scrollRef.current;
-    if (!row || !root || typeof IntersectionObserver === "undefined") return;
-    const observer = new IntersectionObserver((entries) => {
-      if (entries.some((entry) => entry.isIntersecting)) void latest.current();
-    }, { root, rootMargin: "0px 0px 240px 0px" });
-    observer.observe(row);
-    return () => observer.disconnect();
-  }, [scrollRef]);
-  return <div ref={rowRef} className="desktop-history-loader history-window-end" data-loading={loading || undefined}>
-    {loading
-      ? <span role="status"><i className="desktop-history-loader__spinner" aria-hidden="true" />正在加载之后的消息</span>
-      : <button type="button" onClick={() => void latest.current()}>↓ 之后的消息</button>}
-    <button type="button" className="history-window-end__latest" onClick={() => {
-      onLatest();
-      requestAnimationFrame(() => void scrollToBottom("instant"));
-    }}>回到最新</button>
+  const label = older ? "更早的消息" : "之后的消息";
+  return <div ref={rowRef} className={older ? "desktop-history-loader" : "desktop-history-loader history-window-end"}
+    data-loading={loading || undefined}>
+    {loading ? <span role="status"><i className="desktop-history-loader__spinner" aria-hidden="true" />正在加载{label}</span>
+      : failed ? <button type="button" title={failure.reason} onClick={() => void load()}>加载{label}失败，重试</button>
+      : <button type="button" onClick={() => void load()}>{older ? "↑" : "↓"} {label}</button>}
   </div>;
 }

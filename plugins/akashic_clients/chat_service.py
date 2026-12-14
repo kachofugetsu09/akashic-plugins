@@ -69,7 +69,7 @@ class ChatService:
 
     async def list_messages(
         self, session_key: str, *, page_size: int = 50, before_seq: int | None = None,
-        through_seq: int | None = None, after_seq: int | None = None,
+        through_seq: int | None = None, after_seq: int | None = None, align_turns: bool = False,
     ) -> dict[str, object]:
         # after_seq 往新的方向读（查找跳到较早位置后向下补齐）；不带时照旧从尾部往前翻。
         if after_seq is not None and before_seq is not None:
@@ -81,14 +81,18 @@ class ChatService:
         async with self._open_catalog() as catalog:
             try:
                 reader = catalog.reader(session_key)
-                if after_seq is not None:
-                    newer = await reader.read_async(lambda current: current.read_page(
+                if align_turns:
+                    page = await reader.read_async(lambda current: current.read_turn_page(
+                        before_seq=before_seq, after_seq=after_seq, through_seq=through_seq, target=limit))
+                elif after_seq is not None:
+                    page = await reader.read_async(lambda current: current.read_page(
                         after_seq=after_seq, through_seq=through_seq, limit=limit))
-                    rows = await read_message_rows(cast(Any, newer), display_only=True, reader=self._channel.message_display)
-                    return {"version": 2, "items": rows, "through_seq": newer.through_seq,
-                            "has_more": newer.has_more, "after_seq": after_seq}
-                page = await reader.read_tail_async(before_seq=before_seq, through_seq=through_seq, limit=limit)
+                else:
+                    page = await reader.read_tail_async(before_seq=before_seq, through_seq=through_seq, limit=limit)
                 items = await read_message_rows(cast(Any, page), display_only=True, reader=self._channel.message_display)
+                if after_seq is not None:
+                    return {"version": 2, "items": items, "through_seq": page.through_seq,
+                            "has_more": page.has_more, "after_seq": after_seq}
                 # 软删会话仍物理存在：如实返回消息并标记 deleted，供前端只读展示。
                 deleted = await reader.deleted_async()
             except KeyError as error:

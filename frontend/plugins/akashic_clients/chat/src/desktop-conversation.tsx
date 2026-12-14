@@ -4,7 +4,7 @@ import { copyText } from "./copy-text";
 import { timelineDeliversAttachment, timelineVisibleMessages, timelineFailureRetries, timelineToolResults, timelineReplyGroups, timelineAnchorIndexes, timelineInputStarts, timelineSourceKey, timelineSourceRefreshTokens, needsBeforeReasoningFallback, isPartOnlyMessage, type ReplyActivity } from "./message-timeline";
 import { userInput, timelineReply, timelineReplyText, timelineText, type TimelineMessage, type TimelineReply } from "./message-timeline";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { useStickToBottomContext } from "use-stick-to-bottom";
+import { type StickToBottomContext, useStickToBottomContext } from "use-stick-to-bottom";
 
 import { MessageReplyReference } from "./message-actions";
 import { MessageInfo, useMessageContextMenu } from "./message-info";
@@ -329,8 +329,7 @@ function DaySeparator({ label }: { label: string }) {
   return <div className="day-separator" role="separator" aria-label={label}><span>{label}</span></div>;
 }
 
-/** 展示完整日志，引用只定位原消息，不给工具结果补造助手身份。 */
-export const DesktopTimelineMessages = React.memo(function DesktopTimelineMessages({ messages, activities, replySynced, refresh = 0, actionsEnabled, messageElementsRef, copiedMessageId, onReply, onEditInput, onRetry, onAbandon, onCopied, onError, standalone = false, renderAttachment }: {
+interface TimelineProps {
   messages: TimelineMessage[];
   activities: ReplyActivity[];
   /** 本会话的回复状态已同步（收到 reply.status）：之后没有实时活动的未收尾轮次按已结束显示。 */
@@ -348,8 +347,19 @@ export const DesktopTimelineMessages = React.memo(function DesktopTimelineMessag
   renderAttachment?: React.ComponentProps<typeof TimelineMessageView>["renderAttachment"];
   onCopied: (id: string) => void;
   onError: (error: unknown) => void;
-}) {
+}
+
+/** 贴底状态随滚动变化。消息列表只依赖稳定的滚动容器和停止跟随动作。 */
+export function DesktopTimelineMessages(props: TimelineProps) {
   const { stopScroll, scrollRef } = useStickToBottomContext();
+  return <TimelineRows {...props} stopScroll={stopScroll} scrollRef={scrollRef} />;
+}
+
+/** 展示完整日志，引用只定位原消息，不给工具结果补造助手身份。 */
+const TimelineRows = React.memo(function TimelineRows({
+  messages, activities, replySynced, refresh = 0, actionsEnabled, messageElementsRef, copiedMessageId,
+  onReply, onEditInput, onRetry, onAbandon, onCopied, onError, standalone = false, renderAttachment, stopScroll, scrollRef,
+}: TimelineProps & Pick<StickToBottomContext, "stopScroll" | "scrollRef">) {
   const byId = useMemo(() => new Map(messages.map((message) => [message.id, message])), [messages]);
   const lookupMessage = useCallback((id: string) => byId.get(id), [byId]);
   const swipeReply = useCallback((id: string) => {
@@ -438,6 +448,7 @@ export const DesktopTimelineMessages = React.memo(function DesktopTimelineMessag
     <div
     className={`web-message-anchor${index < settledFrom ? " history-isolated" : ""} timeline-${message.body.kind}${partOnly ? " is-part-only" : ""}`}
     tabIndex={-1} data-message-id={message.id} data-message-kind={message.body.kind} data-message-seq={message.seq}
+    data-user-input={userInput(message) || undefined}
     data-copied={copiedMessageId === message.id || undefined}
     ref={(element) => {
       if (element) messageElementsRef.current.set(message.id, element);
@@ -474,6 +485,8 @@ export const DesktopTimelineMessages = React.memo(function DesktopTimelineMessag
 }, (previous, next) => {
   // 草稿正文只更新活动行；身份/活动阶段变化才让稳定输入槽位重新读取事实。
   return previous.messages === next.messages
+    && previous.stopScroll === next.stopScroll
+    && previous.scrollRef === next.scrollRef
     && previous.standalone === next.standalone
     && previous.renderAttachment === next.renderAttachment
     && previous.actionsEnabled === next.actionsEnabled
@@ -484,6 +497,7 @@ export const DesktopTimelineMessages = React.memo(function DesktopTimelineMessag
     && previous.onReply === next.onReply
     && previous.onEditInput === next.onEditInput
     && previous.onRetry === next.onRetry
+    && previous.onAbandon === next.onAbandon
     && previous.onCopied === next.onCopied
     && previous.onError === next.onError
     && previous.activities.length === next.activities.length
