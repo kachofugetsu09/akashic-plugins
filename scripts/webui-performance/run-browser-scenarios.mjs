@@ -206,19 +206,26 @@ async function measureDesktopHistory(browserInstance, origin) {
   // 直接滚动到上沿，只有自动补页正常工作才能读到上一页。
   const scroller = page.locator(".conversation-scroll");
   await scroller.hover();
-  const edge = await scroller.evaluate((node) => {
-    const first = node.querySelector(".web-message-anchor");
-    return { height: node.scrollHeight, id: first.dataset.messageId, top: first.getBoundingClientRect().top + node.scrollTop };
+  // 滚轮可能停在距顶部几像素处，用实际到达的位置检查补页。
+  const edge = await scroller.evaluateHandle((node) => {
+    const position = {};
+    const remember = () => {
+      if (node.scrollTop >= node.clientHeight) return;
+      node.removeEventListener("scroll", remember);
+      position.row = node.querySelector(".web-message-anchor");
+      position.top = position.row.getBoundingClientRect().top;
+    };
+    node.addEventListener("scroll", remember);
+    return position;
   });
-  await page.mouse.wheel(0, -edge.height);
+  await page.mouse.wheel(0, -await scroller.evaluate((node) => node.scrollHeight));
   await page.locator(".web-message-anchor").nth(99).waitFor();
   await page.locator(".web-message-anchor .message-row").nth(99).waitFor();
   const metric = await readPerformanceProbe(page, startedAt, ".web-message-anchor");
   await page.waitForTimeout(1_000);
   const settled = await readPerformanceProbe(page, startedAt, ".web-message-anchor");
   // 补页时位置正确还不够，上方占位换成不同高度的富文本后也要留在原处。
-  const anchor = page.locator(`[data-message-id="${edge.id}"]`);
-  if (Math.abs(await anchor.evaluate((node) => node.getBoundingClientRect().top) - edge.top) > 2) {
+  if (!await edge.evaluate(({ row, top }) => row?.isConnected && Math.abs(row.getBoundingClientRect().top - top) <= 2)) {
     throw new Error("富文本排版后，原页第一条消息偏离了阅读位置");
   }
   metric.settledLongTaskMaxMs = settled.longTaskMaxMs;
@@ -247,10 +254,20 @@ async function measureDesktopLongHistory(browserInstance, desktopOutput) {
   try {
     const page = await context.newPage();
     await installPerformanceProbe(page);
-    // 直达链接的首个响应可能早于会话切换提交，仍须展示最新一轮。
+    // 直达链接恢复中，输入框须一直留在底部。逐帧检查，避免漏掉只闪一帧的首页。
+    await page.addInitScript(() => {
+      const check = () => {
+        if (document.querySelector(".composer-wrap.home")) performance.mark("chat-home-flash");
+        else if (!document.querySelector(".web-message-anchor")) requestAnimationFrame(check);
+      };
+      requestAnimationFrame(check);
+    });
     await page.goto(`${server.origin}/chat?akashic_perf=1&session=perf-session-plain`, { waitUntil: "domcontentloaded" });
     const latest = page.locator('[data-message-seq="9998"]');
     await latest.locator(".user-bubble").waitFor();
+    if (await page.evaluate(() => performance.getEntriesByName("chat-home-flash").length)) {
+      throw new Error("直达已有会话时闪现了新会话首页");
+    }
     const metric = await readPerformanceProbe(page, 0, ".web-message-anchor");
     // 1. 不动滚轮，最近一百轮也应当可达。短回答仍从最新提问开始读。
     await page.locator(".web-message-anchor[data-user-input]").nth(99).waitFor({ state: "attached" });

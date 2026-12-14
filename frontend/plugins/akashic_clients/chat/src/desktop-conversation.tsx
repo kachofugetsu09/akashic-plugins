@@ -443,10 +443,10 @@ const TimelineRows = React.memo(function TimelineRows({
     registerFindNavigation(onNavigate);
     return () => registerFindNavigation(null);
   }, [onNavigate, standalone]);
-  // 短对话和独立阅读页沿用原来的两页范围。长会话只强制排版还在落定的尾部。
+  // 短对话可以全部挂载。补到第一页时保留已读行的布局隔离，避免整屏重新排版。
   const watch = useHistoryRows();
-  const short = !hasMore && visibleMessages.length <= EAGER_MESSAGES;
-  const settledFrom = visibleMessages.length - (standalone || short ? EAGER_MESSAGES : LIVE_TAIL_MESSAGES);
+  const mountAll = standalone || (!hasMore && visibleMessages.length <= EAGER_MESSAGES);
+  const settledFrom = visibleMessages.length - (standalone ? EAGER_MESSAGES : LIVE_TAIL_MESSAGES);
   const findIndex = findMessageId ? anchorIndexes.get(findMessageId) : undefined;
   return <>{visibleMessages.map((message, index) => {
     const partOnly = isPartOnlyMessage(message);
@@ -454,7 +454,7 @@ const TimelineRows = React.memo(function TimelineRows({
     const isolated = index < settledFrom && (findIndex === undefined || Math.abs(index - findIndex) > FIND_CONTEXT_MESSAGES);
     return <React.Fragment key={message.id}>
       {dayBreaks.has(message.id) ? <DaySeparator label={dayBreaks.get(message.id)!} /> : null}
-      <HistoryRow watch={watch} message={message} partOnly={partOnly} isolated={isolated} eager={standalone || !isolated}
+      <HistoryRow watch={watch} message={message} partOnly={partOnly} isolated={isolated} eager={mountAll || !isolated}
         copied={copiedMessageId === message.id} messageElementsRef={messageElementsRef}>
         {() => <>
           <TimelineMessageView message={message} turnStartedAt={turnStarts.get(message.id)} hideBody={groups.hiddenBodies.has(message.id) || groups.moved.has(message.id)} processMessages={groups.completed.get(message.id)} turnOpen={groups.unsettled.has(message.id)}

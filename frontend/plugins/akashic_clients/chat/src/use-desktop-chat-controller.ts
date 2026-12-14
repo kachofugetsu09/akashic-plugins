@@ -1169,6 +1169,8 @@ export function useDesktopChatController() {
     // 既避免大 DOM 同步卸载阻塞 DIV.onclick（#2317），又确保不会把旧会话操作误发到新会话。
     setPendingSessionId(sessionId);
     startTransition(() => {
+      // 直达链接和消息树一起提交。提前清掉请求会让输入框短暂回到新会话首页。
+      setRequestedSessionId("");
       setActiveSessionId(sessionId);
       setFollowAfter(cached?.throughSeq ?? null);
       setReplyActivities(initialActivities);
@@ -1197,7 +1199,6 @@ export function useDesktopChatController() {
   // 有本机快照的直达会话不等 chatReady：先按快照显示，尾页读取已由 prefetchSessionTail 发出。
   useEffect(() => {
     if (!requestedSessionId || (!chatReady && !tailCacheRef.current.has(requestedSessionId))) return;
-    setRequestedSessionId("");
     activateSession(requestedSessionId);
   }, [activateSession, chatReady, requestedSessionId]);
 
