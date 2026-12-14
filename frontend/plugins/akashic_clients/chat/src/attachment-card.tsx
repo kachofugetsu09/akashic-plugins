@@ -1,17 +1,18 @@
-import { Copy, Download, ImageIcon, Pencil, Play, X } from "lucide-react";
+import { AudioLines, Copy, Download, ImageIcon, Pencil, Play, X } from "lucide-react";
 import { openMediaPopup } from "./media-popup";
 import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 
+import { AudioAttachmentCard, formatMediaDuration } from "./audio-attachment";
 import { CheckGlyph, IconSwap } from "./icon-swap";
 import { copyText } from "./copy-text";
 import "./attachment-card.css";
 
 // 附件卡（参考 Claude Desktop 的 MessageAttachments，尺寸取紧凑横条）：输入框与已发送消息共用一张卡。
 // 文件是 64px 高的横条——左边类型块写扩展名，右边单行文件名（中间省略、保住扩展名）与"大小 · 行数"；
-// 输入框里的图片与录屏是 64px 方形缩略图，点开交给媒体查看器。
+// 输入框里的图片与录屏是 64px 方形缩略图，点开交给媒体查看器；已发送的音频在消息流内嵌波形播放器。
 
-export type AttachmentCardKind = "image" | "video" | "file" | "paste";
+export type AttachmentCardKind = "image" | "video" | "audio" | "file" | "paste";
 
 export interface AttachmentCardData {
   id: string;
@@ -28,11 +29,17 @@ export interface AttachmentCardData {
 // 粘贴转成的附件按文件名认出来（发出后在消息里也一样），不另存标记。
 export const PASTED_TEXT_NAME = "粘贴的文本.txt";
 const PASTED_PATTERN = /^粘贴的文本(?:-\d+)?\.txt$/u;
+const AUDIO_EXT_PATTERN = /\.(?:mp3|wav|ogg|oga|m4a|aac|flac|opus|weba)$/iu;
+const VIDEO_EXT_PATTERN = /\.(?:mp4|webm|mov|m4v|ogv)$/iu;
 
 export function attachmentCardKind(mediaType: string | undefined, name: string): AttachmentCardKind {
   if (PASTED_PATTERN.test(name)) return "paste";
+  // 显式 MIME 优先，避免 audio/webm、audio/mp4 被扩展名误判成视频。
   if (mediaType?.startsWith("image/")) return "image";
+  if (mediaType?.startsWith("audio/")) return "audio";
   if (mediaType?.startsWith("video/")) return "video";
+  if (AUDIO_EXT_PATTERN.test(name)) return "audio";
+  if (VIDEO_EXT_PATTERN.test(name)) return "video";
   return "file";
 }
 
@@ -59,9 +66,10 @@ function extensionOf(name: string): string {
   return dot > 0 && name.length - dot <= 6 ? name.slice(dot + 1) : "";
 }
 
-// 类型块的语义色：图片/录屏、文本与代码、表格、PDF、其它。
+// 类型块的语义色：图片/录屏、音频、文本与代码、表格、PDF、其它。
 function toneOf(data: AttachmentCardData, broken: boolean): string {
   const ext = extensionOf(data.name).toLowerCase();
+  if (data.kind === "audio") return "audio";
   if (data.kind === "image" || data.kind === "video" || broken) return "media";
   if (ext === "pdf") return "pdf";
   if (/^(?:csv|tsv|xlsx?|ods)$/u.test(ext)) return "data";
@@ -109,7 +117,8 @@ const LAZY_VIDEO = { loading: "lazy" } as Record<string, string>;
 
 export function AttachmentCard({ data, pending = false, onOpen, openVerb = "预览", onRemove, onEdit, onSurfaceKeyDown, style }: AttachmentCardProps) {
   // 浏览器解不了的图（HEIC、损坏文件）按文件卡显示，写"无法预览"，不露破图。
-  const [broken, setBroken] = useState(false);
+  const [brokenUrl, setBrokenUrl] = useState<string | null>(null);
+  const broken = brokenUrl !== null && brokenUrl === (data.url ?? data.id);
   const media = (data.kind === "image" || data.kind === "video") && Boolean(data.url) && !broken;
   const label = data.kind === "paste" ? `粘贴的文本${data.lines !== undefined ? `，${data.lines} 行` : ""}` : data.name;
   const description = describe(data, broken);
@@ -119,9 +128,10 @@ export function AttachmentCard({ data, pending = false, onOpen, openVerb = "预�
       aria-label={`${media ? "查看 " : onOpen ? `${openVerb} ` : ""}${label}${description ? `（${description}）` : ""}`}
       data-static={!media && !onOpen ? "" : undefined}
       onClick={media ? () => openMediaPopup({ url: data.url ?? "", kind: data.kind === "video" ? "video" : "image", label }) : onOpen} onKeyDown={onSurfaceKeyDown}>
-      {media ? <AttachmentThumb data={data} onBroken={() => setBroken(true)} /> : <>
+      {media ? <AttachmentThumb data={data} onBroken={() => setBrokenUrl(data.url ?? data.id)} /> : <>
         <span className="ak-attachment__tile" aria-hidden="true">
           {data.kind === "paste" && data.previewText ? <span className="ak-attachment__paste">{data.previewText}</span>
+            : data.kind === "audio" ? <AudioLines size={18} />
             : broken ? <ImageIcon size={18} /> : extensionOf(data.name) || "文件"}
         </span>
         <span className="ak-attachment__meta">
@@ -140,11 +150,34 @@ export function AttachmentCard({ data, pending = false, onOpen, openVerb = "预�
   </div>;
 }
 
+function videoPosterSrc(url: string | undefined): string | undefined {
+  if (!url) return undefined;
+  if (url.startsWith("blob:") || url.includes("#")) return url;
+  return `${url}#t=0.001`;
+}
+
 function AttachmentThumb({ data, onBroken }: { data: AttachmentCardData; onBroken: () => void }) {
+  const [duration, setDuration] = useState<number>(0);
   if (data.kind === "video") {
     return <>
-      <video className="ak-attachment__image" src={data.url} muted playsInline preload="metadata" {...LAZY_VIDEO} onError={onBroken} />
-      <span className="ak-attachment__play" aria-hidden="true"><Play size={10} fill="currentColor" /></span>
+      <video
+        className="ak-attachment__image"
+        src={videoPosterSrc(data.url)}
+        muted
+        playsInline
+        preload="metadata"
+        {...LAZY_VIDEO}
+        onLoadedMetadata={(event) => {
+          const d = event.currentTarget.duration;
+          if (Number.isFinite(d) && d > 0) setDuration(d);
+        }}
+        onError={onBroken}
+      />
+      <span className="ak-attachment__video-scrim" aria-hidden="true" />
+      <span className="ak-attachment__play" aria-hidden="true">
+        <Play size={14} fill="currentColor" className="ak-attachment__play-glyph" />
+      </span>
+      {duration > 0 ? <span className="ak-attachment__duration" aria-hidden="true">{formatMediaDuration(duration)}</span> : null}
     </>;
   }
   // 加载完成后 200ms 淡入（Desktop 同款），先露底色而不是半张图逐行刷出来。
@@ -162,19 +195,23 @@ export interface SentAttachmentItem {
   sizeBytes?: number;
 }
 
-const isMediaKind = (kind: AttachmentCardKind): boolean => kind === "image" || kind === "video";
+const isVisualMediaKind = (kind: AttachmentCardKind): boolean => kind === "image" || kind === "video";
 
-// 已发送附件条（参考 Desktop）：用户消息里放在气泡上方、右对齐，回复里左对齐；图片与录屏排前面并保持原比例
-// （单张最大 480×320，多张每张最宽 240、最高 160，不裁成方块），之后另起一行排文件卡。
+// 已发送附件条（参考 Desktop）：用户消息里放在气泡上方、右对齐，回复里左对齐；
+// 图片与录屏排前面并保持原比例（单张最大 480×320，多张每张最宽 240、最高 160，不裁成方块），
+// 音频以独立内联波形播放器卡片展示，其余文件另起一行排紧凑横条。
 export function SentAttachments({ items, pending = false }: { items: SentAttachmentItem[]; pending?: boolean }) {
   const preview = useAttachmentPreview();
   const kinds = items.map((item) => attachmentCardKind(item.mediaType, item.name));
-  const media = items.filter((_, index) => isMediaKind(kinds[index]));
-  const files = items.filter((_, index) => !isMediaKind(kinds[index]));
+  const media = items.filter((_, index) => isVisualMediaKind(kinds[index]));
+  const audios = items.filter((_, index) => kinds[index] === "audio");
+  const files = items.filter((_, index) => !isVisualMediaKind(kinds[index]) && kinds[index] !== "audio");
   const card = (item: SentAttachmentItem) => <SentAttachment key={item.id} item={item} pending={pending} onPreview={preview.open} />;
   return <div className="ak-attachment-strip" data-multi={media.length > 1 ? "" : undefined} aria-busy={pending || undefined}>
     {media.map(card)}
-    {media.length && files.length ? <span className="ak-attachment-strip__break" aria-hidden="true" /> : null}
+    {media.length && (audios.length || files.length) ? <span className="ak-attachment-strip__break" aria-hidden="true" /> : null}
+    {audios.map(card)}
+    {audios.length && files.length ? <span className="ak-attachment-strip__break" aria-hidden="true" /> : null}
     {files.map(card)}
     {preview.dialog}
   </div>;
@@ -186,7 +223,18 @@ function SentAttachment({ item, pending, onPreview }: {
   onPreview: ReturnType<typeof useAttachmentPreview>["open"];
 }) {
   const kind = attachmentCardKind(item.mediaType, item.name);
-  const media = isMediaKind(kind);
+  if (kind === "audio") {
+    return <AudioAttachmentCard
+      name={item.name}
+      url={item.url}
+      ext={extensionOf(item.name)}
+      sizeLabel={item.sizeBytes !== undefined ? formatBytes(item.sizeBytes) : undefined}
+      sizeBytes={item.sizeBytes}
+      pending={pending}
+      fileNameNode={<FileName name={item.name} />}
+    />;
+  }
+  const media = isVisualMediaKind(kind);
   const textual = kind === "paste" || (!media && isTextLike(item.mediaType, item.name));
   // 不能预览的文件点开就下载：卡片上已写全大小与类型，再弹一层说明只是多点一下。
   const download = () => {
@@ -197,7 +245,7 @@ function SentAttachment({ item, pending, onPreview }: {
   };
   return <AttachmentCard pending={pending}
     data={{ id: item.id, name: item.name, kind, mediaType: item.mediaType, url: item.url, sizeBytes: item.sizeBytes }}
-    onOpen={media ? undefined : textual ? () => onPreview({ name: item.name, url: item.url, sizeBytes: item.sizeBytes }) : download}
+    onOpen={textual ? () => onPreview({ name: item.name, url: item.url, sizeBytes: item.sizeBytes }) : download}
     openVerb={textual ? "预览" : "下载"} />;
 }
 

@@ -30,7 +30,9 @@ function guessMediaType(filename: string): string {
     return `image/${suffix === "jpg" ? "jpeg" : suffix}`;
   }
   if (["mp4", "webm", "mov"].includes(suffix)) return `video/${suffix}`;
-  if (["mp3", "ogg", "wav", "m4a"].includes(suffix)) return `audio/${suffix}`;
+  if (["mp3", "ogg", "oga", "wav", "m4a", "aac", "flac", "opus"].includes(suffix)) {
+    return `audio/${suffix === "mp3" ? "mpeg" : suffix === "m4a" ? "mp4" : suffix === "oga" ? "ogg" : suffix}`;
+  }
   if (suffix === "txt") return "text/plain";
   if (suffix === "pdf") return "application/pdf";
   return "application/octet-stream";
