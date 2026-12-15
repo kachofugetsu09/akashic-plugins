@@ -237,6 +237,8 @@ class InteractionDigestParams(BaseModel):
     device_id: str | None = Field(default=None, min_length=1, max_length=128)
     since_hours: float = Field(default=6.0, gt=0, le=168.0)
     view_adapter: str = Field(default="builtin.session_digest", min_length=2, max_length=64)
+    before_ts_ms: int | None = Field(default=None, ge=1)
+    before_id: int | None = Field(default=None, ge=1)
 
 
 class CuratedEventsParams(BaseModel):
@@ -650,6 +652,7 @@ class PhoneEventStore:
         package_name: str | None = None,
         device_id: str | None = None,
         since_hours: float = 6.0,
+        until_ms: int | None = None,
         after_id: int | None = None,
         max_events: int = 15_000,
         order_by_id: bool = False,
@@ -664,6 +667,9 @@ class PhoneEventStore:
         cutoff_ms = int((time.time() - since_hours * 3600.0) * 1000)
         clauses = ["ts_ms >= ?"]
         args: list[Any] = [cutoff_ms]
+        if until_ms is not None:
+            clauses.append("ts_ms <= ?")
+            args.append(int(until_ms))
         clauses.append("(adapter != 'interaction' OR event_id NOT GLOB 'ui2:*' OR received_at_ms > ?)")
         args.append(int((time.time() - INTERACTION_DAYS * 86400) * 1000))
         if adapter:
@@ -697,6 +703,85 @@ class PhoneEventStore:
         if newest_first:
             rows = list(reversed(rows))
         return [self._row_to_stream_event(row) for row in rows]
+
+    def query_stream_window(
+        self,
+        *,
+        adapter: str | None = "interaction",
+        package_name: str | None = None,
+        device_id: str | None = None,
+        since_hours: float = 6.0,
+        until_ms: int | None = None,
+        before_id: int | None = None,
+        max_events: int = 15_000,
+    ) -> tuple[list[dict[str, object]], dict[str, object]]:
+        """按最新优先读取时间窗内的原始事件流，并附带实际覆盖区间与复合游标翻页元数据（避免同毫秒事件漏读）。"""
+        self._expire_interactions()
+        now_ms = int(time.time() * 1000)
+        cutoff_ms = int(now_ms - since_hours * 3600.0 * 1000)
+        end_ms = int(until_ms) if until_ms is not None else now_ms
+        clauses = ["ts_ms >= ?"]
+        args: list[Any] = [cutoff_ms]
+        if until_ms is not None and before_id is not None:
+            clauses.append("(ts_ms < ? OR (ts_ms = ? AND id < ?))")
+            args.extend([end_ms, end_ms, int(before_id)])
+        elif until_ms is not None:
+            clauses.append("ts_ms <= ?")
+            args.append(end_ms)
+        clauses.append("(adapter != 'interaction' OR event_id NOT GLOB 'ui2:*' OR received_at_ms > ?)")
+        args.append(int((time.time() - INTERACTION_DAYS * 86400) * 1000))
+        if adapter:
+            clauses.append("adapter = ?")
+            args.append(adapter)
+        if package_name:
+            clauses.append("package_name = ?")
+            args.append(package_name)
+        if device_id:
+            clauses.append("device_id = ?")
+            args.append(device_id)
+        bounded = max(1, min(max_events, 50_000))
+        args.append(bounded + 1)
+        sql = (
+            "SELECT id, device_id, event_id, ts_ms, adapter, event_type, rule_id, "
+            "package_name, title, summary, payload_json, received_at_ms "
+            f"FROM events WHERE {' AND '.join(clauses)} "
+            "ORDER BY ts_ms DESC, id DESC LIMIT ?"
+        )
+        conn = self._connect()
+        try:
+            rows = conn.execute(sql, args).fetchall()
+        finally:
+            conn.close()
+        raw_truncated = len(rows) > bounded
+        overflow_row = rows[bounded] if raw_truncated else None
+        if raw_truncated:
+            rows = rows[:bounded]
+        rows = list(reversed(rows))
+        items = [self._row_to_stream_event(row) for row in rows]
+        earliest_ts_ms = int(cast(int, items[0]["ts_ms"])) if items else None
+        earliest_id = int(cast(int, items[0]["id"])) if items else None
+        next_before_ts_ms: int | None = None
+        next_before_id: int | None = None
+        if raw_truncated and earliest_ts_ms is not None:
+            if overflow_row is not None and int(overflow_row["ts_ms"]) == earliest_ts_ms:
+                next_before_ts_ms = earliest_ts_ms
+                next_before_id = earliest_id
+            elif earliest_ts_ms > 1:
+                next_before_ts_ms = earliest_ts_ms - 1
+        coverage: dict[str, object] = {
+            "requested_since_hours": since_hours,
+            "requested_start_iso": self._iso(cutoff_ms),
+            "requested_end_iso": self._iso(end_ms),
+            "covered_start_iso": items[0]["ts_iso"] if items else None,
+            "covered_end_iso": items[-1]["ts_iso"] if items else None,
+            "raw_limit": bounded,
+            "raw_truncated": raw_truncated,
+            "items_truncated": False,
+            "items_dropped": 0,
+            "next_before_ts_ms": next_before_ts_ms,
+            "next_before_id": next_before_id,
+        }
+        return items, coverage
 
     def _row_to_stream_event(self, row: sqlite3.Row) -> dict[str, object]:
         return {
@@ -1235,11 +1320,13 @@ class PhoneInformationProvider:
                 return self._store.list_rules()
             if query == "interaction_digest" and self._pipeline is not None:
                 p = InteractionDigestParams.model_validate(dict(arguments))
-                raw = self._store.query_stream_events(
+                raw, coverage = self._store.query_stream_window(
                     adapter="interaction",
                     package_name=p.package_name,
                     device_id=p.device_id,
                     since_hours=p.since_hours,
+                    until_ms=p.before_ts_ms,
+                    before_id=p.before_id,
                 )
                 return cast(
                     Mapping[str, object],
@@ -1248,6 +1335,8 @@ class PhoneInformationProvider:
                         adapter_id=p.view_adapter,
                         tz_name=self._store.tz.key,
                         window_hours=p.since_hours,
+                        coverage=coverage,
+                        max_output_bytes=96_000,
                     ),
                 )
             if query == "curated_events" and self._pipeline is not None:

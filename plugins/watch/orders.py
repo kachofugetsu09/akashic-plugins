@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
+from . import questions
+
 logger = logging.getLogger(__name__)
 # 已经报过的坏标记行：值班每 10 分钟读一次嘱托，同一行只报一次
 _reported: set[str] = set()
@@ -142,37 +144,38 @@ def due(order: Order, after: datetime, now: datetime) -> bool:
 
 # 每次轻唤醒前整理一遍文件：没有就创建，缺到期日的补上，过期的和已触发的一次性嘱托移进归档。
 def maintain(root: Path, today: date, fired: frozenset[str] = frozenset()) -> list[Order]:
-    path = root / "WATCH.md"
-    if not path.exists():
-        root.mkdir(parents=True, exist_ok=True)
-        path.write_text(TEMPLATE, encoding="utf-8")
-    content = path.read_text(encoding="utf-8")
-    by_raw = {order.raw: order for order in parse(content)}
-    kept: list[str] = []
-    archived: list[str] = []
-    for raw in content.splitlines():
-        order = by_raw.get(raw)
-        if order is None:
-            kept.append(raw)
-        elif order.until is not None and order.until < today:
-            archived.append(f"- {today} 到期：{raw[2:]}")
-        elif raw in fired and not (order.standing or order.recurring):
-            archived.append(f"- {today} 已触发：{raw[2:]}")
-        elif order.until is None:
-            kept.append(f"- [到 {today + timedelta(days=DEFAULT_DAYS[order.section])}] {raw[2:]}")
-        else:
-            kept.append(raw)
-    updated = "\n".join(kept) + "\n"
-    if updated != content and path.read_text(encoding="utf-8") == content:
-        if archived:
-            archive_path = root / "archive.md"
-            existing = set(archive_path.read_text(encoding="utf-8").splitlines()) if archive_path.is_file() else set()
-            to_append = [line for line in archived if line not in existing]
-            if to_append:
-                with archive_path.open("a", encoding="utf-8") as file:
-                    file.write("\n".join(to_append) + "\n")
-        path.write_text(updated, encoding="utf-8")
-    return parse(path.read_text(encoding="utf-8"))
+    with questions.WATCH_IO_LOCK:
+        path = root / "WATCH.md"
+        if not path.exists():
+            root.mkdir(parents=True, exist_ok=True)
+            path.write_text(TEMPLATE, encoding="utf-8")
+        content = path.read_text(encoding="utf-8")
+        by_raw = {order.raw: order for order in parse(content)}
+        kept: list[str] = []
+        archived: list[str] = []
+        for raw in content.splitlines():
+            order = by_raw.get(raw)
+            if order is None:
+                kept.append(raw)
+            elif order.until is not None and order.until < today:
+                archived.append(f"- {today} 到期：{raw[2:]}")
+            elif raw in fired and not (order.standing or order.recurring):
+                archived.append(f"- {today} 已触发：{raw[2:]}")
+            elif order.until is None:
+                kept.append(f"- [到 {today + timedelta(days=DEFAULT_DAYS[order.section])}] {raw[2:]}")
+            else:
+                kept.append(raw)
+        updated = "\n".join(kept) + "\n"
+        if updated != content and path.read_text(encoding="utf-8") == content:
+            if archived:
+                archive_path = root / "archive.md"
+                existing = set(archive_path.read_text(encoding="utf-8").splitlines()) if archive_path.is_file() else set()
+                to_append = [line for line in archived if line not in existing]
+                if to_append:
+                    with archive_path.open("a", encoding="utf-8") as file:
+                        file.write("\n".join(to_append) + "\n")
+            path.write_text(updated, encoding="utf-8")
+        return parse(path.read_text(encoding="utf-8"))
 
 
 # 三天内到期的行，复盘时请主 Agent 决定续不续。

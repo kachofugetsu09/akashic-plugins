@@ -900,6 +900,8 @@ class StreamPipeline:
         filter_ids: Sequence[str] | None = None,
         tz_name: str = "Asia/Shanghai",
         window_hours: float = 6.0,
+        coverage: Mapping[str, object] | None = None,
+        max_output_bytes: int | None = None,
     ) -> dict[str, object]:
         meta = self.get_module(adapter_id)
         if meta is None or meta.role != "adapter":
@@ -922,25 +924,107 @@ class StreamPipeline:
                 "filter_trace": filter_trace,
                 "elapsed_ms": elapsed_ms,
             }
-        out_bytes = len(json.dumps(items, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-        ratio = round((out_bytes / raw_bytes) * 100.0, 2) if raw_bytes > 0 else 0.0
-        return {
-            "ok": True,
-            "adapter": meta.id,
-            "output_kind": meta.output_kind,
-            "emit_to_watch": meta.emit_to_watch,
-            "stats": {
-                "raw_count": len(raw_events),
-                "filtered_count": len(filtered),
-                "output_count": len(items),
-                "raw_bytes": raw_bytes,
-                "output_bytes": out_bytes,
-                "size_ratio_pct": ratio,
-                "adapter_elapsed_ms": elapsed_ms,
-            },
-            "filter_trace": filter_trace,
-            "items": items,
+        cov: dict[str, object] = dict(coverage) if coverage is not None else {
+            "requested_since_hours": window_hours,
+            "covered_start_iso": raw_events[0].get("ts_iso") if raw_events else None,
+            "covered_end_iso": raw_events[-1].get("ts_iso") if raw_events else None,
+            "raw_truncated": False,
+            "items_truncated": False,
+            "items_dropped": 0,
+            "next_before_ts_ms": None,
         }
+        kept_items = list(items)
+        note: str | None = None
+
+        def _build_payload(cur_items: list[dict[str, Any]], cur_note: str | None) -> dict[str, object]:
+            cur_out_bytes = len(json.dumps(cur_items, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+            cur_ratio = round((cur_out_bytes / raw_bytes) * 100.0, 2) if raw_bytes > 0 else 0.0
+            res: dict[str, object] = {
+                "ok": True,
+                "adapter": meta.id,
+                "output_kind": meta.output_kind,
+                "emit_to_watch": meta.emit_to_watch,
+                "coverage": cov,
+                "stats": {
+                    "raw_count": len(raw_events),
+                    "filtered_count": len(filtered),
+                    "output_count": len(cur_items),
+                    "raw_bytes": raw_bytes,
+                    "output_bytes": cur_out_bytes,
+                    "size_ratio_pct": cur_ratio,
+                    "adapter_elapsed_ms": elapsed_ms,
+                },
+                "filter_trace": filter_trace,
+                "items": cur_items,
+            }
+            if cur_note:
+                res["note"] = cur_note
+            return res
+
+        def _page_hint() -> str:
+            nxt_ts = cov.get("next_before_ts_ms")
+            nxt_id = cov.get("next_before_id")
+            if nxt_ts is not None and nxt_id is not None:
+                return f"可传 before_ts_ms={nxt_ts}, before_id={nxt_id} 向前翻页，或缩小 since_hours / 指定 package_name"
+            if nxt_ts is not None:
+                return f"可传 before_ts_ms={nxt_ts} 向前翻页，或缩小 since_hours / 指定 package_name"
+            return "可缩小 since_hours 或指定 package_name"
+
+        payload = _build_payload(kept_items, note)
+        if max_output_bytes is not None and max_output_bytes > 0:
+            encoded_len = len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+            if encoded_len > max_output_bytes and kept_items:
+                # 保留最新的会话条目，用二分定位严格满足字节上限的最大尾部后缀（含 0 条兜底，保证不突破硬上限）
+                budget = max(512, max_output_bytes - 512)
+                lo, hi = 0, len(kept_items)
+                best_slice: list[dict[str, Any]] = []
+                while lo <= hi:
+                    mid = (lo + hi) // 2
+                    cand = kept_items[-mid:] if mid > 0 else []
+                    cand_payload = _build_payload(
+                        cand,
+                        f"为适应响应大小上限（{max_output_bytes} 字节），已保留最新 {len(cand)} 条并裁剪较早 {len(kept_items) - len(cand)} 条；"
+                        "如需补看更早时段，可传 before_ts_ms=9999999999999, before_id=999999999 向前翻页，或缩小 since_hours / 指定 package_name。",
+                    )
+                    cand_len = len(json.dumps(cand_payload, ensure_ascii=False).encode("utf-8"))
+                    if cand_len <= budget:
+                        best_slice = cand
+                        lo = mid + 1
+                    else:
+                        hi = mid - 1
+                dropped = len(kept_items) - len(best_slice)
+                if dropped > 0:
+                    kept_items = best_slice
+                    cov["items_truncated"] = True
+                    cov["items_dropped"] = dropped
+                    if kept_items:
+                        first_item = kept_items[0]
+                        first_iso = first_item.get("start_iso") or first_item.get("ts_iso") or first_item.get("at")
+                        if isinstance(first_iso, str) and first_iso:
+                            cov["covered_start_iso"] = first_iso
+                            first_ms = self._parse_iso_ms(first_iso)
+                            if first_ms > 1:
+                                cov["next_before_ts_ms"] = first_ms - 1
+                                cov["next_before_id"] = None
+                        note = (
+                            f"为适应响应大小上限（{max_output_bytes} 字节），已保留最新 {len(kept_items)} 条并裁剪较早 {dropped} 条；"
+                            f"如需补看更早时段，{_page_hint()}。"
+                        )
+                    else:
+                        cov["covered_start_iso"] = None
+                        cov["covered_end_iso"] = None
+                        note = (
+                            f"单条摘要已超过响应大小上限（{max_output_bytes} 字节），已清空 {dropped} 条输出以避免超限；"
+                            f"如需查看明细，请改用 phone_events(action='raw_range') 或{_page_hint()}。"
+                        )
+                    payload = _build_payload(kept_items, note)
+        if cov.get("raw_truncated") and not note:
+            payload["note"] = (
+                f"时间窗内原始事件超过单次上限（{cov.get('raw_limit')} 条），已优先保留最新区间 "
+                f"{cov.get('covered_start_iso')} ~ {cov.get('covered_end_iso')}；"
+                f"如需补看更早时段，{_page_hint()}。"
+            )
+        return payload
 
     def test_code(
         self,

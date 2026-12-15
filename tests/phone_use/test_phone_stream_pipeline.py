@@ -820,3 +820,188 @@ def test_disabled_watch_adapter_blocked_from_dispatch(tmp_path: Path):
     )
     assert res["ok"] is False
     assert "已禁用" in str(res.get("error"))
+
+
+def test_digest_newest_first_coverage_and_before_ts_pagination(tmp_path: Path) -> None:
+    """超过 max_events 时必须优先保留最新窗口、如实返回 coverage，并支持 before_ts_ms 向前翻页。"""
+    store = PhoneEventStore(tmp_path / "events.sqlite3")
+    pipeline = StreamPipeline(tmp_path)
+    events_tool = PhoneEventsTool(store, pipeline)
+    now_ms = int(time.time() * 1000)
+
+    # 跨 20 小时写入 300 条交互事件（每 4 分钟 1 条），索引 299 最新
+    batch = [
+        _make_ev(
+            f"ui2:w{i:03d}",
+            now_ms - (299 - i) * 240_000,
+            f"com.app.p{i % 5}",
+            "click",
+            {"control": f"btn-{i:03d}"},
+        )
+        for i in range(300)
+    ]
+    store.ingest_events("pixel-9", batch)
+
+    # 1. query_stream_window(max_events=100) 返回最新 100 条（200..299）且时间升序
+    items1, cov1 = store.query_stream_window(adapter="interaction", since_hours=24.0, max_events=100)
+    assert len(items1) == 100
+    assert items1[0]["event_id"] == "ui2:w200"
+    assert items1[-1]["event_id"] == "ui2:w299"
+    assert cov1["raw_truncated"] is True
+    assert cov1["raw_limit"] == 100
+    assert cov1["next_before_ts_ms"] == items1[0]["ts_ms"] - 1
+
+    # 2. 用 next_before_ts_ms 向前翻页得到 100..199，不重不漏
+    items2, cov2 = store.query_stream_window(
+        adapter="interaction",
+        since_hours=24.0,
+        until_ms=int(cov1["next_before_ts_ms"]),
+        max_events=100,
+    )
+    assert len(items2) == 100
+    assert items2[0]["event_id"] == "ui2:w100"
+    assert items2[-1]["event_id"] == "ui2:w199"
+    assert cov2["raw_truncated"] is True
+
+    # 3. PhoneEventsTool(action="digest") 透传 coverage 与截断提示
+    res = asyncio.run(
+        events_tool.invoke("d1", {"action": "digest", "since_hours": 24.0, "max_events": 100})
+    )
+    assert res.outcome == "success"
+    body = json.loads(res.parts[0].value)
+    assert body["coverage"]["raw_truncated"] is True
+    assert body["coverage"]["next_before_ts_ms"] == items1[0]["ts_ms"] - 1
+    assert "note" in body and "before_ts_ms" in body["note"]
+
+
+def test_userinformation_interaction_digest_trims_under_size_budget(tmp_path: Path) -> None:
+    """UserInformation interaction_digest 超出 96 KiB 时自动保最新切片并标注截断，不触发 too_large。"""
+    store = PhoneEventStore(tmp_path / "events.sqlite3")
+    pipeline = StreamPipeline(tmp_path)
+    provider = PhoneInformationProvider(store, pipeline)
+    now_ms = int(time.time() * 1000)
+
+    # 构造 400 个独立短会话（每隔 60s 切不同包名），每个带较长文本使总 JSON 远超 96 KiB
+    batch = [
+        _make_ev(
+            f"ui2:big{i:03d}",
+            now_ms - (399 - i) * 60_000,
+            f"com.big.app{i:03d}",
+            "click",
+            {"control": f"latest-session-{i:03d}-" + ("x" * 240)},
+        )
+        for i in range(400)
+    ]
+    store.ingest_events("pixel-9", batch)
+
+    res = asyncio.run(provider.query("interaction_digest", {"since_hours": 24.0}))
+    assert res["ok"] is True
+    encoded = json.dumps(res, ensure_ascii=False).encode("utf-8")
+    assert len(encoded) <= 96_000
+    cov = res["coverage"]
+    assert cov["items_truncated"] is True
+    assert cov["items_dropped"] > 0
+    assert isinstance(cov["next_before_ts_ms"], int)
+    # 必须保留最新会话，而不是最旧会话
+    assert res["items"][-1]["app"] == "com.big.app399"
+
+
+def test_same_ms_composite_cursor_pagination_and_oversized_single_item(tmp_path: Path) -> None:
+    """同毫秒边界翻页用 (before_ts_ms, before_id) 复合游标不漏行；单条摘要超字节上限时 0 条兜底不突破上限。"""
+    store = PhoneEventStore(tmp_path / "events.sqlite3")
+    pipeline = StreamPipeline(tmp_path)
+    events_tool = PhoneEventsTool(store, pipeline)
+    provider = PhoneInformationProvider(store, pipeline)
+    now_ms = int(time.time() * 1000)
+
+    # 1. 写入 5 条同毫秒事件（ts_ms 全部相同，靠自增 id 区分顺序）
+    same_ts = now_ms - 5_000
+    batch = [
+        _make_ev(f"ui2:same{i}", same_ts, "com.app.same", "click", {"control": f"c{i}"})
+        for i in range(5)
+    ]
+    store.ingest_events("pixel-9", batch)
+
+    page1, cov1 = store.query_stream_window(adapter="interaction", since_hours=1.0, max_events=2)
+    assert [e["event_id"] for e in page1] == ["ui2:same3", "ui2:same4"]
+    assert cov1["raw_truncated"] is True
+    assert cov1["next_before_ts_ms"] == same_ts
+    assert cov1["next_before_id"] == page1[0]["id"]
+
+    page2, cov2 = store.query_stream_window(
+        adapter="interaction",
+        since_hours=1.0,
+        until_ms=int(cov1["next_before_ts_ms"]),
+        before_id=int(cov1["next_before_id"]),
+        max_events=2,
+    )
+    assert [e["event_id"] for e in page2] == ["ui2:same1", "ui2:same2"]
+    assert cov2["raw_truncated"] is True
+    assert cov2["next_before_ts_ms"] == same_ts
+    assert cov2["next_before_id"] == page2[0]["id"]
+
+    page3, cov3 = store.query_stream_window(
+        adapter="interaction",
+        since_hours=1.0,
+        until_ms=int(cov2["next_before_ts_ms"]),
+        before_id=int(cov2["next_before_id"]),
+        max_events=2,
+    )
+    assert [e["event_id"] for e in page3] == ["ui2:same0"]
+    assert cov3["raw_truncated"] is False
+    assert cov3["next_before_ts_ms"] is None
+    assert cov3["next_before_id"] is None
+
+    # 工具与 UserInformation provider 均接受 before_id
+    res_tool = asyncio.run(
+        events_tool.invoke(
+            "d2",
+            {
+                "action": "digest",
+                "since_hours": 1.0,
+                "max_events": 2,
+                "before_ts_ms": cov1["next_before_ts_ms"],
+                "before_id": cov1["next_before_id"],
+            },
+        )
+    )
+    assert res_tool.outcome == "success"
+    body_tool = json.loads(res_tool.parts[0].value)
+    assert body_tool["coverage"]["next_before_id"] == page2[0]["id"]
+
+    res_prov = asyncio.run(
+        provider.query(
+            "interaction_digest",
+            {
+                "since_hours": 1.0,
+                "before_ts_ms": cov1["next_before_ts_ms"],
+                "before_id": cov1["next_before_id"],
+            },
+        )
+    )
+    assert res_prov["ok"] is True
+
+    # 2. 单条摘要就远超 max_output_bytes 时，0 条兜底保证总字节数不超硬上限
+    huge_raw = [
+        {
+            "id": 900 + i,
+            "event_id": f"ui2:huge{i}",
+            "ts_ms": now_ms - (30 - i) * 1000,
+            "ts_iso": f"2026-12-15T12:00:{i:02d}+08:00",
+            "adapter": "interaction",
+            "event_type": "click",
+            "package_name": "com.huge.editor",
+            "title": "editor",
+            "summary": "s",
+            "payload": {"control": f"unique-button-{i:02d}-" + ("Z" * 160)},
+        }
+        for i in range(25)
+    ]
+    unbounded = pipeline.run_view(huge_raw, adapter_id="builtin.session_digest", max_output_bytes=None)
+    assert len(unbounded["items"]) == 1
+    out = pipeline.run_view(huge_raw, adapter_id="builtin.session_digest", max_output_bytes=900)
+    assert out["ok"] is True
+    assert out["items"] == []
+    assert out["coverage"]["items_truncated"] is True
+    assert out["coverage"]["items_dropped"] == 1
+    assert len(json.dumps(out, ensure_ascii=False).encode("utf-8")) <= 900
