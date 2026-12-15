@@ -265,6 +265,8 @@ _MUTATING_ACTIONS = frozenset((
     "create",
     "update",
     "edit",
+    "upsert",
+    "use",
     "enable",
     "disable",
     "pause",
@@ -276,17 +278,82 @@ _MUTATING_ACTIONS = frozenset((
     "reload",
 ))
 
+_REDIRECT_TARGET = re.compile(r"(?<![0-9&])(?:1?>>?|>\|)\s*['\"]?([^'\"\s;|&]+)")
+_TEE_TARGETS = re.compile(r"\btee\b((?:\s+-[a-zA-Z]+)*)((?:\s+[^|;&\n]+)+)")
+_INPLACE_OR_FS_WRITE = re.compile(
+    r"(?:"
+    r"\bsed\b[^\n;|&]*\s-i\b"
+    r"|\bperl\b[^\n;|&]*\s-[a-zA-Z]*i\b"
+    r"|\b(?:mv|cp|rm|truncate|patch|install)\b"
+    r"|\bdd\b[^\n;|&]*\bof="
+    r"|\bgit\s+(?:checkout|restore|reset|apply|revert)\b"
+    r"|\b(?:write_text|write_bytes|writelines|writeFile|writeFileSync)\b"
+    r"|(?<![.\w])open\([^)]*(?:,\s*(?:mode\s*=\s*)?|\bmode\s*=\s*)['\"][^'\"]*[wax+]"
+    r"|\.open\(\s*(?:mode\s*=\s*)?['\"][^'\"]*[wax+]"
+    r"|\b(?:shutil\.(?:move|copy\w*)|os\.(?:replace|remove|unlink|rename))\b"
+    r"|\binplace\s*=\s*True\b"
+    r")"
+)
+_SHELL_SEG_SPLIT = re.compile(r"(?:&&|\|\||[;\n])")
+
+
+def shell_command_may_write(command: str, rel_path: str) -> bool:
+    """正向判断单条 shell 命令是否可能写入目标文件，避免 cat/grep/python 只读命令被误判为写入。"""
+    if not command or not rel_path:
+        return False
+    basename = Path(rel_path).name
+    targets = {rel_path, basename}
+    mentions_target = any(t in command for t in targets)
+
+    def _matches_target(token: str) -> bool:
+        cleaned = token.strip("'\"")
+        if not cleaned or cleaned == "/dev/null" or cleaned.startswith("&"):
+            return False
+        if any(t in cleaned for t in targets):
+            return True
+        # 若重定向目标本身是变量展开且命令文本提及了该文件，则保守认为可能写入
+        return "$" in cleaned and mentions_target
+
+    for match in _REDIRECT_TARGET.finditer(command):
+        if _matches_target(match.group(1)):
+            return True
+
+    for match in _TEE_TARGETS.finditer(command):
+        for token in match.group(2).split():
+            if token.startswith("-"):
+                continue
+            if _matches_target(token):
+                return True
+
+    if mentions_target:
+        for segment in _SHELL_SEG_SPLIT.split(command):
+            if not _INPLACE_OR_FS_WRITE.search(segment):
+                continue
+            if any(t in segment for t in targets) or "$" in segment:
+                return True
+
+    return False
+
 
 def _mutating_tool_tag(call: ToolCall) -> str:
     args = call.arguments
     action = str(args.get("action") or "").strip().lower()
     if not action or action not in _MUTATING_ACTIONS:
         return ""
-    if any(key in args for key in ("module_id", "view_id", "emit_to_watch", "auto_materialize")):
+    # phone_pipeline: dispatch_watch 默认 dry_run=True（仅预览），只有显式 dry_run=False 才算真实写入
+    if any(key in args for key in ("module_id", "view_id", "emit_to_watch", "auto_materialize", "rebuild")):
+        if action == "dispatch_watch" and args.get("dry_run", True) is not False:
+            return ""
         return f"phone_pipeline:{action}"
     if any(key in args for key in ("rule_id", "rule")):
         return f"device_subscribe:{action}"
-    if any(key in args for key in ("feed_id", "source_id", "script_id", "feed_url", "script")):
+    if any(key in args for key in ("feed_id", "source_id", "script_id", "feed_url", "script", "source_type")):
+        return f"feed:{action}"
+    if action in ("subscribe", "unsubscribe", "pause", "resume", "update") and any(
+        key in args for key in ("name", "url")
+    ):
+        return f"feed:{action}"
+    if action in ("save", "use") and any(key in args for key in ("name", "code", "version")):
         return f"feed:{action}"
     return ""
 

@@ -441,7 +441,12 @@ class PhoneEventsInput(BaseModel):
     before_ts_ms: int | None = Field(
         default=None,
         ge=1,
-        description="digest / watch_events 向前翻页：仅查询 ts_ms <= before_ts_ms 的事件，可传上次返回的 coverage.next_before_ts_ms",
+        description="digest / watch_events 向前翻页：仅查询 ts_ms <= before_ts_ms（配合 before_id 时严格早于该复合游标）的事件，可传上次返回的 coverage.next_before_ts_ms",
+    )
+    before_id: int | None = Field(
+        default=None,
+        ge=1,
+        description="digest / watch_events 同毫秒向前翻页复合游标，配合 before_ts_ms 使用（传上次返回的 coverage.next_before_id）",
     )
     max_events: int | None = Field(
         default=None,
@@ -575,6 +580,8 @@ class PhoneEventsTool:
 
             raw_before = arguments.get("before_ts_ms")
             before_ts_ms = raw_before if isinstance(raw_before, int) and not isinstance(raw_before, bool) else None
+            raw_before_id = arguments.get("before_id")
+            before_id = raw_before_id if isinstance(raw_before_id, int) and not isinstance(raw_before_id, bool) else None
             raw_max = arguments.get("max_events")
             max_events = raw_max if isinstance(raw_max, int) and not isinstance(raw_max, bool) else 15_000
 
@@ -585,6 +592,7 @@ class PhoneEventsTool:
                     device_id=device_id,
                     since_hours=since_hours,
                     until_ms=before_ts_ms,
+                    before_id=before_id,
                     max_events=max_events,
                 )
                 return pipeline.run_view(

@@ -103,6 +103,7 @@ class Runtime:
         self._digest_failed_at: datetime | None = None
         self._question_failed_at: datetime | None = None
         self._rules_revision = 0
+        self._approved_timing: list[str] | None = None
         self._skip_contract_active = 0
         self._session_edits: dict[str, tuple[set[str], set[str], list[str]]] = {}
         self._trail_failed_sessions: set[str] = set()
@@ -492,7 +493,7 @@ class Runtime:
         asked, known = await run_file_io(lambda: questions.due(self.root, today, only))
         if asked is None:
             return None
-        clues, landed, kept = await run_file_io(lambda: (questions.evidence(self.root, today), questions.stats(self.root), questions.snapshot(self.root)))
+        clues, landed, kept = await run_file_io(lambda: (questions.evidence(self.root, today), questions.stats(self.root), questions.snapshot(self.root, asked.text)))
         material = await run_file_io(lambda: questions.side(self.root, today) if asked.kind == questions.JOIN else questions.sent(self.root, today) if asked.kind == questions.TRY else "")
         prompt = wake.question_prompt(await self._scene(now), asked.raw, asked.looks, clues, asked.kind, landed, kept, material)
         status = await self._run_agent(
@@ -503,6 +504,7 @@ class Runtime:
             free_rules=asked.kind in (questions.SAID, questions.CHANGE),
             touches_inbox=False,
             track_running=track_running,
+            reverting=asked if asked.kind == questions.CHANGE else None,
         )
         if status == "complete":
             result = await run_file_io(lambda: questions.settle(self.root, asked, today, known))
@@ -959,12 +961,10 @@ class Runtime:
             session_mut = self._session_edits.pop(session_id, None)
             if session_mut is not None:
                 edited_rel, shell_cmds, tool_actions = session_mut
-                shell_blob = "\n".join(shell_cmds)
                 changed = [
                     key for key in fp_changed
                     if key in edited_rel
-                    or key in shell_blob
-                    or Path(key).name in shell_blob
+                    or any(panel.shell_command_may_write(cmd, key) for cmd in shell_cmds)
                     or (spec.name == "meta" and key == "watch/inbox.md" and inbox_normalized)
                 ]
             else:
@@ -1060,6 +1060,7 @@ class Runtime:
         free_rules: bool = False,
         touches_inbox: bool = True,
         track_running: bool = False,
+        reverting: questions.Question | None = None,
     ) -> str:
         status, _, _ = await self._run_agent_detail(
             now,
@@ -1069,6 +1070,7 @@ class Runtime:
             free_rules=free_rules,
             touches_inbox=touches_inbox,
             track_running=track_running,
+            reverting=reverting,
         )
         return status
 
@@ -1083,6 +1085,7 @@ class Runtime:
         free_rules: bool = False,
         touches_inbox: bool = True,
         track_running: bool = False,
+        reverting: questions.Question | None = None,
     ) -> tuple[str, bool, str]:
         selection = await self.ctx.require(CHAT_MODELS).resolve(WAKE_MODEL, self.config.model)
         session_id = f"programmatic:watch-{datetime.now(self.zone):%Y%m%d-%H%M%S}-{kind}"
@@ -1129,8 +1132,10 @@ class Runtime:
             trail_failed = session_id in self._trail_failed_sessions
             self._trail_failed_sessions.discard(session_id)
             if skip_contract:
-                if (self.files.text("watch/WATCH.md") or "") != orders_before:
+                current_orders = self.files.text("watch/WATCH.md") or ""
+                if current_orders != orders_before:
                     self._rules_revision += 1
+                    self._approved_timing = questions.timing_rules(current_orders)
                 contract_outcome = ""
             elif "WATCH.md" not in edited_paths and (
                 self._skip_contract_active > 0
@@ -1140,11 +1145,28 @@ class Runtime:
                 # 本轮自身并未编辑 WATCH.md，不按旧快照回滚并发回合对规矩的合法修改
                 contract_outcome = ""
             else:
-                contract_outcome = await run_file_io(
-                    lambda: questions.contract(self.root, orders_before, rows_before, now.date(), free)
+                baseline = (
+                    self._approved_timing
+                    if rev_before != self._rules_revision and self._approved_timing is not None
+                    else None
                 )
-                if contract_outcome and "已存下改动前后的样子" in contract_outcome:
+                contract_outcome = await run_file_io(
+                    lambda: questions.contract(
+                        self.root,
+                        orders_before,
+                        rows_before,
+                        now.date(),
+                        free,
+                        baseline_timing=baseline,
+                        reverting=reverting,
+                    )
+                )
+                if contract_outcome and any(
+                    marker in contract_outcome
+                    for marker in ("已存下改动前后的样子", "已按快照改回", "已按回验改回")
+                ):
                     self._rules_revision += 1
+                    self._approved_timing = questions.timing_rules(self.files.text("watch/WATCH.md") or "")
         finally:
             if skip_contract:
                 self._skip_contract_active -= 1
@@ -1175,7 +1197,7 @@ class Runtime:
             said_items = [item["text"] for item in left if item["kind"] == "said"]
             edited_paths = {str(item.get("path") or "") for item in left if item.get("kind") != "said" and item.get("path")}
             edited_paths.update(Path(p).name for p in edited_rel if p)
-            if any("WATCH.md" in cmd for cmd in shell_cmds):
+            if any(panel.shell_command_may_write(cmd, "watch/WATCH.md") for cmd in shell_cmds):
                 edited_paths.add("WATCH.md")
             await run_file_io(lambda: (trail.record(self.root, now, label, status, trail.places(messages), left),
                                        questions.said(self.root, now, label, said_items)))
@@ -1201,6 +1223,10 @@ def _clip_lines(text: str, limit: int, *, from_tail: bool = True) -> str:
     for line in seq:
         add = len(line) + (1 if picked else 0)
         if picked and size + add > limit:
+            break
+        if not picked and len(line) > limit:
+            picked.append(line[:limit])
+            size = limit
             break
         picked.append(line)
         size += add
@@ -1257,8 +1283,8 @@ def _clip_side(text: str, limit: int = 9000) -> str:
     if len(stripped) <= limit:
         return stripped
     sections = [part.strip() for part in stripped.split("\n\n") if part.strip()]
-    if len(sections) <= 1:
-        return _clip_lines(stripped, limit, from_tail=True)
+    if not sections:
+        return ""
 
     tagged: list[tuple[str, str]] = []
     has_events = False
@@ -1306,7 +1332,7 @@ def _clip_side(text: str, limit: int = 9000) -> str:
         non_event_used += len(kept)
 
     sep_cost = 2 * max(0, len(clipped) - 1)
-    events_budget = max(600, limit - non_event_used - sep_cost)
+    events_budget = max(min(600, limit), limit - non_event_used - sep_cost)
     out: list[str] = []
     for kind, sec in clipped:
         if kind != "events":
@@ -1319,7 +1345,7 @@ def _clip_side(text: str, limit: int = 9000) -> str:
         header = lines[0]
         body_lines = lines[1:]
         notice = "（已按来源均衡抽取近期跨源事件）"
-        body_budget = max(200, events_budget - len(header) - len(notice) - 2)
+        body_budget = max(min(200, events_budget), events_budget - len(header) - len(notice) - 2)
         sampled = questions.balance_event_lines(body_lines, body_budget)
         out.append("\n".join([header, notice, *sampled]) if sampled else header)
     return "\n\n".join(part for part in out if part)

@@ -5,9 +5,10 @@
 每一句发出去的话等去向的时候放在 waiting.md。了结的行都带着结果进 archive.md。"""
 from __future__ import annotations
 
+import os
 import re
 import threading
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -85,7 +86,11 @@ def parse(content: str) -> list[Question]:
             kind = CHANGE
         elif verdict_tag == "放":
             # 缺省类型标签时按正文结构推断，避免 [查]/[试] 用 [放] 结案时被误归档为 [猜]
-            if "足迹里" in text or re.search(r"去了\s*\d+\s*轮", text):
+            if (
+                "足迹里" in text
+                or re.search(r"去了\s*\d+\s*轮", text)
+                or re.match(r"^[^：]{1,40}：.*(?:巡检|停更|接成来源|不再看|停止追踪)", text)
+            ):
                 kind = CHECK
             elif text.count("｜") >= 2 or "我在试" in text or "退出条件" in text:
                 kind = TRY
@@ -109,6 +114,22 @@ def _read(path: Path) -> str:
     return path.read_text(encoding="utf-8") if path.is_file() else ""
 
 
+def _atomic_write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+    try:
+        with tmp.open("w", encoding="utf-8") as file:
+            _ = file.write(text)
+            file.flush()
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def _rewrite(path: Path, content: str, swaps: Mapping[str, str | None]) -> bool:
     with WATCH_IO_LOCK:
         kept = [swaps.get(raw, raw) for raw in content.splitlines()]
@@ -117,14 +138,53 @@ def _rewrite(path: Path, content: str, swaps: Mapping[str, str | None]) -> bool:
             return True
         if _read(path) != content:
             return False
-        _ = path.write_text(updated, encoding="utf-8")
+        _atomic_write(path, updated)
         return True
 
 
-def _archive(root: Path, today: date, kind: str, text: str, result: str) -> None:
+def _archive_entries(root: Path, entries: Sequence[tuple[date, str, str, str]]) -> None:
+    """幂等批量落档到 archive.md：先写归档且按精确行去重，确保重试或崩溃恢复不丢不重。"""
+    if not entries:
+        return
     with WATCH_IO_LOCK:
-        with (root / "archive.md").open("a", encoding="utf-8") as file:
-            _ = file.write(f"- {today} [{kind}] {text} → {result}\n")
+        archive_path = root / "archive.md"
+        existing = set(_read(archive_path).splitlines())
+        to_append: list[str] = []
+        for day, kind, text, result in entries:
+            line = f"- {day} [{kind}] {text} → {result}"
+            if line not in existing and line not in to_append:
+                to_append.append(line)
+        if to_append:
+            archive_path.parent.mkdir(parents=True, exist_ok=True)
+            with archive_path.open("a", encoding="utf-8") as file:
+                _ = file.write("\n".join(to_append) + "\n")
+                file.flush()
+
+
+def _archive(root: Path, today: date, kind: str, text: str, result: str) -> None:
+    _archive_entries(root, ((today, kind, text, result),))
+
+
+def _archive_and_rewrite(
+    root: Path,
+    path: Path,
+    content: str,
+    swaps: Mapping[str, str | None],
+    entries: Sequence[tuple[date, str, str, str]],
+) -> bool:
+    """先校验目标文件未被并发修改，再幂等落档 archive.md，最后原子替换源文件，杜绝先删后归档丢账风险。"""
+    with WATCH_IO_LOCK:
+        kept = [swaps.get(raw, raw) for raw in content.splitlines()]
+        updated = "\n".join(row for row in kept if row is not None) + "\n"
+        needs_write = updated != content
+        if needs_write and _read(path) != content:
+            return False
+        _archive_entries(root, entries)
+        if needs_write:
+            if _read(path) != content:
+                return False
+            _atomic_write(path, updated)
+        return True
 
 
 def _done(root: Path, kind: str, since: date) -> list[tuple[date, str, str]]:
@@ -141,15 +201,28 @@ def _hold(root: Path, row: str) -> None:
 
 
 # 给出今天该看的那一行：没写日子的行今天就看（日子要它自己定），高价值假设/规则验收优先于自动种下的 [查]，最早该看的优先，回看次数少的优先。
-# 别的回合里顺手写了结论的行，这里一并收进归档（先改账本再写归档，避免并发重复落档）。
+# 别的回合里顺手写了结论的行，这里一并收进归档（先校验再幂等写归档、最后原子改账本，既防并发重复也不丢账）。
 def due(root: Path, today: date, only: str = "") -> tuple[Question | None, frozenset[str]]:
     with WATCH_IO_LOCK:
         path = root / "questions.md"
         content = _read(path)
         closed = [item for item in parse(content) if item.verdict]
-        if closed and _rewrite(path, content, {item.raw: None for item in closed}):
+        if closed:
+            swaps: dict[str, str | None] = {}
+            entries: list[tuple[date, str, str, str]] = []
+            current_timing: list[str] | None = None
             for item in closed:
-                _archive(root, today, item.kind, item.text, item.verdict)
+                if item.kind == CHANGE and item.verdict == VERDICTS["回"]:
+                    expected_before = _snapshot_before_rules(root, item.text)
+                    if expected_before is not None:
+                        if current_timing is None:
+                            current_timing = _timing(_read(root / "WATCH.md"))
+                        if current_timing != expected_before:
+                            swaps[item.raw] = _line(today, item.text, item.looks, CHANGE)
+                            continue
+                swaps[item.raw] = None
+                entries.append((today, item.kind, item.text, item.verdict))
+            _ = _archive_and_rewrite(root, path, content, swaps, entries)
         rows = parse(_read(path))
         ready = [item for item in rows if (item.day is None or item.day <= today) and (item.kind == only if only else item.kind != JOIN)]
         return min(ready, key=lambda item: (1 if item.kind == CHECK else 0, item.day or today, item.looks), default=None), frozenset(item.stem for item in rows)
@@ -162,13 +235,28 @@ def settle(root: Path, asked: Question, today: date, before: frozenset[str]) -> 
         path = root / "questions.md"
         content = _read(path)
         rows = parse(content)
-        left = next((item for item in rows if item.stem == asked.stem), None)
+        left = next((item for item in rows if item.kind == asked.kind and item.stem == asked.stem), None)
+        if left is None:
+            left = next((item for item in rows if item.stem == asked.stem), None)
         fresh = {item.raw: _line(item.day, item.text, asked.looks + 1, item.kind) for item in rows if item.stem not in before and not item.verdict and item.day}
+        # [改] 选择 [回] 时，必须确认 WATCH.md 的开口时机规矩确实已恢复到快照「改之前」，否则拒绝错误归档
+        if asked.kind == CHANGE and left is not None and left.verdict == VERDICTS["回"]:
+            expected_before = _snapshot_before_rules(root, asked.text)
+            if expected_before is not None and _timing(_read(root / "WATCH.md")) != expected_before:
+                swaps = {**fresh, left.raw: _line(today + timedelta(days=1), left.text, asked.looks + 1, CHANGE)}
+                _ = _rewrite(path, content, swaps)
+                return "标了 [回] 但 WATCH.md 未恢复到改之前，明天再验"
         if left is None or left.verdict:
             swaps = {**fresh, **({left.raw: None} if left else {})}
-            if not swaps or _rewrite(path, content, swaps):
-                _archive(root, today, asked.kind, asked.text, left.verdict if left else "了结")
-            return (left.verdict if left else "了结") + (f"，另添 {len(fresh)} 行" if fresh else "")
+            verdict_text = left.verdict if left else "了结"
+            _ = _archive_and_rewrite(
+                root,
+                path,
+                content,
+                swaps,
+                [(today, asked.kind, asked.text, verdict_text)],
+            )
+            return verdict_text + (f"，另添 {len(fresh)} 行" if fresh else "")
         if left.day is not None and left.day > today:
             _ = _rewrite(path, content, {left.raw: _line(left.day, left.text, asked.looks + 1, left.kind)})
             return f"它定在 {left.day} 再看"
@@ -225,7 +313,7 @@ def seed(root: Path, visits: Mapping[str, tuple[int, str, str]], today: date) ->
                     extra = "\n" + "\n".join(added)
             else:
                 extra = ""
-            _ = path.write_text(base + extra + "\n", encoding="utf-8")
+            _atomic_write(path, base + extra + "\n")
         return len(added)
 
 
@@ -267,9 +355,13 @@ def observe(root: Path, seen: Iterable[Mapping[str, object]], today: date) -> in
             if result:
                 swaps[row.raw] = None
                 to_archive.append((row.text, result))
-        if swaps and _rewrite(path, content, swaps):
-            for text, result in to_archive:
-                _archive(root, today, SAID, text, result)
+        if swaps and _archive_and_rewrite(
+            root,
+            path,
+            content,
+            swaps,
+            [(today, SAID, text, result) for text, result in to_archive],
+        ):
             return len(swaps)
         return 0
 
@@ -308,29 +400,133 @@ def _timing(text: str) -> list[str]:
     return [row.strip() for row in text.partition("## 留意")[2].splitlines() if row.strip().startswith("- ") and TIMING in row]
 
 
-# 开口时机的规矩怎么改、凭多少证据改都由它定，只有一条：改了就得在账本里挂一行 [改]，写明哪天回来拿什么数验。
-# 挂了，把改动前后的样子存进 changes.md，到期摆给它看；没挂，这一轮的改动退回。
-def contract(root: Path, orders_before: str, rows_before: str, today: date, free: bool = True) -> str:
+def timing_rules(text: str) -> list[str]:
+    return _timing(text)
+
+
+def _snapshot_blocks(root: Path) -> list[str]:
+    raw = _read(root / CHANGES).strip()
+    if not raw:
+        return []
+    blocks: list[str] = []
+    current: list[str] = []
+    for line in raw.splitlines():
+        if line.startswith("## ") and current:
+            blocks.append("\n".join(current).strip())
+            current = [line]
+        else:
+            current.append(line)
+    if current:
+        blocks.append("\n".join(current).strip())
+    return [b for b in blocks if b]
+
+
+def _find_snapshot(root: Path, target: str = "") -> str:
+    blocks = _snapshot_blocks(root)
+    if not blocks:
+        return ""
+    if target:
+        stem = re.split(r"[？?：]", target, maxsplit=1)[0].strip()[:60]
+        short = target.strip()[:40]
+        for block in reversed(blocks):
+            header = block.splitlines()[0]
+            if (stem and stem in header) or (short and short in header):
+                return block
+    return blocks[-1]
+
+
+def _snapshot_before_rules(root: Path, target: str = "") -> list[str] | None:
+    block = _find_snapshot(root, target)
+    if not block:
+        return None
+    before_lines: list[str] = []
+    in_before = False
+    for line in block.splitlines():
+        stripped = line.strip()
+        if stripped == "改之前：":
+            in_before = True
+            continue
+        if stripped == "改之后：":
+            break
+        if in_before and stripped:
+            before_lines.append(stripped)
+    if not in_before:
+        return None
+    if before_lines == ["（没有）"]:
+        return []
+    return [line for line in before_lines if line != "（没有）"]
+
+
+# 开口时机的规矩怎么改、凭多少证据改都由它定，只有一条：改了就得在账本里挂一行 [改]，写明哪天回来拿什么数验；
+# 到期回验选择 [回] 时，须把 WATCH.md 恢复到对应快照的「改之前」，才会放行改回。
+# 挂了，把改动前后的样子存进 changes.md，到期摆给它看；没挂或未按快照恢复，这一轮的改动退回。
+def contract(
+    root: Path,
+    orders_before: str,
+    rows_before: str,
+    today: date,
+    free: bool = True,
+    *,
+    baseline_timing: Sequence[str] | None = None,
+    reverting: Question | None = None,
+) -> str:
     with WATCH_IO_LOCK:
         path = root / "WATCH.md"
         now = _read(path)
-        old, new = _timing(orders_before), _timing(now)
+        old = list(baseline_timing) if baseline_timing is not None else _timing(orders_before)
+        new = _timing(now)
         if old == new:
             return ""
-        known = {item.raw for item in parse(rows_before)}
-        # free：这一轮是对数、验改动，或者上一轮之后他说过话。别的回合里一条线的结果不拿来动全局的规矩。
-        if free and any(item.kind == CHANGE and item.raw not in known and item.day is not None and item.day > today for item in parse(_read(root / "questions.md"))):
+        before_rows = parse(rows_before)
+        current_rows = parse(_read(root / "questions.md"))
+        known = {item.raw for item in before_rows}
+
+        # 路径 1：到期 [改] 的合法 [回] 恢复（按对应快照的「改之前」校验，匹配才放行）
+        reverted_candidates: list[Question] = []
+        if free:
+            open_change_stems = {item.stem for item in before_rows if item.kind == CHANGE and not item.verdict}
+            if reverting is not None and reverting.kind == CHANGE:
+                open_change_stems.add(reverting.stem)
+            reverted_candidates = [
+                item
+                for item in current_rows
+                if item.verdict == VERDICTS["回"]
+                and (item.kind == CHANGE or item.stem in open_change_stems)
+                and item.stem in open_change_stems
+            ]
+            for rev_item in reverted_candidates:
+                expected_before = _snapshot_before_rules(root, rev_item.text)
+                if expected_before is not None:
+                    if new == expected_before:
+                        return "开口的规矩已按快照改回"
+                elif reverting is not None and reverting.kind == CHANGE and rev_item.stem == reverting.stem:
+                    return "开口的规矩已按回验改回"
+
+        # 路径 2：free 回合新增未来日期的 [改] 行
+        new_changes = [
+            item
+            for item in current_rows
+            if item.kind == CHANGE and item.raw not in known and item.day is not None and item.day > today
+        ]
+        if free and new_changes:
+            label = " ".join(new_changes[-1].text.split())[:80]
+            header = f"## {today}｜{label}" if label else f"## {today}"
             with (root / CHANGES).open("a", encoding="utf-8") as file:
-                _ = file.write(f"## {today}\n改之前：\n" + "\n".join(old or ["（没有）"]) + "\n改之后：\n" + "\n".join(new or ["（没有）"]) + "\n")
+                _ = file.write(f"{header}\n改之前：\n" + "\n".join(old or ["（没有）"]) + "\n改之后：\n" + "\n".join(new or ["（没有）"]) + "\n")
             return "改了开口的规矩，已存下改动前后的样子"
+
+        # 路径 3：未挂未来 [改] 且不满足快照回退，退回 WATCH.md 的开口时机行
         kept = [row for row in now.splitlines() if not (TIMING in row and row.strip() not in old)]
-        _ = path.write_text("\n".join(kept).rstrip("\n") + "\n" + "".join(row + "\n" for row in old if row not in new), encoding="utf-8")
+        restored = "\n".join(kept).rstrip("\n") + "\n" + "".join(row + "\n" for row in old if row not in new)
+        _atomic_write(path, restored)
+        if free and reverted_candidates:
+            return "标了 [回] 但改后的规矩与快照「改之前」不一致，已退回"
         return "开口的规矩改了却没有挂验证的那一行，已退回" if free else "这一轮不是改开口规矩的时候（他没说过话，也不是对数的那一轮），已退回"
 
 
-# 最近一次改动前后的样子，给到期验证的那一轮看。
-def snapshot(root: Path) -> str:
-    return ("## " + _read(root / CHANGES).rpartition("## ")[2]).strip() if _read(root / CHANGES) else ""
+# 对应改动前后的样子（优先按条目主干匹配，兼容旧格式回退到最近一次），给到期验证的那一轮看。
+def snapshot(root: Path, target: str = "") -> str:
+    return _find_snapshot(root, target)
 
 
 def opaque(text: str) -> bool:
@@ -430,13 +626,21 @@ def side(root: Path, today: date, days: int = 3, limit: int = 30000) -> str:
     spoken = [row[:260] for month in sorted({f"{since:%Y-%m}", f"{today:%Y-%m}"}) for row in _read(root / "timeline" / f"{month}.md").splitlines()
               if "] 他说：" in row and row[3:13] >= str(since)]
     folded: dict[tuple[str, str], list[str]] = {}
+    first_seen: dict[tuple[str, str], tuple[date, str]] = {}
     for i in range(days + 1):
-        for row in _read(root / "log" / f"{since + timedelta(days=i)}.md").splitlines():
+        day_i = since + timedelta(days=i)
+        for row in _read(root / "log" / f"{day_i}.md").splitlines():
             if match := _LOGGED.match(row):
                 title, _, why = match[3].partition(" → ")
-                folded.setdefault((match[2], title), []).extend([f"{since + timedelta(days=i):%m-%d} {match[1]}", *re.findall(r"「[^」]{2,80}」", why)])
-    rows = sorted(f"- {marks[0]} [{source}] {title[:160]}" + (f" ×{times}" if (times := sum(not mark.startswith("「") for mark in marks)) > 1 else "")
-                  + "".join(dict.fromkeys(mark for mark in marks if mark.startswith("「"))) for (source, title), marks in folded.items())
+                key = (match[2], title)
+                first_seen.setdefault(key, (day_i, match[1]))
+                folded.setdefault(key, []).extend([f"{day_i:%m-%d} {match[1]}", *re.findall(r"「[^」]{2,80}」", why)])
+    ordered_items = sorted(folded.items(), key=lambda pair: (first_seen[pair[0]], pair[0][0], pair[0][1]))
+    rows = [
+        f"- {marks[0]} [{source}] {title[:160]}" + (f" ×{times}" if (times := sum(not mark.startswith("「") for mark in marks)) > 1 else "")
+        + "".join(dict.fromkeys(mark for mark in marks if mark.startswith("「")))
+        for (source, title), marks in ordered_items
+    ]
     rows = balance_event_lines(rows, limit)
     common: dict[str, int] = {}
     for row in rows:
