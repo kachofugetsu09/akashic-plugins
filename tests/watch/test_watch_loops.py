@@ -1578,3 +1578,104 @@ def test_archive_idempotent_retry_verdict_inference_and_side_cross_year(
     small_clipped = _clip_side(single_events_sec, limit=300)
     assert len(small_clipped) <= 450
 
+
+@pytest.mark.asyncio
+async def test_unknown_shell_writer_cannot_bypass_watch_contract(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """即使 shell 写入方式不在 shell_command_may_write 白名单内（如 ruby File.write），仍必须触发契约回滚且不误删并发合法规则。"""
+    from plugins.ledger.contract import CallRef, ContentPart, MESSAGE_CATALOG, Message, MessagePage, Output, ToolCall, ToolResult
+    from plugins.models.contract import CHAT_MODELS
+    from plugins.programmatic.contract import PROGRAMMATIC
+    from plugins.watch import panel
+
+    unknown_cmd = "ruby -e 'File.write(\"watch/WATCH.md\", \"...\")'"
+    assert panel.shell_command_may_write(unknown_cmd, "watch/WATCH.md") is False
+
+    ws = tmp_path / "workspace"
+    data = tmp_path / "data"
+    (ws / "watch").mkdir(parents=True)
+    watch_md = ws / "watch" / "WATCH.md"
+    watch_md.write_text("## 叫醒我\n\n## 留意\n- 开口时机：规矩A\n", encoding="utf-8")
+    (ws / "watch" / "questions.md").write_text("# 没想明白的事\n", encoding="utf-8")
+    now = datetime(2026, 12, 15, 15, 0, tzinfo=CST)
+
+    session_messages: dict[str, list[Message]] = {}
+    phase = {"step": 0}
+
+    class _SessionCatalog:
+        def reader(self, session_id: str) -> object:
+            msgs = session_messages.get(session_id, [])
+
+            class _R:
+                def read_tail(self, *, limit: int = 200, **_kw: object) -> MessagePage:
+                    return MessagePage(
+                        messages=tuple(msgs[-limit:]),
+                        attachments={},
+                        bindings={},
+                        has_more=False,
+                        through_seq=len(msgs),
+                    )
+
+            return _R()
+
+    ctx = _FakeContext(
+        workspace=ws,
+        data_root=data,
+        services={CHAT_MODELS: _FakeModels(), MESSAGE_CATALOG: _SessionCatalog(), PROGRAMMATIC: _FakeProgrammatic()},
+    )
+    rt = Runtime(ctx, Config(target="akashic:test"))  # type: ignore[arg-type]
+
+    async def fake_wake_run(_prog: object, session_id: str, _prompt: str, **_kw: object) -> str:
+        phase["step"] += 1
+        if phase["step"] == 1:
+            # 场景 1：无并发 meta，仅用未知 ruby 命令偷偷往 WATCH.md 追加越权规矩
+            watch_md.write_text(
+                "## 叫醒我\n\n## 留意\n- 开口时机：规矩A\n- 开口时机：ruby偷写规矩1\n",
+                encoding="utf-8",
+            )
+        else:
+            # 场景 2：期间并发 meta 合法写入规矩B，同时本轮用未知 ruby 命令偷写越权规矩2
+            meta_text = "## 叫醒我\n\n## 留意\n- 开口时机：规矩A\n- 开口时机：meta合法规矩B\n"
+            rt._rules_revision += 1
+            rt._approved_timing = questions.timing_rules(meta_text)
+            watch_md.write_text(meta_text + "- 开口时机：ruby偷写规矩2\n", encoding="utf-8")
+        session_messages[session_id] = [
+            Message(
+                message_id=f"r{phase['step']}-1",
+                session_id=session_id,
+                seq=1,
+                recorded_at=now,
+                author="assistant",
+                source="watch",
+                body=Output(parts=(ToolCall(binding_id="b-ruby", arguments={"command": unknown_cmd}),), finish="continue"),
+            ),
+            Message(
+                message_id=f"r{phase['step']}-2",
+                session_id=session_id,
+                seq=2,
+                recorded_at=now,
+                author="tool",
+                source="watch",
+                body=ToolResult(
+                    call_ref=CallRef(message_id=f"r{phase['step']}-1", part_index=0),
+                    outcome="success",
+                    parts=(ContentPart(kind="text", value="ok"),),
+                ),
+            ),
+        ]
+        return "complete"
+
+    monkeypatch.setattr(wake, "run", fake_wake_run)
+
+    # 场景 1：必须回滚 ruby 偷写的规矩
+    _ = await rt._run_agent(now, "wake", "prompt", "未知shell测试1", free_rules=True, touches_inbox=False, track_running=False)
+    text1 = watch_md.read_text(encoding="utf-8")
+    assert "规矩A" in text1
+    assert "ruby偷写规矩1" not in text1
+
+    # 场景 2：保留并发 meta 合法规矩B，同时回滚 ruby 偷写的规矩2
+    _ = await rt._run_agent(now, "wake", "prompt", "未知shell测试2", free_rules=False, touches_inbox=False, track_running=False)
+    text2 = watch_md.read_text(encoding="utf-8")
+    assert "meta合法规矩B" in text2
+    assert "ruby偷写规矩2" not in text2

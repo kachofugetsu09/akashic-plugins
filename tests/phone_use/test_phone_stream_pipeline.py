@@ -1005,4 +1005,3 @@ def test_same_ms_composite_cursor_pagination_and_oversized_single_item(tmp_path:
     assert out["coverage"]["items_truncated"] is True
     assert out["coverage"]["items_dropped"] == 1
     assert len(json.dumps(out, ensure_ascii=False).encode("utf-8")) <= 900
-

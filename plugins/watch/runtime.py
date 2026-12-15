@@ -104,9 +104,8 @@ class Runtime:
         self._question_failed_at: datetime | None = None
         self._rules_revision = 0
         self._approved_timing: list[str] | None = None
-        self._skip_contract_active = 0
+        self._rule_writer_active = 0
         self._session_edits: dict[str, tuple[set[str], set[str], list[str]]] = {}
-        self._trail_failed_sessions: set[str] = set()
 
     def _sync_keys(self, log_keys: dict[tuple[str, str], str], live_ids: set[str]) -> None:
         cleaned_aliases: dict[str, dict[str, str]] = {}
@@ -1104,8 +1103,9 @@ class Runtime:
             with (self.root / "log" / f"{now:%Y-%m-%d}.md").open("a", encoding="utf-8") as file:
                 file.write(f"- {now:%H:%M} {label}：进行中（会话 {session_id}）\n")
         await run_file_io(begin)
-        if skip_contract:
-            self._skip_contract_active += 1
+        can_change_rules = skip_contract or free
+        if can_change_rules:
+            self._rule_writer_active += 1
         try:
             try:
                 status = await wake.run(self.ctx.require(PROGRAMMATIC), session_id, prompt, model_id=selection.model_id,
@@ -1129,22 +1129,18 @@ class Runtime:
                         file.write(f"- {now:%H:%M} 记忆改动：{mark} {clip(line, 300)}\n")
             await run_file_io(write)
             looked, pushed, edited_paths = await self._leave_trail(now, label, status, session_id)
-            trail_failed = session_id in self._trail_failed_sessions
-            self._trail_failed_sessions.discard(session_id)
+            other_rule_writers = self._rule_writer_active - (1 if can_change_rules else 0)
             if skip_contract:
                 current_orders = self.files.text("watch/WATCH.md") or ""
                 if current_orders != orders_before:
                     self._rules_revision += 1
                     self._approved_timing = questions.timing_rules(current_orders)
                 contract_outcome = ""
-            elif "WATCH.md" not in edited_paths and (
-                self._skip_contract_active > 0
-                or rev_before != self._rules_revision
-                or not trail_failed
-            ):
-                # 本轮自身并未编辑 WATCH.md，不按旧快照回滚并发回合对规矩的合法修改
+            elif other_rule_writers > 0 and "WATCH.md" not in edited_paths:
+                # 另有有权改规矩的并发回合（如 meta / free_rules）仍在途且本轮未触碰 WATCH.md，交由对方结束时验收，避免抢跑回滚
                 contract_outcome = ""
             else:
+                # 契约不依赖穷举 shell 写命令白名单：只要无其他在途改规矩回合，始终以最新合法基线校验 WATCH.md 实际内容
                 baseline = (
                     self._approved_timing
                     if rev_before != self._rules_revision and self._approved_timing is not None
@@ -1169,7 +1165,12 @@ class Runtime:
                     self._approved_timing = questions.timing_rules(self.files.text("watch/WATCH.md") or "")
         finally:
             if skip_contract:
-                self._skip_contract_active -= 1
+                current_orders = self.files.text("watch/WATCH.md") or ""
+                if current_orders != orders_before and self._approved_timing != questions.timing_rules(current_orders):
+                    self._rules_revision += 1
+                    self._approved_timing = questions.timing_rules(current_orders)
+            if can_change_rules:
+                self._rule_writer_active -= 1
             if track_running and self._running_session_id == session_id:
                 self._running_session_id = None
         shelve_outcome = (
@@ -1203,10 +1204,6 @@ class Runtime:
                                        questions.said(self.root, now, label, said_items)))
             return trail.pictured(messages), bool(said_items), edited_paths
         except Exception as error:
-            self._trail_failed_sessions.add(session_id)
-            if len(self._trail_failed_sessions) > 64:
-                self._trail_failed_sessions.clear()
-                self._trail_failed_sessions.add(session_id)
             logger.warning("[skipped] 这一轮的足迹没有记下，下一轮看不到它：%s", type(error).__name__)
             return True, False, set()
 
