@@ -6,10 +6,14 @@
 from __future__ import annotations
 
 import re
+import threading
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
+
+# 跨线程文件读写锁：run_file_io 在不同工作线程上并发读写 questions/WATCH/inbox/archive/trail 时避免覆盖与重复归档
+WATCH_IO_LOCK = threading.RLock()
 
 GUESS, CHECK, SAID, CHANGE, TRY, JOIN = "猜", "查", "说", "改", "试", "拼"
 # 「留意」里关于什么时候开口的规矩以这几个字开头
@@ -69,9 +73,31 @@ def parse(content: str) -> list[Question]:
             day = date.fromisoformat(stamp.group(0)) if stamp else None
         except ValueError:
             day = None
-        kind = next((tag for tag in tags if tag in (GUESS, CHECK, SAID, CHANGE, TRY, JOIN)), GUESS)
-        verdict = next((VERDICTS[tag] for tag in tags if tag in VERDICTS), "")
-        found.append(Question(raw, day, match.group(2).strip(), int(match.group(3) or 0), kind, verdict))
+        explicit_kind = next((tag for tag in tags if tag in (GUESS, CHECK, SAID, CHANGE, TRY, JOIN)), None)
+        verdict_tag = next((tag for tag in tags if tag in VERDICTS), "")
+        verdict = VERDICTS.get(verdict_tag, "")
+        text = match.group(2).strip()
+        if explicit_kind is not None:
+            kind = explicit_kind
+        elif verdict_tag == "接":
+            kind = CHECK
+        elif verdict_tag in ("留", "回"):
+            kind = CHANGE
+        elif verdict_tag == "放":
+            # 缺省类型标签时按正文结构推断，避免 [查]/[试] 用 [放] 结案时被误归档为 [猜]
+            if "足迹里" in text or re.search(r"去了\s*\d+\s*轮", text):
+                kind = CHECK
+            elif text.count("｜") >= 2 or "我在试" in text or "退出条件" in text:
+                kind = TRY
+            else:
+                kind = GUESS
+        elif text == TALLY:
+            kind = SAID
+        elif text == SIDE:
+            kind = JOIN
+        else:
+            kind = GUESS
+        found.append(Question(raw, day, text, int(match.group(3) or 0), kind, verdict))
     return found
 
 
@@ -83,16 +109,22 @@ def _read(path: Path) -> str:
     return path.read_text(encoding="utf-8") if path.is_file() else ""
 
 
-def _rewrite(path: Path, content: str, swaps: Mapping[str, str | None]) -> None:
-    kept = [swaps.get(raw, raw) for raw in content.splitlines()]
-    updated = "\n".join(row for row in kept if row is not None) + "\n"
-    if updated != content and _read(path) == content:
+def _rewrite(path: Path, content: str, swaps: Mapping[str, str | None]) -> bool:
+    with WATCH_IO_LOCK:
+        kept = [swaps.get(raw, raw) for raw in content.splitlines()]
+        updated = "\n".join(row for row in kept if row is not None) + "\n"
+        if updated == content:
+            return True
+        if _read(path) != content:
+            return False
         _ = path.write_text(updated, encoding="utf-8")
+        return True
 
 
 def _archive(root: Path, today: date, kind: str, text: str, result: str) -> None:
-    with (root / "archive.md").open("a", encoding="utf-8") as file:
-        _ = file.write(f"- {today} [{kind}] {text} → {result}\n")
+    with WATCH_IO_LOCK:
+        with (root / "archive.md").open("a", encoding="utf-8") as file:
+            _ = file.write(f"- {today} [{kind}] {text} → {result}\n")
 
 
 def _done(root: Path, kind: str, since: date) -> list[tuple[date, str, str]]:
@@ -103,41 +135,45 @@ def _done(root: Path, kind: str, since: date) -> list[tuple[date, str, str]]:
 
 # 系统自己对账的行另放一个文件，主 Agent 的回看轮不会轮到它们。
 def _hold(root: Path, row: str) -> None:
-    with (root / WAITING).open("a", encoding="utf-8") as file:
-        _ = file.write(row + "\n")
+    with WATCH_IO_LOCK:
+        with (root / WAITING).open("a", encoding="utf-8") as file:
+            _ = file.write(row + "\n")
 
 
-# 给出今天该看的那一行：没写日子的行今天就看（日子要它自己定），最早该看的优先，回看次数少的优先。
-# 别的回合里顺手写了结论的行，这里一并收进归档。
+# 给出今天该看的那一行：没写日子的行今天就看（日子要它自己定），高价值假设/规则验收优先于自动种下的 [查]，最早该看的优先，回看次数少的优先。
+# 别的回合里顺手写了结论的行，这里一并收进归档（先改账本再写归档，避免并发重复落档）。
 def due(root: Path, today: date, only: str = "") -> tuple[Question | None, frozenset[str]]:
-    path = root / "questions.md"
-    content = _read(path)
-    closed = [item for item in parse(content) if item.verdict]
-    for item in closed:
-        _archive(root, today, item.kind, item.text, item.verdict)
-    _rewrite(path, content, {item.raw: None for item in closed})
-    rows = parse(_read(path))
-    ready = [item for item in rows if (item.day is None or item.day <= today) and (item.kind == only if only else item.kind != JOIN)]
-    return min(ready, key=lambda item: (item.day or today, item.looks), default=None), frozenset(item.stem for item in rows)
+    with WATCH_IO_LOCK:
+        path = root / "questions.md"
+        content = _read(path)
+        closed = [item for item in parse(content) if item.verdict]
+        if closed and _rewrite(path, content, {item.raw: None for item in closed}):
+            for item in closed:
+                _archive(root, today, item.kind, item.text, item.verdict)
+        rows = parse(_read(path))
+        ready = [item for item in rows if (item.day is None or item.day <= today) and (item.kind == only if only else item.kind != JOIN)]
+        return min(ready, key=lambda item: (1 if item.kind == CHECK else 0, item.day or today, item.looks), default=None), frozenset(item.stem for item in rows)
 
 
 # 一轮回看之后对账。写了结论的行带着结果归档；行不在了也是了结；它自己把日子定到了以后，就照它定的；
 # 原样留着的记一回、明天再摆到它面前：什么时候放下由它定，但不能不定。
 def settle(root: Path, asked: Question, today: date, before: frozenset[str]) -> str:
-    path = root / "questions.md"
-    content = _read(path)
-    rows = parse(content)
-    left = next((item for item in rows if item.stem == asked.stem), None)
-    fresh = {item.raw: _line(item.day, item.text, asked.looks + 1, item.kind) for item in rows if item.stem not in before and not item.verdict and item.day}
-    if left is None or left.verdict:
-        _rewrite(path, content, {**fresh, **({left.raw: None} if left else {})})
-        _archive(root, today, asked.kind, asked.text, left.verdict if left else "了结")
-        return (left.verdict if left else "了结") + (f"，另添 {len(fresh)} 行" if fresh else "")
-    if left.day is not None and left.day > today:
-        _rewrite(path, content, {left.raw: _line(left.day, left.text, asked.looks + 1, left.kind)})
-        return f"它定在 {left.day} 再看"
-    _rewrite(path, content, {left.raw: _line(today + timedelta(days=1), left.text, asked.looks + 1, left.kind)})
-    return "没有落定，明天再问"
+    with WATCH_IO_LOCK:
+        path = root / "questions.md"
+        content = _read(path)
+        rows = parse(content)
+        left = next((item for item in rows if item.stem == asked.stem), None)
+        fresh = {item.raw: _line(item.day, item.text, asked.looks + 1, item.kind) for item in rows if item.stem not in before and not item.verdict and item.day}
+        if left is None or left.verdict:
+            swaps = {**fresh, **({left.raw: None} if left else {})}
+            if not swaps or _rewrite(path, content, swaps):
+                _archive(root, today, asked.kind, asked.text, left.verdict if left else "了结")
+            return (left.verdict if left else "了结") + (f"，另添 {len(fresh)} 行" if fresh else "")
+        if left.day is not None and left.day > today:
+            _ = _rewrite(path, content, {left.raw: _line(left.day, left.text, asked.looks + 1, left.kind)})
+            return f"它定在 {left.day} 再看"
+        _ = _rewrite(path, content, {left.raw: _line(today + timedelta(days=1), left.text, asked.looks + 1, left.kind)})
+        return "没有落定，明天再问"
 
 
 # 这一行留下之后时间线上新记的行：他说过的话和状态变化，原样摘给回看轮，省得它自己去找。
@@ -154,32 +190,43 @@ def evidence(root: Path, today: date, days: int = 7, limit: int = 3000) -> str:
 
 
 # 起头的两种行，都只在还没有的时候起，日子是今天，之后多久再看由它自己改：
-# 足迹里去过不止一轮、它还没说过打算怎么看的地方（一次只起去得最多的那一处）；有了去向的数、还没约过哪天对数。
+# 足迹里去过不止一轮、它还没说过打算怎么看的地方（一次只起去得最多的那一处，且未回看 [查] 最多积压 3 条）；有了去向的数、还没约过哪天对数。
 def seed(root: Path, visits: Mapping[str, tuple[int, str, str]], today: date) -> int:
-    path = root / "questions.md"
-    rows = parse(_read(path))
-    known = {item.stem for item in rows} | {text.split("：", 1)[0] for _, text, _ in _done(root, CHECK, date.min)}
-    place = max((item for item in visits.items() if item[1][0] > 1 and item[0] not in known), key=lambda item: item[1][0], default=None)
-    added = [_line(today, f"{place[0]}：足迹里你去了 {place[1][0]} 轮，从 {place[1][1]} 到 {place[1][2]}。", 0, CHECK)] if place else []
-    talked = [day for day, text, _ in _done(root, SAID, date.min) if text != TALLY]
-    if talked and not any(item.kind == SAID for item in rows) and max(talked) > max([day for day, text, _ in _done(root, SAID, date.min) if text == TALLY], default=date.min):
-        added.append(_line(today, TALLY, 0, SAID))
-    raw_text = _read(path)
-    lines = raw_text.splitlines()
-    kept_lines = [line for line in lines if f"][{JOIN}]" not in line]
-    removed_join = len(kept_lines) != len(lines)
-    if added or removed_join:
-        base = "\n".join(kept_lines).rstrip("\n") or "# 没想明白的事"
-        if added:
-            last_heading = next((line for line in reversed(kept_lines) if line.startswith("#")), "")
-            if _OWN in last_heading:
-                extra = f"\n\n{LEDGER_SECTION}\n" + "\n".join(added)
+    with WATCH_IO_LOCK:
+        path = root / "questions.md"
+        rows = parse(_read(path))
+        archived_checks = {text.split("：", 1)[0] for _, text, _ in _done(root, CHECK, date.min)} | {
+            text.split("：", 1)[0]
+            for _, text, _ in _done(root, GUESS, date.min)
+            if "足迹里" in text or re.search(r"去了\s*\d+\s*轮", text)
+        }
+        known = {item.stem for item in rows} | archived_checks
+        pending_checks = sum(1 for item in rows if item.kind == CHECK and item.looks == 0)
+        place = (
+            max((item for item in visits.items() if item[1][0] > 1 and item[0] not in known), key=lambda item: item[1][0], default=None)
+            if pending_checks < 3
+            else None
+        )
+        added = [_line(today, f"{place[0]}：足迹里你去了 {place[1][0]} 轮，从 {place[1][1]} 到 {place[1][2]}。", 0, CHECK)] if place else []
+        talked = [day for day, text, _ in _done(root, SAID, date.min) if text != TALLY]
+        if talked and not any(item.kind == SAID for item in rows) and max(talked) > max([day for day, text, _ in _done(root, SAID, date.min) if text == TALLY], default=date.min):
+            added.append(_line(today, TALLY, 0, SAID))
+        raw_text = _read(path)
+        lines = raw_text.splitlines()
+        kept_lines = [line for line in lines if f"][{JOIN}]" not in line]
+        removed_join = len(kept_lines) != len(lines)
+        if added or removed_join:
+            base = "\n".join(kept_lines).rstrip("\n") or "# 没想明白的事"
+            if added:
+                last_heading = next((line for line in reversed(kept_lines) if line.startswith("#")), "")
+                if _OWN in last_heading:
+                    extra = f"\n\n{LEDGER_SECTION}\n" + "\n".join(added)
+                else:
+                    extra = "\n" + "\n".join(added)
             else:
-                extra = "\n" + "\n".join(added)
-        else:
-            extra = ""
-        _ = path.write_text(base + extra + "\n", encoding="utf-8")
-    return len(added)
+                extra = ""
+            _ = path.write_text(base + extra + "\n", encoding="utf-8")
+        return len(added)
 
 
 # 各处它自己定过怎么看的，接在足迹后面给每一轮看：还开着的行是它的打算，归档里的是已经了结的。
@@ -203,23 +250,28 @@ def said(root: Path, now: datetime, label: str, texts: Iterable[str]) -> None:
 
 # 对账：他那边报回来的去向（看了多久、点开、划走）按话的开头认到对应的那一注上；过了一天还没有任何去向的记成没动静。
 def observe(root: Path, seen: Iterable[Mapping[str, object]], today: date) -> int:
-    path = root / WAITING
-    content = _read(path)
-    reports = [(str(item.get("head", "")), str(item.get("observed", "")), item.get("ms")) for item in seen]
-    swaps: dict[str, str | None] = {}
-    for row in parse(content):
-        match = _SAID.match(row.text)
-        if row.kind != SAID or match is None:
-            continue
-        hits = [(did, ms) for head, did, ms in reports if head and (match[4].startswith(head[:20]) or head.startswith(match[4][:20]))]
-        result = ("点开" if any(did == "open" for did, _ in hits)
-                  else "看了" if any(did == "seen" and isinstance(ms, int) and ms >= 2000 for did, ms in hits)
-                  else "划走" if hits else "没动静" if row.day is not None and row.day <= today else "")
-        if result:
-            swaps[row.raw] = None
-            _archive(root, today, SAID, row.text, result)
-    _rewrite(path, content, swaps)
-    return len(swaps)
+    with WATCH_IO_LOCK:
+        path = root / WAITING
+        content = _read(path)
+        reports = [(str(item.get("head", "")), str(item.get("observed", "")), item.get("ms")) for item in seen]
+        swaps: dict[str, str | None] = {}
+        to_archive: list[tuple[str, str]] = []
+        for row in parse(content):
+            match = _SAID.match(row.text)
+            if row.kind != SAID or match is None:
+                continue
+            hits = [(did, ms) for head, did, ms in reports if head and (match[4].startswith(head[:20]) or head.startswith(match[4][:20]))]
+            result = ("点开" if any(did == "open" for did, _ in hits)
+                      else "看了" if any(did == "seen" and isinstance(ms, int) and ms >= 2000 for did, ms in hits)
+                      else "划走" if hits else "没动静" if row.day is not None and row.day <= today else "")
+            if result:
+                swaps[row.raw] = None
+                to_archive.append((row.text, result))
+        if swaps and _rewrite(path, content, swaps):
+            for text, result in to_archive:
+                _archive(root, today, SAID, text, result)
+            return len(swaps)
+        return 0
 
 
 # 说出去的话的去向，按一天里的时段原样数出来。只报数，够不够下结论不归这里管。
@@ -237,6 +289,21 @@ def stats(root: Path) -> str:
     return f"你主动说出去的话的去向（{min(days)} 到 {max(days)}，他那边的界面报回来、系统数的；逐条在 watch/archive.md）：\n" + "\n".join(rows)
 
 
+def guess_summary(root: Path, today: date) -> str:
+    """统计 [猜] 的归档押中/押错与当前开放/到期数，统一口径供 loop_ledger.md 展示。"""
+    done = _done(root, GUESS, date.min)
+    hit = sum(1 for _, _, res in done if res == VERDICTS["中"])
+    miss = sum(1 for _, _, res in done if res == VERDICTS["不中"])
+    other = len(done) - hit - miss
+    active = [item for item in parse(_read(root / "questions.md")) if item.kind == GUESS and not item.verdict]
+    overdue = sum(1 for item in active if item.day is None or item.day <= today)
+    if not done and not active:
+        return ""
+    parts = [f"已归档 {len(done)} 条（押中 {hit} / 押错 {miss}" + (f" / 其他 {other}" if other else "") + "）"]
+    parts.append(f"当前开放 {len(active)} 条（到期 {overdue} 条）")
+    return "行为假设押注（[猜]，归档口径为 archive.md 的「押中/押错」）：" + "；".join(parts) + "。"
+
+
 def _timing(text: str) -> list[str]:
     return [row.strip() for row in text.partition("## 留意")[2].splitlines() if row.strip().startswith("- ") and TIMING in row]
 
@@ -244,20 +311,21 @@ def _timing(text: str) -> list[str]:
 # 开口时机的规矩怎么改、凭多少证据改都由它定，只有一条：改了就得在账本里挂一行 [改]，写明哪天回来拿什么数验。
 # 挂了，把改动前后的样子存进 changes.md，到期摆给它看；没挂，这一轮的改动退回。
 def contract(root: Path, orders_before: str, rows_before: str, today: date, free: bool = True) -> str:
-    path = root / "WATCH.md"
-    now = _read(path)
-    old, new = _timing(orders_before), _timing(now)
-    if old == new:
-        return ""
-    known = {item.raw for item in parse(rows_before)}
-    # free：这一轮是对数、验改动，或者上一轮之后他说过话。别的回合里一条线的结果不拿来动全局的规矩。
-    if free and any(item.kind == CHANGE and item.raw not in known and item.day is not None and item.day > today for item in parse(_read(root / "questions.md"))):
-        with (root / CHANGES).open("a", encoding="utf-8") as file:
-            _ = file.write(f"## {today}\n改之前：\n" + "\n".join(old or ["（没有）"]) + "\n改之后：\n" + "\n".join(new or ["（没有）"]) + "\n")
-        return "改了开口的规矩，已存下改动前后的样子"
-    kept = [row for row in now.splitlines() if not (TIMING in row and row.strip() not in old)]
-    _ = path.write_text("\n".join(kept).rstrip("\n") + "\n" + "".join(row + "\n" for row in old if row not in new), encoding="utf-8")
-    return "开口的规矩改了却没有挂验证的那一行，已退回" if free else "这一轮不是改开口规矩的时候（他没说过话，也不是对数的那一轮），已退回"
+    with WATCH_IO_LOCK:
+        path = root / "WATCH.md"
+        now = _read(path)
+        old, new = _timing(orders_before), _timing(now)
+        if old == new:
+            return ""
+        known = {item.raw for item in parse(rows_before)}
+        # free：这一轮是对数、验改动，或者上一轮之后他说过话。别的回合里一条线的结果不拿来动全局的规矩。
+        if free and any(item.kind == CHANGE and item.raw not in known and item.day is not None and item.day > today for item in parse(_read(root / "questions.md"))):
+            with (root / CHANGES).open("a", encoding="utf-8") as file:
+                _ = file.write(f"## {today}\n改之前：\n" + "\n".join(old or ["（没有）"]) + "\n改之后：\n" + "\n".join(new or ["（没有）"]) + "\n")
+            return "改了开口的规矩，已存下改动前后的样子"
+        kept = [row for row in now.splitlines() if not (TIMING in row and row.strip() not in old)]
+        _ = path.write_text("\n".join(kept).rstrip("\n") + "\n" + "".join(row + "\n" for row in old if row not in new), encoding="utf-8")
+        return "开口的规矩改了却没有挂验证的那一行，已退回" if free else "这一轮不是改开口规矩的时候（他没说过话，也不是对数的那一轮），已退回"
 
 
 # 最近一次改动前后的样子，给到期验证的那一轮看。
@@ -282,33 +350,77 @@ def _refresh_inbox_stamp(row: str, now: datetime | None) -> str:
 
 
 def shelve(root: Path, inbox_before: str, looked: bool, today: date, *, now: datetime | None = None) -> str:
-    path = root / "inbox.md"
-    left = _read(path)
-    left_lines = left.splitlines()
-    gone: list[str] = []
-    for row in inbox_before.splitlines():
-        if OPAQUE not in row:
-            continue
-        m_id = _INBOX_EVENT_ID.search(row)
-        if m_id is not None:
-            marker = f"#{m_id.group(1)}"
-            still_there = any(re.search(rf"{re.escape(marker)}(?:\s|$)", line) for line in left_lines)
-        else:
-            still_there = row in left_lines
-        if not still_there:
-            gone.append(row)
-    if looked or not gone:
-        return ""
-    back = [_refresh_inbox_stamp(row, now) + _RETURNED for row in gone if _RETURNED not in row]
-    if back:
-        _ = path.write_text((left or "# 待看\n").rstrip("\n") + "\n" + "\n".join(back) + "\n", encoding="utf-8")
-    with (root / "unseen.md").open("a", encoding="utf-8") as file:
-        file.writelines(f"- {today} {row[2:].replace(_RETURNED, '')}\n" for row in gone if _RETURNED in row)
-    return f"{len(gone)} 条只有占位的事件没看到内容就被划掉了" + ("，已放回待看" if back else "，记进了没看清的那一堆")
+    with WATCH_IO_LOCK:
+        path = root / "inbox.md"
+        left = _read(path)
+        left_lines = left.splitlines()
+        gone: list[str] = []
+        for row in inbox_before.splitlines():
+            if OPAQUE not in row:
+                continue
+            m_id = _INBOX_EVENT_ID.search(row)
+            if m_id is not None:
+                marker = f"#{m_id.group(1)}"
+                still_there = any(re.search(rf"{re.escape(marker)}(?:\s|$)", line) for line in left_lines)
+            else:
+                still_there = row in left_lines
+            if not still_there:
+                gone.append(row)
+        if looked or not gone:
+            return ""
+        back = [_refresh_inbox_stamp(row, now) + _RETURNED for row in gone if _RETURNED not in row]
+        if back:
+            _ = path.write_text((left or "# 待看\n").rstrip("\n") + "\n" + "\n".join(back) + "\n", encoding="utf-8")
+        with (root / "unseen.md").open("a", encoding="utf-8") as file:
+            file.writelines(f"- {today} {row[2:].replace(_RETURNED, '')}\n" for row in gone if _RETURNED in row)
+        return f"{len(gone)} 条只有占位的事件没看到内容就被划掉了" + ("，已放回待看" if back else "，记进了没看清的那一堆")
 
 
 def _pairs(text: str) -> set[str]:
     return {text[i:i + 2] for i in range(len(text) - 1) if text[i:i + 2].isalnum()}
+
+
+_SIDE_SOURCE = re.compile(r"^- \d\d-\d\d \d\d:\d\d \[([^\]]+)\]")
+
+
+def balance_event_lines(rows: list[str], limit: int) -> list[str]:
+    """在预算内按来源轮转（最新优先）抽取跨源事件行，再恢复按时间升序，防止单一高频源挤光其他来源。"""
+    if not rows or limit <= 0:
+        return []
+    if sum(len(row) + 1 for row in rows) <= limit:
+        return list(rows)
+    # 每个来源内部保留最新优先的索引序列，来源按各自最新事件的新近度排序
+    buckets: dict[str, list[int]] = {}
+    for idx in range(len(rows) - 1, -1, -1):
+        match = _SIDE_SOURCE.match(rows[idx])
+        source = match.group(1) if match else ""
+        buckets.setdefault(source, []).append(idx)
+    order = list(buckets.keys())
+    cursors = {src: 0 for src in order}
+    picked_indices: list[int] = []
+    size = 0
+    while True:
+        progressed = False
+        for src in order:
+            pos = cursors[src]
+            items = buckets[src]
+            if pos >= len(items):
+                continue
+            idx = items[pos]
+            cursors[src] = pos + 1
+            add = len(rows[idx]) + (1 if picked_indices else 0)
+            if picked_indices and size + add > limit:
+                continue
+            if not picked_indices and add > limit:
+                picked_indices.append(idx)
+                return [rows[idx][:limit]]
+            picked_indices.append(idx)
+            size += add
+            progressed = True
+        if not progressed:
+            break
+    picked_indices.sort()
+    return [rows[idx] for idx in picked_indices]
 
 
 # 并排回看的材料，只摆不判：这几天他说过的话；各来源记下的每一行（同一来源同一标题的折成一行，带上值班员引过的原话）；
@@ -325,8 +437,7 @@ def side(root: Path, today: date, days: int = 3, limit: int = 30000) -> str:
                 folded.setdefault((match[2], title), []).extend([f"{since + timedelta(days=i):%m-%d} {match[1]}", *re.findall(r"「[^」]{2,80}」", why)])
     rows = sorted(f"- {marks[0]} [{source}] {title[:160]}" + (f" ×{times}" if (times := sum(not mark.startswith("「") for mark in marks)) > 1 else "")
                   + "".join(dict.fromkeys(mark for mark in marks if mark.startswith("「"))) for (source, title), marks in folded.items())
-    while rows and sum(len(row) + 1 for row in rows) > limit:
-        _ = rows.pop(0)
+    rows = balance_event_lines(rows, limit)
     common: dict[str, int] = {}
     for row in rows:
         for pair in _pairs(row[14:]):

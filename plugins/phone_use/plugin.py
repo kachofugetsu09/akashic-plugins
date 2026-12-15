@@ -427,7 +427,7 @@ class _PhoneActionTool:
 
 api_version = 3
 name = "phone-use"
-version = "0.9.0"
+version = "0.9.1"
 desc = "连接并操控在线的 Android 手机端侧设备（支持后台虚拟屏与亮屏前台主屏双模、多适配器低功耗事件订阅、可编程降噪 Filter/Adapter 与双形态读视图）"
 author = "Akashic"
 inject = (

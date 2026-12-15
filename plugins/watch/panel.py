@@ -254,8 +254,44 @@ def _read_steps(messages: Iterable[Message], name: Callable[[str], str]) -> list
     return steps
 
 
-# 一个回合留下了什么：对用户说的话和改过的文件。只看成功的调用，按参数的形状认，不认具体是哪个工具。
-def read_left(messages: Iterable[Message]) -> list[dict[str, str]]:
+_MUTATING_ACTIONS = frozenset((
+    "save",
+    "configure",
+    "remove",
+    "delete",
+    "materialize",
+    "dispatch_watch",
+    "add",
+    "create",
+    "update",
+    "edit",
+    "enable",
+    "disable",
+    "pause",
+    "resume",
+    "subscribe",
+    "unsubscribe",
+    "set",
+    "install",
+    "reload",
+))
+
+
+def _mutating_tool_tag(call: ToolCall) -> str:
+    args = call.arguments
+    action = str(args.get("action") or "").strip().lower()
+    if not action or action not in _MUTATING_ACTIONS:
+        return ""
+    if any(key in args for key in ("module_id", "view_id", "emit_to_watch", "auto_materialize")):
+        return f"phone_pipeline:{action}"
+    if any(key in args for key in ("rule_id", "rule")):
+        return f"device_subscribe:{action}"
+    if any(key in args for key in ("feed_id", "source_id", "script_id", "feed_url", "script")):
+        return f"feed:{action}"
+    return ""
+
+
+def _successful_calls(messages: Iterable[Message]) -> list[ToolCall]:
     calls: dict[tuple[str, int], ToolCall] = {}
     done: list[ToolCall] = []
     for message in messages:
@@ -267,8 +303,51 @@ def read_left(messages: Iterable[Message]) -> list[dict[str, str]]:
             text = " ".join(str(part.value) for part in body.parts if part.kind == "text")
             if call is not None and not text.startswith("错误"):
                 done.append(call)
+    return done
+
+
+def _normalize_workspace_rel(raw_path: str, workspace_root: Path) -> str:
+    candidate = Path(raw_path)
+    if candidate.is_absolute():
+        try:
+            return candidate.resolve().relative_to(workspace_root.resolve()).as_posix()
+        except ValueError:
+            pass
+    posix = raw_path.replace("\\", "/")
+    for marker in ("watch/", "memory/"):
+        idx = posix.find(marker)
+        if idx != -1:
+            return posix[idx:]
+    return posix.lstrip("./")
+
+
+def read_session_mutations(
+    messages: Iterable[Message],
+    workspace_root: Path,
+) -> tuple[set[str], set[str], list[str]]:
+    """提取单个会话自身成功执行的文件写操作（相对 workspace）、shell 命令与非文件变更工具调用，用于消除并发归因错乱。"""
+    edited_rel: set[str] = set()
+    shell_cmds: set[str] = set()
+    tool_actions: list[str] = []
+    for call in _successful_calls(messages):
+        args = call.arguments
+        path = args.get("path")
+        new = args.get("new_text", args.get("content"))
+        if isinstance(path, str) and isinstance(new, str):
+            edited_rel.add(_normalize_workspace_rel(path, workspace_root))
+        command = args.get("command")
+        if isinstance(command, str) and command.strip():
+            shell_cmds.add(command)
+        tag = _mutating_tool_tag(call)
+        if tag and tag not in tool_actions:
+            tool_actions.append(tag)
+    return edited_rel, shell_cmds, tool_actions
+
+
+# 一个回合留下了什么：对用户说的话和改过的文件。只看成功的调用，按参数的形状认，不认具体是哪个工具。
+def read_left(messages: Iterable[Message]) -> list[dict[str, str]]:
     left: list[dict[str, str]] = []
-    for call in done:
+    for call in _successful_calls(messages):
         item = _left_item(call.arguments)
         if item is not None and item not in left:
             left.append(item)

@@ -9,11 +9,13 @@ from pathlib import Path
 
 from plugins.ledger.contract import Message, Output, ToolCall, ToolResult
 
+from . import questions
 from .events import clip
 
 _HOST = re.compile(r"https?://(?:www\.)?([\w-]+(?:\.[\w-]+)*\.[a-z]{2,})", re.I)
 # 反向域名写法的应用标识，整个参数值就是它才算
 _APP = re.compile(r"[a-z][a-z0-9_]*(?:\.[a-z0-9_]+){2,}")
+_APP_KEYS = frozenset(("app", "app_name", "package", "package_name"))
 _LINE = re.compile(r"^- \[(?:\d{4}-)(\d\d-\d\d) \d\d:\d\d\] .*?｜去过：([^｜]*)")
 # 命令行里每一段开头的"程序 子命令"，只看第一行；shell 自己的关键字和翻文件用的基础命令不算去处
 _COMMAND = re.compile(r"(?:^|&&|\|\||[;|])\s*([a-z][\w-]*) ([a-z][\w-]*)")
@@ -21,7 +23,7 @@ _PLAIN = frozenset("for do if then while function cat ls echo grep find mv cp rm
 SHOWN, KEPT_DAYS = 12, 30
 
 
-# 一个回合去过哪些地方：调用参数里出现的站点、应用和命令行里用到的程序，按第一次出现的顺序。不认具体是哪个工具。
+# 一个回合去过哪些地方：调用参数里出现的站点、应用（含中文应用名）和命令行里用到的程序，按第一次出现的顺序。不认具体是哪个工具。
 def places(messages: Iterable[Message]) -> list[str]:
     seen: dict[str, None] = {}
     for message in messages:
@@ -29,6 +31,8 @@ def places(messages: Iterable[Message]) -> list[str]:
             if isinstance(part, ToolCall):
                 for host in _HOST.findall(json.dumps(part.arguments, ensure_ascii=False)):
                     seen.setdefault(host.lower())
+                for app_name in _app_names(part.arguments):
+                    seen.setdefault(app_name)
                 for value in _strings(part.arguments):
                     if _APP.fullmatch(value):
                         seen.setdefault(value)
@@ -39,13 +43,27 @@ def places(messages: Iterable[Message]) -> list[str]:
     return list(seen)
 
 
+def _app_names(value: object) -> Iterable[str]:
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            if key in _APP_KEYS and isinstance(item, str):
+                cleaned = " ".join(item.split()).strip()
+                if 1 <= len(cleaned) <= 40 and "｜" not in cleaned and "、" not in cleaned:
+                    yield cleaned
+            else:
+                yield from _app_names(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _app_names(item)
+
+
 def _strings(value: object) -> Iterable[str]:
     if isinstance(value, str):
         yield value
     elif isinstance(value, Mapping):
         for item in value.values():
             yield from _strings(item)
-    elif isinstance(value, list):
+    elif isinstance(value, (list, tuple)):
         for item in value:
             yield from _strings(item)
 
@@ -59,9 +77,10 @@ def record(root: Path, now: datetime, label: str, status: str, went: list[str], 
     parts += ["对他说：" + text for text in said]
     if files:
         parts.append("改了：" + "、".join(files[:8]))
-    root.mkdir(parents=True, exist_ok=True)
-    with (root / "trail.md").open("a", encoding="utf-8") as file:
-        file.write("｜".join(parts) + "\n")
+    with questions.WATCH_IO_LOCK:
+        root.mkdir(parents=True, exist_ok=True)
+        with (root / "trail.md").open("a", encoding="utf-8") as file:
+            file.write("｜".join(parts) + "\n")
 
 
 # 给下一轮看的那一段：最近几轮各做了什么，加上这段时间各处去过几轮、最近是哪天。

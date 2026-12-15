@@ -820,3 +820,87 @@ def test_disabled_watch_adapter_blocked_from_dispatch(tmp_path: Path):
     )
     assert res["ok"] is False
     assert "已禁用" in str(res.get("error"))
+
+
+def test_digest_newest_first_coverage_and_before_ts_pagination(tmp_path: Path) -> None:
+    """超过 max_events 时必须优先保留最新窗口、如实返回 coverage，并支持 before_ts_ms 向前翻页。"""
+    store = PhoneEventStore(tmp_path / "events.sqlite3")
+    pipeline = StreamPipeline(tmp_path)
+    events_tool = PhoneEventsTool(store, pipeline)
+    now_ms = int(time.time() * 1000)
+
+    # 跨 20 小时写入 300 条交互事件（每 4 分钟 1 条），索引 299 最新
+    batch = [
+        _make_ev(
+            f"ui2:w{i:03d}",
+            now_ms - (299 - i) * 240_000,
+            f"com.app.p{i % 5}",
+            "click",
+            {"control": f"btn-{i:03d}"},
+        )
+        for i in range(300)
+    ]
+    store.ingest_events("pixel-9", batch)
+
+    # 1. query_stream_window(max_events=100) 返回最新 100 条（200..299）且时间升序
+    items1, cov1 = store.query_stream_window(adapter="interaction", since_hours=24.0, max_events=100)
+    assert len(items1) == 100
+    assert items1[0]["event_id"] == "ui2:w200"
+    assert items1[-1]["event_id"] == "ui2:w299"
+    assert cov1["raw_truncated"] is True
+    assert cov1["raw_limit"] == 100
+    assert cov1["next_before_ts_ms"] == items1[0]["ts_ms"] - 1
+
+    # 2. 用 next_before_ts_ms 向前翻页得到 100..199，不重不漏
+    items2, cov2 = store.query_stream_window(
+        adapter="interaction",
+        since_hours=24.0,
+        until_ms=int(cov1["next_before_ts_ms"]),
+        max_events=100,
+    )
+    assert len(items2) == 100
+    assert items2[0]["event_id"] == "ui2:w100"
+    assert items2[-1]["event_id"] == "ui2:w199"
+    assert cov2["raw_truncated"] is True
+
+    # 3. PhoneEventsTool(action="digest") 透传 coverage 与截断提示
+    res = asyncio.run(
+        events_tool.invoke("d1", {"action": "digest", "since_hours": 24.0, "max_events": 100})
+    )
+    assert res.outcome == "success"
+    body = json.loads(res.parts[0].value)
+    assert body["coverage"]["raw_truncated"] is True
+    assert body["coverage"]["next_before_ts_ms"] == items1[0]["ts_ms"] - 1
+    assert "note" in body and "before_ts_ms" in body["note"]
+
+
+def test_userinformation_interaction_digest_trims_under_size_budget(tmp_path: Path) -> None:
+    """UserInformation interaction_digest 超出 96 KiB 时自动保最新切片并标注截断，不触发 too_large。"""
+    store = PhoneEventStore(tmp_path / "events.sqlite3")
+    pipeline = StreamPipeline(tmp_path)
+    provider = PhoneInformationProvider(store, pipeline)
+    now_ms = int(time.time() * 1000)
+
+    # 构造 400 个独立短会话（每隔 60s 切不同包名），每个带较长文本使总 JSON 远超 96 KiB
+    batch = [
+        _make_ev(
+            f"ui2:big{i:03d}",
+            now_ms - (399 - i) * 60_000,
+            f"com.big.app{i:03d}",
+            "click",
+            {"control": f"latest-session-{i:03d}-" + ("x" * 240)},
+        )
+        for i in range(400)
+    ]
+    store.ingest_events("pixel-9", batch)
+
+    res = asyncio.run(provider.query("interaction_digest", {"since_hours": 24.0}))
+    assert res["ok"] is True
+    encoded = json.dumps(res, ensure_ascii=False).encode("utf-8")
+    assert len(encoded) <= 96_000
+    cov = res["coverage"]
+    assert cov["items_truncated"] is True
+    assert cov["items_dropped"] > 0
+    assert isinstance(cov["next_before_ts_ms"], int)
+    # 必须保留最新会话，而不是最旧会话
+    assert res["items"][-1]["app"] == "com.big.app399"

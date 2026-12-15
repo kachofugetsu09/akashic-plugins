@@ -547,8 +547,10 @@ def record_loop_run(
     pushed: bool,
     session_id: str,
     run_id: str = "",
+    tool_actions: Sequence[str] = (),
 ) -> None:
     """记录单次 Loop 运行的纯客观指标，每个 Loop 仅保留最近 14 条。"""
+    actions = list(tool_actions)
     entry: dict[str, object] = {
         "at": now.isoformat(timespec="seconds"),
         "day": f"{now:%Y-%m-%d}",
@@ -556,9 +558,11 @@ def record_loop_run(
         "duration_s": round(max(0.0, duration_s), 1),
         "changed": list(changed_files),
         "pushed": pushed,
-        "effective": bool(changed_files or pushed),
+        "effective": bool(changed_files or actions or pushed),
         "session": session_id,
     }
+    if actions:
+        entry["tool_actions"] = actions
     if run_id:
         entry["run_id"] = run_id
     bucket = list(runs.get(name) or [])
@@ -591,6 +595,7 @@ def render_ledger(
     now: datetime,
     warnings: Sequence[str] = (),
     question_stats: str = "",
+    guess_stats: str = "",
     stream_stats: str = "",
 ) -> str:
     """将客观运行统计渲染为 watch/loop_ledger.md，供 meta / curate 与人阅读。"""
@@ -631,8 +636,9 @@ def render_ledger(
         lines.extend(["", "## 加载提醒", *(f"- {item}" for item in warnings)])
     if stream_stats:
         lines.extend(["", "## 事件流分布", stream_stats])
-    if question_stats:
-        lines.extend(["", "## 账本统计", question_stats])
+    if question_stats or guess_stats:
+        ledger_stats = "\n\n".join(part for part in (question_stats, guess_stats) if part)
+        lines.extend(["", "## 账本统计", ledger_stats])
     return "\n".join(lines) + "\n"
 
 

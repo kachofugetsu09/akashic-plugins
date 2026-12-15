@@ -351,6 +351,26 @@ def test_runtime_legacy_migration_and_fingerprints(tmp_path: Path) -> None:
     assert fp3["watch/notes.md"] != fp1["watch/notes.md"]
 
 
+class _FakeModels:
+    async def resolve(self, *_args: object, **_kwargs: object) -> object:
+        return SimpleNamespace(model_id="test-model", reasoning_effort=None)
+
+
+class _FakeCatalog:
+    def reader(self, _sid: str) -> object:
+        return SimpleNamespace(read_tail=lambda **_kw: SimpleNamespace(messages=[], has_more=False, through_seq=0))
+
+
+class _FakeProgrammatic:
+    def __init__(self) -> None:
+        self.abandoned: list[str] = []
+
+    async def call(self, method: str, params: object) -> dict[str, object]:
+        if method == "programmatic/message/abandon":
+            self.abandoned.append(getattr(params, "message_id", ""))
+        return {"status": "open"}
+
+
 @pytest.mark.asyncio
 async def test_runtime_curate_does_not_starve_inbox_and_concurrent_meta_not_reverted(
     tmp_path: Path,
@@ -360,23 +380,6 @@ async def test_runtime_curate_does_not_starve_inbox_and_concurrent_meta_not_reve
     data = tmp_path / "data"
     ws.mkdir()
     data.mkdir()
-
-    class _FakeModels:
-        async def resolve(self, *_args: object, **_kwargs: object) -> object:
-            return SimpleNamespace(model_id="test-model", reasoning_effort=None)
-
-    class _FakeCatalog:
-        def reader(self, _sid: str) -> object:
-            return SimpleNamespace(read_tail=lambda **_kw: SimpleNamespace(messages=[]))
-
-    class _FakeProgrammatic:
-        def __init__(self) -> None:
-            self.abandoned: list[str] = []
-
-        async def call(self, method: str, params: object) -> dict[str, object]:
-            if method == "programmatic/message/abandon":
-                self.abandoned.append(getattr(params, "message_id", ""))
-            return {"status": "open"}
 
     from plugins.ledger.contract import MESSAGE_CATALOG
     from plugins.models.contract import CHAT_MODELS
@@ -392,9 +395,10 @@ async def test_runtime_curate_does_not_starve_inbox_and_concurrent_meta_not_reve
     rt.state.last_agent = datetime(2026, 12, 14, 1, 0, tzinfo=CST).isoformat()
     (ws / "watch" / "WATCH.md").write_text("## 留意\n- 开口时机：深夜不发普通提醒\n", encoding="utf-8")
 
-    # 模拟并发：wake 启动后，meta 修改了 WATCH.md 开口时机并结束，然后 wake 结束
+    # 模拟并发：wake 启动后，meta 修改了 WATCH.md 开口时机并按契约挂上 [改] 验证行后结束，然后 wake 结束
     meta_done = asyncio.Event()
     wake_started = asyncio.Event()
+    meta_with_change_row = True
 
     async def fake_wake_run(_prog: object, session_id: str, _prompt: str, **_kw: object) -> str:
         if session_id.endswith("-wake"):
@@ -404,6 +408,11 @@ async def test_runtime_curate_does_not_starve_inbox_and_concurrent_meta_not_reve
         if session_id.endswith("-loop-meta"):
             await wake_started.wait()
             (ws / "watch" / "WATCH.md").write_text("## 留意\n- 开口时机：凌晨2点后不发普通提醒\n", encoding="utf-8")
+            if meta_with_change_row:
+                (ws / "watch" / "questions.md").write_text(
+                    "## 账本\n- [2026-12-20][改] 收紧凌晨提醒｜近期深夜均划走｜看一周点开率｜更差则改回\n",
+                    encoding="utf-8",
+                )
             meta_done.set()
             return "complete"
         return "complete"
@@ -430,13 +439,25 @@ async def test_runtime_curate_does_not_starve_inbox_and_concurrent_meta_not_reve
         await rt._execute_loop(now, spec, [], specs, warnings, manual=False, chain_day="2026-12-14")
         assert rt.state.last_agent == datetime(2026, 12, 14, 1, 0, tzinfo=CST).isoformat()
 
-    # 2. 并发 wake 与 meta：meta 的开口时机修改不得被 wake 回滚
+    # 2. 并发 wake 与 meta：meta 按契约挂 [改] 的开口时机修改不得被 wake 回滚，并落盘 changes.md
     meta_spec = next(s for s in specs if s.name == "meta")
     await asyncio.gather(
         rt._run_agent(now, "wake", "wake prompt", "叫醒"),
         rt._execute_loop(now, meta_spec, [], specs, warnings, manual=False, chain_day="2026-12-14"),
     )
     assert "凌晨2点后不发普通提醒" in (ws / "watch" / "WATCH.md").read_text(encoding="utf-8")
+    assert (ws / "watch" / "changes.md").is_file()
+
+    # 3. meta 若私改开口时机却未挂 [改] 行，必须被契约退回
+    (ws / "watch" / "WATCH.md").write_text("## 留意\n- 开口时机：深夜不发普通提醒\n", encoding="utf-8")
+    (ws / "watch" / "questions.md").write_text("## 账本\n", encoding="utf-8")
+    meta_with_change_row = False
+    wake_started.set()
+    meta_done.clear()
+    await rt._execute_loop(now, meta_spec, [], specs, warnings, manual=False, chain_day="2026-12-14")
+    reverted = (ws / "watch" / "WATCH.md").read_text(encoding="utf-8")
+    assert "深夜不发普通提醒" in reverted
+    assert "凌晨2点后不发普通提醒" not in reverted
 
 
 @pytest.mark.asyncio
@@ -858,10 +879,13 @@ async def test_watch_loop_tool_busy_error_alias_disabled_and_watch_disabled(
 
 def test_fit_loop_context_caps_total_budget_and_preserves_high_priority_sections() -> None:
     huge_side = (
-        "他这几天说过的话：\n"
-        + "\n".join(f"- [2026-12-14 10:{i:02d}] 他说：第 {i} 句 " + ("a" * 80) for i in range(60))
-        + "\n\n各来源记录：\n"
-        + "\n".join(f"- 12-14 10:{i:02d} [rss] 事件 {i} " + ("b" * 120) for i in range(120))
+        "他这几天说过的话（从旧到新）：\n"
+        + "\n".join(f"- [2026-12-14 10:{i:02d}] 他说：第 {i} 句 " + ("a" * 80) for i in range(40))
+        + "\n\n这几天各来源记下的行（按时间；同一来源同一标题的折成一行，「」里是值班员当时引的原话）：\n"
+        + "\n".join(f"- 12-14 10:{i % 60:02d} [noisy_rss] 噪音事件 {i} " + ("b" * 90) for i in range(120))
+        + "\n- 12-14 11:00 [steam] 游玩 CS2\n- 12-14 11:05 [github] 新 Star 仓库"
+        + "\n\n他说的话和记下的行，字面上对得上的几处（系统只对字，不懂意思）：\n"
+        + "\n".join(f"- [2026-12-14 10:{i:02d}] 他说：回响 {i} " + ("x" * 160) + f"\n  ↔ 12-14 10:{i:02d} [cam] 状态 {i}" for i in range(5))
     )
     huge_orders = "## 叫醒我\n- [长期] 核心叫醒\n\n## 留意\n" + "\n".join(
         f"- 留意规则 {i} " + ("c" * 100) for i in range(120)
@@ -881,5 +905,332 @@ def test_fit_loop_context_caps_total_budget_and_preserves_high_priority_sections
     assert total <= LOOP_CONTEXT_BUDGET + 500
     assert "## 叫醒我" in fitted["orders"]
     assert "## 我在数的" in fitted["questions"]
-    assert len(fitted["side"]) <= 3000  # 优先压缩冗余度最高的 side
+    # side 不再被裁到 0 条常规跨源事件，且低频源不会被高频源挤光
+    assert len(fitted["side"]) >= 5000
+    assert "[steam] 游玩 CS2" in fitted["side"]
+    assert "[github] 新 Star 仓库" in fitted["side"]
+    assert "[noisy_rss]" in fitted["side"]
     assert "见闻 79" in fitted["journal"]  # journal 保留最新尾部
+
+
+def test_questions_kind_inference_priority_seed_cap_and_guess_summary(tmp_path: Path) -> None:
+    from plugins.watch import questions
+
+    root = tmp_path / "watch"
+    root.mkdir()
+    today = date(2026, 12, 15)
+
+    # 1. 缺省类型标签推断：关闭 [查]/[改]/[试] 不得污染为 [猜]
+    rows = questions.parse(
+        "## 账本\n"
+        "- [放] openrouter.ai：足迹里你去了 2 轮，从 12-12 到 12-14。\n"
+        "- [接] blog.example.com：已接成 RSS\n"
+        "- [留] 深夜安静窗口规则\n"
+        "- [放] 我在试：每日推送｜预期验证：一周｜退出条件：连续三次划走\n"
+        "- [2026-12-10][查] github.com：足迹里你去了 4 轮，从 12-08 到 12-10。\n"
+        "- [2026-12-14][猜] 考完试后会恢复晚间 CS2？押：会\n"
+    )
+    assert [(r.kind, r.verdict) for r in rows[:4]] == [
+        (questions.CHECK, "放下"),
+        (questions.CHECK, "接成来源"),
+        (questions.CHANGE, "留下"),
+        (questions.TRY, "放下"),
+    ]
+
+    # 2. due() 先归档已结案行（带正确类型），且优先选到期 [猜] 而非更早的 [查]
+    (root / "questions.md").write_text(
+        "## 账本\n"
+        "- [放] openrouter.ai：足迹里你去了 2 轮，从 12-12 到 12-14。\n"
+        "- [2026-12-10][查] github.com：足迹里你去了 4 轮，从 12-08 到 12-10。\n"
+        "- [2026-12-14][猜] 考完试后会恢复晚间 CS2？押：会\n",
+        encoding="utf-8",
+    )
+    picked, _ = questions.due(root, today)
+    assert picked is not None
+    assert picked.kind == questions.GUESS
+    archive_text = (root / "archive.md").read_text(encoding="utf-8")
+    assert "- 2026-12-15 [查] openrouter.ai：" in archive_text
+    assert "[猜] openrouter.ai" not in archive_text
+
+    # 3. seed() 限制未回看 [查] 最多 3 条，且不重复种历史上误标 [猜] 的足迹去处
+    (root / "archive.md").write_text(
+        archive_text + "- 2026-12-14 [猜] legacy.ai：足迹里你去了 3 轮，从 12-10 到 12-14。 → 放下\n"
+        "- 2026-12-14 [猜] 会不会去打球？ → 押中\n"
+        "- 2026-12-14 [猜] 会不会熬夜？ → 押错\n",
+        encoding="utf-8",
+    )
+    (root / "questions.md").write_text(
+        "## 账本\n"
+        "- [2026-12-15][查] a.com：足迹里你去了 2 轮，从 12-13 到 12-15。\n"
+        "- [2026-12-15][查] b.com：足迹里你去了 2 轮，从 12-13 到 12-15。\n"
+        "- [2026-12-15][查] c.com：足迹里你去了 2 轮，从 12-13 到 12-15。\n"
+        "- [2026-12-14][猜] 考完试后会恢复晚间 CS2？押：会\n",
+        encoding="utf-8",
+    )
+    added = questions.seed(root, {"legacy.ai": (9, "12-10", "12-14"), "d.com": (5, "12-12", "12-15")}, today)
+    assert added == 0  # 已满 3 条未回看 [查]
+
+    # 减少到 2 条后仍跳过已归档的 legacy.ai，只种 d.com
+    (root / "questions.md").write_text(
+        "## 账本\n"
+        "- [2026-12-15][查] a.com：足迹里你去了 2 轮，从 12-13 到 12-15。\n"
+        "- [2026-12-15][查] b.com：足迹里你去了 2 轮，从 12-13 到 12-15。\n"
+        "- [2026-12-14][猜] 考完试后会恢复晚间 CS2？押：会\n",
+        encoding="utf-8",
+    )
+    added2 = questions.seed(root, {"legacy.ai": (9, "12-10", "12-14"), "d.com": (5, "12-12", "12-15")}, today)
+    assert added2 == 1
+    q_text = (root / "questions.md").read_text(encoding="utf-8")
+    assert "d.com" in q_text and "legacy.ai" not in q_text
+
+    # 4. guess_summary 正确汇总押中/押错与开放/到期数
+    summary = questions.guess_summary(root, today)
+    assert "押中 1 / 押错 1" in summary
+    assert "当前开放 1 条（到期 1 条）" in summary
+
+
+def test_fresh_retriggers_shelved_returned_item_at_same_minute(tmp_path: Path) -> None:
+    from plugins.watch import questions
+    from plugins.watch.runtime import _fresh
+
+    root = tmp_path / "watch"
+    root.mkdir()
+    now = datetime(2026, 12, 15, 5, 0, tzinfo=CST)
+    inbox_before = f"# 待看\n- [2026-12-15 04:50] #e1 [wechat] [图片]｜{questions.OPAQUE}\n"
+    (root / "inbox.md").write_text("# 待看\n", encoding="utf-8")
+
+    outcome = questions.shelve(root, inbox_before, looked=False, today=now.date(), now=now)
+    assert "已放回待看" in outcome
+    # 同分钟内 last_digest_at = now 时，_RETURNED 条目必须重新计入 fresh
+    assert _fresh(root / "inbox.md", now) == 1
+
+
+@pytest.mark.asyncio
+async def test_question_failure_does_not_advance_question_at_and_manual_loops_abort(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from plugins.ledger.contract import MESSAGE_CATALOG
+    from plugins.models.contract import CHAT_MODELS
+    from plugins.programmatic.contract import PROGRAMMATIC
+
+    ws = tmp_path / "ws"
+    data = tmp_path / "data"
+    (ws / "watch").mkdir(parents=True)
+    data.mkdir()
+
+    ctx = _FakeContext(
+        workspace=ws,
+        data_root=data,
+        services={CHAT_MODELS: _FakeModels(), MESSAGE_CATALOG: _FakeCatalog(), PROGRAMMATIC: _FakeProgrammatic()},
+    )
+    rt = Runtime(ctx, Config(target="akashic:test"))  # type: ignore[arg-type]
+    (ws / "watch" / "questions.md").write_text("## 账本\n- [2026-12-14][猜] 测试猜测？押：会\n", encoding="utf-8")
+
+    ran_sessions: list[str] = []
+
+    async def fail_wake_run(_prog: object, session_id: str, _prompt: str, **_kw: object) -> str:
+        ran_sessions.append(session_id)
+        return "error"
+
+    async def fake_leave_trail(self: Runtime, *_a: object) -> tuple[bool, bool, set[str]]:
+        return True, False, set()
+
+    async def fake_turns(self: Runtime, _now: datetime) -> list[object]:
+        return []
+
+    monkeypatch.setattr(wake, "run", fail_wake_run)
+    monkeypatch.setattr(Runtime, "_leave_trail", fake_leave_trail)
+    monkeypatch.setattr(Runtime, "_turns", fake_turns)
+
+    now = datetime(2026, 12, 15, 10, 0, tzinfo=CST)
+    await rt._question(now)
+    assert rt.state.question_at is None  # 失败不得推进 question_at
+    assert rt._question_failed_at == now
+    assert len(ran_sessions) == 1
+
+    # 1 小时冷却内不重复触发
+    await rt._question(now + timedelta(minutes=20))
+    assert len(ran_sessions) == 1
+
+    # 手动 loops 全链遇到前置失败即中止，不继续跑 explore/memory/meta
+    ran_sessions.clear()
+    await rt._kick("loops")
+    assert len(ran_sessions) == 1
+    assert ran_sessions[0].endswith("-loop-curate")
+
+
+@pytest.mark.asyncio
+async def test_session_mutation_attribution_and_trail_app_names_and_stats_dedupe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from plugins.ledger.contract import (
+        CallRef,
+        ContentPart,
+        MESSAGE_CATALOG,
+        Message,
+        MessagePage,
+        Output,
+        ToolCall,
+        ToolResult,
+    )
+    from plugins.models.contract import CHAT_MODELS
+    from plugins.programmatic.contract import PROGRAMMATIC
+    from plugins.watch import trail
+
+    ws = tmp_path / "ws"
+    data = tmp_path / "data"
+    (ws / "watch" / "journal").mkdir(parents=True)
+    data.mkdir()
+
+    now = datetime(2026, 12, 15, 12, 0, tzinfo=CST)
+    journal_path = ws / "watch" / "journal" / "2026-12-15.md"
+    watch_md = ws / "watch" / "WATCH.md"
+    watch_md.write_text("## 叫醒我\n\n## 留意\n", encoding="utf-8")
+
+    # 构造两个会话的真实 ToolCall/ToolResult 消息：explore 只写 journal，curate 只调 phone_pipeline(update)
+    session_messages: dict[str, list[Message]] = {}
+
+    class _SessionCatalog:
+        def reader(self, session_id: str) -> object:
+            msgs = session_messages.get(session_id, [])
+
+            class _R:
+                def read_tail(self, *, limit: int = 200, **_kw: object) -> MessagePage:
+                    return MessagePage(
+                        messages=tuple(msgs[-limit:]),
+                        attachments={},
+                        bindings={},
+                        has_more=False,
+                        through_seq=len(msgs),
+                    )
+
+            return _R()
+
+    ctx = _FakeContext(
+        workspace=ws,
+        data_root=data,
+        services={CHAT_MODELS: _FakeModels(), MESSAGE_CATALOG: _SessionCatalog(), PROGRAMMATIC: _FakeProgrammatic()},
+    )
+    rt = Runtime(ctx, Config(target="akashic:test"))  # type: ignore[arg-type]
+
+    async def fake_wake_run(_prog: object, session_id: str, _prompt: str, **_kw: object) -> str:
+        if session_id.endswith("-loop-explore"):
+            journal_path.write_text("- 12:00 逛了网易云音乐\n", encoding="utf-8")
+            # 模拟并发 wake 同时改动了 WATCH.md
+            watch_md.write_text("## 叫醒我\n- [长期] 并发写入\n\n## 留意\n", encoding="utf-8")
+            session_messages[session_id] = [
+                Message(
+                    message_id="m1",
+                    session_id=session_id,
+                    seq=1,
+                    recorded_at=now,
+                    author="assistant",
+                    source="watch",
+                    body=Output(
+                        parts=(
+                            ToolCall(binding_id="b-phone", arguments={"action": "launch_app", "app": "网易云音乐"}),
+                            ToolCall(
+                                binding_id="b-write",
+                                arguments={"path": str(journal_path), "content": "- 12:00 逛了网易云音乐\n"},
+                            ),
+                        ),
+                        finish="continue",
+                    ),
+                ),
+                Message(
+                    message_id="m2",
+                    session_id=session_id,
+                    seq=2,
+                    recorded_at=now,
+                    author="tool",
+                    source="watch",
+                    body=ToolResult(call_ref=CallRef(message_id="m1", part_index=0), outcome="success", parts=(ContentPart(kind="text", value="ok"),)),
+                ),
+                Message(
+                    message_id="m3",
+                    session_id=session_id,
+                    seq=3,
+                    recorded_at=now,
+                    author="tool",
+                    source="watch",
+                    body=ToolResult(call_ref=CallRef(message_id="m1", part_index=1), outcome="success", parts=(ContentPart(kind="text", value="ok"),)),
+                ),
+            ]
+        elif session_id.endswith("-loop-curate"):
+            session_messages[session_id] = [
+                Message(
+                    message_id="c1",
+                    session_id=session_id,
+                    seq=1,
+                    recorded_at=now,
+                    author="assistant",
+                    source="watch",
+                    body=Output(
+                        parts=(
+                            ToolCall(binding_id="b-pipe", arguments={"action": "configure", "module_id": "builtin.denoise", "enabled": True}),
+                        ),
+                        finish="continue",
+                    ),
+                ),
+                Message(
+                    message_id="c2",
+                    session_id=session_id,
+                    seq=2,
+                    recorded_at=now,
+                    author="tool",
+                    source="watch",
+                    body=ToolResult(call_ref=CallRef(message_id="c1", part_index=0), outcome="success", parts=(ContentPart(kind="text", value="ok"),)),
+                ),
+            ]
+        return "complete"
+
+    async def fake_turns(self: Runtime, _now: datetime) -> list[object]:
+        return []
+
+    monkeypatch.setattr(wake, "run", fake_wake_run)
+    monkeypatch.setattr(Runtime, "_turns", fake_turns)
+
+    specs, warnings = loops.load_loops(rt.root, now.date())
+    explore_spec = next(s for s in specs if s.name == "explore")
+    curate_spec = next(s for s in specs if s.name == "curate")
+
+    await rt._execute_loop(now, explore_spec, [], specs, warnings, manual=True)
+    exp_run = rt.state.loop_runs["explore"][-1]
+    assert exp_run["changed"] == ["watch/journal/2026-12-15.md"]  # 并发改动的 WATCH.md 不得算到 explore 头上
+    # trail 记住了中文应用名
+    assert "网易云音乐" in (ws / "watch" / "trail.md").read_text(encoding="utf-8")
+
+    await rt._execute_loop(now, curate_spec, [], specs, warnings, manual=True)
+    cur_run = rt.state.loop_runs["curate"][-1]
+    assert cur_run["effective"] is True
+    assert cur_run["tool_actions"] == ["phone_pipeline:configure"]
+
+    # trail.places 直接单测嵌套 steps 中的中文 app 名
+    nested_msg = Message(
+        message_id="n1",
+        session_id="s-nested",
+        seq=1,
+        recorded_at=now,
+        author="assistant",
+        source="watch",
+        body=Output(parts=(ToolCall(binding_id="b-phone", arguments={"steps": [{"action": "launch_app", "app": "起点读书"}]}),), finish="continue"),
+    )
+    assert "起点读书" in trail.places([nested_msg])
+
+    # wake.loop_prompt 去重已在 ledger 中的 stats
+    stats_block = "你主动说出去的话的去向（2026-12-10 到 2026-12-15）：\n- 晚上：共 3 条，点开 2"
+    scene = wake.Scene(now, "state", "talk", stats_block, 0, 0, "akashic", "c1", str(ws), "trail", 0)
+    custom_spec = loops.LoopSpec(
+        name="custom",
+        label="测试",
+        schedule="manual",
+        enabled=True,
+        context=("ledger", "stats"),
+        body="正文",
+        source="custom",
+        path=ws / "watch" / "loops" / "custom.md",
+    )
+    rendered_prompt = wake.loop_prompt(scene, custom_spec, ledger=f"# 账本\n\n## 账本统计\n{stats_block}\n")
+    assert rendered_prompt.count("你主动说出去的话的去向") == 1
