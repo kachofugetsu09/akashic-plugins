@@ -521,10 +521,6 @@ class MessageProjection:
         rows: list[Mapping[str, Any]] = []
         injected: set[int] = set()
         replayed: list[Mapping[str, Any]] = []
-        # 实时材料只出现在可见历史开头，避免新输入或新提醒移动已发送的前缀。
-        if current_context is not None:
-            injected.add(len(rows))
-            rows.append({"role": "user", "content": current_context})
         refs: list[tuple[str, int]] = []
         seen = set(fold.content_refs)
         changed_content = False
@@ -543,6 +539,9 @@ class MessageProjection:
         if current_reminder is not None and current is None:
             injected.add(len(rows))
             rows.append({"role": "user", "content": current_reminder})
+        # 实时材料（replay=False）只附在请求末尾，避免改动前缀破坏 KV 缓存与 agy-tui 续接。
+        if current_context is not None:
+            _append_ephemeral_context(rows, injected, current_context)
         view.count = len(messages)
         return rows, tuple(refs), changed_content, _history_sources(rows, injected, replayed)
 
@@ -1031,6 +1030,22 @@ class _RenderedMessage:
     used: tuple[str, ...]
     transformed: bool
     dynamic: bool
+
+
+def _append_ephemeral_context(rows: list[Mapping[str, Any]], injected: set[int], text: str) -> None:
+    """将实时（replay=False）上下文附在末尾，便于前缀缓存与下游块级剔除匹配。"""
+    if rows and rows[-1].get("role") == "user":
+        content = rows[-1].get("content")
+        if isinstance(content, str):
+            rows[-1] = {**rows[-1], "content": f"{content}\n\n{text}"}
+            return
+        if isinstance(content, list) and all(
+            isinstance(part, Mapping) and part.get("type") in {"text", "input_text"} for part in content
+        ):
+            rows[-1] = {**rows[-1], "content": [*content, {"type": "text", "text": text}]}
+            return
+    injected.add(len(rows))
+    rows.append({"role": "user", "content": text})
 
 
 # 历史行按出处归类：回放的旧提醒单列，工具结果按工具名分；本轮实时材料由装配方按材料拆分，这里跳过。

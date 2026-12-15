@@ -37,7 +37,7 @@ async def apply(ctx):
 
 @pytest.mark.asyncio
 async def test_new_input_keeps_previous_prompt(tmp_path: Path) -> None:
-    """结束上一轮再发送输入，原请求需完整保留在上次回复之前。"""
+    """结束上一轮再发送输入，原请求在尾部实时上下文之外需完整保留在上次回复之前。"""
     async with application(tmp_path, replying=True, shell=True, extra_sources=_job_sources) as (log, host):
         calls, _ = await _send(host)
         await _rows_until(log, lambda rows: _finished(rows, 1))
@@ -47,23 +47,24 @@ async def test_new_input_keeps_previous_prompt(tmp_path: Path) -> None:
             ))
         await _rows_until(log, lambda rows: _finished(rows, 2))
         previous, current = calls[-2].messages, calls[-1].messages
-        assert current[:len(previous)] == previous
-        assert current[len(previous)]["role"] == "assistant"
-        assert "follow up" in str(current[len(previous) + 1:])
+        assert current[:len(previous) - 1] == previous[:-1]
+        assert current[len(previous) - 1]["role"] == "assistant"
+        assert "follow up" in str(current[len(previous):])
         assert str(current).count("默认命令 shell") == 1
 
 
 @pytest.mark.asyncio
 async def test_changed_reminder_extends_prompt_without_freezing_live_context(tmp_path: Path) -> None:
-    """变化的可回放提醒随工具结果追加，实时材料变化则替换旧值。"""
+    """变化的可回放提醒随工具结果追加，实时材料附在末尾且变化不改写前缀。"""
     async with application(tmp_path, replying=True, shell=True, extra_sources=_with_reminders) as (log, host):
         calls, _ = await _send(host)
         before = tuple(await _rows_until(log, lambda rows: _finished(rows, 1)))
         first, second = (call.messages for call in calls)
-        assert second[:len(first)] == first
+        assert second[:len(first) - 1] == first[:-1]
         tail = second[len(first):]
         assert [row["role"] for row in tail] == ["assistant", "tool", "user"]
         assert "step-after" in tail[-1]["content"]
+        assert "live-old" in tail[-1]["content"]
         assert "step-before" in str(first)
         for i in (2, 3):
             async with live_root(host) as root:
@@ -71,9 +72,12 @@ async def test_changed_reminder_extends_prompt_without_freezing_live_context(tmp
                     "test", "user", "room", f"next {i}", datetime(2026, 10, 11, tzinfo=UTC), {},
                 ))
             await _rows_until(log, lambda rows: _finished(rows, i))
-        assert "live-old" in str(calls[-2].messages)
-        assert "live-old" not in str(calls[-1].messages)
-        assert sum(row["role"] == "user" and "live-new" in str(row["content"]) for row in calls[-1].messages) == 1
+        prev, curr = calls[-2].messages, calls[-1].messages
+        assert "live-old" in str(prev)
+        assert "live-old" not in str(curr)
+        assert curr[:len(prev) - 1] == prev[:-1]
+        assert sum(row["role"] == "user" and "live-new" in str(row["content"]) for row in curr) == 1
+        assert "live-new" in str(curr[-1]["content"])
         after = tuple(log.reader("test:room").snapshot())
         assert after[:len(before)] == before
         assert "live-old" not in str(after) and "live-new" not in str(after)
