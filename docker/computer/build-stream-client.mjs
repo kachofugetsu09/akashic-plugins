@@ -57,6 +57,26 @@ await patch(webrtcPath, "webrtc = new WebRTCClient(signaling, videoElement, 1);"
 // 键鼠授权（Core 按 Agent 是否在用切换令牌）到达后面板才放行输入，免得刚放行时的第一下操作被丢弃。
 await patch(webrtcPath, "collabInputGranted = granted;", "collabInputGranted = granted; window.selkiesInputGranted = granted;",
   "WebRTC input access entry");
+// WebRTC H.264 4:4:4 仅在接收端 RTP 能力真实声明 High 4:4:4 Predictive (f4xxxx) 且非移动硬解环境时启用；
+// 上游只探测了 WebCodecs VideoDecoder（Android Chrome 软解会误报支持，但 WebRTC MediaCodec 硬解 I444 会黑屏花块）。
+await patch(webrtcPath,
+  "\tasync function fullColorDecodable(codec) {\n\t\treturn codec === 'vp9' ? receiverTakesVp9FullColor() : await canDecodeFullColor(codec);\n\t}",
+  `\tfunction receiverTakesH264FullColor() {
+\t\tif (/\\b(?:Android|iPhone|iPad|iPod)\\b/i.test(navigator.userAgent || '')) return false;
+\t\ttry {
+\t\t\treturn RTCRtpReceiver.getCapabilities('video').codecs.some((c) =>
+\t\t\t\t/^video\\/h264$/i.test(c.mimeType) && /(^|;)profile-level-id=f4[0-9a-f]{4}(;|$)/i.test(c.sdpFmtpLine || ''));
+\t\t} catch (e) {
+\t\t\treturn false;
+\t\t}
+\t}
+
+\tasync function fullColorDecodable(codec) {
+\t\tif (codec === 'vp9') return receiverTakesVp9FullColor();
+\t\tif (codec === 'h264') return receiverTakesH264FullColor() && await canDecodeFullColor(codec);
+\t\treturn await canDecodeFullColor(codec);
+\t}`,
+  "WebRTC H.264 fullcolor capability");
 // 断线重连归面板所有（它还要决定是否回退 WebSocket），客户端不自行刷新 iframe。
 const reload = "window.__SELKIES_RECONNECT__ ? window.__SELKIES_RECONNECT__() : location.reload();";
 await patch(webrtcPath, "console.warn('[webrtc] no video after resuming; reloading to reconnect.');\n\t\tlocation.reload();",
