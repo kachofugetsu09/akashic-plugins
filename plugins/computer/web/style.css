@@ -42,10 +42,7 @@
   cursor: pointer;
 }
 
-.computer-view button:focus-visible,
-.computer-view input:focus-visible,
-.computer-view textarea:focus-visible,
-.computer-view summary:focus-visible {
+.computer-view :where(button, input, textarea, summary):focus-visible {
   outline: 2px solid var(--ak-rule-focus);
   outline-offset: 2px;
 }
@@ -563,13 +560,13 @@
   background: var(--ak-paper-raised);
 }
 
+.computer-address[data-anonymous] {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--computer-anonymous) 45%, transparent);
+}
+
 .computer-address:focus-within {
   background: var(--ak-paper-editing);
   box-shadow: inset 0 0 0 1.5px var(--ak-rule-focus);
-}
-
-.computer-address[data-anonymous] {
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--computer-anonymous) 45%, transparent);
 }
 
 .computer-address-badge {
@@ -621,7 +618,7 @@
   text-overflow: ellipsis;
 }
 
-.computer-address-input:focus-visible {
+.computer-view .computer-address-input:focus-visible {
   outline: 0;
 }
 
