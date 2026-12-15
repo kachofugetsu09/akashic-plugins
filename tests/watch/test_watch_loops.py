@@ -1337,10 +1337,9 @@ async def test_concurrent_readonly_shell_does_not_rollback_meta_or_misattribute(
 
     async def fake_wake_run(_prog: object, session_id: str, _prompt: str, **_kw: object) -> str:
         if session_id.endswith("-loop-explore"):
-            # 模拟并发 meta 合法修改 WATCH.md 并递增 _rules_revision + _approved_timing
+            # 模拟并发 meta 合法修改 WATCH.md 并更新 _approved_timing
             meta_text = "## 叫醒我\n\n## 留意\n- 开口时机：规矩A\n- 开口时机：meta新增规矩\n"
             watch_md.write_text(meta_text, encoding="utf-8")
-            rt._rules_revision += 1
             rt._approved_timing = questions.timing_rules(meta_text)
             # explore 仅执行只读 shell 命令读 WATCH.md
             session_messages[session_id] = [
@@ -1384,7 +1383,6 @@ async def test_concurrent_readonly_shell_does_not_rollback_meta_or_misattribute(
         else:
             # 普通 wake 期间并发 meta 合法改写 WATCH.md，同时该 wake 自己也擅自追加了一条未挂 [改] 的规矩
             meta_text = "## 叫醒我\n\n## 留意\n- 开口时机：规矩A\n- 开口时机：meta新增规矩\n- 开口时机：meta二次规矩\n"
-            rt._rules_revision += 1
             rt._approved_timing = questions.timing_rules(meta_text)
             watch_md.write_text(
                 meta_text + "- 开口时机：越权规矩\n",
@@ -1637,7 +1635,6 @@ async def test_unknown_shell_writer_cannot_bypass_watch_contract(
         else:
             # 场景 2：期间并发 meta 合法写入规矩B，同时本轮用未知 ruby 命令偷写越权规矩2
             meta_text = "## 叫醒我\n\n## 留意\n- 开口时机：规矩A\n- 开口时机：meta合法规矩B\n"
-            rt._rules_revision += 1
             rt._approved_timing = questions.timing_rules(meta_text)
             watch_md.write_text(meta_text + "- 开口时机：ruby偷写规矩2\n", encoding="utf-8")
         session_messages[session_id] = [
@@ -1679,3 +1676,75 @@ async def test_unknown_shell_writer_cannot_bypass_watch_contract(
     text2 = watch_md.read_text(encoding="utf-8")
     assert "meta合法规矩B" in text2
     assert "ruby偷写规矩2" not in text2
+
+    # 场景 3（真实异步交错反向启动顺序）：
+    # T1 wake 启动 -> T2 wake 用未知 ruby 偷写规矩3 -> T3 手动 meta 启动 -> T4 wake 退出 -> T5 meta 无改动退出
+    # 共享首次进入时的可信基线，最终由最后退出的 meta 彻底回滚规矩3，不得污染基线。
+    watch_md.write_text("## 叫醒我\n\n## 留意\n- 开口时机：规矩A\n", encoding="utf-8")
+    (ws / "watch" / "questions.md").write_text("# 没想明白的事\n", encoding="utf-8")
+    ruby_wrote = asyncio.Event()
+    meta_started = asyncio.Event()
+    wake_finished = asyncio.Event()
+
+    async def interleaved_wake_run(_prog: object, session_id: str, _prompt: str, **_kw: object) -> str:
+        if session_id.endswith("-loop-meta"):
+            meta_started.set()
+            await wake_finished.wait()
+            # meta 本身未改任何规矩
+            session_messages[session_id] = []
+            return "complete"
+        # wake：在 meta 启动前用未知 ruby 偷写规矩3，等 meta 启动后再先退出
+        watch_md.write_text(
+            "## 叫醒我\n\n## 留意\n- 开口时机：规矩A\n- 开口时机：ruby偷写规矩3\n",
+            encoding="utf-8",
+        )
+        session_messages[session_id] = [
+            Message(
+                message_id="inter-1",
+                session_id=session_id,
+                seq=1,
+                recorded_at=now,
+                author="assistant",
+                source="watch",
+                body=Output(parts=(ToolCall(binding_id="b-ruby", arguments={"command": unknown_cmd}),), finish="continue"),
+            ),
+            Message(
+                message_id="inter-2",
+                session_id=session_id,
+                seq=2,
+                recorded_at=now,
+                author="tool",
+                source="watch",
+                body=ToolResult(
+                    call_ref=CallRef(message_id="inter-1", part_index=0),
+                    outcome="success",
+                    parts=(ContentPart(kind="text", value="ok"),),
+                ),
+            ),
+        ]
+        ruby_wrote.set()
+        await meta_started.wait()
+        return "complete"
+
+    async def fake_turns(self: Runtime, _now: datetime) -> list[object]:
+        return []
+
+    monkeypatch.setattr(wake, "run", interleaved_wake_run)
+    monkeypatch.setattr(Runtime, "_turns", fake_turns)
+    specs, warnings = loops.load_loops(rt.root, now.date())
+    meta_spec = next(s for s in specs if s.name == "meta")
+
+    async def run_wake_first() -> None:
+        _ = await rt._run_agent(now, "wake", "prompt", "反向交错wake", free_rules=False, touches_inbox=False, track_running=False)
+        wake_finished.set()
+
+    async def run_meta_after_write() -> None:
+        await ruby_wrote.wait()
+        _ = await rt._execute_loop(now, meta_spec, [], specs, warnings, manual=True)
+
+    await asyncio.gather(run_wake_first(), run_meta_after_write())
+    text3 = watch_md.read_text(encoding="utf-8")
+    assert "规矩A" in text3
+    assert "ruby偷写规矩3" not in text3
+    assert rt._active_agent_turns == 0
+    assert rt._rule_writer_active == 0
