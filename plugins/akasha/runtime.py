@@ -20,8 +20,8 @@ from .learning import AKASHA_LEARNING, Learning, LearningConfig
 from .application.cycle import MemoryCycle
 from .infrastructure.consumption import Consumption
 from .projection import input_features
-from .contract import ContextSource
-from .recalls import RecallRecords, context_identity, query_memory, render_materials
+from .contract import ContextSource, Recall
+from .recalls import RECALL_HEADER_BYTES, RecallRecords, context_identity, query_memory, render_materials
 from .recall_tool import FetchedMessages, RecallReference, tool_references
 
 MaterialData = Mapping[str, object]
@@ -184,15 +184,38 @@ async def prepare_materials(
     return result
 
 
+SESSION_MAX_BYTES = 60 * 1024
+
+
 async def query_inputs(
     inputs: tuple[Message, ...], snapshot: tuple[Message, ...], source: str, *, identity: str,
     cycle: MemoryCycle, state: Consumption, catalog: MessageCatalog,
     embeddings: MessageEmbeddings, learning_binding: str, learning: Learning,
     rule: LearningConfig, records: RecallRecords,
     embed_batch: Callable[[list[str]], Awaitable[list[list[float]]]], limit: int, max_chars: int,
+    max_session_bytes: int = SESSION_MAX_BYTES,
 ) -> MaterialData:
     """真实用户输入首次准备时检索并保存结果，包括未命中。"""
     session_id = snapshot[0].session_id
+    seen, used_bytes = await run_memory_job(lambda: window_state(snapshot, records))
+    remaining_bytes = max(0, max_session_bytes - used_bytes)
+    if remaining_bytes <= RECALL_HEADER_BYTES:
+        recall = Recall(
+            learning_binding=learning_binding,
+            graph_version=0,
+            source=ContextSource(session_id=session_id, source=source, through_seq=snapshot[-1].seq),
+            timestamp=datetime.now(UTC),
+            limit=limit,
+            max_chars=max_chars,
+            hits=(),
+            presented_message_ids=(),
+            presented_bytes=0,
+            active_basin_count=0,
+            pushes=0,
+            residual_l1=0.0,
+        )
+        _ = await run_memory_job(lambda: records.save(identity, recall))
+        return {}
     # 1. 空间身份必须在嵌入和写向量之前核对；历史向量只读取。
     vectors = embeddings.bind(learning.text)
     missing = await run_memory_job(lambda: [
@@ -218,10 +241,14 @@ async def query_inputs(
         cycle, state, learning_binding=learning_binding,
         text=text, dense=dense, stamp=stamp, source=origin, limit=limit,
     ))
-    seen = await run_memory_job(lambda: window_seen(snapshot, records))
     material = await run_memory_job(lambda: render_materials(
-        identity, recall, learning, catalog, max_chars=max_chars, exclude=seen,
+        identity, recall, learning, catalog, max_chars=max_chars,
+        max_bytes=remaining_bytes, exclude=seen,
     ))
+    presented_bytes = sum(
+        len(cast(str, item["text"]).encode("utf-8"))
+        for item in cast(tuple[Mapping[str, object], ...], material.get("reminders", ()))
+    )
     recall = recall.model_copy(update={
         "max_chars": max_chars,
         "presented_message_ids": tuple(
@@ -229,21 +256,23 @@ async def query_inputs(
                 cast(str, ref["ref"]) for ref in _reference_rows(material)
             )
         ),
+        "presented_bytes": presented_bytes,
     })
     _ = await run_memory_job(lambda: records.save(identity, recall))
     return material
 
 
-# 当前未压缩窗口里已经出现过的消息：窗口本身、窗口内各轮召回呈现过的、fetch_messages 读过原文的。
-# 只在首次查询时求值并随记录保存，重渲染按记录里的呈现集合，同一输入的结果不会变。
-def window_seen(snapshot: tuple[Message, ...], records: RecallRecords) -> frozenset[str]:
+# 当前未压缩窗口里已经出现过的消息与累计字节预算；压缩开启新窗口后自动重置。
+def window_state(snapshot: tuple[Message, ...], records: RecallRecords) -> tuple[frozenset[str], int]:
     seen = {message.message_id for message in snapshot}
+    used_bytes = 0
     for message in snapshot:
         body = message.body
         if is_user_input(message):
             recall = records.read(context_identity(message.session_id, message.source, message.message_id))
             if recall is not None:
                 seen.update(recall.presented_message_ids)
+                used_bytes += recall.presented_bytes
         elif isinstance(body, ToolResult) and body.outcome == "success":
             for part in body.parts:
                 if part.kind == "akasha.recall":
@@ -253,4 +282,8 @@ def window_seen(snapshot: tuple[Message, ...], records: RecallRecords) -> frozen
                         seen.update(recall.presented_message_ids)
                 elif part.kind == "akasha.fetch":
                     seen.update(FetchedMessages.model_validate_json(json.dumps(json_value(part.value))).message_ids)
-    return frozenset(seen)
+    return frozenset(seen), used_bytes
+
+
+def window_seen(snapshot: tuple[Message, ...], records: RecallRecords) -> frozenset[str]:
+    return window_state(snapshot, records)[0]

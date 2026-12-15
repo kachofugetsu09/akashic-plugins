@@ -80,6 +80,7 @@ class Recall(BaseModel):
     time_end: AwareDatetime | None = None
     hits: tuple[Hit, ...] = Field(max_length=45)
     presented_message_ids: tuple[Text, ...] = ()
+    presented_bytes: Annotated[int, Field(ge=0)] = 0
     active_basin_count: Annotated[int, Field(ge=0)]
     pushes: Annotated[int, Field(ge=0)]
     residual_l1: Annotated[FiniteFloat, Field(ge=0)]
