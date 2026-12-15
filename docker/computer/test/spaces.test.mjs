@@ -240,7 +240,7 @@ test("ComputerDriver suppresses UI events for hidden spaces and restores front o
   assert.ok(activated.length >= 1);
   assert.ok(activated.every((id) => id === "front-page"));
 
-  // 3. When foreground external focus is allowed, front is not forced back.
+  // 3. When foreground external focus is allowed, front tracks the new foreground page and is not forced back.
   activated.length = 0;
   allowExternalFocus = true;
   fakeConn.emit("event", {
@@ -249,8 +249,11 @@ test("ComputerDriver suppresses UI events for hidden spaces and restores front o
   });
   await new Promise((r) => setTimeout(r, 200));
   assert.equal(activated.length, 0);
+  assert.equal(driver.browser.screen.front, "opencli-fg");
 
   // 4. Child popup opened by a hidden background space inherits hidden state and never steals front.
+  driver.browser.screen.noteFront("front-page");
+  activated.length = 0;
   allowExternalFocus = false;
   driver.browser.hiddenTargets.add("bg-root");
   fakeConn.emit("event", {

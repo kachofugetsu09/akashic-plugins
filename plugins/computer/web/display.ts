@@ -237,11 +237,18 @@ export class ComputerDisplay extends EventTarget {
   private readonly touch = (event: Event) => {
     if (!event.isTrusted || event.type === "keyup") return;
     if (event.type === "pointerdown") this.cursor?.hide();
-    if (this.mode !== "webrtc" || !this.inputEnabled || performance.now() - this.touchedAt < 1000) return;
+    // WebRTC 点击后尽快续期租约，避免连续操作（如点登录按钮）被 1 秒节流漏掉。
+    const throttleMs = event.type === "pointerdown" ? 250 : 900;
+    if (this.mode !== "webrtc" || !this.inputEnabled || performance.now() - this.touchedAt < throttleMs) return;
     this.touchedAt = performance.now();
     void this.ctx.http.request("/api/dashboard/computer/touch", { method: "POST",
       headers: { "content-type": "application/json" }, body: JSON.stringify({ input: true }) }).catch(() => undefined);
   };
+
+  /** 切标签时立即收起上一标签残留的 Agent 光标，不等网关异步推送。 */
+  clearCursor() {
+    this.cursor?.hide();
+  }
 
   private viewport(): DOMRect | null {
     for (const element of this.frame.contentDocument?.querySelectorAll("video, #videoCanvas, #videoWorkerCanvas") ?? []) {

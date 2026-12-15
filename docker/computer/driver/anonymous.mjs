@@ -28,6 +28,8 @@ export class AnonymousBrowsers extends EventEmitter {
       this.contexts.add(browserContextId);
       const backend = new BrowserBackend(undefined, `Anonymous ${id}`, browserContextId, undefined, this.main.screen);
       instance.backend = backend;
+      backend.on("tabActivity", () => this.emit("targets"));
+      backend.on("cursor", (state) => this.emit("cursor", state));
       await backend.start();
       this.emit("targets");
       backend.on("event", onEvent);

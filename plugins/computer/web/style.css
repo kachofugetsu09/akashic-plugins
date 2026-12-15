@@ -1,14 +1,25 @@
-/* 浏览器面板。颜色跟随宿主 color-scheme：插件自有的语义色用 light-dark() 在这里定义一次。
-   画面贴边铺满（参考 Cursor）；"谁在操作"画成压在画面上的内圈，不占位置，切换时远端屏幕尺寸不变：
-   匿名标签是靛紫内圈；你在操作是橙色内圈；Agent 在用是蓝色微光。 */
+/* 浏览器面板：Chrome 原生操作直觉 + ego(lite) 克制视觉语言。
+   颜色跟随宿主 color-scheme；插件自有语义色用 light-dark() 在此定义一次。
+   画面贴边铺满；Agent 边界微光与底缘晕影仅在操作当前页时柔和浮现，不改变远端屏幕尺寸。 */
 .computer-view {
   --computer-ok: light-dark(rgb(47 93 58), rgb(136 190 146));
-  --computer-busy: light-dark(rgb(27 54 93), rgb(150 180 226));
   --computer-warn: light-dark(rgb(116 94 0), rgb(220 196 96));
   --computer-error: light-dark(rgb(150 48 40), rgb(232 140 128));
   --computer-anonymous: light-dark(rgb(107 106 100), rgb(176 174 167));
   --computer-on-anonymous: light-dark(rgb(255 255 255), rgb(20 20 19));
   --computer-agent: light-dark(rgb(37 99 205), rgb(98 150 236));
+  --computer-mono-0-fg: light-dark(rgb(30 78 140), rgb(146 186 242));
+  --computer-mono-0-bg: light-dark(rgb(37 99 205 / 12%), rgb(98 150 236 / 18%));
+  --computer-mono-1-fg: light-dark(rgb(38 100 66), rgb(138 202 162));
+  --computer-mono-1-bg: light-dark(rgb(47 125 78 / 12%), rgb(118 190 146 / 18%));
+  --computer-mono-2-fg: light-dark(rgb(132 76 28), rgb(228 176 122));
+  --computer-mono-2-bg: light-dark(rgb(168 98 34 / 12%), rgb(220 162 104 / 18%));
+  --computer-mono-3-fg: light-dark(rgb(106 58 136), rgb(196 156 226));
+  --computer-mono-3-bg: light-dark(rgb(126 70 162 / 12%), rgb(186 140 218 / 18%));
+  --computer-mono-4-fg: light-dark(rgb(138 56 64), rgb(232 148 156));
+  --computer-mono-4-bg: light-dark(rgb(164 66 76 / 12%), rgb(222 132 140 / 18%));
+  --computer-mono-5-fg: light-dark(rgb(34 102 114), rgb(134 198 208));
+  --computer-mono-5-bg: light-dark(rgb(40 124 138 / 12%), rgb(118 186 198 / 18%));
   --computer-screen: rgb(18 18 18);
   --computer-ease: cubic-bezier(0.2, 0, 0, 1);
 
@@ -32,6 +43,7 @@
 }
 
 .computer-view button:focus-visible,
+.computer-view input:focus-visible,
 .computer-view textarea:focus-visible,
 .computer-view summary:focus-visible {
   outline: 2px solid var(--ak-rule-focus);
@@ -48,7 +60,7 @@
   flex: 0 0 auto;
   fill: none;
   stroke: currentColor;
-  stroke-width: 1.5;
+  stroke-width: 1.55;
   stroke-linecap: round;
   stroke-linejoin: round;
 }
@@ -62,39 +74,60 @@
   white-space: nowrap;
 }
 
-/* ───── 头部：标签条 · 工具，下一行是当前标签的地址 ───── */
+/* ───── 头部两行：Chrome 标签条 + 无缝衔接的导航地址栏 ───── */
 .computer-head {
   position: relative;
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  column-gap: 6px;
+  flex-direction: column;
   min-width: 0;
-  padding: 4px 6px 0;
   border-block-end: 1px solid var(--ak-rule-subtle);
   background: var(--ak-paper-sheet);
 }
 
-/* 标签条：本地绘制，横向滚动，不换行；选中的标签与下方地址栏连成一片 */
-/* 标签条按内容收缩，“+”紧跟最后一个标签（像 Chrome），工具靠右 */
+.computer-tabstrip {
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  min-width: 0;
+  padding: 5px 6px 0;
+}
+
+/* 标签条：横向滚动、滚轮可横滚、边缘溢出渐隐提示；选中标签直接融进下方导航栏 */
 .computer-tabs {
   display: flex;
   flex: 0 1 auto;
-  gap: 2px;
+  align-items: flex-end;
+  gap: 1px;
   min-width: 0;
   overflow-x: auto;
   scrollbar-width: none;
 }
 
+.computer-tabs[data-overflow-left]:not([data-overflow-right]) {
+  mask-image: linear-gradient(to right, transparent 0, rgb(0 0 0) 20px, rgb(0 0 0) 100%);
+}
+
+.computer-tabs[data-overflow-right]:not([data-overflow-left]) {
+  padding-inline-end: 6px;
+  mask-image: linear-gradient(to right, rgb(0 0 0) 0, rgb(0 0 0) calc(100% - 26px), transparent 100%);
+}
+
+.computer-tabs[data-overflow-left][data-overflow-right] {
+  padding-inline-end: 6px;
+  mask-image: linear-gradient(to right, transparent 0, rgb(0 0 0) 20px, rgb(0 0 0) calc(100% - 26px), transparent 100%);
+}
+
 .computer-tab {
+  position: relative;
   display: inline-flex;
-  flex: 0 1 12rem;
+  flex: 0 1 13rem;
   align-items: center;
   gap: 6px;
-  min-width: 4.5rem;
-  height: 30px;
-  padding-inline: 10px 4px;
-  border-radius: var(--ak-radius-sm);
+  min-width: 7.25rem;
+  height: 32px;
+  padding-inline: 10px 8px;
+  border-start-start-radius: var(--ak-radius-sm);
+  border-start-end-radius: var(--ak-radius-sm);
   color: var(--ak-ink-secondary);
   background: transparent;
   font-size: 0.8125rem;
@@ -103,15 +136,158 @@
   transition: background-color 120ms var(--computer-ease), color 120ms var(--computer-ease);
 }
 
-.computer-tab-label { flex: 1 1 auto; }
+/* 非活跃标签之间的细分隔线（Chrome 经典视觉节律，紧邻选中或悬停标签时隐藏） */
+.computer-tab:not([aria-selected="true"]):not(:last-child)::after {
+  position: absolute;
+  inset-inline-end: -1px;
+  inset-block: 8px;
+  width: 1px;
+  background: var(--ak-rule-default);
+  content: "";
+  opacity: 0.7;
+  pointer-events: none;
+  transition: opacity 100ms var(--computer-ease);
+}
 
-/* 关闭按钮：选中或悬停的标签才露出，触屏常显 */
+.computer-tab:hover::after,
+.computer-tab:has(+ .computer-tab[aria-selected="true"])::after,
+.computer-tab:has(+ .computer-tab:hover)::after {
+  opacity: 0;
+}
+
+.computer-tab[aria-selected="true"] {
+  z-index: 1;
+  padding-inline-end: 6px;
+  color: var(--ak-ink-primary);
+  background: var(--ak-paper-canvas);
+  box-shadow: inset 1px 0 0 var(--ak-rule-subtle), inset -1px 0 0 var(--ak-rule-subtle), inset 0 1px 0 var(--ak-rule-subtle);
+}
+
+/* 正在被 Akashic 操作的标签：克制淡蓝底 + 图标右下角呼吸蓝点，不叠加多余顶条 */
+.computer-tab[data-operating] {
+  color: var(--ak-ink-primary);
+  background: color-mix(in srgb, var(--computer-agent) 9%, transparent);
+}
+
+.computer-tab[data-operating][aria-selected="true"] {
+  background: color-mix(in srgb, var(--computer-agent) 10%, var(--ak-paper-canvas));
+}
+
+.computer-tab[data-anonymous][aria-selected="true"] {
+  box-shadow: inset 0 2px 0 var(--computer-anonymous), inset 1px 0 0 var(--ak-rule-subtle), inset -1px 0 0 var(--ak-rule-subtle);
+}
+
+.computer-tab-icon-wrap {
+  position: relative;
+  display: inline-grid;
+  width: 16px;
+  height: 16px;
+  flex: 0 0 auto;
+  place-items: center;
+}
+
+.computer-tab-icon {
+  display: inline-grid;
+  width: 16px;
+  height: 16px;
+  flex: 0 0 auto;
+  place-items: center;
+}
+
+.computer-site-icon {
+  position: relative;
+  display: inline-grid;
+  width: 16px;
+  height: 16px;
+  flex: 0 0 auto;
+  place-items: center;
+}
+
+.computer-site-icon .computer-icon {
+  width: 14px;
+  height: 14px;
+  color: var(--ak-ink-muted);
+}
+
+.computer-site-icon[data-kind="anonymous"] .computer-icon {
+  color: var(--computer-anonymous);
+}
+
+.computer-monogram {
+  display: inline-grid;
+  width: 16px;
+  height: 16px;
+  place-items: center;
+  border-radius: var(--ak-radius-xs);
+  font-size: 0.625rem;
+  font-weight: 600;
+  line-height: 1;
+  color: var(--ak-ink-secondary);
+  background: color-mix(in srgb, var(--ak-ink-primary) 9%, transparent);
+}
+
+.computer-monogram[data-tone="0"] { color: var(--computer-mono-0-fg); background: var(--computer-mono-0-bg); }
+.computer-monogram[data-tone="1"] { color: var(--computer-mono-1-fg); background: var(--computer-mono-1-bg); }
+.computer-monogram[data-tone="2"] { color: var(--computer-mono-2-fg); background: var(--computer-mono-2-bg); }
+.computer-monogram[data-tone="3"] { color: var(--computer-mono-3-fg); background: var(--computer-mono-3-bg); }
+.computer-monogram[data-tone="4"] { color: var(--computer-mono-4-fg); background: var(--computer-mono-4-bg); }
+.computer-monogram[data-tone="5"] { color: var(--computer-mono-5-fg); background: var(--computer-mono-5-bg); }
+
+.computer-favicon {
+  position: absolute;
+  inset: 1px;
+  width: 14px;
+  height: 14px;
+  border-radius: 2px;
+  object-fit: contain;
+  opacity: 0;
+  transition: opacity 120ms var(--computer-ease);
+}
+
+.computer-site-icon[data-loaded="1"] .computer-favicon {
+  opacity: 1;
+}
+
+.computer-site-icon[data-loaded="1"] .computer-monogram {
+  opacity: 0;
+}
+
+.computer-tab-live {
+  position: absolute;
+  inset-inline-end: -3px;
+  inset-block-end: -2px;
+  width: 8px;
+  height: 8px;
+  box-sizing: border-box;
+  border: 1.5px solid var(--ak-paper-sheet);
+  border-radius: 50%;
+  background: var(--computer-agent);
+  pointer-events: none;
+}
+
+.computer-tab[aria-selected="true"] .computer-tab-live {
+  border-color: var(--ak-paper-canvas);
+}
+
+.computer-tab-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 关闭按钮：仅在选中、悬停、聚焦或触屏时占位并露出，非活跃标签把宽度让给标题 */
 .computer-tab-close.computer-icon-button {
   width: 20px;
   height: 20px;
   margin-inline-start: auto;
-  border-radius: var(--ak-radius-xs);
+  border-radius: var(--ak-radius-full);
   opacity: 0;
+}
+
+.computer-tab:not([aria-selected="true"]):not(:hover):not(:focus-within) .computer-tab-close.computer-icon-button {
+  display: none;
 }
 
 .computer-tab-close .computer-icon { width: 12px; height: 12px; }
@@ -122,73 +298,306 @@
   opacity: 1;
 }
 
-.computer-new-tab { flex: 0 0 auto; }
-.computer-fullscreen { margin-inline-start: auto; }
-
-.computer-tab[aria-selected="true"] {
-  color: var(--ak-ink-primary);
-  background: var(--ak-paper-raised);
-}
-
-.computer-tab .computer-icon { width: 14px; height: 14px; }
-.computer-tab[data-anonymous] .computer-icon { color: var(--computer-anonymous); }
-
-/* Agent 打开的标签：标题前一个蓝点 */
-.computer-tab-agent {
-  width: 6px;
-  height: 6px;
-  flex: 0 0 auto;
-  border-radius: 50%;
-  background: var(--computer-agent);
-}
-
-.computer-tab-label {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .computer-tab:focus-visible {
   outline: 2px solid var(--ak-rule-focus);
   outline-offset: -2px;
 }
 
-/* 导航行：后退、前进、刷新和地址栏；kiosk 模式的 Chromium 没有自己的地址栏 */
+.computer-new-tab {
+  flex: 0 0 auto;
+  align-self: center;
+  margin-inline-start: 6px;
+  margin-block-end: 2px;
+}
+
+.computer-tabstrip-end {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  align-self: center;
+  gap: 4px;
+  margin-inline-start: auto;
+  margin-block-end: 2px;
+  padding-inline-start: 6px;
+}
+
+/* 右上角 Chrome 式“全部标签页”切换钮 */
+.computer-switcher-toggle {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-width: 30px;
+  height: 26px;
+  padding-inline: 9px;
+  border: 0;
+  border-radius: var(--ak-radius-full);
+  color: var(--ak-ink-secondary);
+  background: color-mix(in srgb, var(--ak-ink-primary) 7%, transparent);
+  font-size: 0.75rem;
+  font-weight: 500;
+  line-height: 1;
+  transition: background-color 120ms var(--computer-ease), color 120ms var(--computer-ease);
+}
+
+.computer-switcher-toggle:focus-visible {
+  outline-offset: -1px;
+}
+
+.computer-switcher-toggle .computer-icon {
+  width: 13px;
+  height: 13px;
+  display: block;
+}
+
+.computer-switcher-toggle[aria-expanded="true"] {
+  color: var(--ak-ink-primary);
+  background: var(--ak-paper-raised);
+}
+
+.computer-switcher-toggle[data-agent-bg] {
+  color: var(--computer-agent);
+  background: color-mix(in srgb, var(--computer-agent) 13%, transparent);
+}
+
+.computer-switcher-count {
+  font-variant-numeric: tabular-nums;
+  font-size: 0.6875rem;
+  line-height: 1;
+}
+
+.computer-switcher-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--computer-agent);
+}
+
+/* ───── 全部标签页浮层（Chrome Tab Search 直觉） ───── */
+.computer-switcher {
+  position: absolute;
+  z-index: 7;
+  inset-block-start: 38px;
+  inset-inline-end: 8px;
+  display: flex;
+  flex-direction: column;
+  width: min(21rem, calc(100% - 16px));
+  max-block-size: min(32rem, 75vh);
+  padding: 8px;
+  border: 1px solid var(--ak-rule-default);
+  border-radius: var(--ak-radius-md);
+  color: var(--ak-ink-primary);
+  background: var(--ak-paper-sheet);
+  box-shadow: var(--ak-elevation-float);
+}
+
+.computer-switcher-search {
+  box-sizing: border-box;
+  width: 100%;
+  height: 32px;
+  margin-block-end: 10px;
+  padding-inline: 10px;
+  border: 1px solid var(--ak-rule-default);
+  border-radius: var(--ak-radius-sm);
+  color: var(--ak-ink-primary);
+  background: var(--ak-paper-editing);
+  font: inherit;
+  font-size: 0.8125rem;
+}
+
+.computer-view .computer-switcher-search:focus-visible {
+  border-color: var(--ak-rule-focus);
+  outline: 0;
+  box-shadow: 0 0 0 1px var(--ak-rule-focus);
+}
+
+.computer-switcher-search::placeholder {
+  color: var(--ak-ink-muted);
+}
+
+.computer-switcher-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-height: 0;
+  padding-block-end: 6px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
+.computer-switcher-group {
+  padding: 6px 8px 3px;
+  color: var(--ak-ink-muted);
+  font-size: 0.6875rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.computer-switcher-item {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  border-radius: var(--ak-radius-sm);
+  transition: background-color 100ms var(--computer-ease);
+}
+
+.computer-switcher-item[data-selected] {
+  background: var(--ak-paper-raised);
+}
+
+.computer-switcher-item[data-operating] {
+  background: color-mix(in srgb, var(--computer-agent) 10%, transparent);
+}
+
+.computer-switcher-row {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  min-height: 36px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: var(--ak-radius-sm);
+  background: transparent;
+  text-align: start;
+}
+
+.computer-switcher-icon {
+  display: inline-grid;
+  width: 16px;
+  height: 16px;
+  flex: 0 0 auto;
+  place-items: center;
+}
+
+.computer-switcher-meta {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-width: 0;
+  gap: 1px;
+}
+
+.computer-switcher-title {
+  overflow: hidden;
+  color: var(--ak-ink-primary);
+  font-size: 0.8125rem;
+  line-height: 1.25;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.computer-switcher-sub {
+  overflow: hidden;
+  color: var(--ak-ink-muted);
+  font-size: 0.75rem;
+  line-height: 1.2;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.computer-switcher-sub.is-operating {
+  color: var(--computer-agent);
+  font-weight: 500;
+}
+
+.computer-switcher-check {
+  display: inline-grid;
+  place-items: center;
+  color: var(--ak-ink-secondary);
+}
+
+.computer-switcher-check .computer-icon {
+  width: 14px;
+  height: 14px;
+}
+
+.computer-switcher-close.computer-icon-button {
+  width: 24px;
+  height: 24px;
+  margin-inline-end: 4px;
+  border-radius: var(--ak-radius-full);
+  opacity: 0.55;
+}
+
+.computer-switcher-close .computer-icon {
+  width: 12px;
+  height: 12px;
+}
+
+.computer-switcher-empty {
+  padding: 18px 10px;
+  color: var(--ak-ink-muted);
+  font-size: 0.8125rem;
+  text-align: center;
+}
+
+/* ───── 导航与 Chrome 胶囊地址栏 ───── */
 .computer-bar {
   display: flex;
-  flex: 1 0 100%;
   align-items: center;
   gap: 2px;
   min-width: 0;
-  padding: 4px 0;
+  padding: 5px 6px;
+  background: var(--ak-paper-canvas);
 }
 
-.computer-address[data-anonymous] {
-  box-shadow: inset 3px 0 0 var(--computer-anonymous);
-}
-
-/* 地址栏平时是一行字，悬停才有底色，聚焦时变成输入框（参考 Cursor） */
 .computer-address {
   display: inline-flex;
   flex: 1 1 auto;
   align-items: center;
+  gap: 6px;
   min-width: 0;
-  height: 28px;
-  margin-inline: 4px 2px;
-  padding-inline-start: 8px;
-  border-radius: var(--ak-radius-sm);
+  height: 30px;
+  margin-inline: 4px;
+  padding-inline: 10px 4px;
+  border-radius: var(--ak-radius-full);
   color: var(--ak-ink-secondary);
-  background: transparent;
-  /* 聚焦描边直接出现，只有底色过渡 */
+  background: var(--ak-paper-quiet);
   transition: background-color 120ms var(--computer-ease);
 }
 
-.computer-address:hover { background: var(--ak-paper-raised); }
+.computer-address:hover {
+  background: var(--ak-paper-raised);
+}
 
 .computer-address:focus-within {
   background: var(--ak-paper-editing);
-  box-shadow: 0 0 0 1px var(--ak-rule-focus);
+  box-shadow: inset 0 0 0 1.5px var(--ak-rule-focus);
+}
+
+.computer-address[data-anonymous] {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--computer-anonymous) 45%, transparent);
+}
+
+.computer-address-badge {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 4px;
+  color: var(--ak-ink-muted);
+  font-size: 0.75rem;
+}
+
+.computer-address-badge .computer-icon {
+  width: 14px;
+  height: 14px;
+}
+
+.computer-address-badge[data-kind="anonymous"] {
+  padding: 1px 6px 1px 4px;
+  border-radius: var(--ak-radius-full);
+  color: var(--computer-on-anonymous);
+  background: var(--computer-anonymous);
+  font-size: 0.6875rem;
+  font-weight: 500;
+}
+
+.computer-address-badge[data-kind="anonymous"] .computer-icon {
+  width: 12px;
+  height: 12px;
 }
 
 .computer-address-field {
@@ -212,13 +621,17 @@
   text-overflow: ellipsis;
 }
 
+.computer-address-input:focus-visible {
+  outline: 0;
+}
+
 /* 显示层与输入框同位同字号；编辑时隐藏，输入框的字才露出来 */
 .computer-address-shown {
   position: absolute;
   inset: 0;
   overflow: hidden;
   font-size: 0.8125rem;
-  line-height: 28px;
+  line-height: 30px;
   text-overflow: ellipsis;
   white-space: nowrap;
   pointer-events: none;
@@ -233,14 +646,15 @@
 .computer-address-input:disabled { color: var(--ak-ink-secondary); cursor: not-allowed; }
 
 .computer-icon-button:disabled {
-  opacity: 0.4;
+  opacity: 0.38;
   cursor: not-allowed;
 }
 
-/* 地址上的复制与外部打开：悬停或键盘进入时才露出，触屏常显 */
+/* 地址栏内复制与外部打开：悬停或键盘进入时才露出，触屏常显 */
 .computer-address .computer-icon-button {
   width: 24px;
   height: 24px;
+  border-radius: var(--ak-radius-full);
   opacity: 0;
 }
 
@@ -252,6 +666,7 @@
 .computer-actions {
   display: flex;
   flex: 0 0 auto;
+  align-items: center;
   gap: 2px;
 }
 
@@ -262,9 +677,14 @@
   place-items: center;
   padding: 0;
   border: 0;
-  border-radius: var(--ak-radius-sm);
+  border-radius: var(--ak-radius-full);
   color: var(--ak-ink-secondary);
   background: transparent;
+  transition: background-color 120ms var(--computer-ease), color 120ms var(--computer-ease), opacity 120ms var(--computer-ease);
+}
+
+.computer-icon-button:focus-visible {
+  outline-offset: -1px;
 }
 
 .computer-icon-button[aria-expanded="true"] {
@@ -272,18 +692,16 @@
   background: var(--ak-paper-raised);
 }
 
-.computer-more { display: none; }
-
 .computer-menu {
   position: absolute;
-  z-index: 6;
+  z-index: 7;
   inset-block-start: calc(100% + 4px);
   inset-inline-end: 6px;
   display: grid;
-  min-width: 11rem;
+  min-width: 11.5rem;
   padding: 4px;
   border: 1px solid var(--ak-rule-default);
-  border-radius: var(--ak-radius-sm);
+  border-radius: var(--ak-radius-md);
   background: var(--ak-paper-sheet);
   box-shadow: var(--ak-elevation-float);
 }
@@ -296,31 +714,38 @@
   background: transparent;
   font-size: 0.8125rem;
   text-align: start;
+  transition: background-color 100ms var(--computer-ease), color 100ms var(--computer-ease);
 }
 
 .computer-menu-item:focus-visible {
   outline-offset: -2px;
 }
 
-/* ───── 状态胶囊：浮在画面上沿，说明谁在操作 + 唯一主操作 ───── */
+/* ───── 状态胶囊：贴底浮现（参考 ego(lite) / Atlas），不遮挡网页顶栏与登录入口 ───── */
 .computer-status {
   position: absolute;
   z-index: 4;
-  inset-block-start: 10px;
+  inset-block-end: max(16px, env(safe-area-inset-bottom));
   inset-inline-start: 50%;
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  max-width: calc(100% - 32px);
-  min-height: 32px;
-  padding: 3px 3px 3px 12px;
-  border: 1px solid var(--ak-rule-default);
+  gap: 7px;
+  max-width: calc(100% - 28px);
+  min-height: 30px;
+  padding: 3px 11px 3px 12px;
+  border: 1px solid color-mix(in srgb, var(--ak-ink-primary) 16%, transparent);
   border-radius: var(--ak-radius-full);
-  background: var(--ak-paper-sheet);
+  background: color-mix(in srgb, var(--ak-paper-editing) 94%, transparent);
+  backdrop-filter: blur(10px);
   box-shadow: var(--ak-elevation-float);
-  font-size: 0.8125rem;
+  font-size: 0.75rem;
   white-space: nowrap;
   translate: -50% 0;
+  transition: scale 240ms var(--computer-ease), border-color 240ms var(--computer-ease), opacity 200ms var(--computer-ease);
+}
+
+.computer-status:has(.computer-action:not([hidden])) {
+  padding-inline-end: 5px;
 }
 
 .computer-status-dot {
@@ -332,17 +757,21 @@
 }
 
 .computer-status[data-tone="ok"] .computer-status-dot { background: var(--computer-ok); }
-.computer-status[data-tone="busy"] .computer-status-dot { background: var(--computer-busy); }
+.computer-status[data-tone="busy"] .computer-status-dot { background: var(--computer-agent); }
 .computer-status[data-tone="warn"] .computer-status-dot { background: var(--computer-warn); }
 .computer-status[data-tone="error"] .computer-status-dot { background: var(--computer-error); }
 
 .computer-status-title {
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
   font-weight: 600;
+  text-overflow: ellipsis;
 }
 
 .computer-status-detail {
   min-width: 0;
+  max-width: 15rem;
   overflow: hidden;
   color: var(--ak-ink-secondary);
   font-size: 0.75rem;
@@ -350,9 +779,14 @@
 }
 
 .computer-status .computer-action {
-  min-height: 26px;
-  padding-inline: 12px;
+  flex: 0 0 auto;
+  min-height: 24px;
+  padding-inline: 10px;
+  border-color: var(--ak-rule-strong);
   border-radius: var(--ak-radius-full);
+  background: var(--ak-paper-sheet);
+  font-size: 0.75rem;
+  font-weight: 500;
 }
 
 .computer-action {
@@ -386,28 +820,23 @@
   cursor: not-allowed;
 }
 
-/* 画面被挡住时点它：胶囊轻轻放大并描蓝，随后回落（插件样式不能声明 @keyframes，用过渡实现） */
-.computer-status {
-  transition: scale 260ms var(--computer-ease), border-color 260ms var(--computer-ease);
-}
-
 .computer-status.computer-nudge {
   border-color: var(--computer-agent);
-  scale: 1.06;
+  scale: 1.05;
   transition-duration: 80ms;
 }
 
-/* 画面被挡住时点它：画面上闪一层淡灰和内描边再淡出（Cursor 的锁定反馈） */
+/* 画面被单步挡住时点它：轻闪内描边提示马上释放 */
 .computer-frame::after {
   position: absolute;
   z-index: 3;
   inset: 0;
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ak-color-shadow) 25%, transparent);
-  background: hsl(0 0% 50% / 0.08);
+  background: hsl(0 0% 50% / 0.06);
   content: "";
   opacity: 0;
   pointer-events: none;
-  transition: opacity 500ms var(--computer-ease);
+  transition: opacity 450ms var(--computer-ease);
 }
 
 .computer-frame.computer-nudge::after {
@@ -420,7 +849,7 @@
   transition: transform 600ms var(--computer-ease);
 }
 
-/* 空白页引导：压在远端白页上，深色字，不接收点击 */
+/* 空白页引导：克制的 Chrome 新标签页留白感，不接收点击 */
 .computer-blank {
   position: absolute;
   z-index: 1;
@@ -436,10 +865,10 @@
   pointer-events: none;
 }
 
-.computer-blank .computer-icon { width: 40px; height: 40px; margin-block-end: 6px; stroke-width: 1.2; opacity: 0.6; }
-.computer-blank strong { color: rgb(32 33 36); font-size: 1rem; font-weight: 600; }
+.computer-blank .computer-icon { width: 36px; height: 36px; margin-block-end: 4px; stroke-width: 1.25; opacity: 0.45; }
+.computer-blank strong { color: rgb(32 33 36); font-size: 0.9375rem; font-weight: 600; }
 
-/* ───── 画面区：贴边的画面 + 内圈 + 遮罩 ───── */
+/* ───── 画面区：贴边铺满 + ego(lite) 柔和蓝边与底缘晕影 ───── */
 .computer-stage {
   position: relative;
   display: grid;
@@ -453,8 +882,7 @@
   min-height: 0;
 }
 
-/* 内圈压在画面上、不接收点击；尺寸固定为 0 占位，状态切换不改变画面大小。
-   内圈随状态直接切换：box-shadow 过渡每帧重画整块画面边缘。 */
+/* 匿名页静态边框：中性灰蓝细描边，不占布局尺寸 */
 .computer-frame::before {
   position: absolute;
   z-index: 3;
@@ -464,27 +892,45 @@
 }
 
 .computer-frame[data-frame="anonymous"]::before {
-  box-shadow: inset 0 0 0 3px color-mix(in srgb, var(--computer-anonymous) 70%, transparent);
+  box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--computer-anonymous) 65%, transparent);
 }
 
-/* Agent 正在操作：内侧一层静态蓝色微光，不闪烁 */
-.computer-frame[data-agent]::before {
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--computer-agent) 60%, transparent),
-    inset 0 0 18px color-mix(in srgb, var(--computer-agent) 28%, transparent);
+/* ego(lite) 风格：仅在 Agent 操作当前前台标签时，以纯合成 opacity 柔和浮现与淡出；收紧扩散半径，避免白底网页边缘发雾 */
+.computer-agent-aura {
+  position: absolute;
+  z-index: 3;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0;
+  box-shadow:
+    inset 0 0 0 1.5px color-mix(in srgb, var(--computer-agent) 48%, transparent),
+    inset 0 0 12px color-mix(in srgb, var(--computer-agent) 12%, transparent);
+  /* deslop-ignore-next-line 06 */
+  background: linear-gradient(to top, color-mix(in srgb, var(--computer-agent) 9%, transparent) 0%, transparent 48px);
+  transition: opacity 320ms var(--computer-ease);
+}
+
+.computer-frame[data-agent] .computer-agent-aura {
+  opacity: 1;
+  transition-duration: 180ms;
 }
 
 .computer-toast {
   position: absolute;
-  z-index: 4;
-  inset-block-end: 22px;
+  z-index: 5;
+  inset-block-end: 18px;
   inset-inline-start: 50%;
-  padding: 4px 12px;
+  padding: 5px 12px;
   border-radius: var(--ak-radius-full);
   color: var(--ak-paper-canvas);
   background: var(--ak-ink-primary);
   font-size: 0.75rem;
   translate: -50% 0;
   pointer-events: none;
+}
+
+.computer-stage[data-has-status] .computer-toast {
+  inset-block-end: 54px;
 }
 
 .computer-toast:empty { display: none; }
@@ -502,7 +948,6 @@
   overflow: hidden !important;
 }
 
-/* 焦点进了画面就是在用这个网页：不画外框，网页自己的焦点样式就是提示（同本地浏览器与 Cursor） */
 .computer-screen:focus-visible,
 .computer-screen canvas:focus-visible {
   outline: 0;
@@ -680,8 +1125,7 @@
   font-size: 0.75rem;
 }
 
-/* ───── Agent 光标：参照 cua-driver cua.default ─────
-   会话色指针 + 白描边；名字徽章 2 秒后收成圆点。运动在 agent-cursor.ts。 */
+/* ───── Agent 光标：参照 cua-driver cua.default ───── */
 .computer-agent-layer {
   position: absolute;
   inset: 0;
@@ -807,10 +1251,16 @@
 
 @media (hover: hover) {
   .computer-tab:not([aria-selected="true"]):hover,
+  .computer-switcher-toggle:hover,
+  .computer-switcher-item:not([data-selected]):not([data-operating]):hover,
   .computer-menu-item:hover,
   .computer-icon-button:hover {
     color: var(--ak-ink-primary);
     background: color-mix(in srgb, currentColor 8%, transparent);
+  }
+
+  .computer-switcher-item:hover .computer-switcher-close {
+    opacity: 1;
   }
 
   .computer-action:not(:disabled):hover {
@@ -819,43 +1269,47 @@
 }
 
 @media (hover: none) {
+  /* 触屏上非选中标签只展示图标与标题（选中后露出关闭钮，切换器里可随时关任意标签），避免 44px 关闭区挤没标题。 */
   .computer-address .computer-icon-button,
-  .computer-tab-close.computer-icon-button { opacity: 1; }
+  .computer-tab[aria-selected="true"] .computer-tab-close.computer-icon-button,
+  .computer-switcher-close.computer-icon-button { opacity: 1; }
 }
 
-/* 按面板宽度逐级收起：先收说明和地址上的小按钮，再把截图、全屏收进 ⋮；地址栏始终保留 */
+/* 按面板宽度逐级收起：保留地址栏、剪贴板、全部标签页切换与 ⋮ 菜单始终可达 */
 @container computer (max-width: 34rem) {
   .computer-address .computer-icon-button { display: none; }
   .computer-wide { display: none; }
-  .computer-more { display: inline-grid; }
-  .computer-tab { flex-basis: 8rem; }
-  .computer-status-detail { display: none; }
+  .computer-tab { flex-basis: 8.5rem; min-width: 6rem; }
+  .computer-status-detail { max-width: 9rem; }
 }
 
 @container computer (max-width: 24rem) {
-  .computer-tabs { max-width: calc(100% - 50px); }
   .computer-bar { flex-wrap: wrap; }
-  .computer-address { order: -1; flex-basis: 100%; margin-inline: 2px; }
+  .computer-address { order: -1; flex-basis: 100%; margin-inline: 2px; margin-block-end: 2px; }
   .computer-actions { margin-inline-start: auto; }
+  .computer-status-detail { display: none; }
 }
 
 @media (max-width: 38rem) {
-  .computer-clipboard { inset-inline: 8px; width: auto; }
+  .computer-clipboard,
+  .computer-switcher { inset-inline: 8px; width: auto; }
 }
 
-/* 触控（不论宽度）：可点区域至少 44px；胶囊里的"接管"保持紧凑外观，用伪元素扩大点击区 */
+/* 触控（不论宽度）：可点区域至少 44px */
 @media (pointer: coarse) {
   .computer-icon-button,
   .computer-address .computer-icon-button,
-  .computer-tab-close.computer-icon-button { flex-shrink: 0; width: 44px; height: 44px; }
+  .computer-tab-close.computer-icon-button,
+  .computer-switcher-toggle,
+  .computer-switcher-close.computer-icon-button { flex-shrink: 0; min-width: 44px; height: 44px; }
   .computer-address { height: 44px; }
   .computer-address-input,
   .computer-address-shown { font-size: 1rem; }
   .computer-address-shown { line-height: 44px; }
   .computer-tab,
+  .computer-switcher-row,
   .computer-menu-item { min-height: 44px; }
   .computer-status .computer-action { position: relative; }
-  /* 伪元素以 padding box 为基准，按中心定位并固定尺寸，不受边框厚度影响 */
   .computer-status .computer-action::after {
     position: absolute;
     top: 50%;

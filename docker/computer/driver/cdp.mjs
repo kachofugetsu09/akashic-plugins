@@ -87,22 +87,160 @@ class CdpConnection extends EventEmitter {
 
 export const SPACE_SENTINEL_URL = "about:blank#akashic-space";
 
-/** 每个标签都是同一块屏幕上的窗口：新窗口铺满屏幕，观看者正在看的窗口始终留在最前。 */
+const OPERATING_TAIL_MS = 600;
+const FAVICON_CACHE_TTL_MS = 2500;
+const sharedFaviconCaches = new Map();
+
+function getSharedFaviconCache(endpointUrl) {
+  let cache = sharedFaviconCaches.get(endpointUrl);
+  if (!cache) {
+    cache = { entries: new Map(), fetchedAt: 0, inflight: null };
+    sharedFaviconCaches.set(endpointUrl, cache);
+  }
+  return cache;
+}
+
+function actionKindForCdp(method, commandParams = {}) {
+  if (method === "Input.dispatchMouseEvent" || method === "Input.emulateTouchFromMouseEvent") {
+    if (commandParams.type === "mouseWheel") return "scrolling";
+    if (commandParams.type === "mousePressed" || commandParams.type === "mouseReleased") return "clicking";
+    return "";
+  }
+  if (method === "Input.dispatchTouchEvent") return "clicking";
+  if (method === "Input.dispatchKeyEvent" || method === "Input.insertText") return "typing";
+  if (method === "Page.navigate" || method === "Page.reload" || method === "Page.navigateToHistoryEntry") return "navigating";
+  if (method === "Page.captureScreenshot" || method.startsWith("Accessibility.") || method.startsWith("DOM.")) {
+    return "reading";
+  }
+  if (method === "Runtime.evaluate") return "working";
+  return "";
+}
+
+function safeFaviconUrl(value) {
+  if (typeof value !== "string" || value.length === 0 || value.length > 2048) return "";
+  if (/^data:image\/(png|jpeg|jpg|webp|gif|x-icon|vnd\.microsoft\.icon);/i.test(value)) return value;
+  try {
+    const parsed = new URL(value);
+    // 仅允许 https 与白名单 data URL，避免 HTTPS 面板出现混合内容告警。
+    if (parsed.protocol === "https:") return parsed.href;
+  } catch {
+    return "";
+  }
+  return "";
+}
+
+function faviconMatchesPage(cachedPageUrl, currentUrl) {
+  if (!cachedPageUrl || !currentUrl) return true;
+  if (cachedPageUrl === currentUrl) return true;
+  try {
+    return new URL(cachedPageUrl).origin === new URL(currentUrl).origin;
+  } catch {
+    return false;
+  }
+}
+
+/** 每个标签都是同一块屏幕上的窗口：新窗口铺满屏幕，记录焦点版本、历史与 opener 以符合 Chromium 切回直觉。 */
 export class Screen {
   front = null;
-  // 全屏会把窗口提到最前；随后立即把观看者的窗口提回来，Agent 开标签不切走画面。
-  async place(connection, targetId) {
+  focusVersion = 0;
+  history = [];
+  openers = new Map();
+
+  noteFront(targetId) {
+    if (!targetId) return this.focusVersion;
+    this.front = targetId;
+    this.focusVersion++;
+    const existing = this.history.indexOf(targetId);
+    if (existing >= 0) this.history.splice(existing, 1);
+    this.history.push(targetId);
+    if (this.history.length > 64) this.history.shift();
+    return this.focusVersion;
+  }
+
+  clearFront() {
+    this.front = null;
+    this.focusVersion++;
+    return this.focusVersion;
+  }
+
+  recordOpener(targetId, openerId) {
+    if (targetId && openerId && targetId !== openerId) {
+      this.openers.set(targetId, openerId);
+    }
+  }
+
+  forget(targetId) {
+    const openerId = this.openers.get(targetId) ?? null;
+    this.openers.delete(targetId);
+    for (const [child, parent] of this.openers) {
+      if (parent === targetId) this.openers.delete(child);
+    }
+    const existing = this.history.indexOf(targetId);
+    if (existing >= 0) this.history.splice(existing, 1);
+    return openerId;
+  }
+
+  pickRecoveryTarget(liveTargetIds, closedTargetId, openerId = null) {
+    if (openerId && openerId !== closedTargetId && liveTargetIds.has(openerId)) {
+      return openerId;
+    }
+    for (let i = this.history.length - 1; i >= 0; i--) {
+      const candidate = this.history[i];
+      if (candidate !== closedTargetId && liveTargetIds.has(candidate)) {
+        return candidate;
+      }
+    }
+    return null;
+  }
+
+  // 全屏会把窗口提到最前；activate=false 时把观看者的窗口提回来，Agent 开后台标签不切走画面。
+  async place(connection, targetId, { activate = false, expectedVersion = null } = {}) {
     const { windowId } = await connection.send("Browser.getWindowForTarget", { targetId });
     await connection.send("Browser.setWindowBounds", { windowId, bounds: { windowState: "fullscreen" } });
-    if (this.front && this.front !== targetId)
-      await connection.send("Target.activateTarget", { targetId: this.front }).catch(() => { this.front = null; });
+    if (expectedVersion !== null && this.focusVersion !== expectedVersion) {
+      // 等待期间用户或其他前台操作已改变焦点版本；不再强行改写当前前台。
+      if (this.front && this.front !== targetId) {
+        await connection.send("Target.activateTarget", { targetId: this.front }).catch(() => {});
+      }
+      return false;
+    }
+    if (activate) {
+      await connection.send("Target.activateTarget", { targetId });
+      if (expectedVersion !== null && this.focusVersion !== expectedVersion) {
+        if (this.front && this.front !== targetId) {
+          await connection.send("Target.activateTarget", { targetId: this.front }).catch(() => {});
+        }
+        return false;
+      }
+      this.noteFront(targetId);
+      return true;
+    }
+    if (this.front && this.front !== targetId) {
+      const frontToRestore = this.front;
+      const versionBefore = this.focusVersion;
+      await connection.send("Target.activateTarget", { targetId: frontToRestore }).catch(() => {
+        if (this.front === frontToRestore && this.focusVersion === versionBefore) {
+          this.clearFront();
+        }
+      });
+    }
+    return true;
   }
-  async show(connection, targetId) {
+  async show(connection, targetId, { expectedVersion = null } = {}) {
+    if (expectedVersion !== null && this.focusVersion !== expectedVersion) return false;
     await connection.send("Target.activateTarget", { targetId });
-    this.front = targetId;
+    if (expectedVersion !== null && this.focusVersion !== expectedVersion) {
+      if (this.front && this.front !== targetId) {
+        await connection.send("Target.activateTarget", { targetId: this.front }).catch(() => {});
+      }
+      return false;
+    }
+    this.noteFront(targetId);
+    return true;
   }
-  async restoreFront(connection) {
+  async restoreFront(connection, expectedVersion = null) {
     if (!this.front) return;
+    if (expectedVersion !== null && this.focusVersion !== expectedVersion) return;
     await connection.send("Target.activateTarget", { targetId: this.front }).catch(() => {});
   }
 }
@@ -135,6 +273,9 @@ export class BrowserBackend extends EventEmitter {
   hiddenTargets = new Set();
   hiddenTargetRoots = new Map();
   creatingInternalTargets = 0;
+  tabActivity = new Map();
+  listChain = Promise.resolve();
+  connectedViaStart = false;
   async start() {
     const response = await fetch(`${this.url}/json/version`, {
       signal: AbortSignal.timeout(5000),
@@ -143,9 +284,134 @@ export class BrowserBackend extends EventEmitter {
       throw new Error(`Chromium discovery returned ${response.status}`);
     const { webSocketDebuggerUrl } = await response.json();
     this.browser = await new CdpConnection().open(webSocketDebuggerUrl);
+    this.connectedViaStart = true;
     this.browser.on("close", () => this.emit("disconnected"));
   }
-  async listTabs() {
+  beginTabAction(targetId, action) {
+    if (!targetId || !action) return null;
+    const token = Symbol(action);
+    let entry = this.tabActivity.get(targetId);
+    const wasOperating = Boolean(entry && (entry.actions.size > 0 || Date.now() < entry.tailUntil));
+    const prevAction = entry?.action ?? "";
+    if (!entry) {
+      entry = { actions: new Map(), action, tailUntil: 0, timer: null };
+      this.tabActivity.set(targetId, entry);
+    }
+    if (entry.timer) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+    entry.actions.set(token, action);
+    entry.action = action;
+    entry.tailUntil = 0;
+    if (!wasOperating || prevAction !== action) this.emit("tabActivity");
+    return token;
+  }
+  endTabAction(targetId, token = null) {
+    const entry = this.tabActivity.get(targetId);
+    if (!entry) return;
+    if (token) entry.actions.delete(token);
+    else {
+      const firstKey = entry.actions.keys().next().value;
+      if (firstKey) entry.actions.delete(firstKey);
+    }
+    if (entry.actions.size > 0) {
+      const remainingAction = [...entry.actions.values()].at(-1) || "working";
+      if (remainingAction !== entry.action) {
+        entry.action = remainingAction;
+        this.emit("tabActivity");
+      }
+      return;
+    }
+    entry.tailUntil = Date.now() + OPERATING_TAIL_MS;
+    if (entry.timer) clearTimeout(entry.timer);
+    entry.timer = setTimeout(() => {
+      entry.timer = null;
+      if (entry.actions.size === 0 && Date.now() >= entry.tailUntil) {
+        this.tabActivity.delete(targetId);
+        this.emit("tabActivity");
+      }
+    }, OPERATING_TAIL_MS + 20);
+    entry.timer.unref?.();
+  }
+  clearIdleTabActivity() {
+    let changed = false;
+    for (const [targetId, entry] of this.tabActivity) {
+      if (entry.actions.size > 0) continue;
+      if (entry.timer) clearTimeout(entry.timer);
+      this.tabActivity.delete(targetId);
+      changed = true;
+    }
+    if (changed) this.emit("tabActivity");
+  }
+  tabOperationState(targetId) {
+    const entry = this.tabActivity.get(targetId);
+    if (!entry) return { operating: false, inFlight: false, action: "" };
+    if (entry.actions.size > 0) {
+      return { operating: true, inFlight: true, action: entry.action || "working" };
+    }
+    if (Date.now() < entry.tailUntil) {
+      return { operating: true, inFlight: false, action: entry.action || "working" };
+    }
+    return { operating: false, inFlight: false, action: "" };
+  }
+  cachedFavicon(targetId, currentUrl) {
+    // 匿名标签从不下发远端站点图标，避免观看端暴露匿名访问痕迹。
+    if (this.browserContextId) return "";
+    const cache = getSharedFaviconCache(this.url);
+    const entry = cache.entries.get(targetId);
+    if (!entry) return "";
+    return faviconMatchesPage(entry.pageUrl, currentUrl) ? entry.favicon : "";
+  }
+  scheduleFaviconRefresh() {
+    // 脱离 listTabs/焦点恢复关键路径；匿名 Context 与离线单测不刷新图标。
+    if (!this.connectedViaStart || this.browserContextId) return;
+    const cache = getSharedFaviconCache(this.url);
+    if (Date.now() - cache.fetchedAt < FAVICON_CACHE_TTL_MS || cache.inflight) return;
+    cache.inflight = (async () => {
+      let changed = false;
+      try {
+        const response = await fetch(`${this.url}/json/list`, {
+          signal: AbortSignal.timeout(250),
+        });
+        if (!response.ok) return;
+        const items = await response.json();
+        if (!Array.isArray(items)) return;
+        const next = new Map();
+        for (const item of items) {
+          if (item && typeof item.id === "string") {
+            const favicon = safeFaviconUrl(item.faviconUrl);
+            if (favicon) {
+              next.set(item.id, { pageUrl: typeof item.url === "string" ? item.url : "", favicon });
+            }
+          }
+        }
+        for (const [targetId, tab] of this.tabs) {
+          const prev = tab.favicon ?? "";
+          const entry = next.get(targetId);
+          const cur = entry && faviconMatchesPage(entry.pageUrl, tab.url) ? entry.favicon : "";
+          if (prev !== cur) changed = true;
+        }
+        cache.entries = next;
+      } catch {
+        // 瞬时超时不阻塞标签目录读取。
+      } finally {
+        cache.fetchedAt = Date.now();
+        cache.inflight = null;
+      }
+      if (changed) this.emit("tabActivity");
+    })();
+  }
+  listTabs() {
+    // 串行化单后端目录枚举，避免并发快照逆序覆盖或误删新建标签与认领归属。
+    const run = () => this.listTabsOnce();
+    const next = this.listChain.then(run, run);
+    this.listChain = next.catch(() => {});
+    return next;
+  }
+  async listTabsOnce() {
+    this.scheduleFaviconRefresh();
+    const seenBefore = new Set(this.tabs.keys());
     const { targetInfos } = await this.browser.send("Target.getTargets");
     const live = new Set();
     const results = [];
@@ -158,7 +424,17 @@ export class BrowserBackend extends EventEmitter {
           ? item.browserContextId === this.browserContextId
           : !this.excluded.has(item.browserContextId)),
     )) {
+      // 以 Target.getTargets 结果为准认定存活；单目标窗口查询瞬时失败不删除已有归属。
       live.add(target.targetId);
+      let windowId;
+      try {
+        ({ windowId } = await this.browser.send(
+          "Browser.getWindowForTarget",
+          { targetId: target.targetId },
+        ));
+      } catch {
+        continue;
+      }
       let tab = this.tabs.get(target.targetId);
       if (!tab) {
         tab = {
@@ -170,24 +446,30 @@ export class BrowserBackend extends EventEmitter {
         };
         this.tabs.set(target.targetId, tab);
       }
-      Object.assign(tab, { url: target.url, title: target.title });
-      const { windowId } = await this.browser.send(
-        "Browser.getWindowForTarget",
-        { targetId: target.targetId },
-      );
+      Object.assign(tab, {
+        url: target.url,
+        title: target.title,
+        favicon: this.cachedFavicon(target.targetId, target.url),
+      });
       results.push({
         id: tab.id,
         title: tab.title,
         url: tab.url,
+        favicon: tab.favicon,
         windowId,
       });
     }
     for (const [id, tab] of this.tabs)
-      if (!live.has(id)) {
+      if (seenBefore.has(id) && !live.has(id)) {
         this.connections.get(tab.id)?.close();
         this.connections.delete(tab.id);
         this.tabs.delete(id);
+        const activity = this.tabActivity.get(id);
+        if (activity?.timer) clearTimeout(activity.timer);
+        this.tabActivity.delete(id);
       }
+    // 保持稳定的创建/发现顺序，避免 Chromium Target.getTargets 重排导致标签条乱跳。
+    results.sort((a, b) => a.id - b.id);
     return results;
   }
   tab(id) {
@@ -254,6 +536,7 @@ export class BrowserBackend extends EventEmitter {
   /** 记录已送出的输入，取消后用相同 CDP target 发送 release。 */
   async execute(params, context) {
     const { target, method, commandParams = {} } = params;
+    const tab = this.tab(target.tabId);
     const connection = await this.attach(target.tabId);
     const key = JSON.stringify([context?.session_id, target.tabId, target.sessionId ?? ""]);
     let input = this.inputs.get(key);
@@ -295,15 +578,23 @@ export class BrowserBackend extends EventEmitter {
         });
     }
     if (method === "Page.close") {
-      const tab = this.tab(target.tabId);
       this.checkOwner(tab, context);
     }
-    const result = await connection.send(
-      method,
-      commandParams,
-      target.sessionId,
-      params.timeoutMs ?? (method === "Page.navigate" ? NAVIGATE_CEILING_MS : undefined),
-    );
+    const actionKind = actionKindForCdp(method, commandParams);
+    const actionToken = actionKind ? this.beginTabAction(tab.targetId, actionKind) : null;
+    // 在发送实际输入前捕获焦点版本，防止后台输入回执迟到时正好切到该页而错画旧光标。
+    const inputFocusVersion = tab.targetId === this.screen.front ? this.screen.focusVersion : -1;
+    let result;
+    try {
+      result = await connection.send(
+        method,
+        commandParams,
+        target.sessionId,
+        params.timeoutMs ?? (method === "Page.navigate" ? NAVIGATE_CEILING_MS : undefined),
+      );
+    } finally {
+      if (actionToken) this.endTabAction(tab.targetId, actionToken);
+    }
     if (INTERCEPTIONS.has(method))
       await this.recordInterception(target, method, commandParams, connection);
     if (
@@ -327,20 +618,23 @@ export class BrowserBackend extends EventEmitter {
       commandParams.type === "mouseReleased"
     )
       input.emulatedTouch = null;
-    // 只投影个人桌面的已完成输入；匿名 Context 没有 cursor 消费者。
-    if (this.listenerCount("cursor")) {
+    // 只投影输入前后均处于同一前台版本的已完成输入；后台标签操作不把光标画到用户正在看的页面上。
+    if (this.listenerCount("cursor") && inputFocusVersion >= 0
+      && tab.targetId === this.screen.front && this.screen.focusVersion === inputFocusVersion) {
       const point = method === "Input.dispatchTouchEvent" ? commandParams.touchPoints?.[0] : commandParams;
       const mouse = ["Input.dispatchMouseEvent", "Input.emulateTouchFromMouseEvent"].includes(method)
         && ["mouseMoved", "mousePressed", "mouseWheel"].includes(commandParams.type);
       const touch = method === "Input.dispatchTouchEvent"
         && ["touchStart", "touchMove"].includes(commandParams.type);
       if (mouse || touch) await this.publishCursor(connection, point,
-        ["mousePressed", "touchStart"].includes(commandParams.type) ? "click" : "move");
+        ["mousePressed", "touchStart"].includes(commandParams.type) ? "click" : "move", tab.targetId, inputFocusVersion);
     }
     return result;
   }
   /** 将主页面 CSS 坐标换算到同一 X11 桌面；投影失败不重试已送出的输入。 */
-  async publishCursor(connection, point, kind) {
+  async publishCursor(connection, point, kind, targetId, expectedVersion = null) {
+    const version = expectedVersion ?? this.screen.focusVersion;
+    if (targetId && (targetId !== this.screen.front || this.screen.focusVersion !== version)) return;
     try {
       // 1. 页面必须正在显示；浏览器缩放包含在 DPR 中，装饰边框不缩放。
       const { result, exceptionDetails } = await connection.send("Runtime.evaluate", {
@@ -354,14 +648,16 @@ export class BrowserBackend extends EventEmitter {
         })()`, returnByValue: true,
       }, undefined, 250);
       if (exceptionDetails) throw new Error(exceptionDetails.text);
+      if (targetId && (targetId !== this.screen.front || this.screen.focusVersion !== version)) return;
       // 2. 隐藏标签或桌面外的点击不把坐标画到当前桌面上。
       const value = result.value;
       const visible = value && value.x >= 0 && value.y >= 0
         && value.x < value.width && value.y < value.height;
-      this.emit("cursor", { point: visible ? { ...value, kind } : null });
+      this.emit("cursor", { point: visible ? { ...value, kind } : null, targetId: targetId ?? "" });
     } catch (error) {
+      if (targetId && (targetId !== this.screen.front || this.screen.focusVersion !== version)) return;
       console.error("Computer browser cursor read failed:", error.message);
-      this.emit("cursor", { point: null, error: "操作位置读取失败" });
+      this.emit("cursor", { point: null, error: "操作位置读取失败", targetId: targetId ?? "" });
     }
   }
   checkOwner(tab, context) {
@@ -592,6 +888,10 @@ export class BrowserBackend extends EventEmitter {
       throw new AggregateError(errors, "Browser input release failed");
   }
   close() {
+    for (const entry of this.tabActivity.values()) {
+      if (entry.timer) clearTimeout(entry.timer);
+    }
+    this.tabActivity.clear();
     for (const connection of this.connections.values()) connection.close();
     this.connections.clear();
     this.browser?.close();
