@@ -66,7 +66,9 @@ const computer = new ComputerLifecycle({
     const owner = new ComputerDriver({
       anonymousIdleMs: duration("COMPUTER_ANONYMOUS_IDLE_MS", 600000),
       maxSpaceConcurrency: Number(process.env.COMPUTER_SPACE_CONCURRENCY) || 4,
-      shouldAllowExternalFocus: () => foregroundOpenCliCount > 0,
+      // 只有后台 OpenCLI 或定时 auth 刷新在跑时才拦截外部无 opener 新页的焦点；
+      // 其余时刻外部新页都是人在浏览器里点开的（如 x.com rel="noopener" 登录跳转）。
+      shouldAllowExternalFocus: () => foregroundOpenCliCount > 0 || (backgroundOpenCliCount === 0 && !refreshingIdentity),
     });
     driver = owner;
     owner.on("cursor", (state) => { if (driver === owner) publishCursor(state); });
@@ -124,8 +126,8 @@ function broadcast(event) {
 }
 
 /** 坐标只驻留内存；最后的落点一直保留，直到 Agent 下一次操作。 */
-function publishCursor({ point, error = "" }) {
-  cursor = { revision: cursor.revision + 1, point: point ?? null, error };
+function publishCursor({ point, error = "", targetId = "" }) {
+  cursor = { revision: cursor.revision + 1, point: point ?? null, error, targetId };
   broadcast(cursorEvent());
 }
 
@@ -571,6 +573,8 @@ async function screenshot(response, quiet) {
 
 const openCliMaxBodyBytes = 4 * 1024 * 1024;
 let foregroundOpenCliCount = 0;
+let backgroundOpenCliCount = 0;
+let refreshingIdentity = false;
 
 async function readRawBody(request, limitBytes) {
   const chunks = [];
@@ -601,13 +605,14 @@ async function proxyOpenCli(request, response) {
   });
   try {
     let rawBody = null;
-    let isBackground = request.method === "GET" || request.method === "HEAD";
-    if (!isBackground) {
+    const isReadOnly = request.method === "GET" || request.method === "HEAD";
+    let isBackgroundCommand = false;
+    if (!isReadOnly) {
       rawBody = await readRawBody(request, openCliMaxBodyBytes);
       if (url.pathname === "/command" && rawBody.length > 0) {
         try {
           const parsed = JSON.parse(rawBody.toString("utf8"));
-          if (parsed?.windowMode === "background") isBackground = true;
+          if (parsed?.windowMode === "background") isBackgroundCommand = true;
         } catch {
           // Malformed JSON is forwarded to OpenCLI daemon as-is.
         }
@@ -674,7 +679,17 @@ async function proxyOpenCli(request, response) {
 
     await computer.use(async () => {
       await readyDriver();
-      if (isBackground) return await forward();
+      if (isReadOnly) {
+        return await forward();
+      }
+      if (isBackgroundCommand) {
+        backgroundOpenCliCount++;
+        try {
+          return await forward();
+        } finally {
+          backgroundOpenCliCount--;
+        }
+      }
       foregroundOpenCliCount++;
       try {
         return await driver.agentOperation(forward, controller.signal);
@@ -973,46 +988,55 @@ async function refreshIdentity() {
         .filter(target => target.type === "page" && !driver.anonymous.contexts.has(target.browserContextId));
       let before = null;
       let controlVersion;
+      refreshingIdentity = true;
       try {
-        return await driver.agentOperation(async () => {
-          controlVersion = driver.controlVersion;
-          before = new Set((await pages()).map(page => page.targetId));
-          return exec(
-          "opencli",
-          [
-            "auth",
-            "refresh",
-            "--all",
-            "--site",
-            process.env.OPENCLI_AUTH_REFRESH_SITES ?? "",
-            "--concurrency",
-            "2",
-            "--timeout",
-            "45",
-            "--format",
-            "json",
-          ],
-          { timeout: 120000 },
-        ); });
-      } finally {
-        if (before && driver.controlVersion === controlVersion && !driver.control) {
-          await driver.agentOperation(async () => {
-            await driver.browser.listTabs();
-            const agent = new Set([...driver.browser.tabs.values()]
-              .filter(tab => tab.created || tab.claimed).map(tab => tab.targetId));
-            const opened = (await pages()).filter(page => !before.has(page.targetId)
-              && !agent.has(page.targetId) && !page.openerId);
-            let closed = 0;
-            for (const { targetId } of opened) {
-              // A live Agent may still be assigning ownership to a new target.
-              if (driver.actives.size || driver.agentJobs.size > 1 || driver.controlVersion !== controlVersion) break;
-              const result = await driver.browser.browser.send("Target.closeTarget", { targetId });
-              if (!result.success) throw new Error(`OpenCLI refresh could not close page ${targetId}`);
-              closed++;
-            }
-            console.log(`OpenCLI refresh closed ${closed} pages; kept ${before.size}`);
+        try {
+          return await driver.agentOperation(async () => {
+            controlVersion = driver.controlVersion;
+            before = new Set((await pages()).map(page => page.targetId));
+            return await exec(
+              "opencli",
+              [
+                "auth",
+                "refresh",
+                "--all",
+                "--site",
+                process.env.OPENCLI_AUTH_REFRESH_SITES ?? "",
+                "--concurrency",
+                "2",
+                "--timeout",
+                "45",
+                "--format",
+                "json",
+              ],
+              { timeout: 120000 },
+            );
           });
+        } finally {
+          if (before && driver.controlVersion === controlVersion && !driver.control) {
+            await driver.agentOperation(async () => {
+              await driver.browser.listTabs();
+              const agent = new Set([...driver.browser.tabs.values()]
+                .filter(tab => tab.created || tab.claimed).map(tab => tab.targetId));
+              const hidden = driver.browser.hiddenTargets;
+              const hiddenRoots = driver.browser.hiddenTargetRoots;
+              const opened = (await pages()).filter(page => !before.has(page.targetId)
+                && !agent.has(page.targetId) && !hidden.has(page.targetId) && !hiddenRoots.has(page.targetId) && !page.openerId);
+              let closed = 0;
+              for (const { targetId } of opened) {
+                // 并行有活跃 Agent、后台 OpenCLI 或隐藏 Space 时保守跳过不确定清理，避免误关他人页面。
+                if (driver.actives.size || driver.agentJobs.size > 1 || backgroundOpenCliCount > 0
+                  || driver.spaces.activeCount > 0 || driver.controlVersion !== controlVersion) break;
+                const result = await driver.browser.browser.send("Target.closeTarget", { targetId });
+                if (!result.success) throw new Error(`OpenCLI refresh could not close page ${targetId}`);
+                closed++;
+              }
+              console.log(`OpenCLI refresh closed ${closed} pages; kept ${before.size}`);
+            });
+          }
         }
+      } finally {
+        refreshingIdentity = false;
       }
     });
     const sites = JSON.parse(stdout);

@@ -1,8 +1,14 @@
-// 面板的唯一呈现规则：把运行时、连接、Agent 活动和观看目标这几组事实映射成界面。
+// 面板的唯一呈现规则：把运行时、连接、Agent 活动和当前/后台标签操作事实映射成界面。
 // 纯函数，不碰 DOM；index.tsx 只负责采集事实和执行动作，文案与优先级都在这里。
 
 export type RuntimeState = "loading" | "sleeping" | "starting" | "ready" | "stopping" | "failed";
 export type LinkState = "idle" | "connecting" | "connected" | "lost" | "failed" | "stale";
+
+export interface OperatingSummary {
+  readonly id: string;
+  readonly title: string;
+  readonly action: string;
+}
 
 export interface PanelFacts {
   readonly runtime: RuntimeState;
@@ -13,6 +19,12 @@ export interface PanelFacts {
   readonly agentActive: boolean;
   /** Agent 正在执行单个浏览器操作：这一两秒里挡住你的键鼠，做完立即放开。 */
   readonly agentBusy: boolean;
+  /** 当前画面里的标签是否正被 Agent 操作。 */
+  readonly frontOperating: boolean;
+  /** 当前标签上的动作语义（clicking / typing / scrolling / navigating / reading / working）。 */
+  readonly frontAction: string;
+  /** Agent 正在操作但不在当前画面的后台标签（若有）。 */
+  readonly backgroundOperating: OperatingSummary | null;
   /** 最前的标签属于匿名 Context：不带你的登录。 */
   readonly anonymous: boolean;
   readonly wakeRequested: boolean;
@@ -21,7 +33,7 @@ export interface PanelFacts {
   readonly statusError: string;
 }
 
-export type ActionId = "wake" | "restart" | "reconnect" | "reload" | "copy-error";
+export type ActionId = "wake" | "restart" | "reconnect" | "reload" | "copy-error" | "jump-agent";
 export type Tone = "idle" | "busy" | "ok" | "warn" | "error";
 export type Icon = "moon" | "spinner" | "alert" | "refresh" | "unplug";
 export type FrameKind = "none" | "anonymous";
@@ -45,12 +57,27 @@ export interface PanelView {
   readonly tone: Tone;
   readonly title: string;
   readonly detail: string;
-  /** 有画面时的唯一主操作，放在状态胶囊里；没有画面时为 null，操作在遮罩里。 */
+  /** 有画面时的唯一主操作，放在底部胶囊里；没有画面时为 null，操作在遮罩里。 */
   readonly action: ActionView | null;
   readonly overlay: OverlayView | null;
   readonly frame: { readonly kind: FrameKind };
-  /** 你可以直接操作：不显示状态胶囊，像本地浏览器一样。 */
+  /** 仅在 Agent 正操作当前前台标签时亮起 ego(lite) 风格的柔和蓝边与底缘晕影。 */
+  readonly agentOnFront: boolean;
+  /** 你可以直接操作且无需浮层打扰：不显示底部胶囊，像本地 Chrome 一样。 */
   readonly direct: boolean;
+}
+
+const ACTION_VERBS: Readonly<Record<string, string>> = {
+  clicking: "正在点击",
+  typing: "正在输入",
+  scrolling: "正在滚动",
+  navigating: "正在打开页面",
+  reading: "正在查看页面",
+  working: "正在操作",
+};
+
+export function describeAction(action: string): string {
+  return ACTION_VERBS[action] ?? "正在操作";
 }
 
 /** 谁在动谁用：画面连上后随时可以操作，只有 Agent 正在执行一步时挡住。 */
@@ -87,7 +114,7 @@ function withoutScreen(f: PanelFacts): PanelView | null {
       actions: [{ id: "wake", label: "重试", emphasis: "primary" }, { id: "copy-error", label: "复制详情", emphasis: "plain" }],
       details: f.runtimeError });
   if (f.runtime === "sleeping") return blank("idle", "浏览器在休息", "空闲 10 分钟后自动休息，登录过的网站都会保留",
-    { icon: "moon", text: "空闲 10 分钟后自动休息。你登录过的网站都还在，Agent 需要时会自己唤醒。",
+    { icon: "moon", text: "空闲 10 分钟后自动休息。你登录过的网站都还在，需要时随时唤醒。",
       actions: [{ id: "wake", label: "唤醒浏览器", emphasis: "primary" }] });
   if (f.link === "failed") return blank("error", "画面连接失败", "浏览器本身仍在运行",
     { icon: "unplug", text: f.linkError || "没能连接到浏览器画面。", actions: [{ id: "reconnect", label: "重新连接", emphasis: "primary" }] });
@@ -99,16 +126,56 @@ function withoutScreen(f: PanelFacts): PanelView | null {
 }
 
 function blank(tone: Tone, title: string, detail: string, overlay: OverlayView): PanelView {
-  return { tone, title, detail, action: null, overlay, frame: NO_FRAME, direct: false };
+  return { tone, title, detail, action: null, overlay, frame: NO_FRAME, agentOnFront: false, direct: false };
 }
 
-// 有画面时没有接管：Agent 在用就用胶囊轻声说明，你随时可以动手；它不在用时不显示胶囊。
+// 有画面时：尽量像本地 Chrome 一样干净。
+// 1. 当前标签被操作 → ego(lite) 风格柔和蓝框 + 底部紧凑胶囊说明动作；
+// 2. 后台标签被操作 → 当前画面保持干净无蓝框，底部轻胶囊给一键跳转；
+// 3. 空闲或间隙 → 隐藏一切浮层。
 function withScreen(f: PanelFacts): PanelView {
   const frame = { kind: f.anonymous ? "anonymous" : "none" } as const;
-  if (f.agentActive || f.agentBusy) return { tone: "busy", title: f.agentBusy ? "Agent 正在操作…" : "Agent 正在使用浏览器",
-    detail: f.anonymous ? "匿名浏览器 · 你动手时它会先停下" : "你可以随时操作，它会等你停手", action: null, overlay: null,
-    frame, direct: false };
-  return { tone: "ok", title: "", detail: "", action: null, overlay: null, frame, direct: true };
+  if (f.frontOperating) {
+    const verb = describeAction(f.frontAction);
+    return {
+      tone: "busy",
+      title: f.agentBusy ? `Akashic ${verb}` : "Akashic 正在此页操作",
+      detail: f.agentBusy ? (f.anonymous ? "匿名标签" : "") : "点击画面即可接手",
+      action: null,
+      overlay: null,
+      frame,
+      agentOnFront: true,
+      direct: false,
+    };
+  }
+  if (f.backgroundOperating) {
+    const verb = describeAction(f.backgroundOperating.action);
+    return {
+      tone: "busy",
+      title: `Akashic ${verb}`,
+      detail: f.backgroundOperating.title,
+      action: { id: "jump-agent", label: "切过去看", emphasis: "plain" },
+      overlay: null,
+      frame,
+      agentOnFront: false,
+      direct: false,
+    };
+  }
+  if (f.agentBusy) {
+    // 只有确认 Agent 正在操作当前标签时才亮蓝色边界；
+    // 后台刷新、300ms 尾部缓冲或旧镜像未知目标时只给中性提示，不给无关前台画蓝框。
+    return {
+      tone: "busy",
+      title: "Akashic 正在操作",
+      detail: f.anonymous ? "匿名标签" : "",
+      action: null,
+      overlay: null,
+      frame,
+      agentOnFront: false,
+      direct: false,
+    };
+  }
+  return { tone: "ok", title: "", detail: "", action: null, overlay: null, frame, agentOnFront: false, direct: true };
 }
 
 export function present(facts: PanelFacts): PanelView {

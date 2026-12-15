@@ -11,12 +11,14 @@ export interface ComputerState {
   readonly browser: { readonly state: string; readonly error: string };
   readonly targets: Target[];
   readonly control: boolean;
+  /** 后端是否支持按标签细粒度的 operating 字段（用于兼容旧容器镜像）。 */
+  readonly hasPerTabOperating: boolean;
 }
 
 const RUNTIME_STATES: readonly string[] = ["sleeping", "starting", "ready", "stopping", "failed"];
 const RETRY_MS = 1000;
 
-// 格式不对就整体拒绝，不渲染半截状态。
+// 格式不对就整体拒绝，不渲染半截状态；新增的 operating/action/favicon 字段兼容旧镜像缺省。
 function checkState(value: Partial<ComputerState>): ComputerState {
   if (!Number.isInteger(value.noticeId) || typeof value.active !== "boolean" || typeof value.busy !== "boolean"
     || !Array.isArray(value.turns) || value.turns.some(turn => typeof turn !== "string")
@@ -24,9 +26,21 @@ function checkState(value: Partial<ComputerState>): ComputerState {
     || !Array.isArray(value.targets) || typeof value.control !== "boolean"
     || value.targets.some(target => typeof target.id !== "string" || typeof target.title !== "string"
       || typeof target.url !== "string" || typeof target.anonymous !== "boolean" || typeof target.front !== "boolean"
-      || typeof target.agent !== "boolean" || (target.turn !== null && typeof target.turn !== "string")))
+      || typeof target.agent !== "boolean" || (target.turn !== null && typeof target.turn !== "string")
+      || (target.operating !== undefined && typeof target.operating !== "boolean")
+      || (target.inFlight !== undefined && typeof target.inFlight !== "boolean")
+      || (target.action !== undefined && typeof target.action !== "string")
+      || (target.favicon !== undefined && typeof target.favicon !== "string")))
     throw new Error("Computer 状态回执无效");
-  return value as ComputerState;
+  const hasPerTabOperating = value.targets.some(target => typeof target.operating === "boolean");
+  const normalized = value.targets.map(target => ({
+    ...target,
+    operating: target.operating === true,
+    inFlight: target.inFlight === undefined ? target.operating === true : target.inFlight === true,
+    action: typeof target.action === "string" ? target.action : "",
+    favicon: typeof target.favicon === "string" ? target.favicon : "",
+  }));
+  return { ...(value as ComputerState), targets: normalized, hasPerTabOperating };
 }
 
 function message(error: unknown): string {
@@ -48,6 +62,11 @@ export class ComputerEvents extends EventTarget {
   /** 最近一次光标回执；新建的光标层从这里补齐 Agent 最后的落点。 */
   get cursor(): unknown {
     return this.latestCursor;
+  }
+
+  /** 切换标签后清空本地缓存落点，避免重连时把上一个标签的光标重放到新页面。 */
+  clearCursor() {
+    this.latestCursor = null;
   }
 
   close() {

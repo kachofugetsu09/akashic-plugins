@@ -4,7 +4,7 @@ import { ComputerDisplay } from "./display";
 import { ClipboardPopover } from "./clipboard";
 import { ComputerEvents, type ComputerState } from "./computer-events";
 import { canInputDirectly, present, type ActionId, type LinkState, type PanelFacts, type RuntimeState } from "./panel-state";
-import { PanelSurface, type NavAction, type Target, type ToolId } from "./panel-view";
+import { PanelSurface, tabTitle, type NavAction, type Target, type ToolId } from "./panel-view";
 import { keysymForKey } from "./remote-input.js";
 import "./style.css";
 
@@ -46,6 +46,9 @@ function renderComputer(ctx: WebHostContextV1, host: HTMLElement, rawView: unkno
   let receivedTargets = false;
   // 正在切换的标签；请求结束前状态流里的旧 front 不覆盖它。
   let showing = "";
+  let selectSeq = 0;
+  let latestServerFront = "";
+  let controlActive = false;
   // Agent 新开、还没切过去的标签：面板收起或还没连上时先记下，连上后再切（自动展开时就是这种情况）。
   let follow = "";
   let runtime: RuntimeState = "loading";
@@ -73,8 +76,25 @@ function renderComputer(ctx: WebHostContextV1, host: HTMLElement, rawView: unkno
 
   function facts(): PanelFacts {
     const target = targets.find(item => item.id === selected);
-    return { runtime, runtimeError: runtimeError || wakeError, link, linkError, agentActive, agentBusy,
-      anonymous: target?.anonymous ?? false, wakeRequested, restartRequested, statusError };
+    const bgInFlight = targets.find(item => item.operating && item.inFlight && item.id !== selected);
+    const bgOp = bgInFlight ?? targets.find(item => item.operating && item.id !== selected);
+    // 若当前页只是 600ms 视觉尾部、而后台标签已有真实在途动作，优先让在途后台动作主导状态与跳转提示。
+    const frontOperating = Boolean(target?.operating && (target.inFlight || !bgInFlight));
+    return {
+      runtime,
+      runtimeError: runtimeError || wakeError,
+      link,
+      linkError,
+      agentActive,
+      agentBusy,
+      frontOperating,
+      frontAction: frontOperating ? (target?.action ?? "") : "",
+      backgroundOperating: bgOp ? { id: bgOp.id, title: tabTitle(bgOp), action: bgOp.action } : null,
+      anonymous: target?.anonymous ?? false,
+      wakeRequested,
+      restartRequested,
+      statusError,
+    };
   }
 
   function update() {
@@ -102,23 +122,70 @@ function renderComputer(ctx: WebHostContextV1, host: HTMLElement, rawView: unkno
     display = null;
   }
 
-  function inputKey(event: KeyboardEvent) {
-    // Ctrl/Cmd+L 和本地浏览器一样聚焦地址栏；kiosk 模式的 Chromium 没有自己的地址栏。
-    if (event.type === "keydown" && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "l") {
+  function handlePanelShortcut(event: KeyboardEvent): boolean {
+    if (event.type !== "keydown" || event.defaultPrevented || event.isComposing) return false;
+    const mod = event.ctrlKey || event.metaKey;
+    const lower = event.key.toLowerCase();
+    const target = event.target as HTMLElement | null;
+    const isEditable = target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || Boolean(target?.isContentEditable);
+
+    // Ctrl/Cmd+L 聚焦地址栏；Ctrl/Cmd+Shift+A 打开全部标签页切换器（同 Chrome）。
+    if (mod && !event.shiftKey && !event.altKey && lower === "l") {
       event.preventDefault();
+      event.stopPropagation();
       releaseKeys();
       surface.focusAddress();
-      return;
+      return true;
     }
-    if (!inputOn) return;
-    // Ctrl/Cmd+T 新建标签走面板，和标签条的“+”一致：新窗口铺满并聚焦地址栏。
-    if (event.type === "keydown" && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "t") {
+    if (mod && event.shiftKey && !event.altKey && lower === "a") {
       event.preventDefault();
-      releaseKeys();
-      void navigate("open");
-      return;
+      event.stopPropagation();
+      if (!event.repeat) {
+        releaseKeys();
+        surface.toggleSwitcher();
+      }
+      return true;
     }
-    if (event.type === "keydown" && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "v") {
+    // Ctrl/Cmd+R 或 F5 刷新远端标签；即使 Agent 暂时忙碌也先拦住宿主页默认刷新。
+    if ((mod && !event.shiftKey && !event.altKey && lower === "r")
+      || (!mod && !event.shiftKey && !event.altKey && event.key === "F5")) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!event.repeat && runtime === "ready") {
+        releaseKeys();
+        void navigate("reload");
+      }
+      return true;
+    }
+    // Ctrl/Cmd+T 新建标签走面板。
+    if (mod && !event.shiftKey && !event.altKey && lower === "t") {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!event.repeat && runtime === "ready") {
+        releaseKeys();
+        void navigate("open");
+      }
+      return true;
+    }
+    // Alt+← / Alt+→ 走远端后退/前进，和本地 Chrome 一致（编辑框内不拦截）。
+    if (!isEditable && event.altKey && !mod && !event.shiftKey && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!event.repeat && runtime === "ready") {
+        releaseKeys();
+        void navigate(event.key === "ArrowLeft" ? "back" : "forward");
+      }
+      return true;
+    }
+    return false;
+  }
+
+  function inputKey(event: KeyboardEvent) {
+    if (handlePanelShortcut(event)) return;
+    if (!inputOn) return;
+    const mod = event.ctrlKey || event.metaKey;
+    const lower = event.key.toLowerCase();
+    if (event.type === "keydown" && mod && lower === "v") {
       const clip = navigator.clipboard;
       if (!clip?.readText) {
         clipboard.report("当前非安全上下文无法读取本机剪贴板，请点工具栏“剪贴板”手动粘贴");
@@ -199,6 +266,12 @@ function renderComputer(ctx: WebHostContextV1, host: HTMLElement, rawView: unkno
     const path = action === "open" ? "open" : action === "close" ? "close" : "navigate";
     const body = action === "open" ? {} : action === "close" ? { target: value }
       : { target: selected, action, ...(action === "go" ? { url: addressToUrl(value) } : {}) };
+    const openSeq = action === "open" ? ++selectSeq : 0;
+    const preServerFront = latestServerFront;
+    if (action === "open") {
+      follow = "";
+      showing = "__open__";
+    }
     try {
       const response = await ctx.http.request(`/api/dashboard/computer/${path}`, {
         method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
@@ -206,35 +279,74 @@ function renderComputer(ctx: WebHostContextV1, host: HTMLElement, rawView: unkno
         const detail = await response.json().then((data: { detail?: unknown }) => data.detail, () => undefined);
         throw new Error(typeof detail === "string" && detail ? detail : `操作失败（${response.status}）`);
       }
-      // 新开的标签立即选中并聚焦地址栏，像本地浏览器的 Ctrl+T。
+      // 新开的标签立即选中并聚焦地址栏，像本地浏览器的 Ctrl+T；若等待期间用户已手动切去别页，则不抢焦点。
       if (action === "open") {
         const { target } = await response.json() as { target?: string };
-        if (target) { selected = target; surface.renderTargets(targets, selected); }
-        surface.focusAddress();
+        if (openSeq === selectSeq) {
+          if (target) {
+            selected = target;
+            events.clearCursor();
+            display?.clearCursor();
+            surface.renderTargets(targets, selected);
+            update();
+          }
+          surface.focusAddress();
+        }
       }
     } catch (error) {
       surface.notify(error instanceof Error ? error.message : String(error));
+    } finally {
+      if (action === "open" && openSeq === selectSeq && showing === "__open__") {
+        showing = "";
+        if (latestServerFront && latestServerFront !== preServerFront && latestServerFront !== selected
+          && targets.some(item => item.id === latestServerFront)) {
+          selected = latestServerFront;
+          surface.renderTargets(targets, selected);
+          update();
+        }
+      }
     }
   }
 
-  // 切换标签只把它提到屏幕最前，画面连接不动；失败时回到状态流里的 front。
+  // 切换标签只把它提到屏幕最前，画面连接不动；快速连点以最后一次为准，点当前已选中标签也会重新同步一次。
   async function select(id: string) {
-    if (id === selected) return;
+    if (showing === id) return;
+    const seq = ++selectSeq;
     const previous = selected;
+    const preServerFront = latestServerFront;
+    const changed = id !== selected;
     selected = id;
     showing = id;
-    surface.renderTargets(targets, selected);
-    update();
+    if (changed) {
+      events.clearCursor();
+      display?.clearCursor();
+      surface.renderTargets(targets, selected);
+      update();
+    }
     try {
       const response = await ctx.http.request("/api/dashboard/computer/show", {
         method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ target: id }) });
       if (!response.ok) throw new Error(`切换失败（${response.status}）`);
     } catch (error) {
-      selected = targets.find(target => target.front)?.id ?? previous;
-      surface.renderTargets(targets, selected);
-      surface.notify(error instanceof Error ? error.message : String(error));
+      if (seq === selectSeq) {
+        if (changed) {
+          selected = latestServerFront || previous;
+          surface.renderTargets(targets, selected);
+          update();
+        }
+        surface.notify(error instanceof Error ? error.message : String(error));
+      }
     } finally {
-      if (showing === id) showing = "";
+      if (seq === selectSeq && showing === id) {
+        showing = "";
+        // 请求期间若服务端已推进到另一新前台（例如 OAuth 弹窗），立即与之对齐。
+        if (latestServerFront && latestServerFront !== preServerFront && latestServerFront !== selected
+          && targets.some(item => item.id === latestServerFront)) {
+          selected = latestServerFront;
+          surface.renderTargets(targets, selected);
+          update();
+        }
+      }
     }
   }
 
@@ -244,7 +356,13 @@ function renderComputer(ctx: WebHostContextV1, host: HTMLElement, rawView: unkno
       link = "idle";
       connect();
     } else if (id === "reload") location.reload();
-    else if (id === "copy-error") await navigator.clipboard.writeText(runtimeError || wakeError);
+    else if (id === "jump-agent") {
+      // 单次切过去看，不改写用户本轮的手动切换偏好；优先跳去真正在途操作的标签。
+      const op = targets.find(item => item.operating && item.inFlight && item.id !== selected)
+        ?? targets.find(item => item.operating && item.id !== selected)
+        ?? targets.find(item => item.operating);
+      if (op) void select(op.id);
+    } else if (id === "copy-error") await navigator.clipboard.writeText(runtimeError || wakeError);
     else if (id === "restart") {
       // 3. 重启同样是长请求；失败时后端回到 failed 并带上原因，由状态流呈现。
       restartRequested = true;
@@ -278,6 +396,7 @@ function renderComputer(ctx: WebHostContextV1, host: HTMLElement, rawView: unkno
     if (wakeOnState) { wakeOnState = false; wakeIfSleeping(); }
     agentActive = state.active;
     agentBusy = state.busy;
+    controlActive = state.control;
     turns = state.turns;
     if ((lastNotice !== null && lastNotice !== state.noticeId) || (lastNotice === null && state.active))
       view.requestAttention(`computer:${state.noticeId}`);
@@ -285,7 +404,8 @@ function renderComputer(ctx: WebHostContextV1, host: HTMLElement, rawView: unkno
     // Agent 在当前会话里用浏览器：桌面端展开面板，每轮最多一次，你关掉后这一轮不再弹出。
     const mine = state.active ? state.turns.find(turn => (JSON.parse(turn) as unknown[])[0] === view.session) : undefined;
     if (mine) view.reveal(`computer:${mine}`);
-    const front = showing || (state.targets.find(target => target.front)?.id ?? selected);
+    latestServerFront = state.targets.find(target => target.front)?.id ?? "";
+    const front = showing || (latestServerFront || selected);
     const opened = state.targets.filter(target => target.agent && !known.has(target.id)).at(-1);
     const first = !receivedTargets;
     receivedTargets = true;
@@ -295,7 +415,12 @@ function renderComputer(ctx: WebHostContextV1, host: HTMLElement, rawView: unkno
       selected = front;
       surface.renderTargets(targets, selected);
     }
-    if (opened?.turn && !manualTurns.has(opened.turn) && !first) follow = opened.id;
+    const openedSession = opened?.turn ? (() => {
+      try { return (JSON.parse(opened.turn) as unknown[])[0]; } catch { return null; }
+    })() : null;
+    if (opened?.turn && openedSession === view.session && !manualTurns.has(opened.turn) && !state.control && !first) {
+      follow = opened.id;
+    }
     followAgent();
     if (runtime !== "ready") {
       if (display) disconnect();
@@ -306,9 +431,15 @@ function renderComputer(ctx: WebHostContextV1, host: HTMLElement, rawView: unkno
 
   function followAgent() {
     if (!follow || !active || link !== "connected") return;
+    if (controlActive) {
+      follow = "";
+      return;
+    }
     const id = follow;
     follow = "";
-    if (id !== selected && targets.some(target => target.id === id)) void select(id);
+    const target = targets.find(item => item.id === id);
+    if (!target || (target.turn && manualTurns.has(target.turn))) return;
+    if (id !== selected) void select(id);
   }
 
   events.addEventListener("state", event => apply((event as CustomEvent<ComputerState>).detail));
@@ -330,8 +461,21 @@ function renderComputer(ctx: WebHostContextV1, host: HTMLElement, rawView: unkno
       if (id === "fullscreen")
         await (document.fullscreenElement ? document.exitFullscreen() : surface.root.requestFullscreen());
       else if (id === "open-url") window.open(url, "_blank", "noopener");
-      else if (id === "copy-url") { await navigator.clipboard.writeText(url); surface.notify("已复制链接"); }
-      else if (id === "shot") {
+      else if (id === "copy-url") {
+        const clip = navigator.clipboard;
+        if (!clip?.writeText) {
+          surface.focusAddress();
+          surface.notify("无法直接写入剪贴板，已选中地址栏可按 Ctrl+C 复制");
+          return;
+        }
+        try {
+          await clip.writeText(url);
+          surface.notify("已复制链接");
+        } catch {
+          surface.focusAddress();
+          surface.notify("无法直接写入剪贴板，已选中地址栏可按 Ctrl+C 复制");
+        }
+      } else if (id === "shot") {
         if (!display || link !== "connected") throw new Error("画面还没连上");
         save(await display.snapshot());
         surface.notify("截图已保存");
@@ -348,6 +492,7 @@ function renderComputer(ctx: WebHostContextV1, host: HTMLElement, rawView: unkno
     window.setTimeout(() => URL.revokeObjectURL(link.href), 1000);
   }
 
+  surface.root.addEventListener("keydown", event => { handlePanelShortcut(event); });
   screen.addEventListener("keydown", inputKey, true);
   screen.addEventListener("keyup", inputKey, true);
   // Agent 正在执行一步时点画面不会有效果：闪一下状态胶囊，说明它马上做完。
@@ -413,6 +558,7 @@ function renderComputer(ctx: WebHostContextV1, host: HTMLElement, rawView: unkno
     window.clearTimeout(retry);
     stopActive();
     disconnect();
+    surface.destroy();
     host.replaceChildren();
   };
 }

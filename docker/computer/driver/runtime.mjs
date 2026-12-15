@@ -20,6 +20,7 @@ export class ComputerDriver extends EventEmitter {
     this.spaces = new BackgroundSpaces({ browser: this.browser, maxConcurrency: maxSpaceConcurrency });
     this.shouldAllowExternalFocus = shouldAllowExternalFocus;
     this.anonymous.on("targets", () => this.emit("targets"));
+    this.anonymous.on("cursor", (state) => this.emit("cursor", state));
     this.anonymous.on("closed", ({ browserId, reason, context }) => {
       this.emit("targets");
       this.sessions.get(context.session_id)?.worker.postMessage({ kind: "browserClosed", browserId, reason });
@@ -40,6 +41,12 @@ export class ComputerDriver extends EventEmitter {
   agentJobs = new Set();
   humanJobs = new Set();
   interceptionSync = Promise.resolve();
+  activationChain = Promise.resolve();
+  showSeq = 0;
+  restoreTimer = null;
+  recoveryJob = null;
+  recoveryOpener = null;
+  recoveryClosed = null;
 
   /** 人工操作租约先阻止 Agent 新操作，再等待已发操作和输入释放。 */
   async takeControl(id, target = "", signal) {
@@ -185,18 +192,60 @@ export class ComputerDriver extends EventEmitter {
     const groups = [{ id: "main", backend: this.browser, instance: null }];
     for (const instance of this.anonymous.instances.values())
       if (instance.backend && !instance.closing) groups.push({ id: instance.id, backend: instance.backend, instance });
+    const collected = [];
+    for (const group of groups) {
+      const tabs = await group.backend.listTabs();
+      collected.push({ ...group, tabs });
+    }
+    // 统一在全部目录枚举完成后读取一次 screen.front，保证单次快照至多一个 front=true。
+    const frontTargetId = this.browser.screen.front;
     const targets = [];
-    for (const { id, backend, instance } of groups)
-      for (const tab of await backend.listTabs()) {
-        const { targetId, created, status } = backend.tab(tab.id);
+    for (const { id, backend, instance, tabs } of collected)
+      for (const tab of tabs) {
+        let info;
+        try {
+          info = backend.tab(tab.id);
+        } catch {
+          continue;
+        }
+        const { targetId, created, claimed, status } = info;
+        const op = backend.tabOperationState(targetId);
+        const owner = instance?.context ?? created ?? claimed ?? null;
         targets.push({ id: `${id}:${tab.id}`, title: tab.title, url: tab.url,
-          anonymous: Boolean(instance), agent: Boolean(created), kept: Boolean(status),
-          front: targetId === this.browser.screen.front,
-          sessionId: instance?.context.session_id ?? created?.session_id ?? null,
-          turn: instance || created ? JSON.stringify([
-            (instance?.context ?? created).session_id, (instance?.context ?? created).turn_id]) : null });
+          favicon: tab.favicon ?? "",
+          anonymous: Boolean(instance), agent: Boolean(created),
+          operating: op.operating, inFlight: Boolean(op.inFlight), action: op.operating ? op.action : "",
+          kept: Boolean(status),
+          front: targetId === frontTargetId,
+          sessionId: owner?.session_id ?? null,
+          turn: owner ? JSON.stringify([owner.session_id, owner.turn_id]) : null });
       }
     return targets;
+  }
+
+  syncControlHoldForTargetId(targetId) {
+    const control = this.control;
+    if (!control) return;
+    let nextInstance = null;
+    for (const instance of this.anonymous.instances.values()) {
+      if (instance.backend && !instance.closing && instance.backend.tabs.has(targetId)) {
+        nextInstance = instance;
+        break;
+      }
+    }
+    if (control.instance !== nextInstance) {
+      if (control.instance) this.anonymous.unhold(control.instance);
+      control.instance = nextInstance;
+      if (nextInstance) this.anonymous.hold(nextInstance);
+    }
+  }
+
+  isCreatingInternalTarget() {
+    if (this.browser.creatingInternalTargets > 0) return true;
+    for (const instance of this.anonymous.instances.values()) {
+      if (instance.backend && instance.backend.creatingInternalTargets > 0) return true;
+    }
+    return false;
   }
 
   async viewTarget(id) {
@@ -211,18 +260,33 @@ export class ComputerDriver extends EventEmitter {
     return { backend, tabId, targetId: backend.tab(tabId).targetId };
   }
 
-  /** 把一个标签提到屏幕最前；所有观看者看到的是同一块屏幕。 */
+  enqueueActivation(task) {
+    const next = this.activationChain.then(task, task);
+    this.activationChain = next.catch(() => {});
+    return next;
+  }
+
+  /** 把一个标签提到屏幕最前；所有观看者看到的是同一块屏幕。串行激活 + latest-wins，杜绝旧请求反向补偿激活。 */
   async show(id) {
+    const seq = ++this.showSeq;
     const { targetId } = await this.viewTarget(id);
-    await this.browser.screen.show(this.browser.browser, targetId);
-    // 接管期间切到另一个匿名浏览器时，由接管持有它，人工操作不被闲置回收打断。
-    const control = this.control, instance = this.anonymous.instances.get(id.split(":")[0]);
-    if (control && control.instance !== instance) {
-      if (control.instance) this.anonymous.unhold(control.instance);
-      control.instance = instance;
-      if (instance) this.anonymous.hold(instance);
-    }
-    this.emit("targets");
+    if (seq !== this.showSeq) return;
+    await this.enqueueActivation(async () => {
+      if (seq !== this.showSeq) return;
+      const previousFront = this.browser.screen.front;
+      await this.browser.browser.send("Target.activateTarget", { targetId });
+      if (seq !== this.showSeq) {
+        // 已有更新的切页在队列后方排队，绝不用旧 screen.front 做补偿激活；让后续最新请求直接接管屏幕。
+        return;
+      }
+      this.browser.screen.noteFront(targetId);
+      if (previousFront && previousFront !== targetId) {
+        this.emit("cursor", { point: null });
+      }
+      // 接管期间切到另一个匿名浏览器时，由接管持有它，人工操作不被闲置回收打断。
+      this.syncControlHoldForTargetId(targetId);
+      this.emit("targets");
+    });
   }
 
   /** 人工导航：在标签里打开地址、后退、前进或刷新；临时附着，用完就断开。 */
@@ -246,8 +310,9 @@ export class ComputerDriver extends EventEmitter {
     }
   }
 
-  /** 人工新开标签：个人浏览器里开一个窗口并提到最前，返回它的观看 id。 */
+  /** 人工新开标签：个人浏览器里开一个窗口；若创建期间用户已切去别的标签，不抢夺前台。 */
   async openPage(url = "about:blank") {
+    const seq = ++this.showSeq;
     const connection = this.browser.browser;
     this.browser.creatingInternalTargets++;
     let targetId;
@@ -256,8 +321,11 @@ export class ComputerDriver extends EventEmitter {
     } finally {
       this.browser.creatingInternalTargets--;
     }
-    await this.browser.screen.place(connection, targetId);
-    await this.browser.screen.show(connection, targetId);
+    await this.enqueueActivation(async () => {
+      const activate = seq === this.showSeq;
+      await this.browser.screen.place(connection, targetId, { activate });
+      if (activate) this.emit("cursor", { point: null });
+    });
     const tab = (await this.browser.listTabs()).find(item => this.browser.tab(item.id).targetId === targetId);
     this.emit("targets");
     if (!tab) throw new Error("The new browser page closed before it could be shown");
@@ -270,35 +338,123 @@ export class ComputerDriver extends EventEmitter {
     if (!result.success) throw new Error("Browser page could not be closed");
   }
 
-  // 最前的标签被关掉时，把主浏览器的第一个标签提上来；一个都不剩就补开空白页，屏幕不会停在不可知的窗口。
+  // 最前的标签被关掉时，按 Chrome 直觉依次回到 opener、最近访问过的标签，最后才兜底第一个或新建空白页。
+  // 连续关闭合并为单一恢复循环，并以 focusVersion 防御并发人工切页被覆盖。
   async recoverFront(targetId) {
     const screen = this.browser.screen;
-    if (screen.front !== targetId) return;
-    screen.front = null;
-    try {
-      const connection = this.browser.browser;
-      const [first] = await this.browser.listTabs();
-      let next;
-      if (first) {
-        next = this.browser.tab(first.id).targetId;
-      } else {
-        this.browser.creatingInternalTargets++;
-        try {
-          ({ targetId: next } = await connection.send("Target.createTarget", { url: "about:blank", newWindow: true }));
-        } finally {
-          this.browser.creatingInternalTargets--;
-        }
-      }
-      if (!first) await screen.place(connection, next);
-      await screen.show(connection, next);
-    } catch (error) {
-      console.error("Browser front recovery failed:", error.message);
+    const openerId = screen.forget(targetId);
+    if (screen.front === targetId) {
+      screen.clearFront();
+      this.emit("cursor", { point: null });
+      this.recoveryOpener = openerId;
+      this.recoveryClosed = targetId;
+      return this.ensureFrontRecovery();
     }
-    this.emit("targets");
+    if (screen.front === null && this.recoveryJob) {
+      return this.recoveryJob;
+    }
+  }
+
+  ensureFrontRecovery() {
+    if (this.recoveryJob) return this.recoveryJob;
+    this.recoveryJob = (async () => {
+      const screen = this.browser.screen;
+      const connection = this.browser.browser;
+      try {
+        for (let attempt = 0; attempt < 5; attempt++) {
+          if (this.closed || screen.front !== null) return;
+          const expectedVersion = screen.focusVersion;
+          const liveTargetIds = new Set();
+          const mainTabs = await this.browser.listTabs();
+          for (const tab of mainTabs) {
+            try { liveTargetIds.add(this.browser.tab(tab.id).targetId); } catch {}
+          }
+          for (const instance of this.anonymous.instances.values()) {
+            if (!instance.backend || instance.closing) continue;
+            for (const tab of await instance.backend.listTabs()) {
+              try { liveTargetIds.add(instance.backend.tab(tab.id).targetId); } catch {}
+            }
+          }
+          if (this.closed || screen.front !== null) return;
+          if (screen.focusVersion !== expectedVersion) {
+            // 期间短暂出现的前台又被关掉导致 front 再次为 null；带新版本继续恢复，不提前退出。
+            continue;
+          }
+          let next = screen.pickRecoveryTarget(liveTargetIds, this.recoveryClosed, this.recoveryOpener);
+          let createdBlank = false;
+          if (!next && mainTabs.length > 0) {
+            try { next = this.browser.tab(mainTabs[0].id).targetId; } catch {}
+          }
+          if (!next && liveTargetIds.size > 0) {
+            next = liveTargetIds.values().next().value;
+          }
+          if (!next) {
+            createdBlank = true;
+            this.browser.creatingInternalTargets++;
+            try {
+              ({ targetId: next } = await connection.send("Target.createTarget", { url: "about:blank", newWindow: true }));
+            } finally {
+              this.browser.creatingInternalTargets--;
+            }
+          }
+          try {
+            const ok = createdBlank
+              ? await screen.place(connection, next, { activate: true, expectedVersion })
+              : await screen.show(connection, next, { expectedVersion });
+            if (ok) {
+              this.syncControlHoldForTargetId(next);
+              return;
+            }
+            // 若用户手动切去了别页（front !== null）则让位；若再次变成 null 则继续下一轮恢复。
+            if (screen.front !== null) return;
+          } catch {
+            // 候选标签在恢复瞬间也关掉了，忘记它并重试下一候选。
+            screen.forget(next);
+          }
+        }
+      } catch (error) {
+        console.error("Browser front recovery failed:", error.message);
+      } finally {
+        this.recoveryJob = null;
+        this.emit("targets");
+      }
+    })();
+    return this.recoveryJob;
+  }
+
+  async fitExternalPopup(targetId, expectedVersion) {
+    const screen = this.browser.screen;
+    const connection = this.browser.browser;
+    try {
+      const { windowId } = await connection.send("Browser.getWindowForTarget", { targetId });
+      await connection.send("Browser.setWindowBounds", { windowId, bounds: { windowState: "fullscreen" } });
+      if (screen.focusVersion !== expectedVersion) {
+        await screen.restoreFront(connection);
+      }
+    } catch {
+      // 外部弹窗可能已跳转或快速关闭。
+    }
+  }
+
+  restoreFrontSoon() {
+    const screen = this.browser.screen;
+    const expectedVersion = screen.focusVersion;
+    const expectedFront = screen.front;
+    if (!expectedFront) return;
+    void screen.restoreFront(this.browser.browser, expectedVersion);
+    if (this.restoreTimer) clearTimeout(this.restoreTimer);
+    this.restoreTimer = setTimeout(() => {
+      this.restoreTimer = null;
+      if (!this.closed && screen.focusVersion === expectedVersion && screen.front === expectedFront) {
+        void screen.restoreFront(this.browser.browser, expectedVersion);
+      }
+    }, 150);
+    this.restoreTimer.unref?.();
   }
 
   async start() {
     this.browser.on("cursor", (state) => this.emit("cursor", state));
+    this.browser.on("tabActivity", () => this.emit("targets"));
     await this.browser.start();
     this.anonymous.main = this.browser;
     // 1. 页面增删、换标题都要刷新目录；最前的页面关闭时补一个。
@@ -322,40 +478,39 @@ export class ComputerDriver extends EventEmitter {
         if (info?.openerId) {
           const root = this.browser.hiddenTargetRoots.get(info.openerId) ?? info.openerId;
           this.browser.hiddenTargetRoots.set(targetId, root);
+          // 后台 Space 子树任何弹窗都必须恢复用户前台，绝不受 shouldAllowExternalFocus 放宽。
           if (
             info.type === "page" &&
-            !this.shouldAllowExternalFocus?.() &&
             this.browser.screen.front &&
             this.browser.screen.front !== targetId
           ) {
-            void this.browser.screen.restoreFront(this.browser.browser);
-            const timer = setTimeout(() => {
-              if (!this.closed && !this.shouldAllowExternalFocus?.()) {
-                void this.browser.screen.restoreFront(this.browser.browser);
-              }
-            }, 150);
-            timer.unref?.();
+            this.restoreFrontSoon();
           }
         }
         return;
       }
       if (method === "Target.targetCreated" && info?.type === "page") {
+        const allowExternal = Boolean(this.control) || (this.shouldAllowExternalFocus ? Boolean(this.shouldAllowExternalFocus()) : true);
         if (info.openerId) {
-          this.browser.screen.front = targetId;
-        } else if (
-          !this.anonymous.contexts.has(info.browserContextId) &&
-          !this.browser.creatingInternalTargets &&
-          !this.shouldAllowExternalFocus?.() &&
-          this.browser.screen.front &&
-          this.browser.screen.front !== targetId
-        ) {
-          void this.browser.screen.restoreFront(this.browser.browser);
-          const timer = setTimeout(() => {
-            if (!this.closed && !this.shouldAllowExternalFocus?.()) {
-              void this.browser.screen.restoreFront(this.browser.browser);
-            }
-          }, 150);
-          timer.unref?.();
+          this.browser.screen.recordOpener(targetId, info.openerId);
+          // 只有当前前台标签弹出的窗口（如 OAuth 弹窗）且非后台维护期才跟着切到前台；后台标签弹窗不抢用户画面。
+          if ((!this.browser.screen.front || info.openerId === this.browser.screen.front) && allowExternal) {
+            const version = this.browser.screen.noteFront(targetId);
+            this.emit("cursor", { point: null });
+            void this.fitExternalPopup(targetId, version);
+          } else {
+            this.restoreFrontSoon();
+          }
+        } else if (!this.isCreatingInternalTarget()) {
+          const allowNoOpener = Boolean(this.control) || Boolean(this.shouldAllowExternalFocus?.());
+          if (allowNoOpener) {
+            // 用户点击 rel="noopener" 登录/跳转链接等：顺应 Chromium 前台焦点、铺满窗口并同步记录 front。
+            const version = this.browser.screen.noteFront(targetId);
+            this.emit("cursor", { point: null });
+            void this.fitExternalPopup(targetId, version);
+          } else if (this.browser.screen.front && this.browser.screen.front !== targetId) {
+            this.restoreFrontSoon();
+          }
         }
       }
       this.emit("targets");
@@ -363,7 +518,7 @@ export class ComputerDriver extends EventEmitter {
     await this.browser.browser.send("Target.setDiscoverTargets", { discover: true });
     // 2. 启动时屏幕上只有个人 profile 的首个窗口。
     const [first] = await this.browser.listTabs();
-    if (first) this.browser.screen.front = this.browser.tab(first.id).targetId;
+    if (first) this.browser.screen.noteFront(this.browser.tab(first.id).targetId);
     this.browser.on("event", (event) => {
       for (const session of this.sessions.values())
         session.worker.postMessage({ kind: "event", event });

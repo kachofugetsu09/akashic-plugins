@@ -214,12 +214,19 @@ export class AgentCursor {
     this.clickAt = null;
     window.cancelAnimationFrame(this.frame);
     this.frame = 0;
+    window.clearTimeout(this.leaving);
+    this.leaving = 0;
     this.glow.style.opacity = "0";
     this.ripple.style.opacity = "0";
-    if (this.layer.hidden) { this.shown = null; return; }
-    // 淡出后再移除，下一次出现从目标处重新开始。
+    if (this.layer.hidden) {
+      this.layer.removeAttribute("data-leaving");
+      this.shown = null;
+      return;
+    }
+    // 淡出后再移除，下一次出现从目标处重新开始；幂等清理旧定时器避免误隐藏新光标。
     this.layer.setAttribute("data-leaving", "");
     this.leaving = window.setTimeout(() => {
+      this.leaving = 0;
       this.layer.hidden = true;
       this.layer.removeAttribute("data-leaving");
       this.shown = null;
