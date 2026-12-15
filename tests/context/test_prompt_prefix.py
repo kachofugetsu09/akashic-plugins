@@ -47,9 +47,10 @@ async def test_new_input_keeps_previous_prompt(tmp_path: Path) -> None:
             ))
         await _rows_until(log, lambda rows: _finished(rows, 2))
         previous, current = calls[-2].messages, calls[-1].messages
-        assert current[:len(previous) - 1] == previous[:-1]
-        assert current[len(previous) - 1]["role"] == "assistant"
-        assert "follow up" in str(current[len(previous):])
+        assert current[0] == previous[0]
+        assert current[1]["content"] == previous[1]["content"][:-1]
+        assert current[len(previous)]["role"] == "assistant"
+        assert "follow up" in str(current[len(previous) + 1:])
         assert str(current).count("默认命令 shell") == 1
 
 

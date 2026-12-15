@@ -1033,17 +1033,18 @@ class _RenderedMessage:
 
 
 def _append_ephemeral_context(rows: list[Mapping[str, Any]], injected: set[int], text: str) -> None:
-    """将实时（replay=False）上下文附在末尾，便于前缀缓存与下游块级剔除匹配。"""
-    if rows and rows[-1].get("role") == "user":
-        content = rows[-1].get("content")
+    """将实时（replay=False）上下文附在最后一条 user 消息末尾，兼顾前缀缓存与单轮多步工具调用前缀稳定。"""
+    for idx in range(len(rows) - 1, -1, -1):
+        if rows[idx].get("role") != "user":
+            continue
+        content = rows[idx].get("content")
         if isinstance(content, str):
-            rows[-1] = {**rows[-1], "content": f"{content}\n\n{text}"}
+            rows[idx] = {**rows[idx], "content": f"{content}\n\n{text}"}
             return
-        if isinstance(content, list) and all(
-            isinstance(part, Mapping) and part.get("type") in {"text", "input_text"} for part in content
-        ):
-            rows[-1] = {**rows[-1], "content": [*content, {"type": "text", "text": text}]}
+        if isinstance(content, (list, tuple)):
+            rows[idx] = {**rows[idx], "content": [*content, {"type": "text", "text": text}]}
             return
+        break
     injected.add(len(rows))
     rows.append({"role": "user", "content": text})
 
