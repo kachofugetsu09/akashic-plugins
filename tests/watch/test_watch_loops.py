@@ -1748,3 +1748,106 @@ async def test_unknown_shell_writer_cannot_bypass_watch_contract(
     assert "ruby偷写规矩3" not in text3
     assert rt._active_agent_turns == 0
     assert rt._rule_writer_active == 0
+
+    # 场景 4（T1~T6 反向启动 + meta 自身合法新增规矩 B 并挂未来 [改]）：
+    # T1 wake 启动(基线A) -> T2 wake 用未知 ruby 偷写 X -> T3 手动 meta 启动 -> T4 wake 先退出
+    # -> T5 meta 合法追加 B 并为 B 挂未来 [改] -> T6 meta 验收退出
+    # 预期：最终 WATCH.md 与 changes.md 快照仅保留 A、B，绝不把 X 一并批准。
+    watch_md.write_text("## 叫醒我\n\n## 留意\n- 开口时机：规矩A\n", encoding="utf-8")
+    (ws / "watch" / "questions.md").write_text("# 没想明白的事\n", encoding="utf-8")
+    changes_md = ws / "watch" / "changes.md"
+    if changes_md.exists():
+        changes_md.unlink()
+    ruby_wrote_4 = asyncio.Event()
+    meta_started_4 = asyncio.Event()
+    wake_finished_4 = asyncio.Event()
+
+    async def interleaved_with_meta_change(_prog: object, session_id: str, _prompt: str, **_kw: object) -> str:
+        if session_id.endswith("-loop-meta"):
+            meta_started_4.set()
+            await wake_finished_4.wait()
+            # meta 基于当前 WATCH.md 合法追加规矩 B 并挂未来 [改]
+            cur_watch = watch_md.read_text(encoding="utf-8")
+            watch_md.write_text(cur_watch.rstrip("\n") + "\n- 开口时机：meta合法规矩B\n", encoding="utf-8")
+            (ws / "watch" / "questions.md").write_text(
+                "# 没想明白的事\n- [2026-12-22][改] 合法新增规矩B：一周后看点开率\n",
+                encoding="utf-8",
+            )
+            session_messages[session_id] = [
+                Message(
+                    message_id="m4-1",
+                    session_id=session_id,
+                    seq=1,
+                    recorded_at=now,
+                    author="assistant",
+                    source="watch",
+                    body=Output(parts=(ToolCall(binding_id="b-m-edit", arguments={"path": "watch/WATCH.md", "new_text": "B"}),), finish="continue"),
+                ),
+                Message(
+                    message_id="m4-2",
+                    session_id=session_id,
+                    seq=2,
+                    recorded_at=now,
+                    author="tool",
+                    source="watch",
+                    body=ToolResult(
+                        call_ref=CallRef(message_id="m4-1", part_index=0),
+                        outcome="success",
+                        parts=(ContentPart(kind="text", value="ok"),),
+                    ),
+                ),
+            ]
+            return "complete"
+        # wake：在 meta 启动前用未知 ruby 偷写 X，等 meta 启动后先退出
+        watch_md.write_text(
+            "## 叫醒我\n\n## 留意\n- 开口时机：规矩A\n- 开口时机：ruby偷写规矩X\n",
+            encoding="utf-8",
+        )
+        session_messages[session_id] = [
+            Message(
+                message_id="w4-1",
+                session_id=session_id,
+                seq=1,
+                recorded_at=now,
+                author="assistant",
+                source="watch",
+                body=Output(parts=(ToolCall(binding_id="b-ruby4", arguments={"command": unknown_cmd}),), finish="continue"),
+            ),
+            Message(
+                message_id="w4-2",
+                session_id=session_id,
+                seq=2,
+                recorded_at=now,
+                author="tool",
+                source="watch",
+                body=ToolResult(
+                    call_ref=CallRef(message_id="w4-1", part_index=0),
+                    outcome="success",
+                    parts=(ContentPart(kind="text", value="ok"),),
+                ),
+            ),
+        ]
+        ruby_wrote_4.set()
+        await meta_started_4.wait()
+        return "complete"
+
+    monkeypatch.setattr(wake, "run", interleaved_with_meta_change)
+
+    async def run_wake_4() -> None:
+        _ = await rt._run_agent(now, "wake", "prompt", "反向交错wake4", free_rules=False, touches_inbox=False, track_running=False)
+        wake_finished_4.set()
+
+    async def run_meta_4() -> None:
+        await ruby_wrote_4.wait()
+        _ = await rt._execute_loop(now, meta_spec, [], specs, warnings, manual=True)
+
+    await asyncio.gather(run_wake_4(), run_meta_4())
+    text4 = watch_md.read_text(encoding="utf-8")
+    assert "规矩A" in text4
+    assert "meta合法规矩B" in text4
+    assert "ruby偷写规矩X" not in text4
+    snap4 = changes_md.read_text(encoding="utf-8")
+    assert "meta合法规矩B" in snap4
+    assert "ruby偷写规矩X" not in snap4
+    assert rt._active_agent_turns == 0
+    assert rt._rule_writer_active == 0

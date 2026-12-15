@@ -1096,16 +1096,39 @@ class Runtime:
         if track_running:
             self._running_session_id = session_id
         can_change_rules = skip_contract or free
-        memory_before, orders_before, rows_before, inbox_before = (
-            self.files.text(name) or ""
-            for name in (self.config.memory_file, "watch/WATCH.md", "watch/questions.md", "watch/inbox.md")
-        )
-        # 重叠回合共享首次进入时的可信开口时机基线，避免前序回合未验收修改污染后续并发回合的基线
-        if self._active_agent_turns == 0:
-            self._approved_timing = questions.timing_rules(orders_before)
-        self._active_agent_turns += 1
-        if can_change_rules:
-            self._rule_writer_active += 1
+        async with self._contract_lock:
+            memory_before, orders_before, rows_before, inbox_before = (
+                self.files.text(name) or ""
+                for name in (self.config.memory_file, "watch/WATCH.md", "watch/questions.md", "watch/inbox.md")
+            )
+            # 重叠回合共享首次进入时的可信开口时机基线，避免前序回合未验收修改污染后续并发回合的基线
+            if self._active_agent_turns == 0:
+                self._approved_timing = questions.timing_rules(orders_before)
+            elif can_change_rules and self._rule_writer_active == 0 and self._approved_timing is not None:
+                # 当前无其他有权改规矩的回合在途：磁盘上任何偏离可信基线的改动都来自前序无权回合的越权写入；
+                # 在本回合启动前立即回滚，防止脏规矩污染本回合上下文或随本回合的合法 [改] 一并获批。
+                if questions.timing_rules(orders_before) != self._approved_timing:
+                    baseline = list(self._approved_timing)
+                    cleaned = await run_file_io(
+                        lambda: questions.contract(
+                            self.root,
+                            orders_before,
+                            rows_before,
+                            now.date(),
+                            False,
+                            baseline_timing=baseline,
+                        )
+                    )
+                    if cleaned:
+                        await run_file_io(lambda out=cleaned: _note(self.root, now, out))
+                    orders_before = self.files.text("watch/WATCH.md") or ""
+            entry_timing = questions.timing_rules(orders_before)
+            approved_at_entry = list(self._approved_timing) if self._approved_timing is not None else entry_timing
+            pre_unapproved_added = [r for r in entry_timing if r not in approved_at_entry]
+            pre_unapproved_removed = [r for r in approved_at_entry if r not in entry_timing]
+            self._active_agent_turns += 1
+            if can_change_rules:
+                self._rule_writer_active += 1
         writer_released = False
         contract_checked = False
         contract_outcome = ""
@@ -1150,8 +1173,28 @@ class Runtime:
                     contract_outcome = ""
                     contract_checked = True
                 else:
-                    # 契约不依赖穷举 shell 写命令白名单：只要无其他在途改规矩回合，始终以共享可信基线校验 WATCH.md 实际内容
                     baseline = list(self._approved_timing) if self._approved_timing is not None else None
+                    # 若进入前存在另一并发回合的未验收脏差异且至今仍未获批，先将其剥离，避免被本回合的新增 [改] 搭便车批准
+                    if baseline is not None and (pre_unapproved_added or pre_unapproved_removed):
+                        stale_added = {r for r in pre_unapproved_added if r not in baseline}
+                        stale_removed = [r for r in pre_unapproved_removed if r in baseline]
+                        if stale_added or stale_removed:
+                            def _strip_pre_dirty() -> None:
+                                with questions.WATCH_IO_LOCK:
+                                    wpath = self.root / "WATCH.md"
+                                    cur = wpath.read_text(encoding="utf-8") if wpath.is_file() else ""
+                                    cur_timing = questions.timing_rules(cur)
+                                    lines = [
+                                        row for row in cur.splitlines()
+                                        if not (questions.TIMING in row and row.strip() in stale_added)
+                                    ]
+                                    rebuilt = "\n".join(lines).rstrip("\n") + "\n" + "".join(
+                                        row + "\n" for row in stale_removed if row not in cur_timing
+                                    )
+                                    if rebuilt != cur:
+                                        questions._atomic_write(wpath, rebuilt)
+                            await run_file_io(_strip_pre_dirty)
+                    # 契约不依赖穷举 shell 写命令白名单：只要无其他在途改规矩回合，始终以共享可信基线校验 WATCH.md 实际内容
                     contract_outcome = await run_file_io(
                         lambda: questions.contract(
                             self.root,
@@ -1173,16 +1216,16 @@ class Runtime:
                     self._rule_writer_active -= 1
                     writer_released = True
         finally:
-            self._active_agent_turns -= 1
-            if can_change_rules and not writer_released:
-                self._rule_writer_active -= 1
-            if not contract_checked and self._active_agent_turns == 0:
-                if skip_contract:
-                    self._approved_timing = questions.timing_rules(self.files.text("watch/WATCH.md") or "")
-                else:
-                    baseline = list(self._approved_timing) if self._approved_timing is not None else None
-                    try:
-                        async with self._contract_lock:
+            async with self._contract_lock:
+                self._active_agent_turns -= 1
+                if can_change_rules and not writer_released:
+                    self._rule_writer_active -= 1
+                if not contract_checked and self._active_agent_turns == 0:
+                    if skip_contract:
+                        self._approved_timing = questions.timing_rules(self.files.text("watch/WATCH.md") or "")
+                    else:
+                        baseline = list(self._approved_timing) if self._approved_timing is not None else None
+                        try:
                             _ = await run_file_io(
                                 lambda: questions.contract(
                                     self.root,
@@ -1193,8 +1236,8 @@ class Runtime:
                                     baseline_timing=baseline,
                                 )
                             )
-                    except Exception:
-                        logger.warning("[skipped] 异常退出兜底验收 WATCH.md 契约失败", exc_info=True)
+                        except Exception:
+                            logger.warning("[skipped] 异常退出兜底验收 WATCH.md 契约失败", exc_info=True)
             if track_running and self._running_session_id == session_id:
                 self._running_session_id = None
         shelve_outcome = (
