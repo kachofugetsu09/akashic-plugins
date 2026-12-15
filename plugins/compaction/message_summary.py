@@ -1,53 +1,151 @@
 """只摘要已结算的完整消息前缀；原始事实和 provider 调用账保持各自的 owner。"""
 from __future__ import annotations
 
-from plugins.models.contract import ModelError
 import json
 import logging
-from dataclasses import dataclass, replace
+import re
 from bisect import bisect_right
 from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass, replace
 from uuid import uuid4
 
-from plugins.models.contract import ModelRequest, StreamCallback
+from plugins.ledger.contract import (
+    CallRef,
+    ContentPart,
+    Control,
+    Input,
+    Message,
+    Output,
+    Part,
+    ToolCall,
+    ToolResult,
+    body_to_dict,
+    json_value,
+    origin,
+)
 from plugins.models.contract import (
+    BoundChatModel,
     ContextLengthError,
+    ModelError,
+    ModelRequest,
     ModelTimeoutError,
     RateLimitError,
     REJECTED_CALL_NOTICE,
     REJECTED_INPUT_NOTICE,
     REJECTED_KEEP_KINDS,
     REJECTED_OUTPUT_NOTICE,
+    StreamCallback,
     TransportError,
     rejected_result_notice,
     rejected_segments,
 )
-from plugins.models.contract import BoundChatModel, LLMResponse
-from plugins.ledger.contract import CallRef, ContentPart, Control, Input, Message, Output, Part, ToolCall, ToolResult, origin
-from plugins.ledger.contract import body_to_dict
 from plugins.turn_projection.contract import TurnProjection
 
 logger = logging.getLogger(__name__)
 
+ToolNameResolver = Callable[[str], str]
+
 HEADINGS = (
-    "## Goal", "## Constraints & Preferences", "## Progress", "### Done",
-    "### In Progress", "### Blocked", "## Key Decisions", "## Next Steps", "## Critical Context",
+    "## Goal",
+    "## Constraints & Preferences",
+    "## Key Decisions",
+    "## Progress",
+    "### Done",
+    "### In Progress",
+    "### Blocked",
+    "## Next Steps",
+    "## Relevant Files",
+    "## Critical Context",
 )
-PROMPT = """更新当前长任务的上下文压缩摘要。
+_TOP_LEVEL_HEADINGS = frozenset(h for h in HEADINGS if h.startswith("## "))
+_HIDDEN_PART_KINDS = frozenset({
+    "model.facts",
+    "context.summary",
+    "context.notice",
+    "compaction.boundary",
+    "model.selection",
+    "tool.selection",
+})
 
-只记录输入中已经出现的事实，不补充猜测，不把计划写成已完成。
-摘要只替代已结算的旧消息；完整原文和工具结果仍保留。
-对照 [Previous summary] 与 [Source messages]：已在本次消息中完成、解决或改道的事项，必须从 ### In Progress、### Blocked、## Next Steps 移入 ### Done 或移除，不得把已结束的阻塞和旧待办留在活跃章节。
-用户消息是理解目标、要求、偏好和关系的核心证据。只有 actor=user 的原话能够建立这些用户事实；actor=automation 是插件自动产生的输入，不是用户原话。
-助手消息只记录助手的判断、计划和执行过程；不得用助手转述或猜测补全用户没有表达的上下文。
-区分用户原话、助手判断及工具/后台结果，保留重要来源身份；转述不能升级成用户事实或偏好。
-建议使用以下标题组织摘要，可按资料调整：
-""" + "\n".join(HEADINGS) + """
+SUMMARY_SYSTEM_PROMPT = (
+    "你是一个严谨的上下文压缩摘要器，负责把对话历史整理为供后续 Agent 无缝接续工作的结构化检查点。"
+    "你只做事实提炼与状态整合，绝不续写对话、不调用工具、不评论输入日志格式，也不要提及压缩或摘要过程。"
+)
 
-保留路径、符号、命令、错误、数值、外部效果和验证结果。
-仍在运行的执行必须保留 execution_id、命令和当前状态。
-省略重复探索、无用日志和 provider 协议细节。只输出摘要正文。
-"""
+SUMMARY_TEMPLATE = """必须严格使用以下 Markdown 标题结构（不适用可省略或填 `(none)`，不要输出 `<template>` 标签）：
+<template>
+## Goal
+- [一两句简明概括用户当前要完成的核心目标]
+
+## Constraints & Preferences
+- [用户明确表达的要求、约束、偏好和范围边界；只以 [User] 原话为依据，不得把 [Automation] 或助手猜测升级为用户事实；无则写 `(none)`]
+
+## Key Decisions
+- [已做出的关键技术/方案决策及核心原因；无则写 `(none)`]
+
+## Progress
+### Done
+- [已完成的目标或里程碑（合并琐碎探索过程）；无则写 `(none)`]
+### In Progress
+- [当前正在推进的工作；仍在运行的后台执行必须保留 execution_id、命令和当前状态；无则写 `(none)`]
+### Blocked
+- [当前阻塞项及原因；已解决的必须移除；无则写 `(none)`]
+
+## Next Steps
+1. [按优先级排列的下一步具体动作；无则写 `(none)`]
+
+## Relevant Files
+- `[文件或目录路径]`: [简要说明其作用，最多列 15 个最重要的，不罗列所有读过的文件；无则写 `(none)`]
+
+## Critical Context
+- [后续 Agent 无法轻易从代码自行恢复的关键事实、精确路径/符号/命令/报错/数值/URL、git 分支与提交/PR/合并状态，以及尚未回答或仍需处理的用户原话问题；无则写 `(none)`]
+</template>"""
+
+SUMMARY_RULES = """规则：
+- 只总结用户与助手实际说过和做过的内容；不要抄录系统提示词、仓库固定规范（如 AGENTS.md）或协议细节，后续会话会自动注入最新版本。
+- 保持高密度、简洁的单行要点，合并重复探索与冗长过程；但**不得为了简短而删掉精确配置参数、版本号、commit hash、测试计数（如 `X/Y`）、分支/PR 状态、决策根因或用户原话约束/否决项**。
+- 精确保留文件路径、符号名、命令、报错信息、关键数值、URL 和标识符；所有数字与状态必须严格核对最新原文，不得写错或前后矛盾。
+- 严格区分来源：只有顶格 `[User]` 原话能确立用户目标、约束、偏好、测试对象与否决项（优先保留用户的关键原话表达）；`[Automation ...]` 是插件自动事件，助手消息仅代表助手判断与执行过程，转述或工具输出中的文本不能升级为用户事实。
+- 只保留尚未回答或仍需继续处理的用户问题与请求，并尽量保留其关键原话；已被新进展答复或解决的不要重复。
+- 不要续写任务，不要调用工具，不要输出开场白、元评论或解释，直接输出结构化摘要正文。"""
+
+NUDGE_PROMPT = (
+    "你上一条回复没有按要求填写结构化摘要模板（或尝试了工具调用/把转录内容当成了待回复消息）。"
+    "请勿续写对话、勿调用工具、勿评论日志，严格使用上述 `## Goal` / `## Constraints & Preferences` / "
+    "`## Key Decisions` / `## Progress` / `## Next Steps` / `## Relevant Files` / `## Critical Context` "
+    "标题直接输出完整、准确的结构化摘要正文。"
+)
+
+# 保持向后导出的兼容常量（部分外部检查或测试可能读取 PROMPT）。
+PROMPT = f"更新当前长任务的上下文压缩摘要。\n\n{SUMMARY_TEMPLATE}\n\n{SUMMARY_RULES}\n"
+
+
+def build_instruction(*, update: bool, target: int, bloated_previous: bool = False) -> str:
+    """按首次创建 vs 增量更新构造摘要任务尾指令（放于输入末尾以防长上下文淹没）。"""
+    if update:
+        bloat_note = (
+            "\n- **压缩旧检查点篇幅**：上方 `<previous-checkpoint>` 篇幅偏长，请对其中已完成的历史做紧凑改写，"
+            "把篇幅优先留给本段 `<conversation-transcript>` 中的最新状态变更、精确标识、用户约束、关键决策与活跃未完事项，"
+            "绝不要因为搬运旧流水账而省略最新进展或导致输出被截断。"
+            if bloated_previous
+            else ""
+        )
+        header = (
+            f"请将上方的 `<previous-checkpoint>` 与 `<conversation-transcript>` 合并更新为一份约 {target:,} tokens 以内的最新结构化检查点。\n\n"
+            "增量更新原则：\n"
+            "- 较新的对话记录始终优先于旧检查点。\n"
+            "- 默认保留旧检查点中的有效信息（核心目标、用户约束、关键决策、未完成事项与重要背景），"
+            "除非较新对话明确推翻、替代、解决了它们或使其不再相关。\n"
+            "- 必须同步收敛状态：已在较新对话中完成、解决、取消或改道的事项，必须从 `### In Progress`、`### Blocked`、`## Next Steps` "
+            "移入 `### Done` 或移除，不得把已结束的阻塞、旧方案或已答复问题留在活跃章节。\n"
+            f"- 合并已完成历史，不逐条抄录旧检查点流水账，控制篇幅在目标预算内。{bloat_note}"
+        )
+    else:
+        header = (
+            f"请将上方的 `<conversation-transcript>` 总结为一份约 {target:,} tokens 以内的结构化检查点，"
+            "供下一个 Agent 直接接续当前工作。"
+        )
+    return "\n\n".join((header, SUMMARY_TEMPLATE, SUMMARY_RULES))
 
 
 class SummaryError(ValueError):
@@ -58,29 +156,88 @@ class SummaryCapacityError(SummaryError):
     """摘要模型调用正常，但压缩已结算历史救不了当前请求；文案自带用户出口。"""
 
 
-# 同 Pi 截断摘要资料中的工具结果，这里按整条消息限长，覆盖参数、多段结果与长回复；
-# 放不下时逐级缩短。原文仍留在日志可回读，任何一条已结算消息都不会让摘要请求放不下。
+# OpenCode 式 5 级渐进降采样：整条保留 -> 裁工具输出 -> 省工具输出+裁参数 -> 仅留用户输入 -> 省略整组。
+_LEVEL_FULL = 0
+_LEVEL_OUTPUTS_CLIPPED = 1
+_LEVEL_OUTPUTS_REMOVED = 2
+_LEVEL_USER_ONLY = 3
+_LEVEL_OMITTED = 4
+_TRANSCRIPT_LEVELS = (_LEVEL_FULL, _LEVEL_OUTPUTS_CLIPPED, _LEVEL_OUTPUTS_REMOVED, _LEVEL_USER_ONLY, _LEVEL_OMITTED)
+# 常规 FULL 级对单条超大工具输出与超长工具参数设噪声上限，保护用户原话与助手文本的注意力信号密度。
+FULL_TOOL_RESULT_CHARS = 3_000
+FULL_TOOL_CALL_CHARS = 3_000
+# 降采样级（OUTPUTS_CLIPPED / OUTPUTS_REMOVED / USER_ONLY）保留的总字符数（头尾各半）。
+TRANSCRIPT_CLIP_CHARS = 1_500
+# 兼容常量（保留给依赖或文档参考）。
 EXCERPT_CHARS = (4000, 1000, 200)
-# 本地估算放得下而 provider 仍拒绝时的裁剪次数。
-MAX_SUMMARY_TRIMS = 4
+# 本地估算放得下而 provider 仍拒绝时的逐步收缩比例（与 OpenCode SHRINK_STEPS 一致，锚定首次拒绝基线）。
+SHRINK_STEPS = (0.85, 0.70, 0.50, 0.35)
+MAX_SUMMARY_TRIMS = len(SHRINK_STEPS)
 # 摘要挡在回合前，上游要求的单次等待超过它就结束本次摘要，不把回合挂在退避上。
 SUMMARY_MAX_RETRY_WAIT = 300.0
-# 阻断回合的摘要：每个模型的裁剪和重试共用这份物理尝试额度，一次压缩还共用下面的总期限。
-# 上界：主选 11 + 回退 11 + 缩写每模型 1 = 24 次物理尝试。
+# 阻断回合的摘要：每个模型的裁剪、纠偏和重试共用这份物理尝试额度，一次压缩还共用下面的总期限。
 SUMMARY_MAX_ATTEMPTS = 11
 SUMMARY_DEADLINE_SECONDS = 900.0
+
+_META_REFUSAL_MARKERS = (
+    "原始会话转录",
+    "会话日志的截断片段",
+    "末尾没有附带新的指令",
+    "当前会话已关闭全部工具",
+    "当前会话所有工具均已关闭",
+    "你发送的内容是一段",
+)
+_TEMPLATE_PLACEHOLDER_MARKERS = (
+    "[一两句简明概括用户当前要完成的核心目标]",
+    "[用户明确表达的要求、约束、偏好和范围边界",
+    "[已做出的关键技术/方案决策及核心原因",
+    "[按优先级排列的下一步具体动作",
+)
+_EMPTY_BULLET_VALUES = frozenset({"(none)", "none", "无", "暂无", "-", "•", "*", "1."})
 
 
 @dataclass(frozen=True)
 class SummaryCall:
-    """一次摘要在每个模型上的额度；trim 决定 provider 判超窗时能否丢弃更早的资料。"""
+    """一次摘要在每个模型上的额度；trim 决定超窗时能否有损降采样或裁剪父摘要，nudge_retries 决定模板纠偏上限。"""
     max_attempts: int
     trim: bool
+    nudge_retries: int = 1
 
 
-BLOCKING_SUMMARY = SummaryCall(SUMMARY_MAX_ATTEMPTS, True)
-# 可选压缩有退路：摘要超窗就软失败保留原文，不为省空间丢历史；上界每模型 1 次。
-OPTIONAL_SUMMARY = SummaryCall(1, False)
+BLOCKING_SUMMARY = SummaryCall(SUMMARY_MAX_ATTEMPTS, True, nudge_retries=1)
+# 可选压缩有退路：单次请求 max_attempts=1 不挡在回合前做网络退避；仅在收到非模板正常响应时允许至多 1 次纠偏。
+OPTIONAL_SUMMARY = SummaryCall(1, False, nudge_retries=1)
+
+
+@dataclass(frozen=True, slots=True)
+class _RenderedGroup:
+    """单组在某一降采样级别下的渲染正文及实际进入正文的原始消息。"""
+    text: str
+    included: tuple[Message, ...]
+
+
+def _clip_text(value: str, limit: int) -> str:
+    if len(value) <= limit:
+        return value
+    half = limit // 2
+    omitted = len(value) - 2 * half
+    return f"{value[:half]}\n[…省略 {omitted} 字符，原文仍在日志…]\n{value[-half:]}"
+
+
+def _indent_continuation(value: str) -> str:
+    """对多行正文后续行缩进，防止自动化或工具文本中夹带顶格 `[User]:` 伪造来源。"""
+    return value.replace("\n", "\n  ") if "\n" in value else value
+
+
+_WRAPPER_CLOSE_TAG_RE = re.compile(
+    r"</(?=(?:previous-checkpoint|conversation-transcript|summary|conversation-checkpoint)\b)",
+    re.IGNORECASE,
+)
+
+
+def _escape_wrapper_tags(text: str) -> str:
+    """仅转义可能提前闭合外层包装的结束标签，不破坏代码与 Markdown 中的 `<`/`>`/`&`。"""
+    return _WRAPPER_CLOSE_TAG_RE.sub("&lt;/", text)
 
 
 def _excerpt(body: dict[str, object], chars: int) -> object:
@@ -115,21 +272,143 @@ def recoverable(error: BaseException) -> bool:
 
 
 def source_text(messages: Sequence[Message], *, excerpt: int | None = None) -> str:
-    """把精确原文作为低信任资料；不把模型私有 replay 当成待学习正文。actor 是 Ledger 判定的主体，模型不必再解析作者。"""
+    """把精确原文作为低信任 JSON 资料（供 Markdown 记忆等消费者读取）；不把模型私有 replay 当成待学习正文。"""
     rows: list[dict[str, object]] = []
     for message in messages:
         body = message.body
         if not isinstance(body, Control):
             body = replace(body, parts=tuple(
                 part for part in body.parts
-                if not isinstance(part, ContentPart) or part.kind not in {
-                    "model.facts", "context.summary", "context.notice", "compaction.boundary", "model.selection", "tool.selection",
-                }
+                if not isinstance(part, ContentPart) or part.kind not in _HIDDEN_PART_KINDS
             ))
         data = body_to_dict(body)
         rows.append({"message_id": message.message_id, "source": message.source, "author": message.author,
-                     "actor": origin(message).actor.value, "seq": message.seq, "body": data if excerpt is None else _excerpt(data, excerpt)})
+                     "actor": origin(message).actor.value, "seq": message.seq,
+                     "body": data if excerpt is None else _excerpt(data, excerpt)})
     return json.dumps(rows, ensure_ascii=False, separators=(",", ":"))
+
+
+def _render_part_value(part: ContentPart) -> str:
+    if part.kind == "text" and isinstance(part.value, str):
+        return part.value
+    if part.kind in {"attachment", "media", "image", "audio", "file"}:
+        val = json_value(part.value)
+        if isinstance(val, dict):
+            name = val.get("filename") or val.get("name") or val.get("artifact_id") or ""
+            mime = val.get("media_type") or val.get("mime") or part.kind
+            return f"[Attached {mime}{f': {name}' if name else ''}]"
+        return f"[Attached {part.kind}]"
+    if part.kind == "model.tool_rejection":
+        val = json_value(part.value)
+        if isinstance(val, dict):
+            return f"[Tool call rejected: {val.get('name', '?')} — {val.get('error', '')}]"
+    if isinstance(part.value, str):
+        return part.value
+    return json.dumps(json_value(part.value), ensure_ascii=False, separators=(",", ":"))
+
+
+def _resolve_tool(binding_id: str, tool_name: ToolNameResolver | None) -> str:
+    if tool_name is None:
+        return binding_id[:12]
+    try:
+        resolved = tool_name(binding_id)
+        return resolved if resolved else binding_id[:12]
+    except Exception:
+        return binding_id[:12]
+
+
+def format_message(
+    message: Message,
+    level: int = _LEVEL_FULL,
+    *,
+    tool_name: ToolNameResolver | None = None,
+    clip_chars: int = TRANSCRIPT_CLIP_CHARS,
+) -> str:
+    """将单条 Ledger Message 渲染为高信息密度的可读对话转录行，按 level 渐进降采样。"""
+    if level >= _LEVEL_OMITTED:
+        return ""
+    body = message.body
+    if isinstance(body, Control):
+        if body.action in {"abandon", "failure"}:
+            detail = f": {_indent_continuation(_clip_text(body.reason, clip_chars))}" if body.reason else ""
+            return f"[Control {body.action} through seq={body.through_seq}{detail}]"
+        return ""
+    if isinstance(body, Input):
+        actor = origin(message).actor.value
+        label = "[User]" if actor == "user" else f"[Automation source={message.source}]"
+        chunks = [
+            _render_part_value(part)
+            for part in body.parts
+            if isinstance(part, ContentPart) and part.kind not in _HIDDEN_PART_KINDS
+        ]
+        text = "\n".join(c for c in chunks if c)
+        if not text:
+            return ""
+        if level >= _LEVEL_USER_ONLY:
+            text = _clip_text(text, clip_chars)
+        return f"{label}: {_indent_continuation(text)}"
+    if level >= _LEVEL_USER_ONLY:
+        return ""
+    if isinstance(body, Output):
+        lines: list[str] = []
+        for part in body.parts:
+            if isinstance(part, ToolCall):
+                args = json.dumps(json_value(part.arguments), ensure_ascii=False, separators=(",", ":"))
+                args_limit = clip_chars if level >= _LEVEL_OUTPUTS_REMOVED else max(clip_chars, FULL_TOOL_CALL_CHARS)
+                args = _clip_text(args, args_limit)
+                lines.append(f"[Assistant tool call]: {_resolve_tool(part.binding_id, tool_name)}({_indent_continuation(args)})")
+            elif isinstance(part, ContentPart) and part.kind not in _HIDDEN_PART_KINDS:
+                rendered = _render_part_value(part)
+                if rendered:
+                    lines.append(f"[Assistant]: {_indent_continuation(rendered)}")
+        return "\n".join(lines)
+    if isinstance(body, ToolResult):
+        label = "[Tool result]" if body.outcome == "success" else f"[Tool error ({body.outcome})]"
+        if level >= _LEVEL_OUTPUTS_REMOVED:
+            return f"{label}: [omitted]"
+        chunks = [
+            _render_part_value(part)
+            for part in body.parts
+            if isinstance(part, ContentPart) and part.kind not in _HIDDEN_PART_KINDS
+        ]
+        text = "\n".join(c for c in chunks if c)
+        if not text:
+            return f"{label}: (empty)"
+        res_limit = clip_chars if level >= _LEVEL_OUTPUTS_CLIPPED else max(clip_chars, FULL_TOOL_RESULT_CHARS)
+        text = _clip_text(text, res_limit)
+        return f"{label}: {_indent_continuation(text)}"
+    return ""
+
+
+def has_renderable_content(
+    groups: Sequence[tuple[Message, ...]],
+    *,
+    tool_name: ToolNameResolver | None = None,
+) -> bool:
+    """判断待摘要批次中是否至少包含一条可渲染文本消息（用于跳过纯 compaction.boundary 等无增量批次）。"""
+    return any(
+        bool(format_message(msg, _LEVEL_FULL, tool_name=tool_name))
+        for group in groups
+        for msg in group
+    )
+
+
+def _render_group(
+    group: tuple[Message, ...],
+    level: int,
+    *,
+    tool_name: ToolNameResolver | None,
+) -> _RenderedGroup:
+    if level >= _LEVEL_OMITTED:
+        return _RenderedGroup("", ())
+    parts: list[str] = []
+    included: list[Message] = []
+    for msg in group:
+        line = format_message(msg, level, tool_name=tool_name)
+        if line:
+            parts.append(line)
+            included.append(msg)
+    return _RenderedGroup("\n".join(parts), tuple(included))
 
 
 def _protected_cuts(messages: tuple[Message, ...], projection: TurnProjection,
@@ -213,8 +492,6 @@ def _without_rejected(message: Message, hidden: frozenset[str]) -> Message:
 def summary_groups(groups: tuple[tuple[Message, ...], ...],
                    snapshot: tuple[Message, ...]) -> tuple[tuple[Message, ...], ...]:
     """摘要不重新引入已放弃调用的迟到正文；调用归属从读面确定。"""
-    # 1. abandon 可能早于上一份摘要，不能只检查本次增量。窗口读面里调用已在窗口前被覆盖的迟到结果
-    # 没有可配对的调用，同样不进摘要正文。
     pending: dict[CallRef, Message] = {}
     abandoned: set[CallRef] = set()
     excluded: set[str] = set()
@@ -233,95 +510,295 @@ def summary_groups(groups: tuple[tuple[Message, ...], ...],
             abandoned.update(ref for ref, call in pending.items()
                              if call.source == message.source and call.seq <= body.through_seq)
             pending = {ref: call for ref, call in pending.items() if ref not in abandoned}
-    # 2. 只改变本次摘要材料；原分组仍用于耐久覆盖范围和 raw tail 选择。
     hidden = rejected_segments(snapshot)
     selected = tuple(tuple(_without_rejected(message, hidden) for message in group if message.message_id not in excluded)
                      for group in groups)
     return tuple(group for group in selected if group)
 
 
-def _request(model: BoundChatModel, summary: str, groups: Sequence[tuple[Message, ...]],
-             limit: int, excerpt: int) -> ModelRequest:
-    # 主选、回退和再次缩写分别按实际摘要模型计算。给推理和估算误差留余量。
+def _substantive_body_line(line: str) -> bool:
+    """判断一行正文是否携带真实语义（排除纯占位符、空列表标记和 `(none)`）。"""
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        return False
+    if any(marker in stripped for marker in _TEMPLATE_PLACEHOLDER_MARKERS):
+        return False
+    cleaned = stripped.lstrip("-*•0123456789. ").strip("` ").lower()
+    return bool(cleaned) and cleaned not in _EMPTY_BULLET_VALUES
+
+
+def _matches_template(text: str) -> bool:
+    """核验摘要正文包含去重后的规范结构标题与真实非空内容，拦截元拒答、模板复述与空壳。"""
+    stripped = text.strip()
+    if not stripped:
+        return False
+    lines = [line.strip() for line in stripped.splitlines() if line.strip()]
+    if not lines:
+        return False
+    # 仅在首行不是合法 Markdown 标题时检查元拒答前缀，避免误杀正文提及“原始会话转录”的合法摘要。
+    if not lines[0].startswith("#"):
+        head = stripped[:350]
+        if any(marker in head for marker in _META_REFUSAL_MARKERS):
+            return False
+    if any(marker in stripped for marker in _TEMPLATE_PLACEHOLDER_MARKERS):
+        return False
+    distinct_h2 = {line for line in lines if line in _TOP_LEVEL_HEADINGS}
+    if len(distinct_h2) < 2 and "## Goal" not in distinct_h2:
+        return False
+    return any(_substantive_body_line(line) for line in lines)
+
+
+def _is_bloated_previous(model: BoundChatModel, summary: str, target: int) -> bool:
+    if not summary.strip():
+        return False
+    est = model.estimate_context_tokens(({"role": "user", "content": summary},))
+    return est > int(target * 1.2)
+
+
+def _build_request(
+    model: BoundChatModel,
+    summary: str,
+    transcript: str,
+    limit: int,
+    *,
+    budget_cap: int | None = None,
+) -> ModelRequest:
+    """构造摘要请求：system 锚定身份，user 内将历史资料放前、明确指令与模板放末尾（recency 位置）。"""
     caps = model.descriptor.capabilities
     window = caps.context_window
     if window is None:
         raise SummaryError("摘要模型缺少已确认的 context_window")
     maximum = min(limit, caps.max_output_tokens or limit)
     target = max(1, min(maximum // 2, window // 4))
-    text = PROMPT + f"把旧摘要和新增进展合并为一份约 {target:,} tokens 以内的摘要。"
-    text += "优先保留未完成任务和继续工作必需的事实，合并已完成步骤，不逐条抄录旧摘要。\n"
-    text += "\n[Previous summary]\n" + summary + "\n[Source messages]\n"
-    text += source_text(tuple(message for group in groups for message in group), excerpt=excerpt)
-    rows = ({"role": "user", "content": text},)
+    bloated = _is_bloated_previous(model, summary, target)
+    instruction = build_instruction(update=bool(summary.strip()), target=target, bloated_previous=bloated)
+
+    sections: list[str] = []
+    if summary.strip():
+        sections.append(
+            f"[Previous summary]\n<previous-checkpoint>\n{_escape_wrapper_tags(summary.strip())}\n</previous-checkpoint>"
+        )
+    if transcript.strip():
+        sections.append(
+            f"[Source messages]\n<conversation-transcript>\n{_escape_wrapper_tags(transcript.strip())}\n</conversation-transcript>"
+        )
+    sections.append(instruction)
+    user_content = "\n\n".join(sections)
+
+    rows = (
+        {"role": "system", "content": SUMMARY_SYSTEM_PROMPT},
+        {"role": "user", "content": user_content},
+    )
     estimated = model.estimate_context_tokens(rows)
-    if estimated > int(window * 0.74):
+    cap = int(window * 0.74) if budget_cap is None else min(int(window * 0.74), budget_cap)
+    if estimated > cap:
         raise SummaryError("单个摘要请求超出模型软水位")
     # Codex 通道不发送上限，仍通过同一提示控制长度。
-    return ModelRequest(rows, max_output_tokens=min(maximum, window - estimated), disable_reasoning=True)
+    return ModelRequest(rows, max_output_tokens=min(maximum, max(1, window - estimated)), disable_reasoning=True)
 
 
-def _fits(model: BoundChatModel, summary: str, groups: Sequence[tuple[Message, ...]],
-          limit: int, excerpt: int) -> bool:
-    try:
-        _ = _request(model, summary, groups, limit, excerpt)
-    except SummaryError:
-        return False
-    return True
+def _build_base_rows(
+    model: BoundChatModel, summary: str, limit: int, window: int, max_output_tokens: int | None,
+) -> tuple[dict[str, str], ...]:
+    maximum = min(limit, max_output_tokens or limit)
+    target = max(1, min(maximum // 2, window // 4))
+    bloated = _is_bloated_previous(model, summary, target)
+    instruction = build_instruction(update=bool(summary.strip()), target=target, bloated_previous=bloated)
+    parts: list[str] = []
+    if summary.strip():
+        parts.append(
+            f"[Previous summary]\n<previous-checkpoint>\n{_escape_wrapper_tags(summary.strip())}\n</previous-checkpoint>"
+        )
+    parts.append(instruction)
+    return (
+        {"role": "system", "content": SUMMARY_SYSTEM_PROMPT},
+        {"role": "user", "content": "\n\n".join(parts)},
+    )
 
 
-# 发请求前把输入缩进摘要模型：优先保留已有摘要，其次缩短消息摘录，再取近期后缀。
-def _fit_inputs(model: BoundChatModel, groups: tuple[tuple[Message, ...], ...], previous: str,
-                limit: int) -> tuple[str, tuple[tuple[Message, ...], ...], int]:
-    for ratio in (1.0, 0.5, 0.25, 0.0):
-        summary = previous if ratio == 1.0 or not previous else clip_summary(previous, ratio)
-        for excerpt in EXCERPT_CHARS:
-            if not groups:
-                if _fits(model, summary, (), limit, excerpt):
-                    return summary, (), excerpt
+def _fit_transcript(
+    model: BoundChatModel,
+    groups: tuple[tuple[Message, ...], ...],
+    previous: str,
+    limit: int,
+    *,
+    tool_name: ToolNameResolver | None,
+    budget_cap: int | None = None,
+    allow_clip_previous: bool = True,
+) -> tuple[str, str, tuple[tuple[Message, ...], ...]]:
+    """按 OpenCode 策略渐进降采样以适配摘要窗口（全路径 O(N log N) 且保证真实输入分区一致）。
+
+    优先级：
+    1. 保留完整 previous checkpoint，将所有组按 level 0 (FULL) 渲染；
+    2. 放不下时从最老的组开始，逐级降采样（先裁工具输出 -> 再省工具输出并裁参数 -> 再仅留用户输入 -> 最后省略整组），
+       同一级全部降完再进下一级，永不省略最新一组；采用 O(log N) 二分精确收口避免平方退化；
+    3. 仅登记实际进入渲染正文的消息，未发送消息自动落入 omitted_message_ids；
+    4. 单组仍超大时预渲染最新组并二分选取最大消息后缀；极端单条超长消息无条件截断至 1000/200 字符；
+    5. 仅在 allow_clip_previous=True（硬容量/阻断路径）时允许按比例裁剪 previous checkpoint。
+    """
+    caps = model.descriptor.capabilities
+    window = caps.context_window
+    if window is None:
+        raise SummaryError("摘要模型缺少已确认的 context_window")
+    cap = int(window * 0.74) if budget_cap is None else min(int(window * 0.74), budget_cap)
+    ratios = (1.0, 0.5, 0.25, 0.0) if allow_clip_previous else (1.0,)
+
+    def _try_build(summary_text: str, transcript_text: str) -> bool:
+        try:
+            _ = _build_request(model, summary_text, transcript_text, limit, budget_cap=cap)
+            return True
+        except SummaryError:
+            return False
+
+    if not groups:
+        for ratio in ratios:
+            summary_text = previous if ratio == 1.0 or not previous else clip_summary(previous, ratio)
+            if _try_build(summary_text, ""):
+                return summary_text, "", ()
+        raise SummaryError("摘要提示与已有摘要已超过摘要模型容量")
+
+    # 预先按需缓存每个 (group_index, level) 的渲染结果，避免重复渲染。
+    cache: dict[tuple[int, int], _RenderedGroup] = {}
+
+    def render_at(idx: int, level: int) -> _RenderedGroup:
+        key = (idx, level)
+        if key not in cache:
+            cache[key] = _render_group(groups[idx], level, tool_name=tool_name)
+        return cache[key]
+
+    def assemble(levels: Sequence[int]) -> tuple[str, tuple[tuple[Message, ...], ...]]:
+        chunks: list[str] = []
+        selected: list[tuple[Message, ...]] = []
+        omitted_groups = 0
+        for idx, level in enumerate(levels):
+            if level >= _LEVEL_OMITTED:
+                omitted_groups += 1
                 continue
-            # 1. 二分选择最大近期后缀；更老的积压不再触发串行摘要。
-            low, high, size = 1, len(groups), 0
-            while low <= high:
-                middle = (low + high) // 2
-                if _fits(model, summary, groups[-middle:], limit, excerpt):
-                    size, low = middle, middle + 1
+            rendered = render_at(idx, level)
+            if rendered.text and rendered.included:
+                chunks.append(rendered.text)
+                # 精确登记真实参与渲染的消息子集（例如 USER_ONLY 下不包含未发送的 Output/ToolResult）。
+                selected.append(rendered.included)
+            else:
+                omitted_groups += 1
+        prefix = (
+            f"[{omitted_groups} older batch{'es' if omitted_groups != 1 else ''} omitted due to context limit]\n\n"
+            if omitted_groups
+            else ""
+        )
+        return prefix + "\n\n".join(chunks), tuple(selected)
+
+    newest = len(groups) - 1
+
+    # 构造从最老到最新、逐级单调降采样的有序步序列：第 k 步对应前 k 个 (level, idx) 降级操作。
+    # 同一 level 内先降 idx=0..newest，永不对 newest 执行 _LEVEL_OMITTED 或清空其全部内容。
+    n_groups = len(groups)
+    step_ops: list[tuple[int, int]] = []
+    for next_level in _TRANSCRIPT_LEVELS[1:]:
+        for idx in range(n_groups):
+            if idx == newest and next_level == _LEVEL_OMITTED:
+                continue
+            if idx == newest and next_level == _LEVEL_USER_ONLY and not render_at(idx, next_level).text:
+                continue
+            step_ops.append((idx, next_level))
+
+    def levels_at_step(step: int) -> list[int]:
+        levels = [_LEVEL_FULL] * n_groups
+        for idx, lvl in step_ops[:step]:
+            if lvl > levels[idx]:
+                levels[idx] = lvl
+        return levels
+
+    for ratio in ratios:
+        summary_text = previous if ratio == 1.0 or not previous else clip_summary(previous, ratio)
+        base_est = model.estimate_context_tokens(
+            _build_base_rows(model, summary_text, limit, window, caps.max_output_tokens)
+        )
+        if base_est >= cap:
+            continue
+
+        # 1. 先检查全量（step=0）是否直接放得下（O(N) 渲染 + 1 次校验）。
+        transcript_text, selected = assemble(levels_at_step(0))
+        if selected and _try_build(summary_text, transcript_text):
+            return summary_text, transcript_text, selected
+
+        # 2. 单调性二分查找最小降采样步数（O(log(4N)) 次 assemble/build，彻底消除 O(N^2) 退化）。
+        # 先验证最大降采样步数是否可行；若不可行直接跳过到单组后缀保底。
+        max_step = len(step_ops)
+        max_transcript, max_selected = assemble(levels_at_step(max_step))
+        if max_selected and _try_build(summary_text, max_transcript):
+            lo, hi = 1, max_step
+            best_transcript, best_selected = max_transcript, max_selected
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                cand_transcript, cand_selected = assemble(levels_at_step(mid))
+                if cand_selected and _try_build(summary_text, cand_transcript):
+                    best_transcript, best_selected = cand_transcript, cand_selected
+                    hi = mid - 1
                 else:
-                    high = middle - 1
-            if size:
-                return summary, groups[-size:], excerpt
-            # 2. 最近一组仍放不下时只取它能放下的消息后缀，其余记为 omitted。
-            last = groups[-1]
-            count = next((count for count in range(len(last) - 1, 0, -1)
-                          if _fits(model, summary, (last[-count:],), limit, excerpt)), 0)
-            if count:
-                return summary, (last[-count:],), excerpt
+                    lo = mid + 1
+            return summary_text, best_transcript, best_selected
+
+        # 3. 极端保底：最新一组在全旧组省略后仍放不下时，预渲染每条消息并用二分选最大后缀（O(M + log M)）。
+        last = groups[newest]
+        if not last:
+            continue
+        omitted_prefix = (
+            f"[{n_groups - 1} older batches omitted due to context limit]\n\n"
+            if n_groups > 1
+            else ""
+        )
+        for level in (_LEVEL_OUTPUTS_CLIPPED, _LEVEL_OUTPUTS_REMOVED, _LEVEL_USER_ONLY):
+            per_msg = [format_message(m, level, tool_name=tool_name) for m in last]
+            # 筛选非空消息及其原始位置
+            non_empty = [(last[i], per_msg[i]) for i in range(len(last)) if per_msg[i]]
+            if not non_empty:
+                continue
+            lo, hi = 1, len(non_empty)
+            best_pair: tuple[str, tuple[Message, ...]] | None = None
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                slice_items = non_empty[-mid:]
+                t_text = omitted_prefix + "\n".join(text for _, text in slice_items)
+                if _try_build(summary_text, t_text):
+                    best_pair = (t_text, tuple(msg for msg, _ in slice_items))
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            if best_pair is not None:
+                return summary_text, best_pair[0], (best_pair[1],)
+
+        # 4. 最小无条件字符兜底（单条超长 Output / Input / Control / ToolCall 均保证可缩至 1000/200 字符）。
+        tail_msg = next(
+            (m for m in reversed(last) if format_message(m, _LEVEL_FULL, tool_name=tool_name)),
+            last[-1],
+        )
+        base_rendered = format_message(tail_msg, _LEVEL_OUTPUTS_CLIPPED, tool_name=tool_name) or source_text((tail_msg,))
+        for clip_len in (1000, 200):
+            t_text = omitted_prefix + _clip_text(base_rendered, clip_len)
+            if _try_build(summary_text, t_text):
+                return summary_text, t_text, ((tail_msg,),)
+
     raise SummaryError("摘要提示加一条最短消息摘录已超过摘要模型容量")
 
 
-# provider 拒绝说明本地估算偏低：已有摘要占比更大时先缩它，否则从最旧的组减半。
-# 组是已结算批次，整组丢弃不切开工具配对；只剩一组时缩短摘录，再缩已有摘要，都到头返回 None。
-def _trim_inputs(summary: str, groups: tuple[tuple[Message, ...], ...],
-                 excerpt: int) -> tuple[str, tuple[tuple[Message, ...], ...], int] | None:
-    clipped = clip_summary(summary, 0.5)
-    material = source_text(tuple(message for group in groups for message in group), excerpt=excerpt)
-    if len(summary) > len(material) and len(clipped) < len(summary):
-        return clipped, groups, excerpt
-    if len(groups) > 1:
-        return summary, groups[len(groups) // 2:], excerpt
-    shorter = next((chars for chars in EXCERPT_CHARS if chars < excerpt), None)
-    if groups and shorter is not None:
-        return summary, groups, shorter
-    return (clipped, groups, excerpt) if len(clipped) < len(summary) else None
-
-
-# 每个请求一个 key：同一请求的网络重试归 Models，裁剪后的新内容是新请求，不继承已终结的拒绝。
-# 新 key 不刷新额度：Models 每次物理尝试开始时发一个 call_record_id，这里按它递减。
-async def _complete_trimmed(model: BoundChatModel, inputs: tuple[str, tuple[tuple[Message, ...], ...], int],
-                            limit: int, *, call: SummaryCall, on_delta: StreamCallback | None,
-                            ) -> tuple[LLMResponse, tuple[tuple[Message, ...], ...]]:
-    summary, selected, excerpt = inputs
-    remaining, trims = call.max_attempts, 0
+async def _complete_with_shrink_and_nudge(
+    model: BoundChatModel,
+    groups: tuple[tuple[Message, ...], ...],
+    previous: str,
+    limit: int,
+    *,
+    call: SummaryCall,
+    on_delta: StreamCallback | None,
+    tool_name: ToolNameResolver | None,
+) -> tuple[str, tuple[str, ...], tuple[tuple[Message, ...], ...]]:
+    """发送摘要请求；遇超窗按固定首拒基线 SHRINK_STEPS 渐进降采样，遇模板偏离或工具调用自动 NUDGE 纠偏一次。"""
+    remaining = call.max_attempts
+    nudge_left = call.nudge_retries
+    trims = 0
+    budget_cap: int | None = None
+    first_rejected_est: int | None = None
+    last_sent_est: int | None = None
     attempts: set[str] = set()
 
     async def observe(value: dict[str, str]) -> None:
@@ -331,51 +808,147 @@ async def _complete_trimmed(model: BoundChatModel, inputs: tuple[str, tuple[tupl
             await on_delta(value)
 
     while True:
+        summary_text, transcript_text, selected = _fit_transcript(
+            model,
+            groups,
+            previous,
+            limit,
+            tool_name=tool_name,
+            budget_cap=budget_cap,
+            allow_clip_previous=call.trim,
+        )
+        base_req = _build_request(model, summary_text, transcript_text, limit, budget_cap=budget_cap)
+        sent_est = model.estimate_context_tokens(base_req.messages)
+        last_sent_est = sent_est
         attempts.clear()
-        request = replace(_request(model, summary, selected, limit, excerpt), request_key=uuid4().hex,
-                          max_attempts=remaining, max_retry_wait=SUMMARY_MAX_RETRY_WAIT, on_delta=observe)
+        request = replace(
+            base_req,
+            request_key=uuid4().hex,
+            max_attempts=max(1, remaining),
+            max_retry_wait=SUMMARY_MAX_RETRY_WAIT,
+            on_delta=observe,
+        )
         try:
-            return await model.complete(request), selected
+            response = await model.complete(request)
         except (RuntimeError, TimeoutError) as failure:
             remaining -= max(1, len(attempts))
             if (not call.trim or remaining < 1 or trims >= MAX_SUMMARY_TRIMS
                     or not ModelError.matches(failure, ContextLengthError)):
                 raise
-            trimmed = _trim_inputs(summary, selected, excerpt)
-            if trimmed is None:
-                raise
+            # 锚定首次拒绝基线（避免复合衰减），同时保证每次新预算严格小于上一次实际发送量。
+            if first_rejected_est is None:
+                first_rejected_est = sent_est
+            next_cap = int(first_rejected_est * SHRINK_STEPS[trims])
+            if last_sent_est is not None and next_cap >= last_sent_est:
+                next_cap = int(last_sent_est * 0.85)
+            budget_cap = max(1, next_cap)
             trims += 1
-            logger.warning("摘要请求被 %s 判超窗，第 %d 次裁剪后重试", model.descriptor.model_id, trims)
-            summary, selected, excerpt = trimmed
+            logger.warning("摘要请求被 %s 判超窗，按比例 %.2f 渐进降采样后第 %d 次重试",
+                           model.descriptor.model_id, SHRINK_STEPS[trims - 1], trims)
+            continue
+
+        remaining -= max(1, len(attempts))
+        # 仅截断（length）等异常终止直接报错；tool_calls 视作偏离指令可走 NUDGE 纠偏。
+        if response.finish_reason not in (None, "stop", "tool_calls"):
+            raise SummaryError(f"摘要生成未正常完成：{response.finish_reason}")
+        text = (response.content or "").strip()
+        if response.call_record_id is None:
+            raise SummaryError("摘要响应缺少成功模型调用出处")
+        if not response.tool_calls and response.finish_reason in (None, "stop") and _matches_template(text):
+            return text, (response.call_record_id,), selected
+
+        # OpenCode 式 NUDGE 纠偏：模板不合规或模型误调用工具时，独立使用 nudge_left（阻断路径受 remaining 约束）。
+        can_nudge = nudge_left >= 1 and (not call.trim or remaining >= 1)
+        if can_nudge:
+            nudge_left -= 1
+            caps = model.descriptor.capabilities
+            window = caps.context_window
+            if window is not None:
+                effective_cap = int(window * 0.74) if budget_cap is None else min(int(window * 0.74), budget_cap)
+                # 仅保留极短的错误回复片段（或工具调用占位），防止 NUDGE 突破已验证容量预算。
+                bad_preview = _clip_text(text, 400) if text else "(试图调用工具，未输出文本)"
+                nudged_rows = (
+                    *base_req.messages,
+                    {"role": "assistant", "content": bad_preview},
+                    {"role": "user", "content": NUDGE_PROMPT},
+                )
+                nudged_est = model.estimate_context_tokens(nudged_rows)
+                if nudged_est > effective_cap:
+                    # 若加入错误回复超出预算，则直接把 NUDGE 追加到原 user 消息末尾（不带错误回复）再核对。
+                    nudged_rows = (
+                        base_req.messages[0],
+                        {"role": "user", "content": f"{base_req.messages[1]['content']}\n\n{NUDGE_PROMPT}"},
+                    )
+                    nudged_est = model.estimate_context_tokens(nudged_rows)
+                if nudged_est <= min(window - 512, effective_cap + 256):
+                    logger.warning("摘要响应未命中结构模板或包含工具调用，向 %s 发送一次 NUDGE 纠偏", model.descriptor.model_id)
+                    attempts.clear()
+                    maximum = min(limit, caps.max_output_tokens or limit)
+                    nudged_req = ModelRequest(
+                        nudged_rows,
+                        max_output_tokens=min(maximum, max(1, window - nudged_est)),
+                        disable_reasoning=True,
+                        request_key=uuid4().hex,
+                        max_attempts=1,
+                        max_retry_wait=SUMMARY_MAX_RETRY_WAIT,
+                        on_delta=observe,
+                    )
+                    try:
+                        retry = await model.complete(nudged_req)
+                    except (RuntimeError, TimeoutError) as nudge_err:
+                        remaining -= max(1, len(attempts))
+                        if (call.trim and remaining >= 1 and trims < MAX_SUMMARY_TRIMS
+                                and ModelError.matches(nudge_err, ContextLengthError)):
+                            if first_rejected_est is None:
+                                first_rejected_est = nudged_est
+                            budget_cap = max(1, int(first_rejected_est * SHRINK_STEPS[trims]))
+                            trims += 1
+                            logger.warning("NUDGE 请求被 %s 判超窗，缩减预算后重试", model.descriptor.model_id)
+                            continue
+                        raise
+                    remaining -= max(1, len(attempts))
+                    if (retry.finish_reason in (None, "stop") and not retry.tool_calls
+                            and retry.call_record_id is not None):
+                        retry_text = (retry.content or "").strip()
+                        if _matches_template(retry_text):
+                            return retry_text, (retry.call_record_id,), selected
+
+        if response.tool_calls or not text:
+            raise SummaryError("摘要响应必须有正文且不能包含工具调用")
+        raise SummaryError("摘要响应未按要求的结构化模板输出")
 
 
-async def _summarize(model: BoundChatModel, groups: tuple[tuple[Message, ...], ...],
-                     previous: str, limit: int, *, call: SummaryCall, on_delta: StreamCallback | None,
-                     ) -> tuple[str, tuple[str, ...], tuple[tuple[Message, ...], ...]]:
-    """输入先缩进摘要模型；阻断回合的摘要被 provider 判超窗时裁剪后重发，共用一份尝试额度。"""
-    response, selected = await _complete_trimmed(
-        model, _fit_inputs(model, groups, previous, limit), limit, call=call, on_delta=on_delta)
-
-    # None is the shared response contract's unspecified normal completion.
-    if response.finish_reason not in (None, "stop"):
-        raise SummaryError(f"摘要生成未正常完成：{response.finish_reason}")
-    # 只接纳成功调用的真实正文；标题差异不影响内容与调用出处。
-    text = (response.content or "").strip()
-    if response.tool_calls or not text:
-        raise SummaryError("摘要响应必须有正文且不能包含工具调用")
-    if response.call_record_id is None:
-        raise SummaryError("摘要响应缺少成功模型调用出处")
-    return text, (response.call_record_id,), selected
+async def _summarize(
+    model: BoundChatModel,
+    groups: tuple[tuple[Message, ...], ...],
+    previous: str,
+    limit: int,
+    *,
+    call: SummaryCall,
+    on_delta: StreamCallback | None,
+    tool_name: ToolNameResolver | None,
+) -> tuple[str, tuple[str, ...], tuple[tuple[Message, ...], ...]]:
+    """输入先渐进降采样适配摘要模型；超窗按比例收缩重排，模板偏离自动纠偏一次。"""
+    return await _complete_with_shrink_and_nudge(
+        model, groups, previous, limit, call=call, on_delta=on_delta, tool_name=tool_name,
+    )
 
 
-async def summarize(groups: tuple[tuple[Message, ...], ...], *, previous: str, limit: int,
-                    model: BoundChatModel, fallback: BoundChatModel,
-                    on_fallback: Callable[[str], Awaitable[None]] | None = None,
-                    call: SummaryCall = OPTIONAL_SUMMARY, on_delta: StreamCallback | None = None,
-                    ) -> tuple[str, tuple[str, ...], tuple[tuple[Message, ...], ...]]:
+async def summarize(
+    groups: tuple[tuple[Message, ...], ...],
+    *,
+    previous: str,
+    limit: int,
+    model: BoundChatModel,
+    fallback: BoundChatModel,
+    on_fallback: Callable[[str], Awaitable[None]] | None = None,
+    call: SummaryCall = OPTIONAL_SUMMARY,
+    on_delta: StreamCallback | None = None,
+    tool_name: ToolNameResolver | None = None,
+) -> tuple[str, tuple[str, ...], tuple[tuple[Message, ...], ...]]:
     """主模型在本层可恢复的生成失败后，使用本次作用域已固定的 DEFAULT。"""
     try:
-        return await _summarize(model, groups, previous, limit, call=call, on_delta=on_delta)
+        return await _summarize(model, groups, previous, limit, call=call, on_delta=on_delta, tool_name=tool_name)
     except (RuntimeError, TimeoutError, SummaryError) as failure:
         if not recoverable(failure):
             raise
@@ -386,4 +959,4 @@ async def summarize(groups: tuple[tuple[Message, ...], ...], *, previous: str, l
         if on_fallback is not None:
             await on_fallback(f"摘要模型 {model.descriptor.model_id} 失败：{failure}；"
                               f"改用 {fallback.descriptor.model_id}")
-        return await _summarize(fallback, groups, previous, limit, call=call, on_delta=on_delta)
+        return await _summarize(fallback, groups, previous, limit, call=call, on_delta=on_delta, tool_name=tool_name)

@@ -42,7 +42,7 @@ from plugins.ledger.contract import CallRef, ContentPart, ContentReferences, Con
 from .records import StoredSummary, SummaryLookup, SummaryRecord, SummaryRecords
 from .message_summary import (
     BLOCKING_SUMMARY, OPTIONAL_SUMMARY, SUMMARY_DEADLINE_SECONDS, SummaryCall, SummaryCapacityError, SummaryError,
-    clip_summary, closed_groups, source_text, summarize, summary_groups, window_starts,
+    clip_summary, closed_groups, has_renderable_content, source_text, summarize, summary_groups, window_starts,
 )
 from plugins.compaction.contract import COMPACTION_READER, COMPACTION_SUMMARIES
 from plugins.turn_projection.contract import TURN_PROJECTION, TurnProjection
@@ -734,6 +734,9 @@ async def apply(ctx: Context) -> None:
         if not soft_due and not groups:
             skip_idle(snapshot, "no_batch", "没有可摘要的已结算批次")
             return None
+        # 没有新的已结算批次时，仅在硬容量或显式强制缩减下重写父摘要；软水位下反复重压父摘要只会劣化历史。
+        if not groups and not hard_limit:
+            return None
         # 没有新的已结算批次时，0 表示只重写父摘要本身。
         sizes = range(len(groups), 0, -1) if groups else range(0 if parent is not None else -1, -1, -1)
         selected: int | None = None
@@ -806,12 +809,24 @@ async def apply(ctx: Context) -> None:
                           before - planned_tokens[selected] - kept, int(IDLE_MIN_SAVING * 100),
                           before, int(before * IDLE_MIN_SAVING))
                 return None
+        plan_tokens = planned_tokens[selected]
         inputs = summary_groups(groups[:selected], snapshot)
         if selected and not inputs:
             raise SummaryError("可选范围没有可用于摘要的资料")
+        # 仅含隐藏边界消息（如 compaction.boundary）而无任何可渲染新增正文时：
+        # 可选路径直接跳过，避免空转重写父摘要；硬容量路径回退为仅重写父摘要（不把空消息计为新增覆盖）。
+        if selected and not has_renderable_content(inputs):
+            if not hard_limit:
+                if not soft_due:
+                    skip_idle(snapshot, "no_content", "新增批次不包含可摘要正文")
+                return None
+            if parent is None:
+                raise SummaryError("可选范围没有可用于摘要的正文")
+            selected = 0
+            inputs = ()
         # 2. 摘要必须放进剩余空间：模型生成 → 模型缩写 → 按比例截断各节正文，取第一个放得下的。
         reserve = output_reserve(request.max_output_tokens, window)
-        room = window - reserve - planned_tokens[selected]
+        room = window - reserve - plan_tokens
         added = tuple(message for group in groups[:selected] for message in group)
         # 发布的覆盖按账本算：请求视图隐藏的其他来源消息落在新边界之前也要记成空洞。只读父代窗口之后的身份。
         session_reader = ctx.require(MESSAGE_CATALOG).reader(snapshot[0].session_id)
@@ -864,6 +879,14 @@ async def apply(ctx: Context) -> None:
         started = time.monotonic()
         deadline = asyncio.get_running_loop().time() + seconds
 
+        tool_display = ctx.require(TOOL_DISPLAY)
+
+        def resolve_tool_name(binding_id: str) -> str:
+            try:
+                return tool_display(binding_id).name
+            except Exception:
+                return binding_id[:12]
+
         async def generate(groups: tuple[tuple[Message, ...], ...], previous: str, limit: int,
                            call: SummaryCall) -> tuple[str, tuple[str, ...], tuple[tuple[Message, ...], ...]]:
             # 嵌套 execution 复用调用者已经固定的角色，不重读模型配置；
@@ -878,7 +901,8 @@ async def apply(ctx: Context) -> None:
                     chosen, fallback = await summary_models(active_execution, model, config.model, report_fallback)
                     return await summarize(groups, previous=previous, limit=limit, model=chosen,
                                            fallback=fallback, on_fallback=report_fallback,
-                                           call=call, on_delta=report_retry)
+                                           call=call, on_delta=report_retry,
+                                           tool_name=resolve_tool_name)
             except TimeoutError as failure:
                 if ModelError.matches(failure):
                     raise
@@ -899,11 +923,12 @@ async def apply(ctx: Context) -> None:
             else:
                 text, calls = shorter, calls + more
                 record, summary, after, smaller = measure(text, calls, summarized)
-        # 已有真实摘要时本地按比例截断各节正文；最短版本仍放不下才是容量边界。
-        for ratio in (0.5, 0.25, 0.0):
-            if fits(after, smaller):
-                break
-            record, summary, after, smaller = measure(clip_summary(text, ratio), calls, summarized)
+        # 仅在硬容量兜底时按比例截断各节正文；软水位/空闲路径有退路，不得为省少量空间把健康摘要截残。
+        if hard_limit:
+            for ratio in (0.5, 0.25, 0.0):
+                if fits(after, smaller):
+                    break
+                record, summary, after, smaller = measure(clip_summary(text, ratio), calls, summarized)
         if not smaller:
             raise SummaryCapacityError("摘要后请求没有变小：已结算的历史不是主要占用，当前输入或进行中的工具结果本身过大。"
                                        "摘要模型工作正常。请发送较短内容继续，过大的内容结算后会进入摘要；"
