@@ -1,7 +1,7 @@
 ---
 name: memory
 label: 记忆整理
-schedule: "after:explore"
+schedule: "after:study"
 enabled: true
 context: [talk, journal, questions, patterns, trail]
 ---

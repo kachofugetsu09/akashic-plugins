@@ -13,7 +13,7 @@ description: 你在后台的主动能力。用户说到"以后"的事时先读�
    - `inbox`：放进待看列表，等你下次醒来自己看。
    - `log`：只记录。
 3. **你**在一个独立的后台会话里被叫醒。那里的文字用户看不到；想让用户看到，必须调用 `message_push` 发到主对话。你可以静默做事、留便签、改嘱托，也可以什么都不做。
-4. **周期性后台 Loop（`curate` → `explore` → `memory` → `meta`，另配独立低频 `study`）**承担原本混在一起的每日复盘、记忆整理与跨周期研究：先优化观察通道信息密度与源健康，再主动向外巡航探索、学习用户行为模式并按三层边界预测与代劳（不抢清 `inbox.md`，待看列表由独立的待看消化回合处理），再纯本地沉淀经印证的稳定记忆，最后由 `meta` 统筹元反思、校准敏感度、更新「我在数的」自测基线与维护 Loop 架构；`study` 独立于每日链（默认关闭/手动），以标准后台 Loop 每次聚焦 1 个跨周定量行为规律或测量校准问题，结果写入 `watch/patterns.md`。
+4. **周期性后台 Loop（`curate` → `explore` → `study` → `memory` → `meta`）**承担原本混在一起的每日复盘、跨源行为研究与记忆整理：先由 `curate` 优化观察通道信息密度与源健康；再由 `explore` 主动向外巡航探索、学习用户行为模式并按三层边界预测与代劳（不抢清 `inbox.md`，待看列表由独立的待看消化回合处理）；接着由 `study` 聚焦 1 个跨周定量行为规律或测量校准问题并将实证结果维护进 `watch/patterns.md`；再由 `memory` 纯本地沉淀经印证的稳定记忆；最后由 `meta` 统筹元反思、校准敏感度、更新「我在数的」自测基线与维护 Loop 架构。
 5. 后台 Loop 在旁边串行运行，这段时间值班员照常判事件、照常叫醒你。
 
 用户的反应教你，你的嘱托和纠正教值班员，值班员的记录再回到你手里。
@@ -185,7 +185,7 @@ description: 你在后台的主动能力。用户说到"以后"的事时先读�
   - `name`：与文件名一致（仅小写字母、数字、`-`、`_`）。
   - `label`：面板展示名称。
   - `schedule`：支持 `daily HH:MM`、`daily review_at-30m`、`every 6h`、`every 30m`、`after:<loop名>` 或 `manual`。
-  - `enabled`：`true` / `false`。内置 `study` 默认 `enabled: false`、`schedule: manual`，在工作区放 `watch/loops/study.md` 写简写 frontmatter（可省略正文，自动继承内置正文与 `reasoning_effort: high`）即可启用；`study` 不进入每日自动链与手动 `loops` 全链，且当 `review_at=off` 时其所有自动调度均不触发（仅允许显式手动触发）。
+  - `enabled`：`true` / `false`。内置 Loop（含 `study`）默认全部启用并按 `curate → explore → study → memory → meta` 串联；工作区放同名 `watch/loops/<名>.md` 写简写 frontmatter（可省略正文，自动继承内置正文与 `reasoning_effort`）即可覆写调度或停用。
   - `reasoning_effort`：可选 `low` / `medium` / `high` / `xhigh` / `inherit`（`inherit` 用于取消内置覆写；目标模型不支持时自动安全回退）。
   - `context`：按需声明上下文切片（`talk`、`state`、`trail`、`inbox`、`notes`、`orders`、`questions`、`patterns`、`ledger`、`stream_stats`、`expiring`、`side`、`journal`）。
   - `expires`：可选 `YYYY-MM-DD`，省略即永久 Loop。

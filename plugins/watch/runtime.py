@@ -596,7 +596,7 @@ class Runtime:
         if raw in ("inbox", "question"):
             return raw, None
         if raw == "loops":
-            if not any(spec.enabled and spec.schedule != "manual" and spec.name != "study" for spec in specs):
+            if not any(spec.enabled and spec.schedule != "manual" for spec in specs):
                 return None, "错误：当前没有可按链执行的已启用 Loop"
             return "loops", None
         if raw in ("review", "dream") and resolved == raw:
@@ -642,7 +642,7 @@ class Runtime:
 
             if kind == "loops":
                 for spec in specs:
-                    if spec.enabled and spec.schedule != "manual" and spec.name != "study":
+                    if spec.enabled and spec.schedule != "manual":
                         cur = datetime.now(self.zone)
                         latest_specs, latest_warnings = await run_file_io(
                             lambda c=cur: watch_loops.load_loops(self.root, c.date())
