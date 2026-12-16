@@ -519,15 +519,10 @@ function ledgerTabView(data, state) {
   if (patterns.items?.length || studyLoop?.last_run) {
     const pItems = patterns.items ?? [];
     const studyLast = studyLoop?.last_run ?? null;
-    const studyStateText = studyLast
-      ? (studyLast.status && studyLast.status !== "complete"
-          ? `${studyLast.status}${studyLast.outcome ? `/${studyLast.outcome}` : ""}`
-          : (studyLast.outcome || studyLast.status))
-      : "";
     const pHeadStat = [
       pItems.length ? `${pItems.length} 条活跃` : "暂无记录",
       patterns.due_recheck ? `${patterns.due_recheck} 条待复验` : "",
-      studyLast ? `最近研究：${studyStateText} · ${studyLast.model_calls ?? "?"}步 · ${studyLast.duration_s ?? "?"}s` : "",
+      studyLast ? `最近研究：${studyLast.status || "?"} · ${studyLast.duration_s ?? "?"}s` : "",
     ].filter(Boolean).join(" · ");
     const pRows = pItems.map((p) => {
       const due = p.days_left != null && p.days_left <= 0;
@@ -554,9 +549,8 @@ function ledgerTabView(data, state) {
     const studyMeta = studyLast
       ? h("p", "watch-why", [
           `最近 study（${String(studyLast.at || "").slice(5, 16).replace("T", " ")}）：`,
-          `${studyLast.reasoning_effort || "default"} · ${studyLast.model_calls ?? 0}步/${studyLast.query_calls ?? 0}查`,
-          studyLast.input_tokens ? ` · 输入 ${Math.round(Number(studyLast.input_tokens) / 1000)}k` : "",
-          studyLast.summary ? ` · ${studyLast.summary}` : "",
+          `${studyLast.status || "?"} · ${studyLast.duration_s ?? "?"}s`,
+          Array.isArray(studyLast.changed) && studyLast.changed.length ? ` · 改动 ${studyLast.changed.join(", ")}` : "",
         ].join(""))
       : null;
     out.push(h("details", "watch-box", null, [

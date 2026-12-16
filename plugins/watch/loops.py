@@ -552,8 +552,6 @@ def record_loop_run(
     session_id: str,
     run_id: str = "",
     tool_actions: Sequence[str] = (),
-    effective: bool | None = None,
-    extra: Mapping[str, object] | None = None,
 ) -> None:
     """记录单次 Loop 运行的纯客观指标，每个 Loop 仅保留最近 14 条。"""
     actions = list(tool_actions)
@@ -564,17 +562,13 @@ def record_loop_run(
         "duration_s": round(max(0.0, duration_s), 1),
         "changed": list(changed_files),
         "pushed": pushed,
-        "effective": bool(changed_files or actions or pushed) if effective is None else bool(effective),
+        "effective": bool(changed_files or actions or pushed),
         "session": session_id,
     }
     if actions:
         entry["tool_actions"] = actions
     if run_id:
         entry["run_id"] = run_id
-    if extra:
-        for key, value in extra.items():
-            if key not in entry:
-                entry[key] = value
     bucket = list(runs.get(name) or [])
     bucket.append(entry)
     runs[name] = bucket[-RUN_HISTORY_KEEP:]

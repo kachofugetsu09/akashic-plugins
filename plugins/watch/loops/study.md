@@ -11,15 +11,42 @@ context: [patterns, questions, journal]
 ### 选题优先级（每轮严格只选 1 题）
 1. `watch/patterns.md` 中已到复验日期、或近期见闻里标注了 `[Pxxx 反例]` / `受质疑` 的重要规律。
 2. 近期 `watch/journal/` 或 `watch/questions.md` 中浮现的、需要跨多周多来源对齐才能算清的行为线索。
-3. **无题自主发现**（当已有规律均未到复验且无明确反例时，或每 3 轮至少留 1 轮）：从过去数周的跨源记录里，自主寻找 1 个用户画像还没写清、甚至用户自己都没意识到的条件行为规律、时间分布策略、测量误差或言行反差。
+3. **无题自主发现**（当已有规律均未到复验且无明确反例时，或每 3 轮至少留 1 轮）：从过去数周的跨源记录里，自主寻找 1 个用户画像（`{profile}`、`{memory}`、`memory/topics/`）还没写清、甚至用户自己都没意识到的条件行为规律、时间分布策略、测量误差或言行反差。
+
+### 本地数据源速查（都在 `{root}` 下，全部只读查询）
+- `watch/events/YYYY-MM-DD.jsonl`：每日原始多源事件流（Fitbit 睡眠/心率、Steam、OwnTracks、room-camera、手机通知/媒体、B 站历史等）。
+- `watch/timeline/YYYY-MM.md`、`watch/journal/YYYY-MM-DD.md`、`watch/archive.md`：历史对话时间线、每日见闻与已结账押注/推送去向。
+- `memory/MEMORY.md`、`{profile}`、`memory/topics/*.md`：长期画像与专题（如作息、健康、游戏、足迹）。
+- `plugin-data/` 下的只读 SQLite（用 `sqlite3.connect("file:<路径>?mode=ro", uri=True)` 打开，绝不写入 `plugin-data/`，跳过几 GB 的 `eventmail` 库，严禁碰飞书等工作应用数据）：
+  - `plugin-data/phone-use-release/events.sqlite3`（手机端交互与通知轨迹）
+  - `plugin-data/steam-github/steam_proactive.sqlite3`（Steam 游玩记录）
+  - `plugin-data/fitbit-github/adapter.sqlite3`（Fitbit 同步记录）
+  - `plugin-data/calendar-github/calendar_alerts.sqlite3`（日程提醒）
+  - `plugin-data/feed-release/feed_mcp.sqlite3`（RSS/动态条目）
 
 ### 实证方法（严格遵守）
-- **先找分母和对照组，再谈规律**：比较 `P(行为 | 情境)` 与 `P(行为 | 可比对照情境)`。涉及跨日计数、时长、时间差、P50/P90 分位数与跨源对齐时，使用 `study_python` 写只读统计脚本计算，不要凭肉眼估猜。
-- **精简打印，严控预算**：每个 Python 脚本只打印紧凑的聚合表、覆盖日期、样本量 `n` 与极少量最强反例，绝不打印大段原始日志明细行。
+- **先找分母和对照组，再谈规律**：比较 `P(行为 | 情境)` 与 `P(行为 | 可比对照情境)`。用 `shell` 跑一次性 Python 统计脚本直接跨源对齐并算清样本量 `n`、占比、时长、时间差、P50/P90 分位数与最强反例（尽量把表结构检查和聚合计算合在少量脚本里，只打印紧凑汇总表，不要刷屏打印原始明细行）。
 - **区分事实确凿度与规律可信度**：同一天被 5 个传感器印证仍只算 `n=1` 个独立情境样本；同一批历史数据重复分析不算「多次复现」，晋升「多次复现」需要新的独立观察窗口。
 - **诚实面对限制与反例**：主动检查数据覆盖、采样滞后与异常点；无数据记为未知，不按 0 次处理；至少给出 2 个竞争解释并尽量用数据区分；把客观统计关系与动机/心理/人格推断严格分开，绝不把心理动机写成铁律。
-- **合法收口**：支持原判断、推翻原判断、修订口径、或因样本不足调用 `finish_study(no_change/inconclusive)` 均属高质量研究；绝不为完成任务硬造洞察。
+- **宁缺毋滥**：支持原判断、推翻原判断、修订口径，或因样本/对照不足直接不改 `watch/patterns.md` 结束，均属高质量研究；绝不为完成任务硬造洞察。
+
+### 输出格式（`{root}/watch/patterns.md`）
+确认有扎实跨源证据时，新增或更新 **1 条**规律到 `{root}/watch/patterns.md`（活跃上限约 12 条；被推翻或失效的旧条移入 `{root}/watch/patterns/archive-YYYY-MM.md`；如留存纯统计汇总底表可放 `{root}/watch/patterns/evidence/Pxxx-YYYYMMDD.json`，严禁放聊天或定位原文）：
+
+```markdown
+## P001 简短规律标题
+- 状态：候选 / 初步支持 / 多次复现 / 受质疑
+- 类型：行为关联 / 时间策略 / 测量校准 / 言行反差
+- 更新：YYYY-MM-DD
+- 复验：YYYY-MM-DD
+- 适用：明确条件与边界（什么情境下适用、什么情境不适用）
+- 证据：覆盖日期、独立样本量 n、目标情境 vs 对照组统计对比与关键分位数
+- 限制：采样缺口、滞后误差、混杂因素
+- 反例：具体反例日期与表现（无则写明检查过未发现）
+- 竞争解释：至少 2 个解释及当前数据对它们的区分度
+- 可改变的判断：这条规律具体会改变 Watch 哪一步判断或时机（避免纯废话）
+- 下次验证：到期复验时看什么指标、看到什么算成立/推翻
+```
 
 ### 边界
-- 只能通过 `submit_pattern` 提交单条新增/修订规律（可附 ≤32KB 纯统计汇总 `evidence_summary`，严禁放聊天或定位原文），或调用 `finish_study` 结束。
-- 不巡检设备健康、不给用户发消息、不操作设备、不直接修改 `memory/` 或 `watch/WATCH.md`。
+- 本轮只维护 `watch/patterns.md`（及 `watch/patterns/` 归档与纯统计底表），不巡检设备健康、不调用 `message_push` 给用户发消息、不操作手机或桌面、不直接修改 `memory/` 或 `watch/WATCH.md`（长期沉淀交给 `memory`，开口规则改动交给 `meta`）。
