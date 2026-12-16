@@ -42,7 +42,11 @@ MAX_PATTERNS_DOC_CHARS = 10_000
 MAX_EVIDENCE_BYTES = 32_768
 EVIDENCE_KEEP_DAYS = 90
 MAX_READ_SCAN_BYTES = 512 * 1024
-MAX_SQLITE_SNAPSHOT_BYTES = 128 * 1024 * 1024
+MAX_SQLITE_SNAPSHOT_BYTES = 80 * 1024 * 1024
+MAX_SNAPSHOT_DBS = 6
+MAX_TOTAL_SNAPSHOT_BYTES = 160 * 1024 * 1024
+MAX_TOTAL_SNAPSHOT_PAGES = 45_000
+_TXN_VERSION = 2
 
 VALID_STATUSES = ("候选", "初步支持", "多次复现", "受质疑")
 _STATUS_SET = frozenset(VALID_STATUSES)
@@ -50,6 +54,9 @@ _PATTERN_HEAD_RE = re.compile(r"^##\s+(P\d{3,})\s+(.+?)\s*$")
 _FIELD_RE = re.compile(r"^(状态|类型|更新|复验|适用|证据|限制|反例|竞争解释|可改变的判断|下次验证|证据索引)[：:]\s*(.*)$")
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _EVIDENCE_FILENAME_RE = re.compile(r"^P\d{3,}-(\d{8})(?:-r\d+)?\.json$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_TXN_ARCHIVE_REL_RE = re.compile(r"^patterns/archive-\d{4}-\d{2}\.md$")
+_TXN_EVIDENCE_REL_RE = re.compile(r"^patterns/evidence/P\d{3,}-\d{8}(?:-r\d+)?\.json$")
 
 _STANDARD_DOC_HEADER_1 = "# 行为规律研究记录"
 _STANDARD_DOC_HEADER_2 = (
@@ -393,7 +400,34 @@ def _is_within(path: Path, parent: Path) -> bool:
         return False
 
 
-def _is_allowed_plugin_db(db_path: Path, plugin_data_dir: Path) -> Path | None:
+def _resolve_authorized_dir(parent: Path, name: str) -> Path | None:
+    """校验授权根目录本身未通过 symlink 逃逸出父目录边界且不命中敏感词。"""
+    cand = parent / name
+    try:
+        if not cand.is_dir():
+            return None
+        resolved = cand.resolve()
+        if not _is_within(resolved, parent) or _is_forbidden_path(str(resolved)):
+            return None
+        return resolved
+    except OSError:
+        return None
+
+
+def _db_total_size(db_path: Path) -> int:
+    total = db_path.stat().st_size
+    wal_path = db_path.parent / (db_path.name + "-wal")
+    if wal_path.is_file():
+        total += wal_path.stat().st_size
+    return total
+
+
+def _is_allowed_plugin_db(
+    db_path: Path,
+    plugin_data_dir: Path,
+    *,
+    max_single_bytes: int = MAX_SQLITE_SNAPSHOT_BYTES,
+) -> Path | None:
     if not db_path.is_file():
         return None
     plugin_dir_name = db_path.parent.name.lower()
@@ -403,7 +437,7 @@ def _is_allowed_plugin_db(db_path: Path, plugin_data_dir: Path) -> Path | None:
         rp = db_path.resolve()
         if not _is_within(rp, plugin_data_dir) or _is_forbidden_path(str(rp)) or _is_forbidden_path(db_path.name):
             return None
-        if rp.stat().st_size > MAX_SQLITE_SNAPSHOT_BYTES:
+        if _db_total_size(rp) > max_single_bytes:
             return None
         return rp
     except OSError:
@@ -413,10 +447,10 @@ def _is_allowed_plugin_db(db_path: Path, plugin_data_dir: Path) -> Path | None:
 def _build_readonly_whitelist(workspace_root: Path) -> tuple[list[str], list[str], list[str], list[Path]]:
     """构造严格白名单：系统目录、工作区仅列目录、逐文件校验的只读文件、以及合法 SQLite 源路径。"""
     ws = workspace_root.resolve()
-    watch_dir = (ws / "watch").resolve()
-    memory_dir = (ws / "memory").resolve()
-    topics_dir = (memory_dir / "topics").resolve()
-    plugin_data_dir = (ws / "plugin-data").resolve()
+    watch_dir = _resolve_authorized_dir(ws, "watch")
+    memory_dir = _resolve_authorized_dir(ws, "memory")
+    topics_dir = _resolve_authorized_dir(memory_dir, "topics") if memory_dir is not None else None
+    plugin_data_dir = _resolve_authorized_dir(ws, "plugin-data")
 
     sys_dirs_set: set[str] = set()
     ws_list_dirs_set: set[str] = set()
@@ -444,44 +478,51 @@ def _build_readonly_whitelist(workspace_root: Path) -> tuple[list[str], list[str
             ro_files_set.add(str(rp))
 
     # 2. 工作区子目录仅授 FS_READ_DIR（列目录），其下文件必须逐个通过敏感词与 symlink 校验后才授 FS_READ_FILE
-    for sub, pat in (
-        ("timeline", "*.md"),
-        ("journal", "*.md"),
-        ("events", "*.jsonl"),
-        ("patterns", "*.md"),
-        ("patterns/evidence", "*.json"),
-    ):
-        cand_dir = watch_dir / sub
-        if not cand_dir.is_dir():
-            continue
-        r_dir = cand_dir.resolve()
-        if not _is_within(r_dir, watch_dir) or _is_forbidden_path(str(r_dir)):
-            continue
-        ws_list_dirs_set.add(str(r_dir))
-        for item in sorted(r_dir.glob(pat)):
-            if not item.is_file() or item.name.startswith("."):
+    if watch_dir is not None:
+        for sub, pat in (
+            ("timeline", "*.md"),
+            ("journal", "*.md"),
+            ("events", "*.jsonl"),
+            ("patterns", "*.md"),
+            ("patterns/evidence", "*.json"),
+        ):
+            cand_dir = watch_dir / sub
+            if not cand_dir.is_dir():
                 continue
-            rp = item.resolve()
-            if _is_within(rp, r_dir) and not _is_forbidden_path(item.name) and not _is_forbidden_path(str(rp)):
-                ro_files_set.add(str(rp))
+            r_dir = cand_dir.resolve()
+            if not _is_within(r_dir, watch_dir) or _is_forbidden_path(str(r_dir)):
+                continue
+            ws_list_dirs_set.add(str(r_dir))
+            for item in sorted(r_dir.glob(pat)):
+                if not item.is_file() or item.name.startswith("."):
+                    continue
+                rp = item.resolve()
+                if _is_within(rp, r_dir) and not _is_forbidden_path(item.name) and not _is_forbidden_path(str(rp)):
+                    ro_files_set.add(str(rp))
 
     # 3. 工作区明确允许的单文件白名单
-    for cand, anchor in (
-        (watch_dir / "patterns.md", watch_dir),
-        (watch_dir / "questions.md", watch_dir),
-        (watch_dir / "notes.md", watch_dir),
-        (watch_dir / "WATCH.md", watch_dir),
-        (watch_dir / "archive.md", watch_dir),
-        (watch_dir / "cases.md", watch_dir),
-        (memory_dir / "MEMORY.md", memory_dir),
-    ):
+    single_candidates: list[tuple[Path, Path]] = []
+    if watch_dir is not None:
+        single_candidates.extend(
+            (
+                (watch_dir / "patterns.md", watch_dir),
+                (watch_dir / "questions.md", watch_dir),
+                (watch_dir / "notes.md", watch_dir),
+                (watch_dir / "WATCH.md", watch_dir),
+                (watch_dir / "archive.md", watch_dir),
+                (watch_dir / "cases.md", watch_dir),
+            )
+        )
+    if memory_dir is not None:
+        single_candidates.append((memory_dir / "MEMORY.md", memory_dir))
+    for cand, anchor in single_candidates:
         if cand.is_file():
             rp = cand.resolve()
             if _is_within(rp, anchor) and not _is_forbidden_path(str(rp)):
                 ro_files_set.add(str(rp))
 
     # 4. memory/topics/*.md（逐文件校验，排除 symlink 逃逸与敏感词，绝不暴露 VEDA.md）
-    if topics_dir.is_dir():
+    if topics_dir is not None:
         for topic in sorted(topics_dir.glob("*.md")):
             if not topic.is_file() or topic.name.startswith("."):
                 continue
@@ -490,7 +531,7 @@ def _build_readonly_whitelist(workspace_root: Path) -> tuple[list[str], list[str
                 ro_files_set.add(str(rp))
 
     # 5. plugin-data/*/*.sqlite3（只记录源路径；实际由父进程 sqlite3.backup() 生成静态只读快照后授权）
-    if plugin_data_dir.is_dir():
+    if plugin_data_dir is not None:
         seen_dbs: set[Path] = set()
         for db in sorted(plugin_data_dir.glob("*/*.sqlite3")):
             rp = _is_allowed_plugin_db(db, plugin_data_dir)
@@ -502,55 +543,159 @@ def _build_readonly_whitelist(workspace_root: Path) -> tuple[list[str], list[str
 
 
 class _StudySnapshotManager:
-    """用 sqlite3.backup() 在父进程生成一致性只读快照，兼容活跃 WAL 库并带 mtime 增量复用。"""
+    """用 sqlite3.backup() 在父进程生成一致性只读快照，带任务级库数/总字节/总页数硬上限与截止时间中断。"""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        max_dbs: int = MAX_SNAPSHOT_DBS,
+        max_single_bytes: int = MAX_SQLITE_SNAPSHOT_BYTES,
+        max_total_bytes: int = MAX_TOTAL_SNAPSHOT_BYTES,
+        max_total_pages: int = MAX_TOTAL_SNAPSHOT_PAGES,
+    ) -> None:
         self._tmpdir = tempfile.TemporaryDirectory(prefix="watch-study-snaps-")
         self._dir = Path(self._tmpdir.name)
-        self._cache: dict[str, tuple[tuple[int, int], Path]] = {}
+        self._cache: dict[str, tuple[tuple[int, int], Path, int]] = {}
         self._seq = 0
+        self._max_dbs = max(1, max_dbs)
+        self._max_single_bytes = max(4096, max_single_bytes)
+        self._max_total_bytes = max(4096, max_total_bytes)
+        self._max_total_pages = max(1, max_total_pages)
+        self._copied_pages = 0
 
-    def get_snapshots(self, db_paths: Sequence[Path]) -> dict[str, str]:
-        mapping: dict[str, str] = {}
+    def _sort_candidates(self, db_paths: Sequence[Path]) -> list[tuple[Path, tuple[int, int], int]]:
+        ranked: list[tuple[int, str, Path, tuple[int, int], int]] = []
+        seen: set[str] = set()
         for db_path in db_paths:
             key = str(db_path)
+            if key in seen:
+                continue
+            seen.add(key)
             try:
                 st = db_path.stat()
                 wal_path = db_path.parent / (db_path.name + "-wal")
-                wal_mtime = wal_path.stat().st_mtime_ns if wal_path.is_file() else 0
+                if wal_path.is_file():
+                    wal_st = wal_path.stat()
+                    wal_mtime = wal_st.st_mtime_ns
+                    wal_size = wal_st.st_size
+                else:
+                    wal_mtime = 0
+                    wal_size = 0
                 sig = (st.st_mtime_ns, wal_mtime)
+                est_bytes = st.st_size + wal_size
+                ranked.append((max(st.st_mtime_ns, wal_mtime), key, db_path, sig, est_bytes))
             except OSError:
                 continue
+        ranked.sort(key=lambda item: (-item[0], item[1]))
+        return [(item[2], item[3], item[4]) for item in ranked]
 
+    def get_snapshots(
+        self,
+        db_paths: Sequence[Path],
+        *,
+        deadline: float | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, str]:
+        mapping: dict[str, str] = {}
+        mapped_bytes = 0
+        for db_path, sig, est_bytes in self._sort_candidates(db_paths):
+            if cancel_event is not None and cancel_event.is_set():
+                raise TimeoutError("snapshot cancelled")
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("snapshot deadline exceeded")
+            if len(mapping) >= self._max_dbs:
+                break
+
+            key = str(db_path)
             cached = self._cache.get(key)
             if cached is not None and cached[0] == sig and cached[1].is_file():
-                mapping[key] = str(cached[1])
+                snap_size = cached[2]
+                if mapped_bytes + snap_size <= self._max_total_bytes:
+                    mapping[key] = str(cached[1])
+                    mapped_bytes += snap_size
                 continue
+
+            if est_bytes > self._max_single_bytes or mapped_bytes + est_bytes > self._max_total_bytes:
+                logger.info(
+                    "[watch/study] 跳过超额 SQLite 快照（%s，估算 %dB，累计 %dB / 上限 %dB）",
+                    db_path.name,
+                    est_bytes,
+                    mapped_bytes,
+                    self._max_total_bytes,
+                )
+                continue
+            if self._copied_pages >= self._max_total_pages:
+                logger.info("[watch/study] 已达任务级 SQLite 快照总页数上限（%d 页），停止继续备份", self._max_total_pages)
+                break
 
             self._seq += 1
             snap_file = self._dir / f"snap_{self._seq}.sqlite3"
             tmp_snap = self._dir / f".snap_{self._seq}.tmp"
+            prev_remaining: list[int | None] = [None]
+            db_pages_copied = 0
+            aborted_for_timeout = False
+
+            def _on_progress(_status: int, remaining: int, total: int) -> None:
+                nonlocal db_pages_copied, aborted_for_timeout
+                if cancel_event is not None and cancel_event.is_set():
+                    aborted_for_timeout = True
+                    raise TimeoutError("snapshot cancelled")
+                if deadline is not None and time.monotonic() >= deadline:
+                    aborted_for_timeout = True
+                    raise TimeoutError("snapshot deadline exceeded")
+                if total > 0:
+                    if prev_remaining[0] is None:
+                        delta = max(0, total - remaining)
+                    else:
+                        delta = max(0, prev_remaining[0] - remaining)
+                    prev_remaining[0] = remaining
+                    db_pages_copied += delta
+                    if self._copied_pages + db_pages_copied > self._max_total_pages:
+                        raise RuntimeError("snapshot page budget exceeded")
+
             try:
-                src = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+                rem_timeout = 2.0 if deadline is None else max(0.05, min(2.0, deadline - time.monotonic()))
+                src = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=rem_timeout)
                 dst = sqlite3.connect(str(tmp_snap))
                 try:
-                    src.backup(dst)
+                    src.backup(dst, pages=256, progress=_on_progress, sleep=0.05)
                 finally:
                     dst.close()
                     src.close()
+                self._copied_pages += db_pages_copied
+                actual_size = tmp_snap.stat().st_size
+                if actual_size > self._max_single_bytes or mapped_bytes + actual_size > self._max_total_bytes:
+                    tmp_snap.unlink(missing_ok=True)
+                    logger.info("[watch/study] 快照落盘后超出总字节上限，已丢弃：%s（%dB）", db_path.name, actual_size)
+                    continue
                 os.replace(tmp_snap, snap_file)
-                self._cache[key] = (sig, snap_file)
+                old_entry = self._cache.get(key)
+                if old_entry is not None and old_entry[1] != snap_file:
+                    try:
+                        old_entry[1].unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                self._cache[key] = (sig, snap_file, actual_size)
                 mapping[key] = str(snap_file)
-            except Exception as error:
-                logger.warning("[watch/study] 备份 SQLite 快照失败（%s）：%s", db_path, error)
+                mapped_bytes += actual_size
+            except TimeoutError:
                 try:
-                    if tmp_snap.exists():
-                        tmp_snap.unlink()
+                    tmp_snap.unlink(missing_ok=True)
                 except OSError:
                     pass
+                raise
+            except Exception as error:
+                try:
+                    tmp_snap.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                if aborted_for_timeout:
+                    raise TimeoutError("snapshot interrupted by deadline") from error
+                logger.warning("[watch/study] 备份 SQLite 快照失败（%s）：%s", db_path, error)
         return mapping
 
     def close(self) -> None:
+        self._cache.clear()
         self._tmpdir.cleanup()
 
 
@@ -878,13 +1023,29 @@ def render_patterns_doc(entries: Sequence[PatternEntry]) -> str:
     return f"{header}\n{body}\n"
 
 
+def _fsync_dir(dir_path: Path) -> None:
+    try:
+        dfd = os.open(str(dir_path), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dfd)
+    except OSError:
+        pass
+    finally:
+        os.close(dfd)
+
+
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
         os.replace(tmp_name, path)
+        _fsync_dir(path.parent)
     except Exception:
         try:
             os.unlink(tmp_name)
@@ -898,24 +1059,47 @@ def _atomic_write(path: Path, text: str) -> None:
 
 
 def _next_pattern_id(active: Sequence[PatternEntry], patterns_dir: Path) -> tuple[str | None, str | None]:
-    """计算下一个严格单调递增的 Pxxx 编号；归档或持久化计数器不可读时直接报错拒写。"""
+    """计算下一个严格单调递增的 Pxxx 编号；归档目录、证据目录或计数器不可读时 fail-closed 拒写。"""
     max_num = 0
     for entry in active:
         if entry.id.startswith("P") and entry.id[1:].isdigit():
             max_num = max(max_num, int(entry.id[1:]))
 
-    counter_path = patterns_dir / PATTERNS_NEXT_ID_FILE
-    if counter_path.is_file():
-        try:
-            raw_cnt = counter_path.read_text(encoding="utf-8").strip()
-            if raw_cnt:
-                cnt_val = int(raw_cnt)
-                max_num = max(max_num, cnt_val - 1)
-        except (OSError, ValueError) as error:
-            return None, f"编号计数器 {counter_path.name} 读取或解析失败（{error}），拒绝分配新编号"
+    try:
+        dir_exists = patterns_dir.exists()
+    except OSError as error:
+        return None, f"检查归档目录 {patterns_dir.name} 失败（{error}），拒绝分配新编号"
 
-    if patterns_dir.is_dir():
-        for arch in sorted(patterns_dir.glob("archive-*.md")):
+    if dir_exists:
+        if not patterns_dir.is_dir():
+            return None, f"归档路径 {patterns_dir.name} 不是目录，拒绝分配新编号"
+
+        counter_path = patterns_dir / PATTERNS_NEXT_ID_FILE
+        try:
+            counter_exists = counter_path.exists()
+        except OSError as error:
+            return None, f"检查编号计数器 {counter_path.name} 失败（{error}），拒绝分配新编号"
+        if counter_exists:
+            try:
+                raw_cnt = counter_path.read_text(encoding="utf-8").strip()
+                if raw_cnt:
+                    cnt_val = int(raw_cnt)
+                    max_num = max(max_num, cnt_val - 1)
+            except (OSError, ValueError) as error:
+                return None, f"编号计数器 {counter_path.name} 读取或解析失败（{error}），拒绝分配新编号"
+
+        try:
+            with os.scandir(patterns_dir) as entries:
+                arch_names = sorted(
+                    de.name
+                    for de in entries
+                    if de.name.startswith("archive-") and de.name.endswith(".md") and de.is_file()
+                )
+        except OSError as error:
+            return None, f"枚举归档目录 {patterns_dir.name} 失败（{error}），拒绝分配可能冲突的新编号"
+
+        for arch_name in arch_names:
+            arch = patterns_dir / arch_name
             try:
                 text = arch.read_text(encoding="utf-8")
             except (OSError, UnicodeDecodeError) as error:
@@ -924,10 +1108,20 @@ def _next_pattern_id(active: Sequence[PatternEntry], patterns_dir: Path) -> tupl
                 max_num = max(max_num, int(m.group(1)))
 
         ev_dir = patterns_dir / EVIDENCE_DIR
-        if ev_dir.is_dir():
-            for ev in ev_dir.glob("P*.json"):
-                if m := re.match(r"^P(\d{3,})-", ev.name):
-                    max_num = max(max_num, int(m.group(1)))
+        try:
+            ev_exists = ev_dir.exists()
+        except OSError as error:
+            return None, f"检查证据目录 {ev_dir.name} 失败（{error}），拒绝分配新编号"
+        if ev_exists:
+            if not ev_dir.is_dir():
+                return None, f"证据路径 {ev_dir.name} 不是目录，拒绝分配新编号"
+            try:
+                with os.scandir(ev_dir) as ev_entries:
+                    for de in ev_entries:
+                        if de.name.endswith(".json") and (m := re.match(r"^P(\d{3,})-", de.name)):
+                            max_num = max(max_num, int(m.group(1)))
+            except OSError as error:
+                return None, f"枚举证据目录 {ev_dir.name} 失败（{error}），拒绝分配可能冲突的新编号"
 
     return f"P{max_num + 1:03d}", None
 
@@ -990,8 +1184,41 @@ def prune_old_evidence(
     return removed
 
 
+def _resolve_txn_target(watch_root: Path, rel: object) -> Path | None:
+    """将事务条目中的受限相对路径解析并校验在 watch_root 允许集合内，拒绝绝对路径、穿越与 symlink。"""
+    if not isinstance(rel, str) or not rel or rel.startswith("/") or "\\" in rel:
+        return None
+    parts = rel.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return None
+    allowed = (
+        rel == PATTERNS_FILE
+        or rel == f"{PATTERNS_DIR}/{PATTERNS_NEXT_ID_FILE}"
+        or bool(_TXN_ARCHIVE_REL_RE.fullmatch(rel))
+        or bool(_TXN_EVIDENCE_REL_RE.fullmatch(rel))
+    )
+    if not allowed:
+        return None
+    root_resolved = watch_root.resolve()
+    cur = root_resolved
+    for part in parts:
+        cur = cur / part
+        try:
+            if cur.is_symlink():
+                return None
+        except OSError:
+            return None
+    try:
+        resolved = cur.resolve()
+    except OSError:
+        return None
+    if not _is_within(resolved, root_resolved):
+        return None
+    return resolved
+
+
 def _recover_pending_txn(watch_root: Path) -> str | None:
-    """检查并恢复未完成的历史跨文件提交事务。若主文件已落盘则前滚收尾，否则回滚辅助文件。"""
+    """检查并恢复未完成的历史跨文件提交事务：先全量校验边界/摘要/三态，遇未知人工编辑状态立刻冻结。"""
     txn_path = watch_root / PATTERNS_TXN_FILE
     if not txn_path.is_file():
         return None
@@ -1000,36 +1227,102 @@ def _recover_pending_txn(watch_root: Path) -> str | None:
     except (OSError, ValueError) as error:
         return f"存在损坏的未决提交事务日志 {PATTERNS_TXN_FILE}（{error}），拒绝覆盖"
 
-    patterns_path = watch_root / PATTERNS_FILE
-    cur_sha = hashlib.sha256(patterns_path.read_bytes()).hexdigest() if patterns_path.is_file() else ""
-    target_sha = str(txn.get("target_doc_sha256") or "")
+    if not isinstance(txn, dict) or txn.get("version") != _TXN_VERSION:
+        return f"未决提交事务日志 {PATTERNS_TXN_FILE} 版本不受支持或结构非法，已冻结覆盖"
+    raw_entries = txn.get("entries")
+    if not isinstance(raw_entries, list) or not raw_entries:
+        return f"未决提交事务日志 {PATTERNS_TXN_FILE} 缺少有效 entries，已冻结覆盖"
 
-    # 主文件已处于目标态：直接前滚清理事务日志
-    if target_sha and cur_sha == target_sha:
+    # 1. 全量预校验所有目标路径、备份摘要与当前磁盘三态（在修改任何文件之前完成）
+    validated: list[tuple[str, Path, str | None, str, bytes | None, str | None]] = []
+    seen_rels: set[str] = set()
+    for item in raw_entries:
+        if not isinstance(item, dict):
+            return f"未决提交事务日志 {PATTERNS_TXN_FILE} 条目格式损坏，已冻结覆盖"
+        rel = item.get("rel")
+        target = _resolve_txn_target(watch_root, rel)
+        if target is None or not isinstance(rel, str) or rel in seen_rels:
+            return f"未决提交事务日志包含越界或重复目标（{rel!r}），已冻结覆盖"
+        seen_rels.add(rel)
+
+        before_sha = item.get("before_sha256")
+        after_sha = item.get("after_sha256")
+        before_b64 = item.get("before_b64")
+        if not isinstance(after_sha, str) or not _SHA256_RE.fullmatch(after_sha):
+            return f"未决提交事务日志 {rel} 缺少合法 after_sha256，已冻结覆盖"
+        if before_sha is None:
+            if before_b64 is not None:
+                return f"未决提交事务日志 {rel} 备份字段矛盾，已冻结覆盖"
+            before_bytes: bytes | None = None
+        else:
+            if not isinstance(before_sha, str) or not _SHA256_RE.fullmatch(before_sha):
+                return f"未决提交事务日志 {rel} 缺少合法 before_sha256，已冻结覆盖"
+            if not isinstance(before_b64, str):
+                return f"未决提交事务日志 {rel} 缺少合法 before_b64，已冻结覆盖"
+            try:
+                before_bytes = base64.b64decode(before_b64.encode("ascii"), validate=True)
+            except (ValueError, UnicodeEncodeError) as error:
+                return f"未决提交事务日志 {rel} 备份解码失败（{error}），已冻结覆盖"
+            if hashlib.sha256(before_bytes).hexdigest() != before_sha:
+                return f"未决提交事务日志 {rel} 备份摘要校验不匹配，已冻结覆盖"
+
+        try:
+            if target.is_symlink():
+                return f"事务恢复目标 {rel} 为符号链接，已冻结覆盖"
+            if target.exists():
+                if not target.is_file():
+                    return f"事务恢复目标 {rel} 不是常规文件，已冻结覆盖"
+                cur_sha: str | None = hashlib.sha256(target.read_bytes()).hexdigest()
+            else:
+                cur_sha = None
+        except OSError as error:
+            return f"读取事务恢复目标 {rel} 当前状态失败（{error}），已冻结覆盖"
+
+        if cur_sha != before_sha and cur_sha != after_sha:
+            return f"检测到 {rel} 处于事务外的第三种状态（可能含后续人工编辑），已冻结事务恢复以防覆盖"
+
+        validated.append((rel, target, before_sha, after_sha, before_bytes, cur_sha))
+
+    if PATTERNS_FILE not in seen_rels:
+        return f"未决提交事务日志 {PATTERNS_TXN_FILE} 缺少主文件 {PATTERNS_FILE}，已冻结覆盖"
+
+    # 2. 全局三态判定：全部已在 after 态则前滚清理；主文件在 after 但辅助文件退回则冻结；否则回滚已写入的辅助文件
+    all_after = all(cur_sha == after_sha for _, _, _, after_sha, _, cur_sha in validated)
+    if all_after:
         try:
             txn_path.unlink()
+            _fsync_dir(txn_path.parent)
         except OSError as error:
             return f"清理已完成事务日志失败：{error}"
         return None
 
-    # 否则将辅助文件与主文件回滚至事务前备份
+    main_entry = next(entry for entry in validated if entry[0] == PATTERNS_FILE)
+    _, _, main_before, main_after, _, main_cur = main_entry
+    if main_cur == main_after and main_before != main_after:
+        return "检测到主文件已处于提交后状态但部分关联文件不一致，已冻结事务恢复以防破坏一致性"
+
     failures: list[str] = []
-    for item in reversed(txn.get("backups") or ()):
-        b_path = Path(str(item["path"]))
-        b64 = item.get("b64")
+    for rel, target, before_sha, after_sha, before_bytes, cur_sha in reversed(validated):
+        if cur_sha == before_sha:
+            continue
+        if cur_sha != after_sha:
+            failures.append(f"{rel}: 非预期状态")
+            continue
         try:
-            if b64 is None:
-                if b_path.exists():
-                    b_path.unlink()
+            if before_bytes is None:
+                if target.exists():
+                    target.unlink()
+                    _fsync_dir(target.parent)
             else:
-                _atomic_write_bytes(b_path, base64.b64decode(b64))
-        except (OSError, ValueError) as error:
-            failures.append(f"{b_path.name}: {error}")
+                _atomic_write_bytes(target, before_bytes)
+        except OSError as error:
+            failures.append(f"{rel}: {error}")
 
     if failures:
         return f"历史未决事务回滚失败（{'; '.join(failures)}），已冻结覆盖以保护一致性"
     try:
         txn_path.unlink()
+        _fsync_dir(txn_path.parent)
     except OSError as error:
         return f"历史事务回滚后清理日志失败：{error}"
     return None
@@ -1099,7 +1392,7 @@ def _commit_pattern_locked(
 
     title = _clean_field(payload.get("title"), 60)
     status = _clean_field(payload.get("status"), 16)
-    kind = _clean_field(payload.get("kind") or "行为关联", 20)
+    kind = _clean_field(payload.get("kind"), 20) or "行为关联"
     recheck = _clean_field(payload.get("recheck"), 16)
     scope = _clean_field(payload.get("scope"), 100)
     evidence = _clean_field(payload.get("evidence"), 260)
@@ -1121,6 +1414,7 @@ def _commit_pattern_locked(
     missing = [
         name for name, val in (
             ("title", title),
+            ("kind", kind),
             ("scope", scope),
             ("evidence", evidence),
             ("limits", limits),
@@ -1239,6 +1533,12 @@ def _commit_pattern_locked(
             "",
         )
 
+    # 写入前强制往返自检：确保生成的 patterns.md 自身可通过严格解析且条目集合一致
+    rt_entries, rt_errors = parse_patterns_strict(doc)
+    if rt_errors or [item.id for item in rt_entries] != [item.id for item in new_active]:
+        detail = rt_errors[0] if rt_errors else "往返解析后的条目集合与预期不一致"
+        return False, f"生成文档未通过严格往返自检，拒绝写入（{detail}）", [], ""
+
     arch_path = arch_dir / f"archive-{today:%Y-%m}.md"
     arch_rel = f"watch/{PATTERNS_DIR}/archive-{today:%Y-%m}.md"
     arch_new_text: str | None = None
@@ -1255,31 +1555,42 @@ def _commit_pattern_locked(
         if arch_changed:
             arch_new_text = cur_arch
 
-    # 准备所有待写文件及事务备份快照
-    staged_writes: list[tuple[Path, str, str]] = []
+    # 准备所有待写文件及受限相对路径事务记录（txn v2）
+    staged_writes: list[tuple[str, Path, bytes, str]] = []
     if ev_path is not None and ev_text is not None:
-        staged_writes.append((ev_path, ev_text, f"watch/{PATTERNS_DIR}/{EVIDENCE_DIR}/{ev_path.name}"))
+        ev_txn_rel = f"{PATTERNS_DIR}/{EVIDENCE_DIR}/{ev_path.name}"
+        staged_writes.append((ev_txn_rel, ev_path, ev_text.encode("utf-8"), f"watch/{ev_txn_rel}"))
     if arch_new_text is not None:
-        staged_writes.append((arch_path, arch_new_text, arch_rel))
+        arch_txn_rel = f"{PATTERNS_DIR}/archive-{today:%Y-%m}.md"
+        staged_writes.append((arch_txn_rel, arch_path, arch_new_text.encode("utf-8"), arch_rel))
     if allocated_new_num is not None:
+        counter_txn_rel = f"{PATTERNS_DIR}/{PATTERNS_NEXT_ID_FILE}"
         counter_path = arch_dir / PATTERNS_NEXT_ID_FILE
-        staged_writes.append((counter_path, f"{allocated_new_num + 1}\n", ""))
-    staged_writes.append((patterns_path, doc, f"watch/{PATTERNS_FILE}"))
+        staged_writes.append((counter_txn_rel, counter_path, f"{allocated_new_num + 1}\n".encode("utf-8"), ""))
+    staged_writes.append((PATTERNS_FILE, patterns_path, doc.encode("utf-8"), f"watch/{PATTERNS_FILE}"))
 
-    backups: list[tuple[Path, bytes | None]] = []
-    for path, _, _ in staged_writes:
+    backups: list[tuple[str, Path, bytes | None, bytes]] = []
+    for txn_rel, path, after_bytes, _ in staged_writes:
+        resolved_target = _resolve_txn_target(watch_root, txn_rel)
+        if resolved_target is None:
+            return False, f"待写目标 {txn_rel} 越出受限事务边界，拒绝提交", [], ""
         try:
-            raw_b = path.read_bytes() if path.is_file() else None
+            raw_b = resolved_target.read_bytes() if resolved_target.is_file() else None
         except OSError as error:
             return False, f"备份待改文件 {path.name} 失败（{error}）", [], ""
-        backups.append((path, raw_b))
+        backups.append((txn_rel, resolved_target, raw_b, after_bytes))
 
     txn_path = watch_root / PATTERNS_TXN_FILE
     txn_record = {
-        "target_doc_sha256": hashlib.sha256(doc.encode("utf-8")).hexdigest(),
-        "backups": [
-            {"path": str(b_path), "b64": base64.b64encode(b_bytes).decode("ascii") if b_bytes is not None else None}
-            for b_path, b_bytes in backups
+        "version": _TXN_VERSION,
+        "entries": [
+            {
+                "rel": txn_rel,
+                "before_sha256": hashlib.sha256(b_bytes).hexdigest() if b_bytes is not None else None,
+                "after_sha256": hashlib.sha256(after_bytes).hexdigest(),
+                "before_b64": base64.b64encode(b_bytes).decode("ascii") if b_bytes is not None else None,
+            }
+            for txn_rel, _, b_bytes, after_bytes in backups
         ],
     }
     try:
@@ -1290,9 +1601,9 @@ def _commit_pattern_locked(
     written: list[tuple[Path, bytes | None]] = []
     changed: list[str] = []
     try:
-        for (path, text, rel), (_, b_bytes) in zip(staged_writes, backups, strict=True):
-            _atomic_write(path, text)
-            written.append((path, b_bytes))
+        for (_, _, after_bytes, rel), (_, target_path, b_bytes, _) in zip(staged_writes, backups, strict=True):
+            _atomic_write_bytes(target_path, after_bytes)
+            written.append((target_path, b_bytes))
             if rel:
                 changed.append(rel)
     except Exception as error:
@@ -1302,6 +1613,7 @@ def _commit_pattern_locked(
                 if b_bytes is None:
                     if b_path.exists():
                         b_path.unlink()
+                        _fsync_dir(b_path.parent)
                 else:
                     _atomic_write_bytes(b_path, b_bytes)
             except OSError as rb_err:
@@ -1320,6 +1632,7 @@ def _commit_pattern_locked(
             )
         try:
             txn_path.unlink()
+            _fsync_dir(txn_path.parent)
         except OSError as unlink_err:
             return (
                 False,
@@ -1332,11 +1645,15 @@ def _commit_pattern_locked(
     try:
         if txn_path.exists():
             txn_path.unlink()
+            _fsync_dir(txn_path.parent)
     except OSError:
         logger.warning("[watch/study] 提交已成功但清理事务日志 %s 失败", txn_path)
 
     protected_refs = [item.evidence_ref for item in new_active if item.evidence_ref]
-    prune_old_evidence(watch_root, today, protected_refs=protected_refs)
+    try:
+        prune_old_evidence(watch_root, today, protected_refs=protected_refs)
+    except OSError as prune_err:
+        logger.warning("[watch/study] 清理超期证据失败（不影响已提交规律）：%s", prune_err)
     return True, f"已提交 {target_id}（{title}，状态：{status}），当前活跃 {len(new_active)} 条。", sorted(set(changed)), target_id
 
 
@@ -1356,8 +1673,13 @@ def _study_read(
     offset: object = 0,
     limit: object = 100,
     max_chars: int = 2400,
+    *,
+    deadline: float | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> str:
-    """有界流式只读读取工作区 watch/ 或 memory/ 下非敏感文件，严格限制单行读取字节与返回字符上限。"""
+    """有界流式只读读取工作区 watch/ 或 memory/ 下非敏感文件，严格限制单行读取字节、返回字符与截止时间。"""
+    if (cancel_event is not None and cancel_event.is_set()) or (deadline is not None and time.monotonic() >= deadline):
+        raise TimeoutError("study_read deadline exceeded")
     text_path = str(raw_path or "").strip()
     if not text_path:
         return _fit_text("ERROR: path 不能为空", max_chars)
@@ -1366,8 +1688,12 @@ def _study_read(
     ws = workspace_root.resolve()
     cand = Path(text_path)
     resolved = cand.resolve() if cand.is_absolute() else (ws / cand).resolve()
-    allowed_roots = ((ws / "watch").resolve(), (ws / "memory").resolve())
-    if not any(_is_within(resolved, root) for root in allowed_roots):
+    allowed_roots = tuple(
+        root
+        for name in ("watch", "memory")
+        if (root := _resolve_authorized_dir(ws, name)) is not None
+    )
+    if not allowed_roots or not any(_is_within(resolved, root) for root in allowed_roots):
         return _fit_text(f"ERROR: 仅允许读取工作区 watch/ 与 memory/ 下的文件：{text_path}", max_chars)
     if _is_forbidden_path(str(resolved)):
         return _fit_text("ERROR: 路径命中敏感/红线黑名单，禁止读取", max_chars)
@@ -1383,7 +1709,7 @@ def _study_read(
     except (TypeError, ValueError):
         lim = 100
 
-    # 有界 readline() 读取：即使遇到 2MiB+ 无换行超长行也绝不一次性读爆内存
+    # 有界 readline() 读取：即使遇到 2MiB+ 无换行超长行也绝不一次性读爆内存，并响应截止时间/取消
     scanned_bytes = 0
     selected: list[str] = []
     line_no = 0
@@ -1395,6 +1721,10 @@ def _study_read(
                 return _fit_text("ERROR: 二进制文件请用 study_python 只读查询", max_chars)
             handle.seek(0)
             while True:
+                if (cancel_event is not None and cancel_event.is_set()) or (
+                    deadline is not None and time.monotonic() >= deadline
+                ):
+                    raise TimeoutError("study_read deadline exceeded")
                 remaining_scan = MAX_READ_SCAN_BYTES - scanned_bytes
                 if remaining_scan <= 0:
                     reached_eof = False
@@ -1465,12 +1795,17 @@ def _study_python(
     max_chars: int = 2400,
     memory_bytes: int = 512 * 1024 * 1024,
     snapshot_mgr: _StudySnapshotManager | None = None,
+    deadline: float | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> str:
     """在 OS 级隔离（unshare -r -n + Landlock ABI>=4 + seccomp-bpf + RLIMIT）子进程内执行只读 Python 统计脚本。"""
     src = str(code or "").strip()
     if not src:
         return _fit_text("ERROR: code 不能为空", max_chars)
-    if timeout_s <= 0.05:
+    effective_deadline = time.monotonic() + timeout_s
+    if deadline is not None:
+        effective_deadline = min(effective_deadline, deadline)
+    if (cancel_event is not None and cancel_event.is_set()) or effective_deadline - time.monotonic() <= 0.05:
         return _fit_text("ERROR: 剩余墙钟时间不足，跳过 Python 执行。", max_chars)
 
     sandbox_ok, sandbox_reason = probe_python_sandbox()
@@ -1491,7 +1826,14 @@ def _study_python(
         active_mgr = snapshot_mgr
 
     try:
-        db_snapshots = active_mgr.get_snapshots(db_sources) if (active_mgr is not None and db_sources) else {}
+        db_snapshots = (
+            active_mgr.get_snapshots(db_sources, deadline=effective_deadline, cancel_event=cancel_event)
+            if (active_mgr is not None and db_sources)
+            else {}
+        )
+        rem_proc_s = effective_deadline - time.monotonic()
+        if (cancel_event is not None and cancel_event.is_set()) or rem_proc_s <= 0.05:
+            return _fit_text("ERROR: 快照准备后剩余墙钟时间不足，中止 Python 执行。", max_chars)
         payload = json.dumps(
             {
                 "workspace": str(ws),
@@ -1500,7 +1842,7 @@ def _study_python(
                 "ro_files": ro_files,
                 "db_snapshots": db_snapshots,
                 "code": src,
-                "cpu_seconds": max(1, int(timeout_s)),
+                "cpu_seconds": max(1, int(rem_proc_s)),
                 "mem_bytes": memory_bytes,
             },
             ensure_ascii=False,
@@ -1553,7 +1895,17 @@ def _study_python(
                 proc.stdin.close()
             except BrokenPipeError:
                 pass
-            proc.wait(timeout=timeout_s)
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise subprocess.TimeoutExpired(cmd="study_python", timeout=timeout_s)
+                rem = effective_deadline - time.monotonic()
+                if rem <= 0:
+                    raise subprocess.TimeoutExpired(cmd="study_python", timeout=timeout_s)
+                try:
+                    proc.wait(timeout=min(0.05, rem))
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
         except subprocess.TimeoutExpired:
             _kill_proc_group(proc)
             try:
@@ -1589,9 +1941,14 @@ def _study_python(
         if out_trunc or len(out_text) > max_chars:
             return _fit_text(out_text, max_chars, suffix="\n…[truncated: 请仅打印精炼聚合表与统计值]")
         return out_text
+    except TimeoutError:
+        return _fit_text("ERROR: 快照或执行达到墙钟截止时间已中止。", max_chars)
     finally:
         if owned_mgr is not None:
-            owned_mgr.close()
+            try:
+                owned_mgr.close()
+            except OSError:
+                pass
 
 
 def _tool_def(name: str, description: str, properties: Mapping[str, object], required: Sequence[str] = ()) -> Mapping[str, object]:
@@ -1681,32 +2038,41 @@ FINALIZE_TOOLS: tuple[Mapping[str, object], ...] = (
 
 def build_data_inventory(workspace_root: Path) -> str:
     """扫描当前工作区可用的白名单只读历史数据源，避免硬编码特定用户的私人应用或路径。"""
-    lines: list[str] = [f"工作区根目录（只读，Python 中可用 `WORKSPACE` 变量）：`{workspace_root}`"]
-    watch_dir = workspace_root / "watch"
-    for label, rel, glob_pat in (
-        ("月度时间线", "watch/timeline", "*.md"),
-        ("每日见闻日志", "watch/journal", "*.md"),
-        ("原始事件流", "watch/events", "*.jsonl"),
-    ):
-        d = workspace_root / rel
-        if d.is_dir():
-            files = sorted(d.glob(glob_pat))
-            if files:
-                span = f"{files[0].name} .. {files[-1].name}" if len(files) > 1 else files[0].name
-                lines.append(f"- `{rel}/`（{label}）：{len(files)} 个文件（{span}）")
-    if (watch_dir / "archive.md").is_file():
-        lines.append("- `watch/archive.md`：历史已结账押注与提醒记录")
-    if (workspace_root / "memory" / "topics").is_dir():
-        topics = sorted(p.name for p in (workspace_root / "memory" / "topics").glob("*.md") if not _is_forbidden_path(p.name))
+    ws = workspace_root.resolve()
+    lines: list[str] = [f"工作区根目录（只读，Python 中可用 `WORKSPACE` 变量）：`{ws}`"]
+    watch_dir = _resolve_authorized_dir(ws, "watch")
+    memory_dir = _resolve_authorized_dir(ws, "memory")
+    topics_dir = _resolve_authorized_dir(memory_dir, "topics") if memory_dir is not None else None
+    pd_dir = _resolve_authorized_dir(ws, "plugin-data")
+    if watch_dir is not None:
+        for label, sub, glob_pat in (
+            ("月度时间线", "timeline", "*.md"),
+            ("每日见闻日志", "journal", "*.md"),
+            ("原始事件流", "events", "*.jsonl"),
+        ):
+            d = _resolve_authorized_dir(watch_dir, sub)
+            if d is not None:
+                files = sorted(d.glob(glob_pat))
+                if files:
+                    span = f"{files[0].name} .. {files[-1].name}" if len(files) > 1 else files[0].name
+                    lines.append(f"- `watch/{sub}/`（{label}）：{len(files)} 个文件（{span}）")
+        if (watch_dir / "archive.md").is_file() and _is_within((watch_dir / "archive.md").resolve(), watch_dir):
+            lines.append("- `watch/archive.md`：历史已结账押注与提醒记录")
+    if topics_dir is not None:
+        topics = sorted(
+            p.name
+            for p in topics_dir.glob("*.md")
+            if p.is_file() and _is_within(p.resolve(), topics_dir) and not _is_forbidden_path(p.name)
+        )
         if topics:
             lines.append(f"- `memory/topics/`：{len(topics)} 份专题（{', '.join(topics[:12])}{'…' if len(topics) > 12 else ''}）")
-    pd_dir = (workspace_root / "plugin-data").resolve()
-    if pd_dir.is_dir():
+    if pd_dir is not None:
         dbs: list[str] = []
         for db in sorted(pd_dir.glob("*/*.sqlite3")):
-            if _is_allowed_plugin_db(db, pd_dir) is None:
+            rp = _is_allowed_plugin_db(db, pd_dir)
+            if rp is None:
                 continue
-            rel = str(db.relative_to(workspace_root.resolve()))
+            rel = str(rp.relative_to(ws))
             dbs.append(f"`{rel}`")
         if dbs:
             lines.append(f"- `plugin-data/` 只读一致性 SQLite 快照：{', '.join(dbs[:10])}{'…' if len(dbs) > 10 else ''}")
@@ -1797,7 +2163,24 @@ async def run_study(
         )
 
     probe_fn = python_sandbox_probe or probe_python_sandbox
-    python_ok, python_reason = await asyncio.to_thread(probe_fn)
+    probe_remaining = deadline - time.monotonic()
+    if probe_remaining <= 0:
+        return _make_result(
+            "timeout",
+            "inconclusive",
+            "wall_timeout",
+            f"沙箱环境探测前已超过 {budget.max_wall_seconds:.2f}s 墙钟上限，未改动规律本。",
+        )
+    try:
+        async with asyncio.timeout(probe_remaining):
+            python_ok, python_reason = await asyncio.to_thread(probe_fn)
+    except TimeoutError:
+        return _make_result(
+            "timeout",
+            "inconclusive",
+            "wall_timeout",
+            f"沙箱环境探测超过 {budget.max_wall_seconds:.2f}s 墙钟上限，未改动规律本。",
+        )
     if time.monotonic() >= deadline:
         return _make_result(
             "timeout",
@@ -1921,6 +2304,15 @@ async def run_study(
                     f"实际累计输入 token 超出硬预算（{input_tokens} > {budget.max_input_tokens}），已立即终止且未改动规律本。",
                 )
 
+            # 模型返回后立刻检查墙钟截止时间（覆盖同步阻塞返回后的文本收口与工具派发分支）
+            if time.monotonic() >= deadline:
+                return _make_result(
+                    "timeout",
+                    "inconclusive",
+                    "wall_timeout",
+                    f"模型返回时已超过 {budget.max_wall_seconds:.2f}s 墙钟上限中止，未改动规律本。",
+                )
+
             if not reply.calls:
                 if finalize_only:
                     return _make_result(
@@ -1957,31 +2349,44 @@ async def run_study(
                     rem_chars = max(0, budget.max_total_tool_chars - total_tool_chars)
                     if finalize_only or query_calls >= budget.max_query_calls or rem_chars <= 0:
                         raw_result = "ERROR: 查数或输出字符配额已用尽，请直接调用 submit_pattern 或 finish_study。"
-                    elif time.monotonic() >= deadline:
+                    elif (rem_wall := deadline - time.monotonic()) <= 0:
                         return _make_result(
                             "timeout",
                             "inconclusive",
                             "wall_timeout",
-                            f"研究执行超过 {int(budget.max_wall_seconds)}s 墙钟上限中止，未改动规律本。",
+                            f"研究执行超过 {budget.max_wall_seconds:.2f}s 墙钟上限中止，未改动规律本。",
                         )
                     else:
                         query_calls += 1
                         tool_actions.append("study_read")
                         call_cap = min(budget.max_tool_output_chars, rem_chars)
-                        raw_result = await asyncio.to_thread(
-                            _study_read,
-                            workspace_root,
-                            args.get("path"),
-                            args.get("offset", 0),
-                            args.get("limit", 100),
-                            call_cap,
-                        )
+                        read_cancel = threading.Event()
+                        try:
+                            async with asyncio.timeout(rem_wall):
+                                raw_result = await asyncio.to_thread(
+                                    _study_read,
+                                    workspace_root,
+                                    args.get("path"),
+                                    args.get("offset", 0),
+                                    args.get("limit", 100),
+                                    call_cap,
+                                    deadline=deadline,
+                                    cancel_event=read_cancel,
+                                )
+                        except TimeoutError:
+                            read_cancel.set()
+                            return _make_result(
+                                "timeout",
+                                "inconclusive",
+                                "wall_timeout",
+                                f"读取超过 {budget.max_wall_seconds:.2f}s 墙钟上限中止，未改动规律本。",
+                            )
                         if time.monotonic() >= deadline:
                             return _make_result(
                                 "timeout",
                                 "inconclusive",
                                 "wall_timeout",
-                                f"读取返回时已超过 {int(budget.max_wall_seconds)}s 墙钟上限中止，未改动规律本。",
+                                f"读取返回时已超过 {budget.max_wall_seconds:.2f}s 墙钟上限中止，未改动规律本。",
                             )
                 elif call.name == "study_python":
                     rem_chars = max(0, budget.max_total_tool_chars - total_tool_chars)
@@ -1994,28 +2399,41 @@ async def run_study(
                             "timeout",
                             "inconclusive",
                             "wall_timeout",
-                            f"研究执行超过 {int(budget.max_wall_seconds)}s 墙钟上限中止，未改动规律本。",
+                            f"研究执行超过 {budget.max_wall_seconds:.2f}s 墙钟上限中止，未改动规律本。",
                         )
                     else:
                         query_calls += 1
                         tool_actions.append("study_python")
                         call_cap = min(budget.max_tool_output_chars, rem_chars)
                         py_timeout = min(budget.python_timeout_seconds, rem_wall)
-                        raw_result = await asyncio.to_thread(
-                            _study_python,
-                            workspace_root,
-                            args.get("code"),
-                            timeout_s=py_timeout,
-                            max_chars=call_cap,
-                            memory_bytes=budget.python_memory_bytes,
-                            snapshot_mgr=snapshot_mgr,
-                        )
+                        py_cancel = threading.Event()
+                        try:
+                            async with asyncio.timeout(rem_wall):
+                                raw_result = await asyncio.to_thread(
+                                    _study_python,
+                                    workspace_root,
+                                    args.get("code"),
+                                    timeout_s=py_timeout,
+                                    max_chars=call_cap,
+                                    memory_bytes=budget.python_memory_bytes,
+                                    snapshot_mgr=snapshot_mgr,
+                                    deadline=deadline,
+                                    cancel_event=py_cancel,
+                                )
+                        except TimeoutError:
+                            py_cancel.set()
+                            return _make_result(
+                                "timeout",
+                                "inconclusive",
+                                "wall_timeout",
+                                f"Python 查询超过 {budget.max_wall_seconds:.2f}s 墙钟上限中止，未改动规律本。",
+                            )
                         if time.monotonic() >= deadline:
                             return _make_result(
                                 "timeout",
                                 "inconclusive",
                                 "wall_timeout",
-                                f"Python 查询返回时已超过 {int(budget.max_wall_seconds)}s 墙钟上限中止，未改动规律本。",
+                                f"Python 查询返回时已超过 {budget.max_wall_seconds:.2f}s 墙钟上限中止，未改动规律本。",
                             )
                 elif call.name == "submit_pattern":
                     if time.monotonic() >= deadline:
@@ -2023,17 +2441,19 @@ async def run_study(
                             "timeout",
                             "inconclusive",
                             "wall_timeout",
-                            f"提交前已超过 {int(budget.max_wall_seconds)}s 墙钟上限，未改动规律本。",
+                            f"提交前已超过 {budget.max_wall_seconds:.2f}s 墙钟上限，未改动规律本。",
                         )
-                    # 提交临界区：一旦进入磁盘提交，抗重入/抗重复取消等待提交线程彻底落定，并如实上报结果。
+                    # 提交临界区：一旦进入磁盘提交，抗外部重复取消等待提交线程彻底落定；若内部任务自身被取消则立即传播。
                     commit_task = asyncio.create_task(asyncio.to_thread(commit_pattern, watch_root, now.date(), args))
                     cancelled_during_commit = False
-                    while True:
+                    while not commit_task.done():
                         try:
-                            ok, msg, changed_rels, pid = await asyncio.shield(commit_task)
-                            break
+                            await asyncio.shield(commit_task)
                         except asyncio.CancelledError:
+                            if commit_task.cancelled():
+                                raise
                             cancelled_during_commit = True
+                    ok, msg, changed_rels, pid = commit_task.result()
                     if ok:
                         tool_actions.append(f"submit_pattern:{pid}")
                         return _make_result(
@@ -2053,7 +2473,7 @@ async def run_study(
                             "timeout",
                             "inconclusive",
                             "wall_timeout",
-                            f"收口前已超过 {int(budget.max_wall_seconds)}s 墙钟上限中止，未改动规律本。",
+                            f"收口前已超过 {budget.max_wall_seconds:.2f}s 墙钟上限中止，未改动规律本。",
                         )
                     out_kind = str(args.get("outcome") or "inconclusive")
                     if out_kind not in ("no_change", "inconclusive"):
@@ -2092,4 +2512,7 @@ async def run_study(
         )
     finally:
         if snapshot_mgr is not None:
-            snapshot_mgr.close()
+            try:
+                snapshot_mgr.close()
+            except OSError as error:
+                logger.warning("[watch/study] 清理 SQLite 临时快照目录失败（不影响已确认结果）：%s", error)

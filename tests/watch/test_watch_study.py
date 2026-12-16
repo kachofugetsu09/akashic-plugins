@@ -2,14 +2,18 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import os
 import sqlite3
 import threading
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -312,16 +316,16 @@ def test_commit_pattern_strict_validation_corrupt_doc_id_lifecycle_and_rollback(
     assert not added and arch_after == arch_before
 
     # 7. 跨文件事务回滚：模拟写主文件 patterns.md 失败，验证新建的 evidence 与修改的 archive 完整还原
-    orig_write = study._atomic_write
+    orig_write_bytes = study._atomic_write_bytes
     orig_patterns_bytes = (watch_root / "patterns.md").read_bytes()
     orig_arch_bytes = arch_file.read_bytes()
 
-    def failing_write(path: Path, text: str) -> None:
+    def failing_write_bytes(path: Path, data: bytes) -> None:
         if path.name == "patterns.md":
             raise OSError("simulated disk full on patterns.md")
-        orig_write(path, text)
+        orig_write_bytes(path, data)
 
-    monkeypatch.setattr(study, "_atomic_write", failing_write)
+    monkeypatch.setattr(study, "_atomic_write_bytes", failing_write_bytes)
     ok_fail, err_fail, ch_fail, _ = study.commit_pattern(
         watch_root,
         today,
@@ -332,7 +336,7 @@ def test_commit_pattern_strict_validation_corrupt_doc_id_lifecycle_and_rollback(
             evidence_summary={"n": 10},
         ),
     )
-    monkeypatch.setattr(study, "_atomic_write", orig_write)
+    monkeypatch.setattr(study, "_atomic_write_bytes", orig_write_bytes)
     assert not ok_fail and "回滚" in err_fail and ch_fail == []
     assert (watch_root / "patterns.md").read_bytes() == orig_patterns_bytes
     assert arch_file.read_bytes() == orig_arch_bytes
@@ -340,24 +344,19 @@ def test_commit_pattern_strict_validation_corrupt_doc_id_lifecycle_and_rollback(
     assert not (watch_root / study.PATTERNS_TXN_FILE).exists()
 
     # 7b. 回滚阶段本身失败：诚实报错、保留事务日志冻结覆盖，并在故障恢复后自动回滚清理
-    orig_write_bytes = study._atomic_write_bytes
     fail_rollback = True
     main_write_failed = False
 
-    def failing_main_and_rb_write(path: Path, text: str) -> None:
+    def failing_main_and_rb_bytes(path: Path, data: bytes) -> None:
         nonlocal main_write_failed
         if path.name == "patterns.md":
             main_write_failed = True
             raise OSError("disk full on main")
-        orig_write(path, text)
-
-    def failing_rb_bytes(path: Path, data: bytes) -> None:
         if fail_rollback and main_write_failed and path.name.startswith("archive-"):
             raise OSError("rollback write blocked")
         orig_write_bytes(path, data)
 
-    monkeypatch.setattr(study, "_atomic_write", failing_main_and_rb_write)
-    monkeypatch.setattr(study, "_atomic_write_bytes", failing_rb_bytes)
+    monkeypatch.setattr(study, "_atomic_write_bytes", failing_main_and_rb_bytes)
     ok_rb_fail, err_rb_fail, _, _ = study.commit_pattern(
         watch_root,
         today,
@@ -367,7 +366,6 @@ def test_commit_pattern_strict_validation_corrupt_doc_id_lifecycle_and_rollback(
     assert (watch_root / study.PATTERNS_TXN_FILE).is_file()
 
     # 故障尚未解除时，后续任何提交必须被事务恢复拦截，绝不覆盖不一致状态
-    monkeypatch.setattr(study, "_atomic_write", orig_write)
     ok_frozen, err_frozen, _, _ = study.commit_pattern(watch_root, today, _base_pattern_payload(title="冻结期提交"))
     assert not ok_frozen and "冻结覆盖" in err_frozen
 
@@ -941,3 +939,500 @@ def test_runtime_execute_study_cancel_consistency_path_bounds_and_real_descripto
     services[MODEL_CATALOG] = _FakeCatalog(allow_high=True, empty_caps=True)
     sel_empty, eff_empty = asyncio.run(rt._resolve_loop_model(study_spec))
     assert sel_empty.reasoning_effort is None and eff_empty is None
+
+
+def test_txn_v2_target_boundaries_and_manual_edit_freeze(tmp_path: Path) -> None:
+    import base64
+    import hashlib
+
+    watch_root = tmp_path / "watch"
+    watch_root.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("KEEP_OUTSIDE", encoding="utf-8")
+    watch_md = watch_root / "WATCH.md"
+    watch_md.write_text("KEEP_WATCH_MD", encoding="utf-8")
+    today = date(2026, 12, 16)
+
+    # 1. 越界路径（绝对路径、../、非白名单 WATCH.md、旧版格式）全部冻结且绝不改写目标
+    bad_txns: list[dict[str, Any]] = [
+        {"target_doc_sha256": "a" * 64, "backups": [{"path": str(outside), "b64": None}]},
+        {
+            "version": 2,
+            "entries": [
+                {"rel": str(outside), "before_sha256": None, "after_sha256": "a" * 64, "before_b64": None},
+                {"rel": "patterns.md", "before_sha256": None, "after_sha256": "b" * 64, "before_b64": None},
+            ],
+        },
+        {
+            "version": 2,
+            "entries": [
+                {"rel": "../outside.txt", "before_sha256": None, "after_sha256": "a" * 64, "before_b64": None},
+                {"rel": "patterns.md", "before_sha256": None, "after_sha256": "b" * 64, "before_b64": None},
+            ],
+        },
+        {
+            "version": 2,
+            "entries": [
+                {"rel": "WATCH.md", "before_sha256": None, "after_sha256": "a" * 64, "before_b64": None},
+                {"rel": "patterns.md", "before_sha256": None, "after_sha256": "b" * 64, "before_b64": None},
+            ],
+        },
+    ]
+    for payload in bad_txns:
+        (watch_root / study.PATTERNS_TXN_FILE).write_text(json.dumps(payload), encoding="utf-8")
+        ok, err, _, _ = study.commit_pattern(watch_root, today, _base_pattern_payload())
+        assert not ok and "冻结" in err
+        assert outside.read_text(encoding="utf-8") == "KEEP_OUTSIDE"
+        assert watch_md.read_text(encoding="utf-8") == "KEEP_WATCH_MD"
+    (watch_root / study.PATTERNS_TXN_FILE).unlink()
+
+    # 2. 遗留合法事务后发生人工编辑（第三种状态）必须冻结恢复，绝不覆盖人工内容
+    ok1, _, _, _ = study.commit_pattern(watch_root, today, _base_pattern_payload(title="初始规律"))
+    assert ok1
+    orig_bytes = (watch_root / "patterns.md").read_bytes()
+    orig_sha = hashlib.sha256(orig_bytes).hexdigest()
+    target_sha = hashlib.sha256(b"simulated_after_doc").hexdigest()
+    txn_v2 = {
+        "version": 2,
+        "entries": [
+            {
+                "rel": "patterns.md",
+                "before_sha256": orig_sha,
+                "after_sha256": target_sha,
+                "before_b64": base64.b64encode(orig_bytes).decode("ascii"),
+            }
+        ],
+    }
+    (watch_root / study.PATTERNS_TXN_FILE).write_text(json.dumps(txn_v2), encoding="utf-8")
+    manual_edit = "# 人工临时修改\n绝不能被事务恢复静默覆盖。\n"
+    (watch_root / "patterns.md").write_text(manual_edit, encoding="utf-8")
+    ok_manual, err_manual, _, _ = study.commit_pattern(watch_root, today, _base_pattern_payload(title="新提交"))
+    assert not ok_manual and "第三种状态" in err_manual and "冻结" in err_manual
+    assert (watch_root / "patterns.md").read_text(encoding="utf-8") == manual_edit
+
+    # 3. 全部文件已落盘处于 after 态时可干净前滚清理事务日志
+    (watch_root / "patterns.md").write_bytes(orig_bytes)
+    after_txn = {
+        "version": 2,
+        "entries": [
+            {
+                "rel": "patterns.md",
+                "before_sha256": None,
+                "after_sha256": orig_sha,
+                "before_b64": None,
+            }
+        ],
+    }
+    (watch_root / study.PATTERNS_TXN_FILE).write_text(json.dumps(after_txn), encoding="utf-8")
+    ok_rf, _, _, pid_rf = study.commit_pattern(watch_root, today, _base_pattern_payload(title="前滚后新增"))
+    assert ok_rf and pid_rf == "P002"
+    assert not (watch_root / study.PATTERNS_TXN_FILE).exists()
+
+
+def test_authorized_root_symlink_escape_and_snapshot_budget_and_locked_backup(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    (outside_dir / "MEMORY.md").write_text("SECRET_MEMORY", encoding="utf-8")
+    (outside_dir / "WATCH.md").write_text("## 留意\n- 开口时机：外部规则\n", encoding="utf-8")
+    os.symlink(outside_dir, ws / "memory")
+    os.symlink(outside_dir, ws / "watch")
+
+    # 1. Files、_build_readonly_whitelist、_study_read 均拦截符号链接逃逸的授权根目录
+    files_guard = Files(ws, ("memory", "watch"))
+    assert files_guard.read_bounded("watch/WATCH.md") is None
+    assert files_guard.scan_timing_rules("watch/WATCH.md") is None
+    _, ws_dirs, ro_files, _ = study._build_readonly_whitelist(ws)
+    assert not any("outside_dir" in p for p in ws_dirs + ro_files)
+    assert "ERROR" in study._study_read(ws, "memory/MEMORY.md")
+
+    # 2. _StudySnapshotManager 任务级库数/总字节上限、旧快照即时回收与 EXCLUSIVE 锁超时中断
+    pd = tmp_path / "dbs"
+    pd.mkdir()
+    db_paths: list[Path] = []
+    for i in range(4):
+        p = pd / f"db_{i}.sqlite3"
+        c = sqlite3.connect(str(p))
+        c.execute("CREATE TABLE t (k INTEGER, v TEXT)")
+        c.execute("INSERT INTO t VALUES (1, ?)", ("x" * 2048,))
+        c.commit()
+        c.close()
+        db_paths.append(p)
+
+    mgr = study._StudySnapshotManager(max_dbs=2, max_total_bytes=128 * 1024)
+    try:
+        snaps1 = mgr.get_snapshots(db_paths)
+        assert len(snaps1) == 2
+        # 模拟更新其中一个库，旧快照文件应被即时回收
+        first_key = next(iter(snaps1))
+        first_snap_path = Path(snaps1[first_key])
+        c2 = sqlite3.connect(first_key)
+        c2.execute("INSERT INTO t VALUES (2, 'updated')")
+        c2.commit()
+        c2.close()
+        os.utime(first_key, (time.time() + 10, time.time() + 10))
+        snaps2 = mgr.get_snapshots([Path(first_key)])
+        assert Path(snaps2[first_key]) != first_snap_path
+        assert not first_snap_path.exists()
+
+        # 独占锁阻塞测试：挑选尚未缓存的库并加真实 BEGIN EXCLUSIVE 锁，进度回调必须在截止时间内中断 sqlite3.backup()
+        uncached_dbs = [p for p in db_paths if str(p) not in snaps1]
+        assert uncached_dbs
+        locked_db = uncached_dbs[0]
+        holder = sqlite3.connect(str(locked_db), isolation_level=None)
+        holder.execute("BEGIN EXCLUSIVE")
+        try:
+            t0 = time.monotonic()
+            with pytest.raises(TimeoutError):
+                mgr.get_snapshots([locked_db], deadline=t0 + 0.08)
+            elapsed = time.monotonic() - t0
+            assert elapsed < 0.5
+        finally:
+            holder.execute("ROLLBACK")
+            holder.close()
+    finally:
+        mgr.close()
+
+
+def test_hard_wall_clock_deadline_elapsed_and_inner_cancel_no_spin(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from plugins.watch.runtime import _await_uninterruptible
+
+    ws = tmp_path / "ws"
+    (ws / "watch").mkdir(parents=True)
+    (ws / "watch" / "notes.md").write_text("hello\n", encoding="utf-8")
+    now = datetime(2026, 12, 16, 23, 0, tzinfo=CST)
+
+    # 1. 慢沙箱探测（0.5s）在 30ms 墙钟上限下必须快速返回，而非等到 0.5s 后事后判定
+    def slow_probe() -> tuple[bool, str]:
+        time.sleep(0.5)
+        return True, "ok"
+
+    async def _run_probe_timeout() -> tuple[study.StudyResult, float]:
+        t0 = time.monotonic()
+        res = await study.run_study(
+            watch_root=ws / "watch",
+            now=now,
+            system_prompt="sys",
+            user_prompt="user",
+            complete=AsyncMock(),
+            budget=study.StudyBudget(max_wall_seconds=0.03),
+            python_sandbox_probe=slow_probe,
+        )
+        return res, time.monotonic() - t0
+
+    res_probe, dt_probe = asyncio.run(_run_probe_timeout())
+    assert res_probe.status == "timeout" and res_probe.stop_reason == "wall_timeout"
+    assert dt_probe < 0.15
+
+    # 2. 慢 study_read 在 40ms 墙钟上限下立即被 asyncio.timeout 截停
+    def slow_read(*args: Any, **kwargs: Any) -> str:
+        time.sleep(0.5)
+        return "late"
+
+    monkeypatch.setattr(study, "_study_read", slow_read)
+
+    async def call_read(_msgs: Any, _tools: Any, _mx: int) -> study.StudyReply:
+        return study.StudyReply(
+            content="",
+            calls=(study.StudyCall("r1", "study_read", {"path": "watch/notes.md"}),),
+            usage=ModelUsage(input_tokens=100, output_tokens=20),
+        )
+
+    async def _run_read_timeout() -> tuple[study.StudyResult, float]:
+        t1 = time.monotonic()
+        res = await study.run_study(
+            watch_root=ws / "watch",
+            now=now,
+            system_prompt="sys",
+            user_prompt="user",
+            complete=call_read,
+            budget=study.StudyBudget(max_wall_seconds=0.04),
+            python_sandbox_probe=lambda: (False, "off"),
+        )
+        return res, time.monotonic() - t1
+
+    res_read, dt_read = asyncio.run(_run_read_timeout())
+    assert res_read.status == "timeout" and res_read.stop_reason == "wall_timeout"
+    assert dt_read < 0.15
+
+    # 3. 模型同步阻塞越过墙钟后返回无工具文本（即使在 finalize_only 步）必须判 wall_timeout，而非 complete/text_only_finalize
+    async def sync_blocking_text(_msgs: Any, _tools: Any, _mx: int) -> study.StudyReply:
+        time.sleep(0.05)
+        return study.StudyReply(content="超时后的口头总结", calls=(), usage=ModelUsage(input_tokens=100, output_tokens=20))
+
+    res_sync = asyncio.run(
+        study.run_study(
+            watch_root=ws / "watch",
+            now=now,
+            system_prompt="sys",
+            user_prompt="user",
+            complete=sync_blocking_text,
+            budget=study.StudyBudget(max_model_calls=1, max_wall_seconds=0.02),
+            python_sandbox_probe=lambda: (False, "off"),
+        )
+    )
+    assert res_sync.status == "timeout" and res_sync.stop_reason == "wall_timeout"
+
+    # 4. 内部 task 自身被取消时，_await_uninterruptible 必须立即抛出 CancelledError 而绝不死循环
+    async def _verify_inner_cancel() -> None:
+        inner_ref: list[asyncio.Task[Any]] = []
+        orig_create_task = asyncio.create_task
+
+        def capture_task(coro: Any, **kw: Any) -> asyncio.Task[Any]:
+            t = orig_create_task(coro, **kw)
+            inner_ref.append(t)
+            return t
+
+        async def sleeper() -> str:
+            await asyncio.sleep(5)
+            return "never"
+
+        monkeypatch.setattr(asyncio, "create_task", capture_task)
+        try:
+            waiter = orig_create_task(_await_uninterruptible(sleeper()))
+            await asyncio.sleep(0.01)
+            assert len(inner_ref) == 1
+            inner_ref[0].cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(waiter, timeout=0.5)
+        finally:
+            monkeypatch.setattr(asyncio, "create_task", orig_create_task)
+
+    asyncio.run(_verify_inner_cancel())
+
+
+def test_whitespace_kind_roundtrip_and_unreadable_patterns_dir_fail_closed(tmp_path: Path) -> None:
+    watch_root = tmp_path / "watch"
+    watch_root.mkdir()
+    today = date(2026, 12, 16)
+
+    # 1. kind 为纯空白时先规范化再回退默认值，且生成文档通过严格往返自检，后续正常提交不会冻结
+    ok1, _, _, pid1 = study.commit_pattern(watch_root, today, _base_pattern_payload(kind="   ", title="空白类型测试"))
+    assert ok1 and pid1 == "P001"
+    ok2, _, _, pid2 = study.commit_pattern(watch_root, today, _base_pattern_payload(title="后续正常提交"))
+    assert ok2 and pid2 == "P002"
+
+    # 2. patterns 目录不可枚举时（chmod 0o000），_next_pattern_id 必须通过 os.scandir fail-closed 拒写
+    if os.geteuid() != 0:
+        patterns_dir = watch_root / "patterns"
+        patterns_dir.mkdir(exist_ok=True)
+        os.chmod(patterns_dir, 0o000)
+        try:
+            ok3, err3, _, _ = study.commit_pattern(watch_root, today, _base_pattern_payload(title="不可读归档目录"))
+            assert not ok3 and ("枚举" in err3 or "检查" in err3 or "读取" in err3)
+        finally:
+            os.chmod(patterns_dir, 0o755)
+
+
+def test_post_commit_log_and_cleanup_oserror_preserve_result_and_cancel(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ws = tmp_path / "ws"
+    (ws / "watch" / "loops").mkdir(parents=True)
+    (ws / "watch" / "loops" / "study.md").write_text("---\nname: study\nenabled: true\nschedule: manual\n---\n", encoding="utf-8")
+    # 把当日日志文件位置做成目录，触发 write_log 真实 OSError
+    (ws / "watch" / "log" / "2026-12-16.md").mkdir(parents=True)
+
+    class _FakeCatalog:
+        def snapshot(self) -> Any:
+            return SimpleNamespace(role_bindings={"default": "m-default"}, models=())
+
+        def validate_chat_selection(self, sel: ChatModelSelection) -> ChatModelSelection:
+            return sel
+
+    class _FakeChatModels:
+        async def resolve(self, use: Any, choice: Any) -> ChatModelSelection:
+            return ChatModelSelection()
+
+        @asynccontextmanager
+        async def independent_execution(self, **kwargs: Any) -> AsyncIterator[Any]:
+            class _Chat:
+                descriptor = SimpleNamespace(model="m-default", reasoning_effort="high")
+
+                async def complete(self, req: Any) -> LLMResponse:
+                    return LLMResponse(
+                        content="",
+                        tool_calls=(
+                            ModelToolCall(
+                                id="s1",
+                                name="submit_pattern",
+                                arguments=_base_pattern_payload(title="日志失败仍落账"),
+                            ),
+                        ),
+                        usage=ModelUsage(input_tokens=1000, output_tokens=150),
+                    )
+
+            yield SimpleNamespace(chat=lambda: _Chat())
+
+    from plugins.ledger.contract import MESSAGE_CATALOG, MessagePage
+
+    class _FakeCatalogMsg:
+        def reader(self, key: str) -> Any:
+            empty = MessagePage(messages=(), attachments={}, bindings={}, through_seq=0, has_more=False)
+            return SimpleNamespace(page=lambda **kw: empty, read_tail=lambda **kw: empty)
+
+    services: dict[Any, Any] = {
+        MODEL_CATALOG: _FakeCatalog(),
+        CHAT_MODELS: _FakeChatModels(),
+        MESSAGE_CATALOG: _FakeCatalogMsg(),
+    }
+
+    class _FakeCtx:
+        workspace = ws
+        data_root = tmp_path / "data"
+        runtime = SimpleNamespace(workspace=ws)
+
+        def workspace_root(self, name: str) -> Path:
+            p = ws / name
+            p.mkdir(parents=True, exist_ok=True)
+            return p
+
+        def require(self, key: Any) -> Any:
+            return services[key]
+
+        def report_incident(self, *args: Any, **kwargs: Any) -> None:
+            return None
+
+    (tmp_path / "data").mkdir(parents=True)
+    rt = Runtime(_FakeCtx(), Config(target="akashic:c1"), watch_enabled=True)  # type: ignore[arg-type]
+    now = datetime(2026, 12, 16, 23, 30, tzinfo=CST)
+
+    # 同时模拟 snapshot_mgr.close() 抛 OSError + 提交期间双重外部取消
+    orig_close = study._StudySnapshotManager.close
+
+    def failing_close(self: Any) -> None:
+        orig_close(self)
+        raise OSError("simulated tmpdir cleanup failure")
+
+    monkeypatch.setattr(study._StudySnapshotManager, "close", failing_close)
+    entered = threading.Event()
+    release = threading.Event()
+    orig_commit = study.commit_pattern
+
+    def delayed_commit(root: Path, today: date, payload: Any) -> tuple[bool, str, list[str], str]:
+        entered.set()
+        release.wait(2.0)
+        return orig_commit(root, today, payload)
+
+    monkeypatch.setattr(study, "commit_pattern", delayed_commit)
+
+    async def _run() -> None:
+        specs, warnings = loops.load_loops(rt.root, now.date())
+        spec = next(s for s in specs if s.name == "study")
+        t = asyncio.create_task(rt._execute_loop(now, spec, [], specs, warnings, manual=True, run_id="r-log-err"))
+        while not entered.is_set():
+            await asyncio.sleep(0.01)
+        t.cancel()
+        await asyncio.sleep(0.02)
+        t.cancel()
+        await asyncio.sleep(0.02)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await t
+
+    asyncio.run(_run())
+    run_entry = rt.state.loop_runs["study"][-1]
+    assert run_entry["effective"] is True
+    assert run_entry["outcome"] == "updated"
+    assert run_entry["stop_reason"] == "submitted_on_cancel"
+    assert run_entry["pattern_ids"] == ["P001"]
+    assert (rt.root / "patterns.md").is_file()
+
+
+def test_long_watch_md_over_270kb_streaming_contract_and_read_failure_no_rollback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from plugins.watch import questions
+
+    ws = tmp_path / "ws"
+    (ws / "watch").mkdir(parents=True)
+    # 构造 >270KB 的 WATCH.md，末尾挂有一条合法开口时机规则
+    filler = "\n".join(f"- [到 2026-12-30] 超长提醒 {i:04d}：" + ("x" * 240) for i in range(1100))
+    tail_rule = "- [长期] 开口时机：超过270KB的末尾规则绝不能被契约误删。"
+    huge_watch = f"## 叫醒我\n{filler}\n\n## 留意\n{tail_rule}\n"
+    assert len(huge_watch.encode("utf-8")) > 270_000
+    watch_md = ws / "watch" / "WATCH.md"
+    watch_md.write_text(huge_watch, encoding="utf-8")
+
+    # 1. 流式扫描器完整提取末尾规则，与 questions.timing_rules 完全一致
+    files_guard = Files(ws, ("memory", "watch"))
+    scanned = files_guard.scan_timing_rules("watch/WATCH.md")
+    assert scanned == [tail_rule]
+    assert scanned == questions.timing_rules(huge_watch)
+
+    # 2. 基于流式基线执行 contract 不会误删任何规则
+    outcome = questions.contract(
+        ws / "watch",
+        files_guard.read_bounded("watch/WATCH.md") or "",
+        "",
+        date(2026, 12, 16),
+        free=False,
+        baseline_timing=scanned,
+    )
+    assert outcome == ""
+    assert tail_rule in watch_md.read_text(encoding="utf-8")
+
+    # 3. 当 scan_timing_rules 返回 None（模拟读取失败）时，_run_agent_detail 跳过破坏性回滚，不清空已有规则
+    from plugins.ledger.contract import MESSAGE_CATALOG, MessagePage
+    from plugins.programmatic.contract import PROGRAMMATIC
+
+    class _FakeProgrammatic:
+        async def call(self, method: str, params: Any) -> dict[str, object]:
+            if method == "programmatic/message/result":
+                return {"status": "complete"}
+            return {}
+
+    class _FakeCatalogMsg:
+        def reader(self, key: str) -> Any:
+            empty = MessagePage(messages=(), attachments={}, bindings={}, through_seq=0, has_more=False)
+            return SimpleNamespace(page=lambda **kw: empty, read_tail=lambda **kw: empty)
+
+    class _FakeChatModels:
+        async def resolve(self, use: Any, choice: Any) -> ChatModelSelection:
+            return ChatModelSelection()
+
+    services: dict[Any, Any] = {
+        PROGRAMMATIC: _FakeProgrammatic(),
+        MESSAGE_CATALOG: _FakeCatalogMsg(),
+        CHAT_MODELS: _FakeChatModels(),
+    }
+
+    class _FakeCtx:
+        workspace = ws
+        data_root = tmp_path / "data"
+        runtime = SimpleNamespace(workspace=ws)
+
+        def workspace_root(self, name: str) -> Path:
+            p = ws / name
+            p.mkdir(parents=True, exist_ok=True)
+            return p
+
+        def require(self, key: Any) -> Any:
+            return services[key]
+
+        def report_incident(self, *args: Any, **kwargs: Any) -> None:
+            return None
+
+    (tmp_path / "data").mkdir(parents=True)
+    rt = Runtime(_FakeCtx(), Config(target="akashic:c1"), watch_enabled=True)  # type: ignore[arg-type]
+    now = datetime(2026, 12, 16, 23, 40, tzinfo=CST)
+    # 3a. 真实 _run_agent_detail 在 >270KB WATCH.md 且未改动时，流式基线保证不误删尾部规则
+    status_ok, _, _ = asyncio.run(
+        rt._run_agent_detail(now, "loop-explore", "prompt", "探索", skip_contract=False, free_rules=False)
+    )
+    assert status_ok == "complete"
+    assert tail_rule in watch_md.read_text(encoding="utf-8")
+
+    # 3b. 当 scan_timing_rules 返回 None（模拟读取失败）时，_run_agent_detail 跳过破坏性回滚，不清空已有规则
+    monkeypatch.setattr(rt.files, "scan_timing_rules", lambda *a, **kw: None)
+    status_none, _, _ = asyncio.run(
+        rt._run_agent_detail(now, "loop-explore", "prompt", "探索", skip_contract=False, free_rules=False)
+    )
+    assert status_none == "complete"
+    assert tail_rule in watch_md.read_text(encoding="utf-8")
