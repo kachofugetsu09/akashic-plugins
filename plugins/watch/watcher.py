@@ -177,6 +177,18 @@ class Files:
             return None
         return path.read_text(encoding="utf-8", errors="replace")[:20000]
 
+    def read_bounded(self, value: object, *, max_bytes: int = 256_000) -> str | None:
+        """在允许目录边界内有界读取文本（供需要完整语义裁剪或契约基线的场景使用）。"""
+        path = self._resolve(value) if value else None
+        if path is None or not path.is_file():
+            return None
+        try:
+            with path.open("rb") as handle:
+                raw = handle.read(max(0, max_bytes))
+            return raw.decode("utf-8", errors="replace")
+        except OSError:
+            return None
+
     def read(self, value: object) -> str:
         text = self.text(value)
         if text is None:

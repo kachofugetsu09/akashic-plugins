@@ -3,13 +3,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Coroutine, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta
 import hashlib
 import re
 import time
 from pathlib import Path
+from typing import Any, TypeVar
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -39,6 +40,19 @@ from .watcher import standing as watch_standing
 logger = logging.getLogger(__name__)
 CHUNK, MAX_CHUNKS, WAKE_EVENTS = 40, 5, 6
 PROFILE_LIMIT = 8000
+_T = TypeVar("_T")
+
+
+async def _await_uninterruptible(coro: Coroutine[Any, Any, _T]) -> tuple[_T, bool]:
+    """创建单一 task 并抗重复取消地等待完成，返回 (result, was_cancelled)，绝不重复触发底层副作用。"""
+    task = asyncio.create_task(coro)
+    cancelled = False
+    while True:
+        try:
+            result = await asyncio.shield(task)
+            return result, cancelled
+        except asyncio.CancelledError:
+            cancelled = True
 
 
 @dataclass(slots=True)
@@ -327,7 +341,7 @@ class Runtime:
         turns = await self._turns(now)
         memory = self.files.text(self.config.memory_file) or ""
         cases = _tail(self.root / "cases.md", 20)
-        profile_text = _clip_profile(self._read_raw(self.config.profile_file), PROFILE_LIMIT)
+        profile_text = _clip_profile(self.files.read_bounded(self.config.profile_file) or "", PROFILE_LIMIT)
         standing = watch_standing(memory, profile_text, order_text, cases)
         live = "\n\n".join((
             "主 Agent 和用户最近的对话（从旧到新）：\n" + recent.render(turns, now),
@@ -400,7 +414,7 @@ class Runtime:
         channel, _, chat_id = self.config.target.partition(":")
         landed, settled = await run_file_io(lambda: (questions.stats(self.root), questions.marks(self.root)))
         approved = list(self._approved_timing) if self._active_agent_turns > 0 and self._approved_timing is not None else None
-        guidance = _extract_guidance(self._read_raw("watch/WATCH.md"), approved_timing=approved)
+        guidance = _extract_guidance(self.files.read_bounded("watch/WATCH.md") or "", approved_timing=approved)
         return wake.Scene(now, await self._user_state(now), recent.render(turns, now, 4000), "\n".join(filter(None, (recent.stats(turns, now), landed))),
                           count_items(self.root / "inbox.md"), count_notes(self.root / "notes.md"), channel, chat_id,
                           str(self.root.parent), "\n".join(filter(None, (await run_file_io(lambda: trail.render(self.root)), settled))),
@@ -849,8 +863,8 @@ class Runtime:
         if chain_day and chain_day != today_key:
             first_rel = f"watch/journal/{chain_day}.md"
             second_rel = f"watch/journal/{today_key}.md"
-            first = self._read_raw(first_rel).strip()
-            second = self._read_raw(second_rel).strip()
+            first = (self.files.read_bounded(first_rel) or "").strip()
+            second = (self.files.read_bounded(second_rel) or "").strip()
             chunks: list[str] = []
             refs: list[str] = []
             if first:
@@ -861,7 +875,7 @@ class Runtime:
                 refs.append(second_rel)
             return "\n\n".join(chunks), "、".join(refs)
         rel = f"watch/journal/{today_key}.md"
-        return _clip_lines(self._read_raw(rel), 6000, from_tail=True), rel
+        return _clip_lines(self.files.read_bounded(rel) or "", 6000, from_tail=True), rel
 
     async def _execute_loop(
         self,
@@ -925,11 +939,11 @@ class Runtime:
             )
             fitted = _fit_loop_context(
                 ledger=ledger_text if "ledger" in ctx_set else "",
-                orders=self._read_raw("watch/WATCH.md") if "orders" in ctx_set else "",
-                inbox=self._read_raw("watch/inbox.md") if inject_inbox else "",
-                notes=self._read_raw("watch/notes.md") if "notes" in ctx_set else "",
-                questions=self._read_raw("watch/questions.md") if "questions" in ctx_set else "",
-                patterns=self._read_raw("watch/patterns.md") if "patterns" in ctx_set else "",
+                orders=(self.files.read_bounded("watch/WATCH.md") or "") if "orders" in ctx_set else "",
+                inbox=(self.files.read_bounded("watch/inbox.md") or "") if inject_inbox else "",
+                notes=(self.files.read_bounded("watch/notes.md") or "") if "notes" in ctx_set else "",
+                questions=(self.files.read_bounded("watch/questions.md") or "") if "questions" in ctx_set else "",
+                patterns=(self.files.read_bounded("watch/patterns.md") or "") if "patterns" in ctx_set else "",
                 side=raw_side,
                 journal=raw_journal,
                 today=now.date(),
@@ -953,7 +967,7 @@ class Runtime:
                 profile=self.config.profile_file,
                 memory=self.config.memory_file,
             )
-            inbox_before_meta = self._read_raw("watch/inbox.md") if (spec.name == "meta" and not inject_inbox) else ""
+            inbox_before_meta = (self.files.read_bounded("watch/inbox.md") or "") if (spec.name == "meta" and not inject_inbox) else ""
             label = f"{spec.label}（手动）" if manual else spec.label
             resolved_model, effective_effort = await self._resolve_loop_model(spec)
             if spec.name == "study":
@@ -1011,11 +1025,15 @@ class Runtime:
             _ = self.ctx.report_incident("watch_agent_failed", f"loop {spec.name}: {type(error).__name__}: {error}"[:500])
 
         duration_s = time.monotonic() - t0
+        deferred_cancel = bool(loop_extra and loop_extra.get("stop_reason") == "submitted_on_cancel")
         # 执行后再快照一次，留存刚改出的新版本；快照失败绝不阻塞落账
         try:
-            self.state.loop_hashes = await run_file_io(
-                lambda: watch_loops.snapshot_workspace_loops(self.root, self.state.loop_hashes, datetime.now(self.zone))
+            self.state.loop_hashes, snap_cancelled = await _await_uninterruptible(
+                run_file_io(
+                    lambda: watch_loops.snapshot_workspace_loops(self.root, self.state.loop_hashes, datetime.now(self.zone))
+                )
             )
+            deferred_cancel = deferred_cancel or snap_cancelled
         except OSError as error:
             logger.warning("[skipped] 执行后保存 watch/loops 快照失败：%s", error)
 
@@ -1064,12 +1082,11 @@ class Runtime:
                     elif spec.name == "memory":
                         self.state.dream_day = day_key
 
-        # 用最新运行结果刷新客观账本
-        try:
-            latest_specs, latest_warnings = await run_file_io(lambda: watch_loops.load_loops(self.root, now.date()))
-            refreshed_q, refreshed_g = await run_file_io(
-                lambda: (questions.stats(self.root), questions.guess_summary(self.root, now.date()))
-            )
+        # 用最新运行结果刷新客观账本并保存状态；抗重复取消确保已提交结果可靠落账
+        def _refresh_ledger_sync() -> None:
+            latest_specs, latest_warnings = watch_loops.load_loops(self.root, now.date())
+            refreshed_q = questions.stats(self.root)
+            refreshed_g = questions.guess_summary(self.root, now.date())
             refreshed = watch_loops.render_ledger(
                 latest_specs,
                 self.state.loop_runs,
@@ -1079,22 +1096,18 @@ class Runtime:
                 guess_stats=refreshed_g,
                 stream_stats=stream_stats,
             )
-            await run_file_io(lambda: watch_loops.write_ledger(self.root, refreshed))
+            watch_loops.write_ledger(self.root, refreshed)
+
+        try:
+            _, ledger_cancelled = await _await_uninterruptible(run_file_io(_refresh_ledger_sync))
+            deferred_cancel = deferred_cancel or ledger_cancelled
         except OSError as error:
             logger.warning("[skipped] 刷新 watch/loop_ledger.md 失败：%s", error)
-        await self._save()
+        _, save_cancelled = await _await_uninterruptible(self._save())
+        deferred_cancel = deferred_cancel or save_cancelled
+        if deferred_cancel:
+            raise asyncio.CancelledError
         return status
-
-    def _read_raw(self, rel: str, *, max_bytes: int = 256_000) -> str:
-        path = self.root.parent / rel
-        if not path.is_file():
-            return ""
-        try:
-            with path.open("rb") as handle:
-                raw = handle.read(max_bytes)
-            return raw.decode("utf-8", errors="replace")
-        except OSError:
-            return ""
 
     # 每一轮用自己的会话名：同一次轻唤醒里可能先后跑事件叫醒、待看过目和后台 Loop。
     async def _run_agent(
@@ -1134,9 +1147,17 @@ class Runtime:
             return base, base.reasoning_effort
         # 若目录元数据明确记录了该模型但能力列表为空，避免盲目透传高档推理参数导致驱动报错
         known_models = getattr(snap, "models", ()) or ()
-        matched = next((m for m in known_models if getattr(m, "id", None) == model_id), None)
+        matched = next(
+            (m for m in known_models if (getattr(m, "model_id", None) or getattr(m, "id", None)) == model_id),
+            None,
+        )
         if matched is not None:
-            supported = getattr(matched, "supported_reasoning_efforts", None)
+            caps = getattr(matched, "capabilities", None)
+            supported = (
+                getattr(caps, "supported_reasoning_efforts", None)
+                if caps is not None
+                else getattr(matched, "supported_reasoning_efforts", None)
+            )
             if supported is not None and len(supported) == 0:
                 logger.warning(
                     "[watch/loops] Loop %s 的目标模型 %s 未声明支持的 reasoning_effort 能力，已回退基础配置",
@@ -1167,7 +1188,7 @@ class Runtime:
     ) -> watch_study.StudyResult:
         """在受控独立执行器内运行一轮 study（无网只读隔离 + 硬步数/token/墙钟上限）。"""
         inventory = await run_file_io(lambda: watch_study.build_data_inventory(self.root.parent))
-        profile_snippet = _clip_profile(self._read_raw(self.config.profile_file), 4000)
+        profile_snippet = _clip_profile(self.files.read_bounded(self.config.profile_file) or "", 4000)
         system_prompt = (
             "你是 Akashic 的跨源行为研究执行器（study）。你只能通过提供的受控只读工具与提交工具完成单题研究，"
             "严禁编造数据、严禁混淆客观统计与心理动机、严禁打印大段原始明细行。"
@@ -1245,7 +1266,11 @@ class Runtime:
             + (f"｜{','.join(result.pattern_ids)}" if result.pattern_ids else "")
             + (f"｜{result.summary}" if result.summary else "")
         )
-        await run_file_io(lambda: write_log(f"- {now:%H:%M} {label}：{detail}"))
+        _, log_cancelled = await _await_uninterruptible(
+            run_file_io(lambda: write_log(f"- {now:%H:%M} {label}：{detail}"))
+        )
+        if log_cancelled and result.outcome == "updated" and result.stop_reason == "submitted":
+            result.stop_reason = "submitted_on_cancel"
         return result
 
     async def _run_agent_detail(
@@ -1273,7 +1298,7 @@ class Runtime:
         can_change_rules = skip_contract or free
         async with self._contract_lock:
             memory_before, orders_before, rows_before, inbox_before = (
-                self.files.text(name) or ""
+                self.files.read_bounded(name) or ""
                 for name in (self.config.memory_file, "watch/WATCH.md", "watch/questions.md", "watch/inbox.md")
             )
             # 重叠回合共享首次进入时的可信开口时机基线，避免前序回合未验收修改污染后续并发回合的基线
@@ -1296,7 +1321,7 @@ class Runtime:
                     )
                     if cleaned:
                         await run_file_io(lambda out=cleaned: _note(self.root, now, out))
-                    orders_before = self.files.text("watch/WATCH.md") or ""
+                    orders_before = self.files.read_bounded("watch/WATCH.md") or ""
             entry_timing = questions.timing_rules(orders_before)
             approved_at_entry = list(self._approved_timing) if self._approved_timing is not None else entry_timing
             pre_unapproved_added = [r for r in entry_timing if r not in approved_at_entry]
@@ -1332,14 +1357,14 @@ class Runtime:
                 with (self.root / "log" / f"{now:%Y-%m-%d}.md").open("a", encoding="utf-8") as file:
                     file.write(f"- {now:%H:%M} {label}：{status}（会话 {session_id}）\n")
                     # 记忆会被之后每一轮值班读到：它这一轮改了哪几行，留一行让人能翻到
-                    for mark, line in _changed(memory_before, self.files.text(self.config.memory_file) or ""):
+                    for mark, line in _changed(memory_before, self.files.read_bounded(self.config.memory_file) or ""):
                         file.write(f"- {now:%H:%M} 记忆改动：{mark} {clip(line, 300)}\n")
             await run_file_io(write)
             looked, pushed, edited_paths = await self._leave_trail(now, label, status, session_id)
             async with self._contract_lock:
                 other_rule_writers = self._rule_writer_active - (1 if can_change_rules else 0)
                 if skip_contract:
-                    current_orders = self.files.text("watch/WATCH.md") or ""
+                    current_orders = self.files.read_bounded("watch/WATCH.md") or ""
                     self._approved_timing = questions.timing_rules(current_orders)
                     contract_outcome = ""
                     contract_checked = True
@@ -1385,7 +1410,7 @@ class Runtime:
                         marker in contract_outcome
                         for marker in ("已存下改动前后的样子", "已按快照改回", "已按回验改回")
                     ):
-                        self._approved_timing = questions.timing_rules(self.files.text("watch/WATCH.md") or "")
+                        self._approved_timing = questions.timing_rules(self.files.read_bounded("watch/WATCH.md") or "")
                     contract_checked = True
                 if can_change_rules:
                     self._rule_writer_active -= 1
@@ -1397,7 +1422,7 @@ class Runtime:
                     self._rule_writer_active -= 1
                 if not contract_checked and self._active_agent_turns == 0:
                     if skip_contract:
-                        self._approved_timing = questions.timing_rules(self.files.text("watch/WATCH.md") or "")
+                        self._approved_timing = questions.timing_rules(self.files.read_bounded("watch/WATCH.md") or "")
                     else:
                         baseline = list(self._approved_timing) if self._approved_timing is not None else None
                         try:

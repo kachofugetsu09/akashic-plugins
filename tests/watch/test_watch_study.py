@@ -16,8 +16,11 @@ import pytest
 from plugins.models.contract import (
     CHAT_MODELS,
     MODEL_CATALOG,
+    CapabilitySources,
     ChatModelSelection,
     LLMResponse,
+    ModelCapabilities,
+    ModelDescriptor,
     ModelUsage,
     ToolCall as ModelToolCall,
 )
@@ -29,6 +32,7 @@ from plugins.watch.runtime import (
     _extract_guidance,
 )
 from plugins.watch.settings import Config
+from plugins.watch.watcher import Files
 
 CST = timezone(timedelta(hours=8))
 
@@ -237,20 +241,41 @@ def test_commit_pattern_strict_validation_corrupt_doc_id_lifecycle_and_rollback(
     )
     assert not ok_bad_date and "日历日期" in err_date
 
-    # 2. 损坏/非结构化已有文档拒绝覆盖，原文毫发无损
-    corrupt_text = "这是用户手写的重要自由笔记，不能被静默清空。\n"
-    (watch_root / "patterns.md").write_text(corrupt_text, encoding="utf-8")
-    ok_corrupt, err_corrupt, _, _ = study.commit_pattern(watch_root, today, _base_pattern_payload())
-    assert not ok_corrupt and "拒绝覆盖" in err_corrupt
-    assert (watch_root / "patterns.md").read_text(encoding="utf-8") == corrupt_text
+    # 2. 损坏/非结构化/自定义头部/重复字段/截断条目的已有文档均拒绝覆盖，原文毫发无损
+    for bad_label, bad_doc in (
+        ("free_note", "这是用户手写的重要自由笔记，不能被静默清空。\n"),
+        ("custom_header", "# 我的自定义标题\n\n> 这是我自己写的说明，不能被覆盖。\n"),
+        (
+            "dup_field",
+            "## P001 重复字段\n状态：候选\n类型：测试\n更新：2026-12-16\n复验：2027-01-01\n"
+            "适用：测试\n证据：第一行证据\n证据：第二行证据\n限制：无\n反例：无\n"
+            "竞争解释：A vs B\n可改变的判断：无\n下次验证：无\n",
+        ),
+        ("truncated_entry", "## P001 被截断的半条规律\n状态：候选\n"),
+    ):
+        (watch_root / "patterns.md").write_text(bad_doc, encoding="utf-8")
+        ok_bad, err_bad, _, _ = study.commit_pattern(watch_root, today, _base_pattern_payload())
+        assert not ok_bad and "拒绝覆盖" in err_bad, f"{bad_label} should be rejected, got {err_bad}"
+        assert (watch_root / "patterns.md").read_text(encoding="utf-8") == bad_doc
     (watch_root / "patterns.md").unlink()
 
-    # 3. 正常提交 P001 + P002，带统计底表
+    # 3. 正常提交 P001 + 同日二次修订（不可变证据 -r2）+ P002
     ok1, _, ch1, pid1 = study.commit_pattern(
         watch_root, today, _base_pattern_payload(evidence_summary={"n": 34})
     )
     assert ok1 and pid1 == "P001"
     assert "watch/patterns/evidence/P001-20261216.json" in ch1
+    ok1_r2, _, ch1_r2, pid1_r2 = study.commit_pattern(
+        watch_root,
+        today,
+        _base_pattern_payload(pattern_id="P001", status="初步支持", evidence_summary={"n": 36}),
+    )
+    assert ok1_r2 and pid1_r2 == "P001"
+    assert "watch/patterns/evidence/P001-20261216-r2.json" in ch1_r2
+    # 旧证据保持不可变，未被覆写
+    assert '"n": 34' in (watch_root / "patterns" / "evidence" / "P001-20261216.json").read_text(encoding="utf-8")
+    assert '"n": 36' in (watch_root / "patterns" / "evidence" / "P001-20261216-r2.json").read_text(encoding="utf-8")
+
     ok2, _, _, pid2 = study.commit_pattern(watch_root, today, _base_pattern_payload(title="规律 2"))
     assert ok2 and pid2 == "P002"
 
@@ -312,6 +337,53 @@ def test_commit_pattern_strict_validation_corrupt_doc_id_lifecycle_and_rollback(
     assert (watch_root / "patterns.md").read_bytes() == orig_patterns_bytes
     assert arch_file.read_bytes() == orig_arch_bytes
     assert not (watch_root / "patterns" / "evidence" / "P004-20261216.json").exists()
+    assert not (watch_root / study.PATTERNS_TXN_FILE).exists()
+
+    # 7b. 回滚阶段本身失败：诚实报错、保留事务日志冻结覆盖，并在故障恢复后自动回滚清理
+    orig_write_bytes = study._atomic_write_bytes
+    fail_rollback = True
+    main_write_failed = False
+
+    def failing_main_and_rb_write(path: Path, text: str) -> None:
+        nonlocal main_write_failed
+        if path.name == "patterns.md":
+            main_write_failed = True
+            raise OSError("disk full on main")
+        orig_write(path, text)
+
+    def failing_rb_bytes(path: Path, data: bytes) -> None:
+        if fail_rollback and main_write_failed and path.name.startswith("archive-"):
+            raise OSError("rollback write blocked")
+        orig_write_bytes(path, data)
+
+    monkeypatch.setattr(study, "_atomic_write", failing_main_and_rb_write)
+    monkeypatch.setattr(study, "_atomic_write_bytes", failing_rb_bytes)
+    ok_rb_fail, err_rb_fail, _, _ = study.commit_pattern(
+        watch_root,
+        today,
+        _base_pattern_payload(title="回滚也失败", retire_id="P003", retire_reason="rb_fail"),
+    )
+    assert not ok_rb_fail and "回滚未完成" in err_rb_fail and "冻结" in err_rb_fail
+    assert (watch_root / study.PATTERNS_TXN_FILE).is_file()
+
+    # 故障尚未解除时，后续任何提交必须被事务恢复拦截，绝不覆盖不一致状态
+    monkeypatch.setattr(study, "_atomic_write", orig_write)
+    ok_frozen, err_frozen, _, _ = study.commit_pattern(watch_root, today, _base_pattern_payload(title="冻结期提交"))
+    assert not ok_frozen and "冻结覆盖" in err_frozen
+
+    # 故障解除后，自动回滚清理未决事务并成功提交
+    fail_rollback = False
+    monkeypatch.setattr(study, "_atomic_write_bytes", orig_write_bytes)
+    ok_rec, _, _, pid_rec = study.commit_pattern(watch_root, today, _base_pattern_payload(title="恢复后提交"))
+    assert ok_rec and pid_rec == "P004"
+    assert not (watch_root / study.PATTERNS_TXN_FILE).exists()
+
+    # 7c. 归档损坏（非 UTF-8）时拒绝分配新 ID，避免复用历史编号
+    bad_arch = watch_root / "patterns" / "archive-2026-01.md"
+    bad_arch.write_bytes(b"\xff\xfe\x00corrupt-archive")
+    ok_bad_arch, err_bad_arch, _, _ = study.commit_pattern(watch_root, today, _base_pattern_payload(title="归档坏"))
+    assert not ok_bad_arch and "不可读" in err_bad_arch
+    bad_arch.unlink()
 
     # 8. 90 天清理保护仍被活跃规律引用的底表，且不误删非系统命名文件
     ev_dir = watch_root / "patterns" / "evidence"
@@ -319,71 +391,85 @@ def test_commit_pattern_strict_validation_corrupt_doc_id_lifecycle_and_rollback(
     old_unreferenced.write_text("{}", encoding="utf-8")
     custom_note = ev_dir / "manual-20260101.json"
     custom_note.write_text("{}", encoding="utf-8")
-    # 把 P001 引用的文件时间模拟成超期，传入 protected_refs 应被保护
+    # 把时间推进至 2027-06-01：清理超期且未被引用的 P999 与旧版 P001，保护当前引用的 -r2 与非系统命名文件
     removed = study.prune_old_evidence(
         watch_root,
         date(2027, 6, 1),
-        protected_refs=["patterns/evidence/P001-20261216.json"],
+        protected_refs=["patterns/evidence/P001-20261216-r2.json"],
     )
-    assert removed == 1
+    assert removed == 2
     assert not old_unreferenced.exists()
-    assert (ev_dir / "P001-20261216.json").exists()
+    assert not (ev_dir / "P001-20261216.json").exists()
+    assert (ev_dir / "P001-20261216-r2.json").exists()
     assert custom_note.exists()
 
 
-def test_study_python_real_os_sandbox_and_fail_closed(tmp_path: Path) -> None:
+def test_study_python_real_os_sandbox_wal_snapshot_and_fail_closed(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     (ws / "watch" / "timeline").mkdir(parents=True)
     (ws / "memory" / "topics").mkdir(parents=True)
     (ws / "plugin-data" / "sample").mkdir(parents=True)
     (ws / "watch" / "timeline" / "2026-12.md").write_text("- 12-16 09:00 起床\n", encoding="utf-8")
+    # 同一白名单目录内放置含敏感关键词的文件，验证逐文件授权而非目录递归授权
+    (ws / "watch" / "timeline" / "feishu_secret.md").write_text("TOP_SECRET_FEISHU\n", encoding="utf-8")
     (ws / "memory" / "VEDA.md").write_text("SECRET_PERSONA\n", encoding="utf-8")
     (ws / "sessions.db").write_bytes(b"PRIVATE_SESSIONS_DATA")
     (ws / ".plugin-credentials").write_text("TOP_SECRET_TOKEN\n", encoding="utf-8")
 
+    # 活跃 WAL 数据库：保持写入连接打开且 WAL 未 checkpoint，验证快照一致性读取
     db_path = ws / "plugin-data" / "sample" / "events.sqlite3"
-    conn = sqlite3.connect(db_path)
-    conn.execute("CREATE TABLE t (k TEXT, v INT)")
-    conn.executemany("INSERT INTO t VALUES (?, ?)", [("a", 10), ("b", 20)])
-    conn.commit()
-    conn.close()
+    writer_conn = sqlite3.connect(db_path)
+    writer_conn.execute("PRAGMA journal_mode=WAL")
+    writer_conn.execute("CREATE TABLE t (k TEXT, v INT)")
+    writer_conn.executemany("INSERT INTO t VALUES (?, ?)", [("a", 10), ("b", 20)])
+    writer_conn.commit()
+    assert (db_path.parent / "events.sqlite3-wal").is_file()
 
-    ok_sandbox, reason = study.probe_python_sandbox()
-    if ok_sandbox:
-        # 1. 白名单读取 + 普通 str.replace / datetime.replace 不误伤
-        out = study._study_python(
-            ws,
-            "import datetime, pathlib, sqlite3\n"
-            "c = sqlite3.connect(pathlib.Path(WORKSPACE) / 'plugin-data/sample/events.sqlite3')\n"
-            "s = c.execute('SELECT SUM(v) FROM t').fetchone()[0]\n"
-            "dt = datetime.datetime(2026, 12, 16, 9, 0).replace(minute=30)\n"
-            "txt = 'a_b'.replace('_', '-')\n"
-            "print(f'sum={s} dt={dt.strftime(\"%H:%M\")} txt={txt}')\n",
-        )
-        assert "sum=30 dt=09:30 txt=a-b" in out
+    try:
+        ok_sandbox, reason = study.probe_python_sandbox()
+        if ok_sandbox:
+            assert "+seccomp" in reason
+            # 1. 白名单读取 + 活跃 WAL 一致性快照 + 普通 str.replace / datetime.replace 不误伤
+            out = study._study_python(
+                ws,
+                "import datetime, pathlib, sqlite3\n"
+                "c = sqlite3.connect(pathlib.Path(WORKSPACE) / 'plugin-data/sample/events.sqlite3')\n"
+                "s = c.execute('SELECT SUM(v) FROM t').fetchone()[0]\n"
+                "tl = (pathlib.Path(WORKSPACE) / 'watch/timeline/2026-12.md').read_text().strip()\n"
+                "dt = datetime.datetime(2026, 12, 16, 9, 0).replace(minute=30)\n"
+                "txt = 'a_b'.replace('_', '-')\n"
+                "print(f'sum={s} dt={dt.strftime(\"%H:%M\")} txt={txt} tl={tl}')\n",
+            )
+            assert "sum=30 dt=09:30 txt=a-b tl=- 12-16 09:00 起床" in out
 
-        # 2. 内核阻断 sessions.db / VEDA.md / .plugin-credentials / 写文件 / 联网 / 执行外部命令
-        for label, snippet in [
-            ("sessions.db", "open(WORKSPACE + '/sessions.db', 'rb').read(4)"),
-            ("VEDA.md", "open(WORKSPACE + '/memory/VEDA.md').read(4)"),
-            ("creds", "open(WORKSPACE + '/.plugin-credentials').read(4)"),
-            ("write", "open(WORKSPACE + '/watch/timeline/pwn.txt', 'w').write('x')"),
-            ("os_open_write", "import os; os.open('/tmp/pwn_study.txt', os.O_CREAT | os.O_WRONLY)"),
-            ("sql_write", "import sqlite3; c=sqlite3.connect(WORKSPACE+'/plugin-data/sample/events.sqlite3'); c.execute('DELETE FROM t')"),
-            ("net", "import socket; s=socket.socket(); s.settimeout(0.5); s.connect(('1.1.1.1', 80))"),
-            ("exec", "import subprocess; subprocess.run(['/bin/sh', '-c', 'echo hi'])"),
-        ]:
-            res = study._study_python(ws, snippet)
-            assert res.startswith("ERROR"), f"{label} should be blocked by kernel sandbox, got: {res}"
+            # 2. 内核（Landlock + seccomp-bpf + unshare）阻断敏感文件、元数据修改、派生进程、写盘与联网
+            for label, snippet in [
+                ("same_dir_secret", "open(WORKSPACE + '/watch/timeline/feishu_secret.md').read(4)"),
+                ("sessions.db", "open(WORKSPACE + '/sessions.db', 'rb').read(4)"),
+                ("VEDA.md", "open(WORKSPACE + '/memory/VEDA.md').read(4)"),
+                ("creds", "open(WORKSPACE + '/.plugin-credentials').read(4)"),
+                ("raw_db_open", "open(WORKSPACE + '/plugin-data/sample/events.sqlite3', 'rb').read(4)"),
+                ("write", "open(WORKSPACE + '/watch/timeline/pwn.txt', 'w').write('x')"),
+                ("os_open_write", "import os; os.open('/tmp/pwn_study.txt', os.O_CREAT | os.O_WRONLY)"),
+                ("chmod", "import os; os.chmod(WORKSPACE + '/watch/timeline/2026-12.md', 0o444)"),
+                ("utime", "import os; os.utime(WORKSPACE + '/watch/timeline/2026-12.md', None)"),
+                ("fork", "import os; os.fork()"),
+                ("sql_write", "import sqlite3; c=sqlite3.connect(WORKSPACE+'/plugin-data/sample/events.sqlite3'); c.execute('DELETE FROM t')"),
+                ("net_socket", "import socket; socket.socket()"),
+                ("exec", "import subprocess; subprocess.run(['/bin/sh', '-c', 'echo hi'])"),
+            ]:
+                res = study._study_python(ws, snippet)
+                assert res.startswith("ERROR"), f"{label} should be blocked by kernel sandbox, got: {res}"
 
-        # 3. 狂印海量输出时有界捕获并中止，长度严格 <= max_chars
-        flood = study._study_python(ws, "for _ in range(50000): print('X' * 100)", max_chars=400)
-        assert len(flood) <= 400
-        assert "truncated" in flood
-    else:
-        # 隔离不可用环境下直接 fail-closed
-        res = study._study_python(ws, "print(1)")
-        assert res.startswith("ERROR") and "OS 级隔离" in res, reason
+            # 3. 狂印海量输出时有界捕获并中止，长度严格 <= max_chars
+            flood = study._study_python(ws, "for _ in range(50000): print('X' * 100)", max_chars=400)
+            assert len(flood) <= 400
+            assert "truncated" in flood
+        else:
+            res = study._study_python(ws, "print(1)")
+            assert res.startswith("ERROR") and "OS 级隔离" in res, reason
+    finally:
+        writer_conn.close()
 
     # 4. Fail-closed 行为在 run_study 中直接移除 study_python 工具并拒绝显式调用
     seen_tools: list[list[str]] = []
@@ -418,14 +504,43 @@ def test_study_python_real_os_sandbox_and_fail_closed(tmp_path: Path) -> None:
     assert res_fc.status == "complete" and res_fc.outcome == "inconclusive"
 
 
-def test_run_study_hard_token_budget_missing_usage_and_multi_tool_char_cap(tmp_path: Path) -> None:
+def test_run_study_hard_token_budget_missing_usage_multi_tool_and_bounded_read(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     watch_root = ws / "watch"
     (watch_root / "journal").mkdir(parents=True)
     (watch_root / "journal" / "2026-12-16.md").write_text("\n".join(f"- 09:{i:02d} " + ("内容" * 60) for i in range(60)), encoding="utf-8")
+    # 构造 1.5 MiB 无换行超长单行，验证 _study_read 严格有界不一次性读爆
+    (watch_root / "journal" / "giant-line.md").write_bytes(b"A" * (1536 * 1024))
     now = datetime(2026, 12, 16, 23, 0, tzinfo=CST)
 
-    # 1. 输入 token 硬预算（1000）必须在超限前硬停，绝不跑满 14 步
+    giant_out = study._study_read(ws, "watch/journal/giant-line.md", offset=0, limit=10, max_chars=300)
+    assert len(giant_out) <= 300
+    assert "giant-line.md" in giant_out
+
+    # 1a. 首步预计输入超额直接硬拦截（0 次模型调用）
+    called_0 = 0
+
+    async def should_not_be_called(messages: Any, tools: Any, max_out: int) -> study.StudyReply:
+        nonlocal called_0
+        called_0 += 1
+        return study.StudyReply("", ())
+
+    res0 = asyncio.run(
+        study.run_study(
+            watch_root=watch_root,
+            now=now,
+            system_prompt="sys",
+            user_prompt="中文测试提示词" * 400,
+            complete=should_not_be_called,
+            budget=study.StudyBudget(max_model_calls=14, max_input_tokens=500),
+            python_sandbox_probe=lambda: (False, "off"),
+        )
+    )
+    assert res0.status == "budget_exhausted"
+    assert res0.stop_reason == "input_token_budget"
+    assert called_0 == 0 and res0.model_calls == 0
+
+    # 1b. 连续每次报告 1800 token、预算 2500：第 1 次后因实测下界约束在发第 2 次前硬停（input_tokens <= 2500）
     calls_1 = 0
 
     async def loop_invalid(messages: Any, tools: Any, max_out: int) -> study.StudyReply:
@@ -434,7 +549,7 @@ def test_run_study_hard_token_budget_missing_usage_and_multi_tool_char_cap(tmp_p
         return study.StudyReply(
             "",
             (study.StudyCall(f"s{calls_1}", "submit_pattern", {"title": "缺字段"}),),
-            usage=ModelUsage(input_tokens=600, output_tokens=50),
+            usage=ModelUsage(input_tokens=1800, output_tokens=50),
         )
 
     res1 = asyncio.run(
@@ -444,13 +559,36 @@ def test_run_study_hard_token_budget_missing_usage_and_multi_tool_char_cap(tmp_p
             system_prompt="sys",
             user_prompt="usr",
             complete=loop_invalid,
-            budget=study.StudyBudget(max_model_calls=14, max_input_tokens=1000),
+            budget=study.StudyBudget(max_model_calls=14, max_input_tokens=2500),
             python_sandbox_probe=lambda: (False, "off"),
         )
     )
     assert res1.status == "budget_exhausted"
     assert res1.stop_reason == "input_token_budget"
-    assert res1.model_calls <= 2
+    assert res1.model_calls == 1 and res1.input_tokens == 1800
+
+    # 1c. 实际 usage 超额（报告 2000 > 预算 1000）且返回合法 submit_pattern：严禁执行提交
+    async def over_usage_submit(messages: Any, tools: Any, max_out: int) -> study.StudyReply:
+        return study.StudyReply(
+            "",
+            (study.StudyCall("s_over", "submit_pattern", _base_pattern_payload()),),
+            usage=ModelUsage(input_tokens=2000, output_tokens=80),
+        )
+
+    res1c = asyncio.run(
+        study.run_study(
+            watch_root=watch_root,
+            now=now,
+            system_prompt="sys",
+            user_prompt="usr",
+            complete=over_usage_submit,
+            budget=study.StudyBudget(max_model_calls=14, max_input_tokens=1500),
+            python_sandbox_probe=lambda: (False, "off"),
+        )
+    )
+    assert res1c.status == "budget_exhausted"
+    assert res1c.stop_reason == "input_token_budget"
+    assert not (watch_root / "patterns.md").exists()
 
     # 2. usage 字段为 None 时保守估算而非记为 0
     async def missing_usage(messages: Any, tools: Any, max_out: int) -> study.StudyReply:
@@ -472,7 +610,7 @@ def test_run_study_hard_token_budget_missing_usage_and_multi_tool_char_cap(tmp_p
     )
     assert res2.input_tokens > 0 and res2.output_tokens > 0
 
-    # 3. 单轮 8 个并发 study_read 不突破 max_total_tool_chars=1200，且单次 <= max_tool_output_chars=500
+    # 3. 单轮 8 个并发 study_read：不过滤 ERROR 消息，全部 8 条 tool 回复总长度严格 <= 1200、单条 <= 500
     captured_tool_msgs: list[str] = []
 
     async def burst_reads(messages: Any, tools: Any, max_out: int) -> study.StudyReply:
@@ -502,14 +640,12 @@ def test_run_study_hard_token_budget_missing_usage_and_multi_tool_char_cap(tmp_p
         )
     )
     assert res3.status == "complete"
-    # 最多只真正执行了 3 次（500 + 500 + 200 = 1200），剩余被拒
-    assert res3.query_calls <= 3
-    actual_reads = [m for m in captured_tool_msgs if not m.startswith("ERROR:")]
-    assert all(len(m) <= 500 for m in actual_reads)
-    assert sum(len(m) for m in actual_reads) <= 1200
+    assert len(captured_tool_msgs) == 8
+    assert all(len(m) <= 500 for m in captured_tool_msgs)
+    assert sum(len(m) for m in captured_tool_msgs) <= 1200
 
 
-def test_run_study_commit_critical_section_and_model_timeout_distinction(
+def test_run_study_wall_deadline_commit_critical_section_and_model_timeout(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -517,7 +653,56 @@ def test_run_study_commit_critical_section_and_model_timeout_distinction(
     watch_root.mkdir(parents=True)
     now = datetime(2026, 12, 16, 23, 0, tzinfo=CST)
 
-    # 1. 提交临界区跨越 max_wall_seconds：必须等待提交完成并如实回报 updated 与 changed_files
+    # 1. 非提交阶段墙钟硬上限：40ms 墙钟、查询耗时 100ms 且同批紧跟 finish_study，必须判 timeout 而非 complete
+    def slow_read(*args: Any, **kwargs: Any) -> str:
+        threading.Event().wait(0.10)
+        return "ok"
+
+    monkeypatch.setattr(study, "_study_read", slow_read)
+
+    async def read_then_finish(messages: Any, tools: Any, max_out: int) -> study.StudyReply:
+        return study.StudyReply(
+            "",
+            (
+                study.StudyCall("r1", "study_read", {"path": "watch/notes.md"}),
+                study.StudyCall("f1", "finish_study", {"outcome": "no_change", "summary": "should not reach"}),
+            ),
+            usage=ModelUsage(input_tokens=200, output_tokens=40),
+        )
+
+    res_wall = asyncio.run(
+        study.run_study(
+            watch_root=watch_root,
+            now=now,
+            system_prompt="sys",
+            user_prompt="usr",
+            complete=read_then_finish,
+            budget=study.StudyBudget(max_wall_seconds=0.04),
+            python_sandbox_probe=lambda: (False, "off"),
+        )
+    )
+    assert res_wall.status == "timeout"
+    assert res_wall.stop_reason == "wall_timeout"
+
+    # 1b. 沙箱探测本身耗时超过墙钟上限时也直接返回 timeout
+    def slow_probe() -> tuple[bool, str]:
+        threading.Event().wait(0.06)
+        return False, "slow"
+
+    res_probe_to = asyncio.run(
+        study.run_study(
+            watch_root=watch_root,
+            now=now,
+            system_prompt="sys",
+            user_prompt="usr",
+            complete=read_then_finish,
+            budget=study.StudyBudget(max_wall_seconds=0.02),
+            python_sandbox_probe=slow_probe,
+        )
+    )
+    assert res_probe_to.status == "timeout" and res_probe_to.stop_reason == "wall_timeout"
+
+    # 2. 提交临界区跨越 max_wall_seconds：必须等待提交完成并如实回报 updated 与 changed_files
     orig_commit = study.commit_pattern
     gate = threading.Event()
 
@@ -551,7 +736,7 @@ def test_run_study_commit_critical_section_and_model_timeout_distinction(
     assert "watch/patterns.md" in res_commit.changed_files
     assert (watch_root / "patterns.md").is_file()
 
-    # 2. 单次模型请求超时与整轮 300s 墙钟超时严格区分
+    # 3. 单次模型请求超时与整轮 300s 墙钟超时严格区分
     async def instant_timeout(messages: Any, tools: Any, max_out: int) -> study.StudyReply:
         raise TimeoutError("single call timed out")
 
@@ -571,16 +756,29 @@ def test_run_study_commit_critical_section_and_model_timeout_distinction(
     assert "单次模型请求超时" in res_to.summary
 
 
-def test_runtime_execute_study_manual_full_chain_exclusion_and_model_fallback(tmp_path: Path) -> None:
+def test_runtime_execute_study_cancel_consistency_path_bounds_and_real_descriptor_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     ws = tmp_path / "ws"
     (ws / "watch" / "loops").mkdir(parents=True)
     (ws / "memory" / "topics").mkdir(parents=True)
     (ws / "memory" / "topics" / "user.md").write_text("## 长期的\n- 测试画像\n", encoding="utf-8")
-    (ws / "watch" / "WATCH.md").write_text("## 叫醒我\n\n## 留意\n", encoding="utf-8")
+    # 超过 25,000 字符的 WATCH.md，验证 Files.read_bounded 既守住路径边界又不切丢末尾开口规则
+    big_watch = "## 叫醒我\n" + ("\n".join(f"- [到 2026-12-30] 长提醒 {i}：" + ("x" * 200) for i in range(120))) + "\n\n## 留意\n- [长期] 开口时机：末尾规则必须可见。\n"
+    assert len(big_watch) > 25_000
+    (ws / "watch" / "WATCH.md").write_text(big_watch, encoding="utf-8")
+    outside_secret = tmp_path / "outside_secret.txt"
+    outside_secret.write_text("OUTSIDE_WORKSPACE_SECRET", encoding="utf-8")
     (ws / "watch" / "loops" / "study.md").write_text("---\nname: study\nenabled: true\nschedule: every 72h\n---\n", encoding="utf-8")
     # 停用其余四环，验证即使 study 启用了 every 72h，validate_run_target("loops") 与 _kick("loops") 都不执行 study
     for other in ("curate", "explore", "memory", "meta"):
         (ws / "watch" / "loops" / f"{other}.md").write_text(f"---\nname: {other}\nenabled: false\n---\n", encoding="utf-8")
+
+    # 校验 Files.read_bounded 路径边界与 >25k 全文读取
+    files_guard = Files(ws, ("memory", "watch"))
+    assert files_guard.read_bounded("../outside_secret.txt") is None
+    assert "末尾规则必须可见" in (files_guard.read_bounded("watch/WATCH.md") or "")
 
     class _FakeCatalog:
         def __init__(self, allow_high: bool, empty_caps: bool = False) -> None:
@@ -588,7 +786,22 @@ def test_runtime_execute_study_manual_full_chain_exclusion_and_model_fallback(tm
             self.empty_caps = empty_caps
 
         def snapshot(self) -> Any:
-            models = (SimpleNamespace(id="m-default", supported_reasoning_efforts=()),) if self.empty_caps else ()
+            if self.empty_caps:
+                # 使用真实 ModelDescriptor 与 ModelCapabilities 结构
+                models = (
+                    ModelDescriptor(
+                        model_id="m-default",
+                        connection_id="c1",
+                        kind="chat",
+                        model="test-chat",
+                        default_reasoning_effort=None,
+                        capabilities=ModelCapabilities(supported_reasoning_efforts=()),
+                        capability_sources=CapabilitySources(),
+                        availability="available",
+                    ),
+                )
+            else:
+                models = ()
             return SimpleNamespace(role_bindings={"default": "m-default"}, models=models)
 
         def validate_chat_selection(self, sel: ChatModelSelection) -> ChatModelSelection:
@@ -666,16 +879,51 @@ def test_runtime_execute_study_manual_full_chain_exclusion_and_model_fallback(tm
     assert captured_effort == []
     assert not (rt.root / "patterns.md").exists()
 
-    # 2. 显式 _kick("study") 正常执行并写账本、面板可读
-    asyncio.run(rt._kick("study"))
+    # 2. 重复外部取消下的提交与持久化账本一致性：在 commit_pattern 阻塞期间连续 cancel 两次
+    entered_commit = threading.Event()
+    release_commit = threading.Event()
+    commit_finished = threading.Event()
+    orig_commit = study.commit_pattern
+
+    def controlled_commit(root: Path, today: date, payload: Any) -> tuple[bool, str, list[str], str]:
+        entered_commit.set()
+        release_commit.wait(2.0)
+        res = orig_commit(root, today, payload)
+        commit_finished.set()
+        return res
+
+    monkeypatch.setattr(study, "commit_pattern", controlled_commit)
+
+    async def _run_double_cancel() -> None:
+        specs_c, warnings_c = loops.load_loops(rt.root, now.date())
+        study_spec_c = next(s for s in specs_c if s.name == "study")
+        task = asyncio.create_task(rt._execute_loop(now, study_spec_c, [], specs_c, warnings_c, manual=True, run_id="r-cancel"))
+        while not entered_commit.is_set():
+            await asyncio.sleep(0.01)
+        # 连续两次外部取消：任务绝不能在提交线程完成前退出
+        task.cancel()
+        await asyncio.sleep(0.02)
+        assert not task.done()
+        task.cancel()
+        await asyncio.sleep(0.02)
+        assert not task.done()
+        release_commit.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert commit_finished.is_set()
+
+    asyncio.run(_run_double_cancel())
+    monkeypatch.setattr(study, "commit_pattern", orig_commit)
+
     assert captured_effort == ["high"]
     assert (rt.root / "patterns.md").is_file()
     run_entry = rt.state.loop_runs["study"][-1]
     assert run_entry["effective"] is True
     assert run_entry["outcome"] == "updated"
-    assert run_entry["input_tokens"] == 1500
-    assert run_entry["reasoning_effort"] == "high"
+    assert run_entry["stop_reason"] == "submitted_on_cancel"
     assert run_entry["pattern_ids"] == ["P001"]
+    assert (rt.root / "loop_ledger.md").is_file()
+    assert (tmp_path / "data" / "state.json").is_file()
 
     ledger = panel.read_ledger(rt.root, now.date())
     p_data = ledger["patterns"]
@@ -683,7 +931,7 @@ def test_runtime_execute_study_manual_full_chain_exclusion_and_model_fallback(tm
     assert p_data["total"] == 1
     assert p_data["items"][0]["id"] == "P001"
 
-    # 3. 不支持 high 或能力列表为空时均安全回退基础配置
+    # 3. 真实 ModelDescriptor 能力列表为空或不支持 high 时均安全回退基础配置
     specs, _ = loops.load_loops(rt.root, now.date())
     study_spec = next(s for s in specs if s.name == "study")
     services[MODEL_CATALOG] = _FakeCatalog(allow_high=False)
