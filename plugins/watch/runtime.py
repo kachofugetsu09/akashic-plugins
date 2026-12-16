@@ -3,14 +3,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Coroutine, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta
 import hashlib
 import re
 import time
 from pathlib import Path
-from typing import Any, TypeVar
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -18,20 +17,13 @@ from agent.plugin_composition import Context
 from core.common.file_io import run_file_io
 from infra.persistence.json_store import atomic_save_json, load_json
 from plugins.ledger.contract import MESSAGE_CATALOG
-from plugins.models.contract import (
-    CHAT_MODELS,
-    MODEL_CATALOG,
-    ChatModelSelection,
-    InvalidRequestError,
-    ModelError,
-    ModelRequest,
-)
+from plugins.models.contract import CHAT_MODELS, MODEL_CATALOG, ChatModelSelection, ModelError, ModelRequest
 from plugins.programmatic.contract import PROGRAMMATIC
 
 from . import loops as watch_loops
 from . import orders as watch_orders
 from . import panel, questions, recent, scripts, timeline, trail, wake
-from . import study as watch_study
+from . import patterns as watch_patterns
 from .events import Event, EventLog, clip, load_places, name_places, normalize, parse_line, read_day, read_sources
 from .settings import WAKE_MODEL, Config
 from .watcher import Call, Files, ModelFailure, ModelStats, Outcome, Reply, Verdict, judge
@@ -40,21 +32,6 @@ from .watcher import standing as watch_standing
 logger = logging.getLogger(__name__)
 CHUNK, MAX_CHUNKS, WAKE_EVENTS = 40, 5, 6
 PROFILE_LIMIT = 8000
-_T = TypeVar("_T")
-
-
-async def _await_uninterruptible(coro: Coroutine[Any, Any, _T]) -> tuple[_T, bool]:
-    """创建单一 task 并抗外部重复取消地等待完成；若内部 task 自身被取消则立即向上传播，绝不死循环。"""
-    task = asyncio.create_task(coro)
-    cancelled = False
-    while not task.done():
-        try:
-            await asyncio.shield(task)
-        except asyncio.CancelledError:
-            if task.cancelled():
-                raise
-            cancelled = True
-    return task.result(), cancelled
 
 
 @dataclass(slots=True)
@@ -903,8 +880,6 @@ class Runtime:
         session_id = ""
         changed: list[str] = []
         tool_actions: list[str] = []
-        loop_extra: dict[str, object] | None = None
-        loop_effective: bool | None = None
 
         # 记录本次执行前最近一次运行的归属日，用于日调度跨日重置重试计数
         prev_runs = self.state.loop_runs.get(spec.name) or []
@@ -971,73 +946,53 @@ class Runtime:
             )
             inbox_before_meta = (self.files.read_bounded("watch/inbox.md") or "") if (spec.name == "meta" and not inject_inbox) else ""
             label = f"{spec.label}（手动）" if manual else spec.label
-            resolved_model, effective_effort = await self._resolve_loop_model(spec)
-            if spec.name == "study":
-                study_result = await self._execute_study(
-                    now,
-                    spec,
-                    prompt,
-                    label,
-                    selection=resolved_model,
-                    requested_effort=spec.reasoning_effort,
-                    effective_effort=effective_effort,
+            resolved_model, _ = await self._resolve_loop_model(spec)
+            before_fp = await run_file_io(lambda: self._watched_fingerprints(now, include_inbox=tracks_inbox))
+            status, pushed, session_id = await self._run_agent_detail(
+                now,
+                f"loop-{spec.name}",
+                prompt,
+                label,
+                skip_contract=False,
+                free_rules=(spec.name == "meta"),
+                touches_inbox=inject_inbox,
+                track_running=True,
+                model_selection=resolved_model,
+            )
+            inbox_normalized = False
+            if spec.name == "meta" and not inject_inbox:
+                inbox_normalized = await run_file_io(
+                    lambda: _normalize_added_inbox(self.root / "inbox.md", inbox_before_meta, now)
                 )
-                status = study_result.status
-                changed = list(study_result.changed_files)
-                tool_actions = list(study_result.tool_actions)
-                loop_effective = study_result.outcome == "updated"
-                loop_extra = study_result.ledger_extra()
+            after_fp = await run_file_io(lambda: self._watched_fingerprints(now, include_inbox=tracks_inbox))
+            fp_changed = sorted(
+                key for key in set(before_fp) | set(after_fp)
+                if before_fp.get(key) != after_fp.get(key)
+            )
+            session_mut = self._session_edits.pop(session_id, None)
+            if session_mut is not None:
+                edited_rel, shell_cmds, tool_actions = session_mut
+                changed = [
+                    key for key in fp_changed
+                    if key in edited_rel
+                    or any(panel.shell_command_may_write(cmd, key) for cmd in shell_cmds)
+                    or (spec.name == "meta" and key == "watch/inbox.md" and inbox_normalized)
+                ]
             else:
-                before_fp = await run_file_io(lambda: self._watched_fingerprints(now, include_inbox=tracks_inbox))
-                status, pushed, session_id = await self._run_agent_detail(
-                    now,
-                    f"loop-{spec.name}",
-                    prompt,
-                    label,
-                    skip_contract=False,
-                    free_rules=(spec.name == "meta"),
-                    touches_inbox=inject_inbox,
-                    track_running=True,
-                    model_selection=resolved_model,
-                )
-                inbox_normalized = False
-                if spec.name == "meta" and not inject_inbox:
-                    inbox_normalized = await run_file_io(
-                        lambda: _normalize_added_inbox(self.root / "inbox.md", inbox_before_meta, now)
-                    )
-                after_fp = await run_file_io(lambda: self._watched_fingerprints(now, include_inbox=tracks_inbox))
-                fp_changed = sorted(
-                    key for key in set(before_fp) | set(after_fp)
-                    if before_fp.get(key) != after_fp.get(key)
-                )
-                session_mut = self._session_edits.pop(session_id, None)
-                if session_mut is not None:
-                    edited_rel, shell_cmds, tool_actions = session_mut
-                    changed = [
-                        key for key in fp_changed
-                        if key in edited_rel
-                        or any(panel.shell_command_may_write(cmd, key) for cmd in shell_cmds)
-                        or (spec.name == "meta" and key == "watch/inbox.md" and inbox_normalized)
-                    ]
-                else:
-                    changed = fp_changed
+                changed = fp_changed
         except Exception as error:
             status = f"执行异常（{type(error).__name__}）"
             logger.exception("[paused] Loop %s 执行过程异常", spec.name)
             _ = self.ctx.report_incident("watch_agent_failed", f"loop {spec.name}: {type(error).__name__}: {error}"[:500])
 
         duration_s = time.monotonic() - t0
-        deferred_cancel = bool(loop_extra and loop_extra.get("stop_reason") == "submitted_on_cancel")
-        # 执行后再快照一次，留存刚改出的新版本；快照失败绝不阻塞落账，也不丢失取消信号
-        def _snapshot_loops_safe() -> dict[str, str]:
-            try:
-                return watch_loops.snapshot_workspace_loops(self.root, self.state.loop_hashes, datetime.now(self.zone))
-            except OSError as error:
-                logger.warning("[skipped] 执行后保存 watch/loops 快照失败：%s", error)
-                return self.state.loop_hashes
-
-        self.state.loop_hashes, snap_cancelled = await _await_uninterruptible(run_file_io(_snapshot_loops_safe))
-        deferred_cancel = deferred_cancel or snap_cancelled
+        # 执行后再快照一次，留存刚改出的新版本；快照失败绝不阻塞落账
+        try:
+            self.state.loop_hashes = await run_file_io(
+                lambda: watch_loops.snapshot_workspace_loops(self.root, self.state.loop_hashes, datetime.now(self.zone))
+            )
+        except OSError as error:
+            logger.warning("[skipped] 执行后保存 watch/loops 快照失败：%s", error)
 
         watch_loops.record_loop_run(
             self.state.loop_runs,
@@ -1050,8 +1005,6 @@ class Runtime:
             session_id=session_id,
             run_id=run_id,
             tool_actions=tool_actions,
-            effective=loop_effective,
-            extra=loop_extra,
         )
 
         if not manual:
@@ -1061,18 +1014,11 @@ class Runtime:
                 prev_tries = 0
             tries = 0 if status == "complete" else prev_tries + 1
             self.state.loop_tries[spec.name] = tries
-            # study 预算耗尽或超时本周期不再连续重试，防止高成本循环重跑
-            max_tries = 1 if spec.name == "study" else 3
-            done = status == "complete" or tries >= max_tries
+            done = status == "complete" or tries >= 3
             if done:
                 self.state.loop_tries[spec.name] = 0
                 if status != "complete":
-                    logger.warning(
-                        "[paused] Loop %s 连续 %d 次没有成功，本周期不再重试：最后状态=%s",
-                        spec.name,
-                        max_tries,
-                        status,
-                    )
+                    logger.warning("[paused] Loop %s 连续 3 次没有成功，本周期不再重试：最后状态=%s", spec.name, status)
                 done_at = datetime.now(self.zone).isoformat()
                 if is_every:
                     self.state.loop_last[spec.name] = done_at
@@ -1084,11 +1030,12 @@ class Runtime:
                     elif spec.name == "memory":
                         self.state.dream_day = day_key
 
-        # 用最新运行结果刷新客观账本并保存状态；抗重复取消确保已提交结果可靠落账
-        def _refresh_ledger_sync() -> None:
-            latest_specs, latest_warnings = watch_loops.load_loops(self.root, now.date())
-            refreshed_q = questions.stats(self.root)
-            refreshed_g = questions.guess_summary(self.root, now.date())
+        # 用最新运行结果刷新客观账本
+        try:
+            latest_specs, latest_warnings = await run_file_io(lambda: watch_loops.load_loops(self.root, now.date()))
+            refreshed_q, refreshed_g = await run_file_io(
+                lambda: (questions.stats(self.root), questions.guess_summary(self.root, now.date()))
+            )
             refreshed = watch_loops.render_ledger(
                 latest_specs,
                 self.state.loop_runs,
@@ -1098,20 +1045,10 @@ class Runtime:
                 guess_stats=refreshed_g,
                 stream_stats=stream_stats,
             )
-            watch_loops.write_ledger(self.root, refreshed)
-
-        def _refresh_ledger_safe() -> None:
-            try:
-                _refresh_ledger_sync()
-            except OSError as error:
-                logger.warning("[skipped] 刷新 watch/loop_ledger.md 失败：%s", error)
-
-        _, ledger_cancelled = await _await_uninterruptible(run_file_io(_refresh_ledger_safe))
-        deferred_cancel = deferred_cancel or ledger_cancelled
-        _, save_cancelled = await _await_uninterruptible(self._save())
-        deferred_cancel = deferred_cancel or save_cancelled
-        if deferred_cancel:
-            raise asyncio.CancelledError
+            await run_file_io(lambda: watch_loops.write_ledger(self.root, refreshed))
+        except OSError as error:
+            logger.warning("[skipped] 刷新 watch/loop_ledger.md 失败：%s", error)
+        await self._save()
         return status
 
     # 每一轮用自己的会话名：同一次轻唤醒里可能先后跑事件叫醒、待看过目和后台 Loop。
@@ -1179,110 +1116,6 @@ class Runtime:
                 spec.name, spec.reasoning_effort, model_id, error,
             )
             return base, base.reasoning_effort
-
-    async def _execute_study(
-        self,
-        now: datetime,
-        spec: watch_loops.LoopSpec,
-        prompt: str,
-        label: str,
-        *,
-        selection: ChatModelSelection,
-        requested_effort: str | None,
-        effective_effort: str | None,
-    ) -> watch_study.StudyResult:
-        """在受控独立执行器内运行一轮 study（无网只读隔离 + 硬步数/token/墙钟上限）。"""
-        inventory = await run_file_io(lambda: watch_study.build_data_inventory(self.root.parent))
-        profile_snippet = _clip_profile(self.files.read_bounded(self.config.profile_file) or "", 4000)
-        system_prompt = (
-            "你是 Akashic 的跨源行为研究执行器（study）。你只能通过提供的受控只读工具与提交工具完成单题研究，"
-            "严禁编造数据、严禁混淆客观统计与心理动机、严禁打印大段原始明细行。"
-        )
-        user_prompt = "\n\n".join(part for part in (
-            prompt,
-            "## 可用只读历史数据源\n" + inventory,
-            ("当前用户画像摘要（" + self.config.profile_file + "）：\n" + profile_snippet) if profile_snippet else "",
-        ) if part)
-
-        def write_log(line_text: str) -> None:
-            (self.root / "log").mkdir(parents=True, exist_ok=True)
-            with (self.root / "log" / f"{now:%Y-%m-%d}.md").open("a", encoding="utf-8") as file:
-                file.write(line_text + "\n")
-
-        def write_log_safe(line_text: str) -> None:
-            try:
-                write_log(line_text)
-            except OSError as error:
-                logger.warning("[watch/study] 写入研究辅助日志失败（不影响已确认结果）：%s", error)
-
-        await run_file_io(lambda: write_log_safe(f"- {now:%H:%M} {label}：进行中（受控研究执行器）"))
-        active_selection = selection
-
-        async def complete(
-            messages: Sequence[Mapping[str, object]],
-            tools: Sequence[Mapping[str, object]],
-            max_output_tokens: int,
-        ) -> watch_study.StudyReply:
-            nonlocal active_selection
-            req = ModelRequest(
-                messages=tuple(messages),
-                tools=tuple(tools),
-                max_output_tokens=max_output_tokens,
-                max_attempts=2,
-                max_retry_wait=15.0,
-            )
-            try:
-                async with self.ctx.require(CHAT_MODELS).independent_execution(
-                    model_id=active_selection.model_id,
-                    reasoning_effort=active_selection.reasoning_effort,
-                ) as execution:
-                    chat = execution.chat()
-                    response = await chat.complete(req)
-            except Exception as error:
-                if active_selection.reasoning_effort is None or not ModelError.matches(error, InvalidRequestError):
-                    raise
-                logger.warning(
-                    "[watch/study] 模型调用因 reasoning_effort=%s 报 InvalidRequest（%s），自动回退默认档重试一次",
-                    active_selection.reasoning_effort,
-                    error,
-                )
-                active_selection = ChatModelSelection(model_id=active_selection.model_id, reasoning_effort=None)
-                async with self.ctx.require(CHAT_MODELS).independent_execution(
-                    model_id=active_selection.model_id,
-                    reasoning_effort=None,
-                ) as execution:
-                    chat = execution.chat()
-                    response = await chat.complete(req)
-            desc_effort = getattr(chat.descriptor, "reasoning_effort", None)
-            return watch_study.StudyReply(
-                content=response.content or "",
-                calls=tuple(watch_study.StudyCall(call.id, call.name, call.arguments) for call in response.tool_calls),
-                model=chat.descriptor.model or active_selection.model_id or "default",
-                usage=response.usage,
-                reasoning_effort=desc_effort if desc_effort is not None else active_selection.reasoning_effort,
-            )
-
-        result = await watch_study.run_study(
-            watch_root=self.root,
-            now=now,
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
-            complete=complete,
-            requested_reasoning_effort=requested_effort,
-            effective_reasoning_effort=effective_effort,
-        )
-        detail = (
-            f"{result.status}/{result.outcome}｜{result.model_calls}步/{result.query_calls}查｜"
-            f"in={result.input_tokens} out={result.output_tokens}"
-            + (f"｜{','.join(result.pattern_ids)}" if result.pattern_ids else "")
-            + (f"｜{result.summary}" if result.summary else "")
-        )
-        _, log_cancelled = await _await_uninterruptible(
-            run_file_io(lambda: write_log_safe(f"- {now:%H:%M} {label}：{detail}"))
-        )
-        if log_cancelled and result.outcome == "updated" and result.stop_reason == "submitted":
-            result.stop_reason = "submitted_on_cancel"
-        return result
 
     async def _run_agent_detail(
         self,
@@ -1871,7 +1704,7 @@ def _fit_loop_context(
         "side": _clip_side,
         "journal": lambda t, n: _clip_lines(t, n, from_tail=True),
         "questions": _clip_questions,
-        "patterns": lambda t, n: watch_study.clip_patterns_for_context(t, n, today),
+        "patterns": lambda t, n: watch_patterns.clip_patterns_for_context(t, n, today),
         "orders": _clip_orders,
         "inbox": lambda t, n: _clip_lines(t, n, from_tail=True),
         "notes": lambda t, n: _clip_lines(t, n, from_tail=True),

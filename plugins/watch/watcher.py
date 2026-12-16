@@ -203,71 +203,18 @@ class Files:
         section: str = "## 留意",
         marker: str = "开口时机：",
     ) -> list[str] | None:
-        """流式全量扫描受保护的开口时机规则，不受截断上限约束；越界或读失败返回 None。"""
+        """全量扫描受保护的开口时机规则（不受 20KB 截断限制）；不存在返回 []，越界或读失败返回 None。"""
         path = self._resolve(value) if value else None
         if path is None:
             return None
         try:
-            if not path.exists():
-                return []
-            if not path.is_file():
-                return None
-            rules: list[str] = []
-            found_section = not section
-            tail = ""
-            line_buf = ""
-            skip_line = False
-            keep_tail = max(0, len(section) - 1)
-
-            def _consume_line(raw_line: str) -> None:
-                stripped = raw_line.strip()
-                if stripped.startswith("- ") and marker in stripped:
-                    rules.append(stripped)
-
-            def _feed_text(text: str) -> None:
-                nonlocal line_buf, skip_line
-                pos = 0
-                while True:
-                    nl = text.find("\n", pos)
-                    if nl == -1:
-                        part = text[pos:]
-                        if not skip_line and part:
-                            line_buf += part
-                            if len(line_buf) > 16_384:
-                                lstripped = line_buf.lstrip()
-                                if not lstripped:
-                                    line_buf = " "
-                                elif lstripped != "-" and not lstripped.startswith("- "):
-                                    line_buf = ""
-                                    skip_line = True
-                        break
-                    if not skip_line:
-                        _consume_line(line_buf + text[pos:nl])
-                    line_buf = ""
-                    skip_line = False
-                    pos = nl + 1
-
-            with path.open("r", encoding="utf-8", errors="replace") as handle:
-                while True:
-                    chunk = handle.read(65_536)
-                    if not chunk:
-                        break
-                    if not found_section:
-                        window = tail + chunk
-                        idx = window.find(section)
-                        if idx == -1:
-                            tail = window[-keep_tail:] if keep_tail else ""
-                            continue
-                        found_section = True
-                        tail = ""
-                        _feed_text(window[idx + len(section) :])
-                    else:
-                        _feed_text(chunk)
-            if found_section and not skip_line and line_buf:
-                _consume_line(line_buf)
-            return rules
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except FileNotFoundError:
+            return []
         except OSError:
             return None
+        body = text.partition(section)[2] if section else text
+        return [row.strip() for row in body.splitlines() if row.strip().startswith("- ") and marker in row]
 
     def read(self, value: object) -> str:
         text = self.text(value)
