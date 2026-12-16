@@ -1,8 +1,8 @@
 ---
 name: study
 label: 跨源行为研究
-schedule: manual
-enabled: false
+schedule: "after:explore"
+enabled: true
 reasoning_effort: high
 context: [patterns, questions, journal]
 ---

@@ -156,37 +156,39 @@ def test_files_read_bounded_scan_timing_rules_and_root_boundary(tmp_path: Path) 
     assert bounded is not None and len(bounded) > 20_000 and len(bounded) < len(big_doc)
 
 
-def test_study_shorthand_override_and_review_at_off_guard(tmp_path: Path) -> None:
+def test_study_daily_chain_and_shorthand_override(tmp_path: Path) -> None:
     watch_dir = tmp_path / "watch"
-    (watch_dir / "loops").mkdir(parents=True)
-    (watch_dir / "loops" / "study.md").write_text(
-        "---\nname: study\nenabled: true\nschedule: every 12h\n---\n",
-        encoding="utf-8",
-    )
     specs, warnings = loops.load_loops(watch_dir, date(2026, 12, 16))
     assert not warnings
     study_spec = next(s for s in specs if s.name == "study")
     assert study_spec.enabled is True
-    assert study_spec.source == "override"
+    assert study_spec.schedule == "after:explore"
     assert study_spec.reasoning_effort == "high"
-    assert "跨源" in study_spec.body
 
-    now = datetime(2026, 12, 16, 12, 0, tzinfo=CST)
-    # review_at=off 时 study 不自动触发
-    due_off = loops.due_loops(specs, loop_days={}, loop_last={}, now=now, review_at="off")
-    assert all(s.name != "study" for s in due_off)
+    now = datetime(2026, 12, 16, 5, 10, tzinfo=CST)
+    today = "2026-12-16"
+    # explore 完成后轮到 study，study 完成后轮到 memory
+    due_study = loops.due_loops(specs, loop_days={"curate": today, "explore": today}, loop_last={}, now=now, review_at="05:00")
+    assert [s.name for s in due_study] == ["study"]
+    due_memory = loops.due_loops(
+        specs, loop_days={"curate": today, "explore": today, "study": today}, loop_last={}, now=now, review_at="05:00"
+    )
+    assert [s.name for s in due_memory] == ["memory"]
+    # review_at=off 时整条日链（含 study）都不自动触发
+    assert loops.due_loops(specs, loop_days={"curate": today, "explore": today}, loop_last={}, now=now, review_at="off") == []
 
-    # review_at 开启时 study 按自身调度到期
-    due_on = loops.due_loops(specs, loop_days={}, loop_last={}, now=now, review_at="04:30")
-    assert any(s.name == "study" for s in due_on)
-
-    # reasoning_effort: inherit 清除内置覆写
+    # 简写覆写省略正文时自动继承内置正文与 reasoning_effort，传 inherit 则清除覆写
+    (watch_dir / "loops").mkdir(parents=True)
     (watch_dir / "loops" / "study.md").write_text(
         "---\nname: study\nenabled: true\nschedule: manual\nreasoning_effort: inherit\n---\n",
         encoding="utf-8",
     )
-    specs2, _ = loops.load_loops(watch_dir, date(2026, 12, 16))
-    assert next(s for s in specs2 if s.name == "study").reasoning_effort is None
+    specs2, warnings2 = loops.load_loops(watch_dir, date(2026, 12, 16))
+    assert not warnings2
+    study2 = next(s for s in specs2 if s.name == "study")
+    assert study2.source == "override"
+    assert study2.reasoning_effort is None
+    assert "跨源" in study2.body
 
 
 @dataclass

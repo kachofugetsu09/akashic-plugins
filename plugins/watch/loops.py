@@ -16,7 +16,7 @@ from .events import read_day
 logger = logging.getLogger(__name__)
 
 BUILTIN_DIR = Path(__file__).resolve().parent / "loops"
-BUILTIN_ORDER = ("curate", "explore", "memory", "meta", "study")
+BUILTIN_ORDER = ("curate", "explore", "study", "memory", "meta")
 RESERVED_NAMES = frozenset({"wake", "review", "dream", "inbox", "question", "loops"})
 VALID_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 CLOCK_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
@@ -464,8 +464,6 @@ def due_loops(
             continue
         s = spec.schedule.strip().lower()
         if s == "manual":
-            continue
-        if spec.name == "study" and review_at == "off":
             continue
         if s.startswith("daily "):
             if loop_days.get(spec.name) == today:

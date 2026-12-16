@@ -30,16 +30,14 @@ CST = timezone(timedelta(hours=8))
 def test_load_builtin_loops_order_and_fields(tmp_path: Path) -> None:
     specs, warnings = loops.load_loops(tmp_path, date(2026, 12, 14))
     assert not warnings
-    assert [s.name for s in specs] == ["curate", "explore", "memory", "meta", "study"]
-    assert all(s.source == "builtin" and s.body for s in specs)
+    assert [s.name for s in specs] == ["curate", "explore", "study", "memory", "meta"]
+    assert all(s.source == "builtin" and s.enabled and s.body for s in specs)
     by_name = {s.name: s for s in specs}
-    assert all(by_name[n].enabled for n in ("curate", "explore", "memory", "meta"))
-    assert by_name["study"].enabled is False
-    assert by_name["study"].schedule == "manual"
+    assert by_name["study"].schedule == "after:explore"
     assert by_name["study"].reasoning_effort == "high"
     assert by_name["curate"].schedule == "daily review_at-30m"
     assert by_name["explore"].schedule == "after:curate"
-    assert by_name["memory"].schedule == "after:explore"
+    assert by_name["memory"].schedule == "after:study"
     assert by_name["meta"].schedule == "after:memory"
     assert "inbox" not in by_name["explore"].context
     assert "journal" in by_name["explore"].context
@@ -149,7 +147,7 @@ def test_due_loops_chain_midnight_review_off_and_after_every(tmp_path: Path) -> 
     # 跨午夜场景：23:55 启动的链，00:05 仍按 chain_day="2026-12-14" 继续触发最后一个环节 meta
     due_midnight = loops.due_loops(
         specs,
-        loop_days={"curate": today, "explore": today, "memory": today},
+        loop_days={"curate": today, "explore": today, "study": today, "memory": today},
         loop_last={},
         now=datetime(2026, 12, 15, 0, 5, tzinfo=CST),
         review_at="23:55",
@@ -192,7 +190,7 @@ def test_due_loops_chain_midnight_review_off_and_after_every(tmp_path: Path) -> 
     specs_every, _ = loops.load_loops(tmp_path, date(2026, 12, 14))
     due_follow = loops.due_loops(
         specs_every,
-        loop_days={"meta": today, "explore": today, "memory": today},
+        loop_days={"meta": today, "explore": today, "study": today, "memory": today},
         loop_last={
             "pulse": datetime(2026, 12, 14, 10, 0, tzinfo=CST).isoformat(),
             "pulse_follow": datetime(2026, 12, 14, 4, 0, tzinfo=CST).isoformat(),
@@ -205,7 +203,7 @@ def test_due_loops_chain_midnight_review_off_and_after_every(tmp_path: Path) -> 
     # 消费后不再重复触发
     due_follow_done = loops.due_loops(
         specs_every,
-        loop_days={"meta": today, "explore": today, "memory": today},
+        loop_days={"meta": today, "explore": today, "study": today, "memory": today},
         loop_last={
             "pulse": datetime(2026, 12, 14, 10, 0, tzinfo=CST).isoformat(),
             "pulse_follow": datetime(2026, 12, 14, 10, 6, tzinfo=CST).isoformat(),
@@ -485,11 +483,11 @@ async def test_watch_loop_tool_list_status_run_and_guards(
     rt = Runtime(ctx, cfg)  # type: ignore[arg-type]
     tool = WatchLoopTool(rt, cfg)
 
-    # list 返回 5 个内置 Loop 及正确顺序（含默认关闭的 study）
+    # list 返回 5 个内置 Loop 及正确顺序
     res_list = await tool.invoke("k1", {"action": "list"})
     assert res_list.outcome == "success"
     data_list = json.loads(str(res_list.parts[0].value))
-    assert [item["name"] for item in data_list["loops"]] == ["curate", "explore", "memory", "meta", "study"]
+    assert [item["name"] for item in data_list["loops"]] == ["curate", "explore", "study", "memory", "meta"]
     assert data_list["busy"] is False
 
     # 后台值班会话内禁止递归触发 run

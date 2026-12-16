@@ -623,7 +623,7 @@ function mount(host, context) {
     const hasLoopsField = Array.isArray(data.loops);
     const enabledLoops = (hasLoopsField ? data.loops : []).filter((loop) => loop && loop.enabled && loop.name);
     const loopButtons = enabledLoops.map((loop) => [loop.name, loop.label || loop.name]);
-    const hasChainLoop = enabledLoops.some((loop) => loop.schedule !== "manual" && loop.name !== "study");
+    const hasChainLoop = enabledLoops.some((loop) => loop.schedule !== "manual");
     const runTargets = hasLoopsField
       ? [...loopButtons, ...(hasChainLoop ? [["loops", "全链重跑"]] : []), ["inbox", "过一眼待看"], ["question", "回看一行"]]
       : [["review", "现在复盘"], ["dream", "整理记忆"], ["inbox", "过一眼待看"], ["question", "回看一行"]];
