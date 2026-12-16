@@ -428,7 +428,9 @@ function ledgerTabView(data, state) {
   const waiting = ledger.waiting ?? [];
   const unseen = ledger.unseen ?? [];
   const changes = ledger.changes ?? [];
+  const patterns = ledger.patterns ?? { total: 0, due_recheck: 0, by_status: {}, items: [] };
   const archive = ledger.archive ?? { total: 0, by_result: {}, items: [] };
+  const studyLoop = Array.isArray(data.loops) ? data.loops.find((loop) => loop && loop.name === "study") : null;
   const out = [];
 
   if (metrics.snapshots?.length || metrics.defs?.length) {
@@ -512,6 +514,53 @@ function ledgerTabView(data, state) {
       ])),
     ];
     out.push(section("等回音与未看清", `${waiting.length + unseen.length} 条`, [h("div", "watch-ledger watch-agenda", null, queueRows)]));
+  }
+
+  if (patterns.items?.length || studyLoop?.last_run) {
+    const pItems = patterns.items ?? [];
+    const studyLast = studyLoop?.last_run ?? null;
+    const pHeadStat = [
+      pItems.length ? `${pItems.length} 条有效` : "暂无记录",
+      patterns.due_recheck ? `${patterns.due_recheck} 条待复验` : "",
+      studyLast ? `最近研究：${studyLast.outcome || studyLast.status} · ${studyLast.model_calls ?? "?"}步 · ${studyLast.duration_s ?? "?"}s` : "",
+    ].filter(Boolean).join(" · ");
+    const pRows = pItems.map((p) => {
+      const due = p.days_left != null && p.days_left <= 0;
+      const statusCls = p.status === "受质疑" ? "watch-tag watch-tag--warn" : "watch-tag";
+      const right = p.recheck ? (due ? `待复验 ${p.recheck.slice(5)}` : `复验 ${p.recheck.slice(5)}`) : p.updated;
+      const bodyParts = [
+        p.scope ? h("p", "watch-sub", `适用：${p.scope}`) : null,
+        p.evidence ? h("p", "watch-said", null, [h("strong", null, "证据："), ...rich(p.evidence)]) : null,
+        p.counterexample ? h("p", "watch-sub", `反例：${p.counterexample}`) : null,
+        p.alternatives ? h("p", "watch-sub", `竞争解释：${p.alternatives}`) : null,
+        p.impact ? h("p", "watch-sub", `判断影响：${p.impact}`) : null,
+        p.next_check ? h("p", "watch-sub", `下次验证：${p.next_check}`) : null,
+      ].filter(Boolean);
+      return h("details", "watch-r", null, [
+        h("summary", null, null, [
+          h("time", due ? "watch-soon" : null, p.id),
+          h("p", null, null, [h("span", statusCls, p.status), ...rich(p.title)]),
+          h("span", `watch-to${due ? " watch-soon" : ""}`, right),
+        ]),
+        h("div", "watch-round-body", null, bodyParts),
+      ]);
+    });
+    const studyMeta = studyLast
+      ? h("p", "watch-why", [
+          `最近 study（${String(studyLast.at || "").slice(5, 16).replace("T", " ")}）：`,
+          `${studyLast.reasoning_effort || "default"} · ${studyLast.model_calls ?? 0}步/${studyLast.query_calls ?? 0}查`,
+          studyLast.input_tokens ? ` · 输入 ${Math.round(Number(studyLast.input_tokens) / 1000)}k` : "",
+          studyLast.summary ? ` · ${studyLast.summary}` : "",
+        ].join(""))
+      : null;
+    out.push(h("details", "watch-box", null, [
+      h("summary", null, null, [
+        h("span", null, "行为规律（study）"),
+        h("span", "watch-stat", pHeadStat),
+      ]),
+      pRows.length ? h("div", "watch-ledger watch-agenda", null, pRows) : h("p", "watch-why", "尚无活跃行为规律"),
+      studyMeta,
+    ]));
   }
 
   if (changes.length) {

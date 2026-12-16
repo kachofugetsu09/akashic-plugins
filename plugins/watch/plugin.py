@@ -42,7 +42,7 @@ POINTER = (
 
 api_version = 3
 name = "watch"
-version = "1.21.0"
+version = "1.22.0"
 desc = "值班（默认关闭）：便宜的模型看着事件流，只在该叫的时候叫醒主 Agent；找不到低价或免费 token 时不建议开启"
 inject = (PLUGIN_CONFIG, CHAT_MODELS, MODEL_CATALOG, MESSAGE_CATALOG, PROGRAMMATIC, PROCESSES)
 workspace_roots = ("watch",)
@@ -170,7 +170,7 @@ async def apply(ctx: Context) -> None:
             ticks = panel.compact_ticks_for_day(ticks)
             lanes = await run_file_io(lambda: panel.read_lanes(runtime.root, day))
             ledger = await run_file_io(lambda: panel.read_ledger(runtime.root, now.date()))
-            files = {name: runtime.files.text(f"watch/{name}") or "" for name in ("WATCH.md", "notes.md", "inbox.md", "questions.md")}
+            files = {name: runtime.files.text(f"watch/{name}") or "" for name in ("WATCH.md", "notes.md", "inbox.md", "questions.md", "patterns.md")}
             loop_state = await runtime.loop_status(now)
             return {
                 "date": day.isoformat(),

@@ -12,7 +12,7 @@ from plugins.ledger.contract import ContentPart, Message, MessageReader, Output,
 from plugins.models.contract import ModelCallStats
 from plugins.ui.contract import PluginUiRpcInvalidRequest
 
-from . import questions, recent
+from . import questions, recent, study
 from .events import Event, clip, read_day
 from .watcher import ModelStats
 
@@ -811,6 +811,7 @@ def read_ledger(root: Path, today: date) -> dict[str, object]:
     unseen = _parse_unseen(_read_text(root / "unseen.md"))
     changes = _parse_changes(_read_text(root / questions.CHANGES))
     archive = _parse_archive_ledger(_read_text(root / "archive.md"))
+    patterns = study.parse_patterns_for_panel(_read_text(root / study.PATTERNS_FILE), today)
     counts = {
         "guess": sum(1 for row in active if row["kind"] == questions.GUESS),
         "try": sum(1 for row in active if row["kind"] == questions.TRY),
@@ -822,6 +823,7 @@ def read_ledger(root: Path, today: date) -> dict[str, object]:
         "unseen": len(unseen),
         "total_active": len(active),
         "settled": _as_int(archive["total"]),
+        "patterns": _as_int(patterns["total"]),
     }
     return {
         "metrics": _parse_metrics(own_lines),
@@ -829,6 +831,7 @@ def read_ledger(root: Path, today: date) -> dict[str, object]:
         "waiting": waiting,
         "unseen": unseen,
         "changes": changes,
+        "patterns": patterns,
         "archive": archive,
         "counts": counts,
     }
