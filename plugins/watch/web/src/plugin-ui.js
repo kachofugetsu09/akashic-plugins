@@ -519,10 +519,15 @@ function ledgerTabView(data, state) {
   if (patterns.items?.length || studyLoop?.last_run) {
     const pItems = patterns.items ?? [];
     const studyLast = studyLoop?.last_run ?? null;
+    const studyStateText = studyLast
+      ? (studyLast.status && studyLast.status !== "complete"
+          ? `${studyLast.status}${studyLast.outcome ? `/${studyLast.outcome}` : ""}`
+          : (studyLast.outcome || studyLast.status))
+      : "";
     const pHeadStat = [
-      pItems.length ? `${pItems.length} 条有效` : "暂无记录",
+      pItems.length ? `${pItems.length} 条活跃` : "暂无记录",
       patterns.due_recheck ? `${patterns.due_recheck} 条待复验` : "",
-      studyLast ? `最近研究：${studyLast.outcome || studyLast.status} · ${studyLast.model_calls ?? "?"}步 · ${studyLast.duration_s ?? "?"}s` : "",
+      studyLast ? `最近研究：${studyStateText} · ${studyLast.model_calls ?? "?"}步 · ${studyLast.duration_s ?? "?"}s` : "",
     ].filter(Boolean).join(" · ");
     const pRows = pItems.map((p) => {
       const due = p.days_left != null && p.days_left <= 0;
@@ -531,6 +536,7 @@ function ledgerTabView(data, state) {
       const bodyParts = [
         p.scope ? h("p", "watch-sub", `适用：${p.scope}`) : null,
         p.evidence ? h("p", "watch-said", null, [h("strong", null, "证据："), ...rich(p.evidence)]) : null,
+        p.limits ? h("p", "watch-sub", `限制：${p.limits}`) : null,
         p.counterexample ? h("p", "watch-sub", `反例：${p.counterexample}`) : null,
         p.alternatives ? h("p", "watch-sub", `竞争解释：${p.alternatives}`) : null,
         p.impact ? h("p", "watch-sub", `判断影响：${p.impact}`) : null,
@@ -621,11 +627,11 @@ function mount(host, context) {
     const running = Boolean(data.busy) || allRounds(data).some((round) => round.status === "进行中");
     const watchEnabled = data.watch_enabled !== false;
     const hasLoopsField = Array.isArray(data.loops);
-    const loopButtons = (hasLoopsField ? data.loops : [])
-      .filter((loop) => loop && loop.enabled && loop.name)
-      .map((loop) => [loop.name, loop.label || loop.name]);
+    const enabledLoops = (hasLoopsField ? data.loops : []).filter((loop) => loop && loop.enabled && loop.name);
+    const loopButtons = enabledLoops.map((loop) => [loop.name, loop.label || loop.name]);
+    const hasChainLoop = enabledLoops.some((loop) => loop.schedule !== "manual" && loop.name !== "study");
     const runTargets = hasLoopsField
-      ? [...loopButtons, ...(loopButtons.length ? [["loops", "全链重跑"]] : []), ["inbox", "过一眼待看"], ["question", "回看一行"]]
+      ? [...loopButtons, ...(hasChainLoop ? [["loops", "全链重跑"]] : []), ["inbox", "过一眼待看"], ["question", "回看一行"]]
       : [["review", "现在复盘"], ["dream", "整理记忆"], ["inbox", "过一眼待看"], ["question", "回看一行"]];
     const runNote = state.note || (!watchEnabled ? "值班未开启" : (data.busy && data.running_kind ? `正在运行：${data.running_kind}` : ""));
     const runs = data.date === data.today ? h("div", "watch-runs", null, runTargets.map(([kind, label]) => {

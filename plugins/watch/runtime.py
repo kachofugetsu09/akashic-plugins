@@ -5,7 +5,7 @@ import asyncio
 import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 import hashlib
 import re
 import time
@@ -17,7 +17,14 @@ from agent.plugin_composition import Context
 from core.common.file_io import run_file_io
 from infra.persistence.json_store import atomic_save_json, load_json
 from plugins.ledger.contract import MESSAGE_CATALOG
-from plugins.models.contract import CHAT_MODELS, MODEL_CATALOG, ChatModelSelection, ModelError, ModelRequest
+from plugins.models.contract import (
+    CHAT_MODELS,
+    MODEL_CATALOG,
+    ChatModelSelection,
+    InvalidRequestError,
+    ModelError,
+    ModelRequest,
+)
 from plugins.programmatic.contract import PROGRAMMATIC
 
 from . import loops as watch_loops
@@ -320,7 +327,7 @@ class Runtime:
         turns = await self._turns(now)
         memory = self.files.text(self.config.memory_file) or ""
         cases = _tail(self.root / "cases.md", 20)
-        profile_text = _clip_profile(self.files.text(self.config.profile_file) or "", PROFILE_LIMIT)
+        profile_text = _clip_profile(self._read_raw(self.config.profile_file), PROFILE_LIMIT)
         standing = watch_standing(memory, profile_text, order_text, cases)
         live = "\n\n".join((
             "主 Agent 和用户最近的对话（从旧到新）：\n" + recent.render(turns, now),
@@ -392,7 +399,8 @@ class Runtime:
         turns = await self._turns(now)
         channel, _, chat_id = self.config.target.partition(":")
         landed, settled = await run_file_io(lambda: (questions.stats(self.root), questions.marks(self.root)))
-        guidance = _extract_guidance(self.files.text("watch/WATCH.md") or "")
+        approved = list(self._approved_timing) if self._active_agent_turns > 0 and self._approved_timing is not None else None
+        guidance = _extract_guidance(self._read_raw("watch/WATCH.md"), approved_timing=approved)
         return wake.Scene(now, await self._user_state(now), recent.render(turns, now, 4000), "\n".join(filter(None, (recent.stats(turns, now), landed))),
                           count_items(self.root / "inbox.md"), count_notes(self.root / "notes.md"), channel, chat_id,
                           str(self.root.parent), "\n".join(filter(None, (await run_file_io(lambda: trail.render(self.root)), settled))),
@@ -917,13 +925,14 @@ class Runtime:
             )
             fitted = _fit_loop_context(
                 ledger=ledger_text if "ledger" in ctx_set else "",
-                orders=(self.files.text("watch/WATCH.md") or "") if "orders" in ctx_set else "",
+                orders=self._read_raw("watch/WATCH.md") if "orders" in ctx_set else "",
                 inbox=self._read_raw("watch/inbox.md") if inject_inbox else "",
                 notes=self._read_raw("watch/notes.md") if "notes" in ctx_set else "",
                 questions=self._read_raw("watch/questions.md") if "questions" in ctx_set else "",
                 patterns=self._read_raw("watch/patterns.md") if "patterns" in ctx_set else "",
                 side=raw_side,
                 journal=raw_journal,
+                today=now.date(),
             )
 
             prompt = wake.loop_prompt(
@@ -945,7 +954,6 @@ class Runtime:
                 memory=self.config.memory_file,
             )
             inbox_before_meta = self._read_raw("watch/inbox.md") if (spec.name == "meta" and not inject_inbox) else ""
-            before_fp = await run_file_io(lambda: self._watched_fingerprints(now, include_inbox=tracks_inbox))
             label = f"{spec.label}（手动）" if manual else spec.label
             resolved_model, effective_effort = await self._resolve_loop_model(spec)
             if spec.name == "study":
@@ -964,6 +972,7 @@ class Runtime:
                 loop_effective = study_result.outcome == "updated"
                 loop_extra = study_result.ledger_extra()
             else:
+                before_fp = await run_file_io(lambda: self._watched_fingerprints(now, include_inbox=tracks_inbox))
                 status, pushed, session_id = await self._run_agent_detail(
                     now,
                     f"loop-{spec.name}",
@@ -1038,7 +1047,12 @@ class Runtime:
             if done:
                 self.state.loop_tries[spec.name] = 0
                 if status != "complete":
-                    logger.warning("[paused] Loop %s 连续 3 次没有成功，本周期不再重试：最后状态=%s", spec.name, status)
+                    logger.warning(
+                        "[paused] Loop %s 连续 %d 次没有成功，本周期不再重试：最后状态=%s",
+                        spec.name,
+                        max_tries,
+                        status,
+                    )
                 done_at = datetime.now(self.zone).isoformat()
                 if is_every:
                     self.state.loop_last[spec.name] = done_at
@@ -1071,12 +1085,14 @@ class Runtime:
         await self._save()
         return status
 
-    def _read_raw(self, rel: str) -> str:
+    def _read_raw(self, rel: str, *, max_bytes: int = 256_000) -> str:
         path = self.root.parent / rel
         if not path.is_file():
             return ""
         try:
-            return path.read_text(encoding="utf-8", errors="replace")
+            with path.open("rb") as handle:
+                raw = handle.read(max_bytes)
+            return raw.decode("utf-8", errors="replace")
         except OSError:
             return ""
 
@@ -1106,7 +1122,7 @@ class Runtime:
         return status
 
     async def _resolve_loop_model(self, spec: watch_loops.LoopSpec) -> tuple[ChatModelSelection, str | None]:
-        """解析 Loop 的模型与可选推理档；指定 reasoning_effort 时自动绑定默认模型并经目录校验。"""
+        """解析 Loop 的模型与可选推理档；指定 reasoning_effort 时自动绑定默认模型并校验能力支持。"""
         base = await self.ctx.require(CHAT_MODELS).resolve(WAKE_MODEL, self.config.model)
         if not spec.reasoning_effort:
             return base, base.reasoning_effort
@@ -1116,6 +1132,17 @@ class Runtime:
         if not model_id:
             logger.warning("[watch/loops] Loop %s 请求 reasoning_effort=%s 但无可用默认模型，已回退默认选择", spec.name, spec.reasoning_effort)
             return base, base.reasoning_effort
+        # 若目录元数据明确记录了该模型但能力列表为空，避免盲目透传高档推理参数导致驱动报错
+        known_models = getattr(snap, "models", ()) or ()
+        matched = next((m for m in known_models if getattr(m, "id", None) == model_id), None)
+        if matched is not None:
+            supported = getattr(matched, "supported_reasoning_efforts", None)
+            if supported is not None and len(supported) == 0:
+                logger.warning(
+                    "[watch/loops] Loop %s 的目标模型 %s 未声明支持的 reasoning_effort 能力，已回退基础配置",
+                    spec.name, model_id,
+                )
+                return base, base.reasoning_effort
         candidate = ChatModelSelection(model_id=model_id, reasoning_effort=spec.reasoning_effort)
         try:
             validated = catalog.validate_chat_selection(candidate)
@@ -1140,7 +1167,7 @@ class Runtime:
     ) -> watch_study.StudyResult:
         """在受控独立执行器内运行一轮 study（无网只读隔离 + 硬步数/token/墙钟上限）。"""
         inventory = await run_file_io(lambda: watch_study.build_data_inventory(self.root.parent))
-        profile_snippet = _clip_profile(self.files.text(self.config.profile_file) or "", 4000)
+        profile_snippet = _clip_profile(self._read_raw(self.config.profile_file), 4000)
         system_prompt = (
             "你是 Akashic 的跨源行为研究执行器（study）。你只能通过提供的受控只读工具与提交工具完成单题研究，"
             "严禁编造数据、严禁混淆客观统计与心理动机、严禁打印大段原始明细行。"
@@ -1157,31 +1184,50 @@ class Runtime:
                 file.write(line_text + "\n")
 
         await run_file_io(lambda: write_log(f"- {now:%H:%M} {label}：进行中（受控研究执行器）"))
+        active_selection = selection
 
         async def complete(
             messages: Sequence[Mapping[str, object]],
             tools: Sequence[Mapping[str, object]],
             max_output_tokens: int,
         ) -> watch_study.StudyReply:
-            async with asyncio.timeout(180), self.ctx.require(CHAT_MODELS).independent_execution(
-                model_id=selection.model_id,
-                reasoning_effort=selection.reasoning_effort,
-            ) as execution:
-                chat = execution.chat()
-                response = await chat.complete(
-                    ModelRequest(
-                        messages=tuple(messages),
-                        tools=tuple(tools),
-                        max_output_tokens=max_output_tokens,
-                        max_attempts=2,
-                        max_retry_wait=15.0,
-                    )
+            nonlocal active_selection
+            req = ModelRequest(
+                messages=tuple(messages),
+                tools=tuple(tools),
+                max_output_tokens=max_output_tokens,
+                max_attempts=2,
+                max_retry_wait=15.0,
+            )
+            try:
+                async with self.ctx.require(CHAT_MODELS).independent_execution(
+                    model_id=active_selection.model_id,
+                    reasoning_effort=active_selection.reasoning_effort,
+                ) as execution:
+                    chat = execution.chat()
+                    response = await chat.complete(req)
+            except Exception as error:
+                if active_selection.reasoning_effort is None or not ModelError.matches(error, InvalidRequestError):
+                    raise
+                logger.warning(
+                    "[watch/study] 模型调用因 reasoning_effort=%s 报 InvalidRequest（%s），自动回退默认档重试一次",
+                    active_selection.reasoning_effort,
+                    error,
                 )
+                active_selection = ChatModelSelection(model_id=active_selection.model_id, reasoning_effort=None)
+                async with self.ctx.require(CHAT_MODELS).independent_execution(
+                    model_id=active_selection.model_id,
+                    reasoning_effort=None,
+                ) as execution:
+                    chat = execution.chat()
+                    response = await chat.complete(req)
+            desc_effort = getattr(chat.descriptor, "reasoning_effort", None)
             return watch_study.StudyReply(
                 content=response.content or "",
                 calls=tuple(watch_study.StudyCall(call.id, call.name, call.arguments) for call in response.tool_calls),
-                model=chat.descriptor.model or selection.model_id or "default",
+                model=chat.descriptor.model or active_selection.model_id or "default",
                 usage=response.usage,
+                reasoning_effort=desc_effort if desc_effort is not None else active_selection.reasoning_effort,
             )
 
         result = await watch_study.run_study(
@@ -1548,12 +1594,22 @@ _ORDER_TAG_PREFIX = re.compile(r"^-\s*(?:\[[^\]]+\]\s*)*")
 _CALIBRATION_HINT = re.compile(r"开口时机[：:]|测量|采信|滞后|校准|口径")
 
 
-def _extract_guidance(orders_text: str, limit: int = 1200) -> str:
-    """从 WATCH.md 的「留意」节抽取当前生效的开口时机与测量校准规则（去重并限长）。"""
+def _extract_guidance(
+    orders_text: str,
+    limit: int = 1200,
+    *,
+    approved_timing: Sequence[str] | None = None,
+) -> str:
+    """从 WATCH.md 的「留意」节抽取当前生效的开口时机与测量校准规则（去重并限长，并发时优先采信已批准开口基线）。"""
     in_note = False
     seen: set[str] = set()
-    kept: list[str] = []
-    used = 0
+    candidates: list[str] = []
+    if approved_timing is not None:
+        for rule in approved_timing:
+            line = rule.strip()
+            if line and line not in seen:
+                seen.add(line)
+                candidates.append(line)
     for raw in orders_text.splitlines():
         line = raw.strip()
         if line.startswith("## "):
@@ -1562,11 +1618,20 @@ def _extract_guidance(orders_text: str, limit: int = 1200) -> str:
         if not in_note or not line.startswith("- "):
             continue
         body = _ORDER_TAG_PREFIX.sub("", line).strip()
-        if not (body.startswith("开口时机：") or body.startswith("开口时机:") or _CALIBRATION_HINT.search(body)):
+        is_timing = body.startswith(("开口时机：", "开口时机:"))
+        if is_timing:
+            if approved_timing is not None:
+                continue
+        elif not _CALIBRATION_HINT.search(body):
             continue
         if line in seen:
             continue
         seen.add(line)
+        candidates.append(line)
+
+    kept: list[str] = []
+    used = 0
+    for line in candidates:
         extra = len(line) + (1 if kept else 0)
         if used + extra > limit:
             if not kept:
@@ -1578,27 +1643,57 @@ def _extract_guidance(orders_text: str, limit: int = 1200) -> str:
 
 
 def _clip_profile(text: str, limit: int = PROFILE_LIMIT) -> str:
-    """按章节裁剪用户画像，超限时为「这阵子的」保底预留空间，避免后半截被整段切掉。"""
+    """按章节裁剪用户画像，超限时为「这阵子的」保底预留空间并至少保留第一条有效近况，且严格不超出 limit。"""
     stripped = text.strip()
     if len(stripped) <= limit:
         return stripped
     marker = "\n## 这阵子的"
     idx = stripped.find(marker)
     if idx == -1:
-        return _clip_lines(stripped, limit, from_tail=False)
+        clipped = _clip_lines(stripped, limit, from_tail=False)
+        return clipped[:limit]
     head_part = stripped[:idx].rstrip()
     recent_part = stripped[idx + 1 :].strip()
     notice = "\n……（长期段已按容量裁剪，完整画像见用户专题）"
-    recent_reserve = min(len(recent_part), max(2000, limit // 3))
-    head_budget = max(400, limit - recent_reserve - len(notice) - 2)
-    kept_head = _clip_lines(head_part, head_budget, from_tail=False) if len(head_part) > head_budget else head_part
-    rem = max(400, limit - len(kept_head) - len(notice) - 2)
-    kept_recent = _clip_lines(recent_part, rem, from_tail=False) if len(recent_part) > rem else recent_part
-    return f"{kept_head}{notice}\n\n{kept_recent}"
+    sep = "\n\n"
+    fixed_overhead = len(notice) + len(sep)
+    if limit <= fixed_overhead + 80:
+        return stripped[:limit]
+
+    recent_reserve = min(len(recent_part), max(min(2000, (limit - fixed_overhead) // 2), (limit - fixed_overhead) // 3))
+    head_budget = max(80, limit - fixed_overhead - recent_reserve)
+    if len(head_part) > head_budget:
+        kept_head = _clip_lines(head_part, head_budget, from_tail=False)
+        if len(kept_head) > head_budget:
+            kept_head = kept_head[:head_budget].rstrip()
+    else:
+        kept_head = head_part
+
+    rem = max(60, limit - len(kept_head) - fixed_overhead)
+    if len(recent_part) <= rem:
+        kept_recent = recent_part
+    else:
+        recent_lines = recent_part.splitlines()
+        title_line = recent_lines[0] if recent_lines else "## 这阵子的"
+        kept_recent = _clip_lines(recent_part, rem, from_tail=False)
+        # 防止超长单行近况导致只留下标题与省略提示：保底截断保留第一条非空正文
+        body_lines = [ln for ln in recent_lines[1:] if ln.strip()]
+        kept_body = [
+            ln for ln in kept_recent.splitlines()[1:]
+            if ln.strip() and not ln.strip().startswith(("……", "（已省略"))
+        ]
+        if body_lines and not kept_body:
+            avail = max(20, rem - len(title_line) - 2)
+            first_body = body_lines[0][: max(10, avail - 1)] + "…"
+            kept_recent = f"{title_line}\n{first_body}"
+        if len(kept_recent) > rem:
+            kept_recent = kept_recent[: max(1, rem - 1)].rstrip() + "…"
+    out = f"{kept_head}{notice}{sep}{kept_recent}"
+    return out if len(out) <= limit else out[: max(1, limit - 1)].rstrip() + "…"
 
 
 def _clip_orders(text: str, limit: int) -> str:
-    """语义优先裁剪 WATCH.md：先保「留意」里的开口时机与校准规则，再保两节其余行，绝不默默切丢整节。"""
+    """语义优先裁剪 WATCH.md：先保「留意」里的开口时机与校准规则，再保两节其余行，绝不默默切丢整节或重复注入。"""
     stripped = text.strip()
     if len(stripped) <= limit:
         return stripped
@@ -1633,13 +1728,13 @@ def _clip_orders(text: str, limit: int) -> str:
                 note_lines.append(line)
 
     if not wake_lines and not note_lines:
-        return _clip_lines(stripped, usable, from_tail=False) + notice
+        return _clip_lines(stripped, usable, from_tail=False)[:usable] + notice
 
     priority_notes: list[str] = []
     other_notes: list[str] = []
     for line in note_lines:
         body = _ORDER_TAG_PREFIX.sub("", line.strip()).strip()
-        if body.startswith("开口时机：") or body.startswith("开口时机:") or _CALIBRATION_HINT.search(body):
+        if body.startswith(("开口时机：", "开口时机:")) or _CALIBRATION_HINT.search(body):
             priority_notes.append(line)
         else:
             other_notes.append(line)
@@ -1653,15 +1748,18 @@ def _clip_orders(text: str, limit: int) -> str:
             kept_priority.append(line)
             used += len(line) + 1
 
-    # 剩余空间在「叫醒我」与「留意」其余行之间分配（优先保障两节都有可见内容）
+    # 剩余空间在「叫醒我」与「留意」其余行之间分配（严格记录未选中行，回补绝不重复注入）
     rem = max(0, usable - used)
     wake_budget = int(rem * 0.58)
     kept_wake: list[str] = []
+    skipped_wake: list[str] = []
     wake_used = 0
     for line in wake_lines:
         if wake_used + len(line) + 1 <= wake_budget:
             kept_wake.append(line)
             wake_used += len(line) + 1
+        else:
+            skipped_wake.append(line)
 
     note_rem = max(0, rem - wake_used)
     kept_other_notes: list[str] = []
@@ -1671,9 +1769,9 @@ def _clip_orders(text: str, limit: int) -> str:
             kept_other_notes.append(line)
             note_used += len(line) + 1
 
-    # 如果「留意」没用完配额，回补给「叫醒我」
+    # 如果「留意」没用完配额，从真实未选中的 skipped_wake 中回补
     leftover = max(0, note_rem - note_used)
-    for line in wake_lines[len(kept_wake):]:
+    for line in skipped_wake:
         if len(line) + 1 <= leftover:
             kept_wake.append(line)
             leftover -= len(line) + 1
@@ -1683,7 +1781,8 @@ def _clip_orders(text: str, limit: int) -> str:
         parts.append(preamble[0])
     parts.append("\n".join([wake_head, *kept_wake]))
     parts.append("\n".join([note_head, *kept_priority, *kept_other_notes]))
-    return "\n\n".join(parts) + notice
+    out = "\n\n".join(parts) + notice
+    return out if len(out) <= limit else out[: max(1, limit - len(notice))] + notice
 
 
 LOOP_CONTEXT_BUDGET = 20000
@@ -1700,13 +1799,14 @@ def _fit_loop_context(
     side: str = "",
     journal: str = "",
     budget: int = LOOP_CONTEXT_BUDGET,
+    today: date | None = None,
 ) -> dict[str, str]:
-    """控制单轮 Loop 注入上下文总字符预算，同时保住跨源并排摘要与生效规则的主体配额。"""
+    """控制单轮 Loop 注入上下文总字符预算，同时保住跨源并排摘要、生效规则与待复验规律的主体配额。"""
     clippers = {
         "side": _clip_side,
         "journal": lambda t, n: _clip_lines(t, n, from_tail=True),
         "questions": _clip_questions,
-        "patterns": lambda t, n: _clip_lines(t, n, from_tail=False),
+        "patterns": lambda t, n: watch_study.clip_patterns_for_context(t, n, today),
         "orders": _clip_orders,
         "inbox": lambda t, n: _clip_lines(t, n, from_tail=True),
         "notes": lambda t, n: _clip_lines(t, n, from_tail=True),

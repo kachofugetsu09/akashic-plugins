@@ -465,6 +465,8 @@ def due_loops(
         s = spec.schedule.strip().lower()
         if s == "manual":
             continue
+        if spec.name == "study" and review_at == "off":
+            continue
         if s.startswith("daily "):
             if loop_days.get(spec.name) == today:
                 continue
@@ -529,8 +531,6 @@ def due_loops(
             continue
         m_every = EVERY_RE.fullmatch(s)
         if m_every:
-            if spec.name == "study" and review_at == "off":
-                continue
             val, unit = int(m_every.group(1)), m_every.group(2)
             interval = timedelta(hours=val) if unit == "h" else timedelta(minutes=val)
             last_dt = _parse_iso_dt(loop_last.get(spec.name), now)

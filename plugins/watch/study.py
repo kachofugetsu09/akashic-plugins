@@ -2,13 +2,18 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
+import functools
 import json
 import logging
 import os
 import re
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -23,18 +28,21 @@ logger = logging.getLogger(__name__)
 PATTERNS_FILE = "patterns.md"
 PATTERNS_DIR = "patterns"
 EVIDENCE_DIR = "evidence"
+PATTERNS_LOCK_FILE = ".patterns.lock"
 
 MAX_ACTIVE_PATTERNS = 12
 MAX_PATTERN_CHARS = 900
 MAX_PATTERNS_DOC_CHARS = 10_000
 MAX_EVIDENCE_BYTES = 32_768
 EVIDENCE_KEEP_DAYS = 90
+MAX_READ_SCAN_BYTES = 512 * 1024
 
 VALID_STATUSES = ("候选", "初步支持", "多次复现", "受质疑")
 _STATUS_SET = frozenset(VALID_STATUSES)
 _PATTERN_HEAD_RE = re.compile(r"^##\s+(P\d{3,})\s+(.+?)\s*$")
 _FIELD_RE = re.compile(r"^(状态|类型|更新|复验|适用|证据|限制|反例|竞争解释|可改变的判断|下次验证|证据索引)[：:]\s*(.*)$")
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_EVIDENCE_FILENAME_RE = re.compile(r"^P\d{3,}-(\d{8})\.json$")
 
 _FORBIDDEN_PATH_TOKENS = (
     "model-registry",
@@ -46,94 +54,327 @@ _FORBIDDEN_PATH_TOKENS = (
     "config.local.toml",
     "feishu",
     "api_key",
+    "credential",
+    "secret",
+    "password",
+    "veda.md",
+    "sessions.db",
+    "agent_tasks.db",
 )
 
-_FORBIDDEN_CODE_PATTERNS: tuple[tuple[str, str], ...] = (
-    (r"\bsubprocess\b", "subprocess"),
-    (r"\bos\.(?:system|popen|spawn\w*|exec\w*|remove|unlink|rmdir|rename|replace|chmod|chown|symlink|link)\b", "os mutating/exec"),
-    (r"\bshutil\.(?:rmtree|move|copy|copy2|copytree)\b", "shutil write"),
-    (r"\.(?:unlink|rmdir|rename|replace|write_text|write_bytes|touch)\s*\(", "pathlib write"),
-    (r"\bopen\s*\([^)]*,\s*(?:mode\s*=\s*)?['\"][^'\"]*[wax+]", "open write mode"),
-    (r"\b(?:urllib|http\.client|socket|requests|httpx|aiohttp|ftplib|smtplib)\b", "network module"),
-    (r"\b(?:DROP\s+TABLE|DELETE\s+FROM|UPDATE\s+\w+\s+SET|INSERT\s+INTO|ALTER\s+TABLE|CREATE\s+TABLE|ATTACH\s+DATABASE)\b", "sql write"),
-    (r"feishu|model-registry|gcp-saved-tokens|read-token|api_key", "sensitive path"),
-)
+# 进程内按 watch_root 维度的提交锁，防止取消/超时边沿产生重入写入。
+_COMMIT_LOCKS_GUARD = threading.Lock()
+_COMMIT_LOCKS: dict[Path, threading.Lock] = {}
 
-# 在子进程执行用户代码前装入运行时只读与禁网守卫，作为静态检查之外的第二道防线。
-_SANDBOX_BOOTSTRAP = r'''
-import builtins as _b
-import io as _io
-import os as _os
-import pathlib as _pl
-import socket as _sock
-import sqlite3 as _sq
-import sys as _sys
 
-_WS = _pl.Path(_os.environ["STUDY_WORKSPACE"]).resolve()
-_FORBIDDEN = ("model-registry", ".env", "read-token", "gcp-saved-tokens", ".pem",
-              "config.input.json", "config.local.toml", "feishu", "api_key")
+def _get_commit_lock(watch_root: Path) -> threading.Lock:
+    key = watch_root.resolve()
+    with _COMMIT_LOCKS_GUARD:
+        lock = _COMMIT_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _COMMIT_LOCKS[key] = lock
+        return lock
 
-def _check_path(raw):
-    text = _os.fspath(raw)
-    if isinstance(text, bytes):
-        text = text.decode("utf-8", "replace")
-    low = text.lower()
-    for tok in _FORBIDDEN:
-        if tok in low:
-            raise PermissionError(f"forbidden path: {tok}")
-    # Strip file: URI wrapper if present
-    clean = text
-    if clean.startswith("file:"):
-        clean = clean[5:].split("?", 1)[0]
-    p = _pl.Path(clean)
-    if p.is_absolute():
-        resolved = p.resolve()
-        if not (str(resolved) == str(_WS) or str(resolved).startswith(str(_WS) + _os.sep)):
-            # Allow standard Python stdlib / tmp reads only inside system dirs
-            if not any(str(resolved).startswith(pref) for pref in ("/usr/", "/lib", _sys.prefix, _sys.base_prefix)):
-                raise PermissionError(f"path outside workspace: {resolved}")
-    return text
 
-_orig_open = _b.open
-_orig_io_open = _io.open
-def _ro_open(file, mode="r", *args, **kwargs):
-    if any(ch in str(mode) for ch in ("w", "a", "x", "+")):
-        raise PermissionError("write mode disabled in study sandbox")
-    if isinstance(file, (str, bytes, _os.PathLike)):
-        _check_path(file)
-    return _orig_open(file, mode, *args, **kwargs)
-_b.open = _ro_open
-_io.open = _ro_open
+# 在 unshare -r -n 子进程内执行：先从 stdin 读取配置与代码，再锁定 RLIMIT + Linux Landlock 内核策略，最后 exec。
+_SANDBOX_RUNNER = r"""
+import collections
+import csv
+import ctypes
+import datetime
+import itertools
+import json
+import math
+import os
+import pathlib
+import re
+import resource
+import sqlite3
+import statistics
+import struct
+import sys
 
-_orig_connect = _sq.connect
-def _ro_connect(database, *args, **kwargs):
-    if isinstance(database, (str, bytes, _os.PathLike)):
-        text = _check_path(database)
+try:
+    import zoneinfo  # noqa: F401
+except Exception:
+    pass
+
+_payload = json.loads(sys.stdin.read())
+sys.stdin.close()
+
+_WS = _payload["workspace"]
+_RO_DIRS = _payload["ro_dirs"]
+_RO_FILES = _payload["ro_files"]
+_CODE = _payload["code"]
+_CPU_S = int(_payload["cpu_seconds"])
+_MEM_B = int(_payload["mem_bytes"])
+
+# 1. 内核资源配额：写文件大小 0、CPU 上限、内存上限
+resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
+resource.setrlimit(resource.RLIMIT_CPU, (_CPU_S, _CPU_S))
+try:
+    resource.setrlimit(resource.RLIMIT_AS, (_MEM_B, _MEM_B))
+except (OSError, ValueError):
+    pass
+
+# 2. Linux Landlock 内核文件系统/网络/作用域强制隔离（零写权限、零 FS_EXECUTE、白名单只读）
+_libc = ctypes.CDLL("libc.so.6", use_errno=True)
+_SYS_CREATE = 444
+_SYS_ADD = 445
+_SYS_RESTRICT = 446
+_PR_SET_NO_NEW_PRIVS = 38
+_RULE_PATH_BENEATH = 1
+
+_FS_READ_FILE = 1 << 2
+_FS_READ_DIR = 1 << 3
+_RO_DIR_MASK = _FS_READ_FILE | _FS_READ_DIR
+
+_abi = _libc.syscall(_SYS_CREATE, 0, 0, 1)
+if _abi < 1:
+    sys.stderr.write(f"landlock unavailable: abi={_abi} errno={ctypes.get_errno()}\n")
+    sys.exit(86)
+
+_handled_fs = (1 << 13) - 1
+if _abi >= 2:
+    _handled_fs |= (1 << 13)  # REFER
+if _abi >= 3:
+    _handled_fs |= (1 << 14)  # TRUNCATE
+if _abi >= 5:
+    _handled_fs |= (1 << 15)  # IOCTL_DEV
+_handled_net = 3 if _abi >= 4 else 0  # BIND_TCP | CONNECT_TCP
+_scoped = 3 if _abi >= 6 else 0  # ABSTRACT_UNIX_SOCKET | SIGNAL
+
+if _abi >= 6:
+    _attr = struct.pack("<QQQ", _handled_fs, _handled_net, _scoped)
+elif _abi >= 4:
+    _attr = struct.pack("<QQ", _handled_fs, _handled_net)
+else:
+    _attr = struct.pack("<Q", _handled_fs)
+
+_rfd = _libc.syscall(_SYS_CREATE, ctypes.c_char_p(_attr), len(_attr), 0)
+if _rfd < 0:
+    sys.stderr.write(f"landlock create_ruleset failed: errno={ctypes.get_errno()}\n")
+    sys.exit(86)
+
+def _ll_allow(path_str: str, is_dir: bool) -> None:
+    try:
+        fd = os.open(path_str, os.O_PATH | os.O_CLOEXEC)
+    except OSError:
+        return
+    try:
+        mask = _RO_DIR_MASK if is_dir else _FS_READ_FILE
+        rule = struct.pack("<Qi", mask, fd)
+        rc = _libc.syscall(_SYS_ADD, _rfd, _RULE_PATH_BENEATH, ctypes.c_char_p(rule), 0)
+        if rc != 0:
+            sys.stderr.write(f"landlock add_rule failed for {path_str}: errno={ctypes.get_errno()}\n")
+            sys.exit(86)
+    finally:
+        os.close(fd)
+
+for _d in _RO_DIRS:
+    _ll_allow(_d, True)
+for _f in _RO_FILES:
+    _ll_allow(_f, False)
+
+if _libc.prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+    sys.stderr.write(f"prctl NO_NEW_PRIVS failed: errno={ctypes.get_errno()}\n")
+    sys.exit(86)
+if _libc.syscall(_SYS_RESTRICT, _rfd, 0) != 0:
+    sys.stderr.write(f"landlock restrict_self failed: errno={ctypes.get_errno()}\n")
+    sys.exit(86)
+os.close(_rfd)
+
+# 3. 便捷只读 SQLite 包装：在零写权限下默认使用 mode=ro&immutable=1 避免建 -shm/-journal 失败
+_orig_sq_connect = sqlite3.connect
+def _ro_sq_connect(database, *args, **kwargs):
+    if isinstance(database, (str, bytes, os.PathLike)):
+        text = os.fspath(database)
+        if isinstance(text, bytes):
+            text = text.decode("utf-8", "replace")
         if text != ":memory:":
             if not text.startswith("file:"):
-                text = f"file:{_pl.Path(text).resolve()}?mode=ro"
+                resolved = str(pathlib.Path(text).resolve())
+                database = f"file:{resolved}?mode=ro&immutable=1"
                 kwargs["uri"] = True
-            elif "mode=ro" not in text:
+            else:
                 sep = "&" if "?" in text else "?"
-                text = f"{text}{sep}mode=ro"
+                if "mode=ro" not in text:
+                    text = f"{text}{sep}mode=ro"
+                    sep = "&"
+                if "immutable=1" not in text:
+                    text = f"{text}{sep}immutable=1"
+                database = text
                 kwargs["uri"] = True
-            database = text
-    return _orig_connect(database, *args, **kwargs)
-_sq.connect = _ro_connect
+    return _orig_sq_connect(database, *args, **kwargs)
+sqlite3.connect = _ro_sq_connect
 
-def _deny(*args, **kwargs):
-    raise PermissionError("operation disabled in study sandbox")
+_ns = {"__name__": "__main__", "WORKSPACE": _WS}
+exec(compile(_CODE, "<study_python>", "exec"), _ns)
+"""
 
-for _fn in ("remove", "unlink", "rmdir", "rename", "replace", "mkdir", "makedirs", "system", "popen"):
-    if hasattr(_os, _fn):
-        setattr(_os, _fn, _deny)
-_sock.socket = _deny
-_sock.create_connection = _deny
+_SANDBOX_PROBE_CODE = r"""
+import ctypes, os, resource, socket, struct, sys
 
-_code = _orig_open(_sys.argv[1], "r", encoding="utf-8").read()
-_ns = {"__name__": "__main__", "WORKSPACE": str(_WS)}
-exec(compile(_code, "<study_python>", "exec"), _ns)
-'''
+resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
+libc = ctypes.CDLL("libc.so.6", use_errno=True)
+abi = libc.syscall(444, 0, 0, 1)
+if abi < 1:
+    sys.exit(11)
+handled_fs = (1 << 13) - 1
+if abi >= 2:
+    handled_fs |= (1 << 13)
+if abi >= 3:
+    handled_fs |= (1 << 14)
+if abi >= 5:
+    handled_fs |= (1 << 15)
+handled_net = 3 if abi >= 4 else 0
+scoped = 3 if abi >= 6 else 0
+if abi >= 6:
+    attr = struct.pack("<QQQ", handled_fs, handled_net, scoped)
+elif abi >= 4:
+    attr = struct.pack("<QQ", handled_fs, handled_net)
+else:
+    attr = struct.pack("<Q", handled_fs)
+rfd = libc.syscall(444, ctypes.c_char_p(attr), len(attr), 0)
+if rfd < 0:
+    sys.exit(12)
+if libc.prctl(38, 1, 0, 0, 0) != 0:
+    sys.exit(13)
+if libc.syscall(446, rfd, 0) != 0:
+    sys.exit(14)
+os.close(rfd)
+# 验证禁网与零写生效
+try:
+    open("/tmp/.study_probe_should_fail", "w").write("x")
+    sys.exit(15)
+except PermissionError:
+    pass
+try:
+    s = socket.socket()
+    s.settimeout(0.5)
+    s.connect(("1.1.1.1", 80))
+    sys.exit(16)
+except OSError:
+    pass
+print(f"OK abi={abi}")
+"""
+
+
+@functools.lru_cache(maxsize=1)
+def probe_python_sandbox() -> tuple[bool, str]:
+    """探测 OS 级隔离（unshare -r -n + Linux Landlock + RLIMIT）是否真正可用。不可用时 fail-closed。"""
+    if sys.platform != "linux":
+        return False, f"unsupported platform: {sys.platform}"
+    unshare_bin = shutil.which("unshare")
+    if not unshare_bin:
+        return False, "unshare binary not found"
+    try:
+        proc = subprocess.run(
+            [unshare_bin, "-r", "-n", sys.executable, "-I", "-c", _SANDBOX_PROBE_CODE],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return False, f"probe failed: {error}"
+    if proc.returncode == 0 and proc.stdout.strip().startswith("OK"):
+        return True, proc.stdout.strip()
+    detail = (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()[:200]
+    return False, f"os sandbox unavailable ({detail})"
+
+
+def clear_sandbox_probe_cache() -> None:
+    probe_python_sandbox.cache_clear()
+
+
+def _is_forbidden_path(text: str) -> bool:
+    low = text.lower()
+    return any(tok in low for tok in _FORBIDDEN_PATH_TOKENS)
+
+
+def _is_within(path: Path, parent: Path) -> bool:
+    try:
+        path.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
+def _build_readonly_whitelist(workspace_root: Path) -> tuple[list[str], list[str]]:
+    """构造严格白名单的只读目录与只读文件列表（绝不开放工作区根目录、sessions.db、VEDA.md 或凭据文件）。"""
+    ws = workspace_root.resolve()
+    watch_dir = (ws / "watch").resolve()
+    memory_dir = (ws / "memory").resolve()
+    topics_dir = (memory_dir / "topics").resolve()
+    plugin_data_dir = (ws / "plugin-data").resolve()
+
+    ro_dirs_set: set[str] = set()
+    ro_files_set: set[str] = set()
+
+    # 1. Python 系统只读运行时路径（不授 FS_EXECUTE）
+    for sys_path in (
+        "/usr",
+        "/lib",
+        "/lib64",
+        sys.prefix,
+        sys.base_prefix,
+        "/usr/share/zoneinfo",
+        "/etc/ld.so.cache",
+        "/etc/localtime",
+    ):
+        p = Path(sys_path)
+        if not p.exists():
+            continue
+        rp = p.resolve()
+        if rp.is_dir():
+            ro_dirs_set.add(str(rp))
+        elif rp.is_file():
+            ro_files_set.add(str(rp))
+
+    # 2. 工作区只读目录白名单（仅安全日志/时间线/事件目录）
+    for sub in ("timeline", "journal", "events", "patterns"):
+        cand = watch_dir / sub
+        if cand.is_dir():
+            rp = cand.resolve()
+            if _is_within(rp, watch_dir) and not _is_forbidden_path(str(rp)):
+                ro_dirs_set.add(str(rp))
+
+    # 3. 工作区明确允许的单文件白名单
+    for cand, anchor in (
+        (watch_dir / "patterns.md", watch_dir),
+        (watch_dir / "questions.md", watch_dir),
+        (watch_dir / "notes.md", watch_dir),
+        (watch_dir / "WATCH.md", watch_dir),
+        (watch_dir / "archive.md", watch_dir),
+        (watch_dir / "cases.md", watch_dir),
+        (memory_dir / "MEMORY.md", memory_dir),
+    ):
+        if cand.is_file():
+            rp = cand.resolve()
+            if _is_within(rp, anchor) and not _is_forbidden_path(str(rp)):
+                ro_files_set.add(str(rp))
+
+    # 4. memory/topics/*.md（逐文件校验，排除 symlink 逃逸与敏感词，绝不暴露 VEDA.md）
+    if topics_dir.is_dir():
+        for topic in sorted(topics_dir.glob("*.md")):
+            if not topic.is_file():
+                continue
+            rp = topic.resolve()
+            if _is_within(rp, topics_dir) and not _is_forbidden_path(str(rp)):
+                ro_files_set.add(str(rp))
+
+    # 5. plugin-data/*/*.sqlite3（逐库校验，绝不暴露 sessions.db / agent_tasks.db / 凭据）
+    if plugin_data_dir.is_dir():
+        for db in sorted(plugin_data_dir.glob("*/*.sqlite3")):
+            if not db.is_file():
+                continue
+            rp = db.resolve()
+            if _is_within(rp, plugin_data_dir) and not _is_forbidden_path(str(rp)):
+                ro_files_set.add(str(rp))
+
+    return sorted(ro_dirs_set), sorted(ro_files_set)
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,7 +386,9 @@ class StudyBudget:
     max_input_tokens: int = 280_000
     max_output_tokens_per_call: int = 4096
     max_wall_seconds: float = 300.0
+    model_call_timeout_seconds: float = 180.0
     python_timeout_seconds: float = 20.0
+    python_memory_bytes: int = 512 * 1024 * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,6 +404,7 @@ class StudyReply:
     calls: tuple[StudyCall, ...]
     model: str = ""
     usage: ModelUsage | None = None
+    reasoning_effort: str | None = None
 
 
 StudyComplete = Callable[
@@ -271,9 +515,11 @@ def _clean_field(raw: object, max_len: int) -> str:
     return text
 
 
-def parse_patterns(content: str) -> list[PatternEntry]:
-    """解析 watch/patterns.md 为结构化条目列表，容忍轻度多行续写。"""
+def parse_patterns_strict(content: str) -> tuple[list[PatternEntry], list[str]]:
+    """严格解析 watch/patterns.md，区分空文档、合法文档与损坏/非结构化文档，防止静默覆盖丢失内容。"""
     entries: list[PatternEntry] = []
+    errors: list[str] = []
+    seen_ids: set[str] = set()
     cur_id = ""
     cur_title = ""
     fields: dict[str, list[str]] = {}
@@ -283,6 +529,9 @@ def parse_patterns(content: str) -> list[PatternEntry]:
         if not cur_id:
             return
         get = lambda k: " ".join(fields.get(k, ())).strip()
+        if cur_id in seen_ids:
+            errors.append(f"存在重复规律编号：{cur_id}")
+        seen_ids.add(cur_id)
         entries.append(
             PatternEntry(
                 id=cur_id,
@@ -302,8 +551,22 @@ def parse_patterns(content: str) -> list[PatternEntry]:
             )
         )
 
-    for raw in content.splitlines():
+    for lineno, raw in enumerate(content.splitlines(), 1):
         line = raw.strip()
+        if not line or line == "---":
+            continue
+        if not cur_id:
+            # 首个规律条目之前仅允许标准文档标题、引用说明与注释
+            if line.startswith("# ") or line.startswith(">") or (line.startswith("<!--") and line.endswith("-->")):
+                continue
+            if m_head := _PATTERN_HEAD_RE.match(line):
+                cur_id = m_head.group(1).strip()
+                cur_title = m_head.group(2).strip()
+                fields = {}
+                cur_field = ""
+                continue
+            errors.append(f"第 {lineno} 行存在无法识别的非结构化内容：{line[:40]}")
+            continue
         if m_head := _PATTERN_HEAD_RE.match(line):
             flush()
             cur_id = m_head.group(1).strip()
@@ -311,7 +574,8 @@ def parse_patterns(content: str) -> list[PatternEntry]:
             fields = {}
             cur_field = ""
             continue
-        if not cur_id or not line or line == "---":
+        if line.startswith("#"):
+            errors.append(f"第 {lineno} 行标题不符合 `## Pxxx 标题` 规范：{line[:40]}")
             continue
         if m_field := _FIELD_RE.match(line):
             cur_field = m_field.group(1)
@@ -319,7 +583,15 @@ def parse_patterns(content: str) -> list[PatternEntry]:
             fields[cur_field] = [val] if val else []
         elif cur_field:
             fields.setdefault(cur_field, []).append(line)
+        else:
+            errors.append(f"第 {lineno} 行位于 {cur_id} 下但缺少字段前缀：{line[:40]}")
     flush()
+    return entries, errors
+
+
+def parse_patterns(content: str) -> list[PatternEntry]:
+    """解析 watch/patterns.md 为结构化条目列表（只读展示场景使用，忽略格式告警）。"""
+    entries, _ = parse_patterns_strict(content)
     return entries
 
 
@@ -339,6 +611,65 @@ def parse_patterns_for_panel(content: str, today: date) -> dict[str, object]:
         "by_status": by_status,
         "items": items,
     }
+
+
+def clip_patterns_for_context(content: str, limit: int, today: date | None = None) -> str:
+    """按复验紧迫度与受质疑状态优先摘要 patterns.md，防止靠后的待复验规律被截断不可见。"""
+    stripped = content.strip()
+    if len(stripped) <= limit:
+        return stripped
+    entries = parse_patterns(stripped)
+    if not entries:
+        return stripped[: max(0, limit - 1)] + "…" if limit > 1 else stripped[:limit]
+
+    ref_day = today or date.today()
+
+    def _priority(entry: PatternEntry) -> tuple[int, int, str]:
+        days_left = 9999
+        if _DATE_RE.fullmatch(entry.recheck):
+            try:
+                days_left = (date.fromisoformat(entry.recheck) - ref_day).days
+            except ValueError:
+                days_left = 9999
+        if entry.status == "受质疑":
+            tier = 0
+        elif days_left <= 0:
+            tier = 1
+        elif days_left <= 7:
+            tier = 2
+        elif entry.status == "多次复现":
+            tier = 3
+        elif entry.status == "初步支持":
+            tier = 4
+        else:
+            tier = 5
+        return (tier, days_left, entry.id)
+
+    ordered = sorted(entries, key=_priority)
+    notice = "\n……（已按受质疑/待复验优先摘要，完整全文见 watch/patterns.md）"
+    usable = max(120, limit - len(notice))
+    blocks: list[str] = []
+    used = 0
+    for entry in ordered:
+        compact = (
+            f"## {entry.id} {entry.title}\n"
+            f"状态：{entry.status}｜复验：{entry.recheck}｜适用：{entry.scope}\n"
+            f"证据：{entry.evidence}\n"
+            f"反例：{entry.counterexample}\n"
+            f"可改变的判断：{entry.impact}"
+        )
+        sep = 2 if blocks else 0
+        if used + sep + len(compact) <= usable:
+            blocks.append(compact)
+            used += sep + len(compact)
+            continue
+        short_line = f"- {entry.id} [{entry.status}｜复验 {entry.recheck}] {entry.title}：{entry.impact[:60]}"
+        if used + sep + len(short_line) <= usable:
+            blocks.append(short_line)
+            used += sep + len(short_line)
+    if not blocks:
+        return stripped[: usable] + notice
+    return "\n\n".join(blocks) + notice
 
 
 def render_patterns_doc(entries: Sequence[PatternEntry]) -> str:
@@ -384,29 +715,38 @@ def _next_pattern_id(active: Sequence[PatternEntry], archive_dir: Path) -> str:
     return f"P{max_num + 1:03d}"
 
 
-def _append_archive(watch_root: Path, entry: PatternEntry, today: date, reason: str) -> str:
-    arch_dir = watch_root / PATTERNS_DIR
-    arch_dir.mkdir(parents=True, exist_ok=True)
-    rel = f"watch/{PATTERNS_DIR}/archive-{today:%Y-%m}.md"
-    path = arch_dir / f"archive-{today:%Y-%m}.md"
-    existing = path.read_text(encoding="utf-8") if path.is_file() else f"# 行为规律归档（{today:%Y-%m}）\n"
+def _prepare_archive_append(existing: str, entry: PatternEntry, today: date, reason: str) -> tuple[str, bool]:
+    """幂等拼接归档文本：若相同规律渲染块已在归档中，不重复追加。"""
+    rendered = entry.render()
+    if not existing:
+        existing = f"# 行为规律归档（{today:%Y-%m}）\n"
+    if rendered in existing:
+        return existing, False
     stamp = f"\n\n<!-- archived {today.isoformat()} reason={reason} -->\n"
-    _atomic_write(path, existing.rstrip() + stamp + entry.render() + "\n")
-    return rel
+    return existing.rstrip() + stamp + rendered + "\n", True
 
 
-def prune_old_evidence(watch_root: Path, today: date, keep_days: int = EVIDENCE_KEEP_DAYS) -> int:
+def prune_old_evidence(
+    watch_root: Path,
+    today: date,
+    keep_days: int = EVIDENCE_KEEP_DAYS,
+    *,
+    protected_refs: Sequence[str] = (),
+) -> int:
+    """清理超期统计底表：仅限系统生成命名且保护当前活跃规律仍引用的文件。"""
     ev_dir = watch_root / PATTERNS_DIR / EVIDENCE_DIR
     if not ev_dir.is_dir():
         return 0
+    protected_names = {Path(ref).name for ref in protected_refs if ref}
     cutoff = today - timedelta(days=keep_days)
     removed = 0
     for path in ev_dir.glob("*.json"):
-        m = re.search(r"(\d{4})(\d{2})(\d{2})\.json$", path.name)
-        if not m:
+        m = _EVIDENCE_FILENAME_RE.fullmatch(path.name)
+        if not m or path.name in protected_names:
             continue
+        ds = m.group(1)
         try:
-            file_day = date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+            file_day = date(int(ds[:4]), int(ds[4:6]), int(ds[6:8]))
         except ValueError:
             continue
         if file_day < cutoff:
@@ -423,16 +763,51 @@ def commit_pattern(
     today: date,
     payload: Mapping[str, object],
 ) -> tuple[bool, str, list[str], str]:
-    """校验并原子提交单条行为规律（新增或修订），返回 (ok, message, changed_rels, pattern_id)。"""
+    """在互斥锁与事务回滚保护下校验并原子提交单条行为规律，返回 (ok, message, changed_rels, pattern_id)。"""
+    watch_root.mkdir(parents=True, exist_ok=True)
+    lock_path = watch_root / PATTERNS_LOCK_FILE
+    proc_lock = _get_commit_lock(watch_root)
+    with proc_lock, lock_path.open("a+", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            return _commit_pattern_locked(watch_root, today, payload)
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def _commit_pattern_locked(
+    watch_root: Path,
+    today: date,
+    payload: Mapping[str, object],
+) -> tuple[bool, str, list[str], str]:
     patterns_path = watch_root / PATTERNS_FILE
     existing_text = patterns_path.read_text(encoding="utf-8") if patterns_path.is_file() else ""
-    active = parse_patterns(existing_text)
+    active, parse_errors = parse_patterns_strict(existing_text)
+    if parse_errors:
+        return (
+            False,
+            f"已有 watch/patterns.md 存在非结构化或损坏内容，拒绝覆盖（{parse_errors[0]}）",
+            [],
+            "",
+        )
+
     arch_dir = watch_root / PATTERNS_DIR
+    active_ids = {item.id for item in active}
 
     raw_id = str(payload.get("pattern_id") or "").strip().upper()
-    if raw_id and not re.fullmatch(r"P\d{3,}", raw_id):
-        return False, f"pattern_id 格式无效（应如 P001）：{raw_id}", [], ""
-    target_id = raw_id or _next_pattern_id(active, arch_dir)
+    if raw_id:
+        if not re.fullmatch(r"P\d{3,}", raw_id):
+            return False, f"pattern_id 格式无效（应如 P001）：{raw_id}", [], ""
+        if raw_id not in active_ids:
+            return (
+                False,
+                f"修订目标 {raw_id} 不在当前活跃规律中（禁止指定未知或已归档 ID；新增请留空由系统分配）",
+                [],
+                "",
+            )
+        target_id = raw_id
+    else:
+        target_id = _next_pattern_id(active, arch_dir)
 
     title = _clean_field(payload.get("title"), 60)
     status = _clean_field(payload.get("status"), 16)
@@ -450,6 +825,11 @@ def commit_pattern(
         return False, f"status 必须是 {'/'.join(VALID_STATUSES)} 之一，收到：{status}", [], ""
     if not _DATE_RE.fullmatch(recheck):
         return False, f"recheck 必须是 YYYY-MM-DD 日期，收到：{recheck}", [], ""
+    try:
+        _ = date.fromisoformat(recheck)
+    except ValueError:
+        return False, f"recheck 不是合法日历日期：{recheck}", [], ""
+
     missing = [
         name for name, val in (
             ("title", title),
@@ -465,11 +845,18 @@ def commit_pattern(
     if missing:
         return False, f"缺少必填字段：{', '.join(missing)}", [], ""
 
+    retire_id = str(payload.get("retire_id") or "").strip().upper()
+    retire_reason = _clean_field(payload.get("retire_reason") or "retired", 60)
+    if retire_id:
+        if retire_id == target_id:
+            return False, f"retire_id 不能与当前修订目标 {target_id} 相同", [], ""
+        if retire_id not in active_ids:
+            return False, f"retire_id {retire_id} 不在当前活跃规律中", [], ""
+
     # 校验并准备可选精简统计底表
-    changed: list[str] = []
     evidence_ref = ""
     raw_ev = payload.get("evidence_summary")
-    ev_bytes: bytes | None = None
+    ev_text: str | None = None
     ev_path: Path | None = None
     if raw_ev is not None:
         if not isinstance(raw_ev, Mapping):
@@ -482,7 +869,6 @@ def commit_pattern(
         ev_path = watch_root / PATTERNS_DIR / EVIDENCE_DIR / ev_name
         evidence_ref = f"{PATTERNS_DIR}/{EVIDENCE_DIR}/{ev_name}"
     else:
-        # 修订已有条目且未传新底表时，沿用原有证据索引
         for old in active:
             if old.id == target_id and old.evidence_ref:
                 evidence_ref = old.evidence_ref
@@ -513,14 +899,12 @@ def commit_pattern(
             "",
         )
 
-    retire_id = str(payload.get("retire_id") or "").strip().upper()
-    retire_reason = _clean_field(payload.get("retire_reason") or "retired", 60)
-    retired_entry: PatternEntry | None = None
+    retired_entries: list[tuple[PatternEntry, str]] = []
     new_active: list[PatternEntry] = []
     replaced = False
     for old in active:
-        if retire_id and old.id == retire_id and old.id != target_id:
-            retired_entry = old
+        if retire_id and old.id == retire_id:
+            retired_entries.append((old, retire_reason))
             continue
         if old.id == target_id:
             new_active.append(entry)
@@ -531,19 +915,20 @@ def commit_pattern(
         new_active.append(entry)
 
     # 容量检查：满额时仅允许自动清理已超 30 天无增量的候选条目，绝不静默删有效旧规律
-    auto_retired: list[PatternEntry] = []
     if len(new_active) > MAX_ACTIVE_PATTERNS:
         stale_cutoff = (today - timedelta(days=30)).isoformat()
+        need_drop = len(new_active) - MAX_ACTIVE_PATTERNS
         kept: list[PatternEntry] = []
         for item in new_active:
             if (
-                len(kept) + (len(new_active) - len(kept) - len(auto_retired)) > MAX_ACTIVE_PATTERNS
+                need_drop > 0
                 and item.id != target_id
                 and item.status == "候选"
                 and item.updated
                 and item.updated < stale_cutoff
             ):
-                auto_retired.append(item)
+                retired_entries.append((item, "stale_candidate_30d"))
+                need_drop -= 1
             else:
                 kept.append(item)
         new_active = kept
@@ -551,8 +936,10 @@ def commit_pattern(
     if len(new_active) > MAX_ACTIVE_PATTERNS:
         return (
             False,
-            f"活跃规律已达上限（{MAX_ACTIVE_PATTERNS} 条）且无过期候选可自动归档；"
-            "请修订已有条、传 retire_id 归档失效旧条，或调用 finish_study(no_change)",
+            (
+                f"活跃规律已达上限（{MAX_ACTIVE_PATTERNS} 条）且无过期候选可自动归档；"
+                "请修订已有条、传 retire_id 归档失效旧条，或调用 finish_study(no_change)"
+            ),
             [],
             "",
         )
@@ -566,49 +953,88 @@ def commit_pattern(
             "",
         )
 
-    # 所有校验通过后再落盘，保证错误时原文件一字不动
-    if ev_path is not None and ev_bytes is not None:
-        _atomic_write(ev_path, ev_bytes.decode("utf-8"))
-        changed.append(f"watch/{PATTERNS_DIR}/{EVIDENCE_DIR}/{ev_path.name}")
-    if retired_entry is not None:
-        changed.append(_append_archive(watch_root, retired_entry, today, retire_reason))
-    for stale in auto_retired:
-        changed.append(_append_archive(watch_root, stale, today, "stale_candidate_30d"))
+    # 准备归档内容（含幂等去重）
+    arch_path = arch_dir / f"archive-{today:%Y-%m}.md"
+    arch_rel = f"watch/{PATTERNS_DIR}/archive-{today:%Y-%m}.md"
+    arch_new_text: str | None = None
+    if retired_entries:
+        cur_arch = arch_path.read_text(encoding="utf-8") if arch_path.is_file() else ""
+        arch_changed = False
+        for r_entry, r_reason in retired_entries:
+            cur_arch, added = _prepare_archive_append(cur_arch, r_entry, today, r_reason)
+            if added:
+                arch_changed = True
+        if arch_changed:
+            arch_new_text = cur_arch
 
-    _atomic_write(patterns_path, doc)
-    changed.append(f"watch/{PATTERNS_FILE}")
-    prune_old_evidence(watch_root, today)
+    # 跨文件事务写入 + 失败回滚：记录每个待改动文件的原始状态，任一步失败即完整还原。
+    backups: list[tuple[Path, bytes | None]] = []
+    changed: list[str] = []
+    try:
+        if ev_path is not None and ev_text is not None:
+            backups.append((ev_path, ev_path.read_bytes() if ev_path.is_file() else None))
+            _atomic_write(ev_path, ev_text)
+            changed.append(f"watch/{PATTERNS_DIR}/{EVIDENCE_DIR}/{ev_path.name}")
+
+        if arch_new_text is not None:
+            backups.append((arch_path, arch_path.read_bytes() if arch_path.is_file() else None))
+            _atomic_write(arch_path, arch_new_text)
+            changed.append(arch_rel)
+
+        backups.append((patterns_path, patterns_path.read_bytes() if patterns_path.is_file() else None))
+        _atomic_write(patterns_path, doc)
+        changed.append(f"watch/{PATTERNS_FILE}")
+    except Exception as error:
+        for b_path, b_bytes in reversed(backups):
+            try:
+                if b_bytes is None:
+                    if b_path.exists():
+                        b_path.unlink()
+                else:
+                    _atomic_write(b_path, b_bytes.decode("utf-8"))
+            except OSError:
+                logger.exception("[watch/study] 回滚文件失败：%s", b_path)
+        return False, f"写入失败并已回滚（{type(error).__name__}: {error}）", [], ""
+
+    protected_refs = [item.evidence_ref for item in new_active if item.evidence_ref]
+    prune_old_evidence(watch_root, today, protected_refs=protected_refs)
     return True, f"已提交 {target_id}（{title}，状态：{status}），当前活跃 {len(new_active)} 条。", sorted(set(changed)), target_id
 
 
-def _is_forbidden_path(text: str) -> bool:
-    low = text.lower()
-    return any(tok in low for tok in _FORBIDDEN_PATH_TOKENS)
+def _fit_text(text: str, max_chars: int, suffix: str = "\n…[truncated]") -> str:
+    if max_chars <= 0:
+        return ""
+    if len(text) <= max_chars:
+        return text
+    if len(suffix) >= max_chars:
+        return text[:max_chars]
+    return text[: max_chars - len(suffix)] + suffix
 
 
-def _study_read(workspace_root: Path, raw_path: object, offset: object = 0, limit: object = 100, max_chars: int = 2400) -> str:
+def _study_read(
+    workspace_root: Path,
+    raw_path: object,
+    offset: object = 0,
+    limit: object = 100,
+    max_chars: int = 2400,
+) -> str:
+    """有界流式只读读取工作区 watch/ 或 memory/ 下非敏感文件，严格保证返回长度不超过 max_chars。"""
     text_path = str(raw_path or "").strip()
     if not text_path:
-        return "ERROR: path 不能为空"
+        return _fit_text("ERROR: path 不能为空", max_chars)
     if _is_forbidden_path(text_path):
-        return "ERROR: 路径命中敏感/红线黑名单，禁止读取"
+        return _fit_text("ERROR: 路径命中敏感/红线黑名单，禁止读取", max_chars)
     ws = workspace_root.resolve()
     cand = Path(text_path)
     resolved = cand.resolve() if cand.is_absolute() else (ws / cand).resolve()
-    allowed_roots = (ws / "watch", ws / "memory")
-    if not any(resolved == root or str(resolved).startswith(str(root) + os.sep) for root in allowed_roots):
-        return f"ERROR: 仅允许读取工作区 watch/ 与 memory/ 下的文件：{text_path}"
+    allowed_roots = ((ws / "watch").resolve(), (ws / "memory").resolve())
+    if not any(_is_within(resolved, root) for root in allowed_roots):
+        return _fit_text(f"ERROR: 仅允许读取工作区 watch/ 与 memory/ 下的文件：{text_path}", max_chars)
     if _is_forbidden_path(str(resolved)):
-        return "ERROR: 路径命中敏感/红线黑名单，禁止读取"
+        return _fit_text("ERROR: 路径命中敏感/红线黑名单，禁止读取", max_chars)
     if not resolved.is_file():
-        return f"ERROR: 文件不存在：{text_path}"
-    try:
-        raw_bytes = resolved.read_bytes()
-    except OSError as error:
-        return f"ERROR: 读取失败：{error}"
-    if b"\0" in raw_bytes[:1024]:
-        return "ERROR: 二进制文件请用 study_python 只读查询"
-    lines = raw_bytes.decode("utf-8", "replace").splitlines()
+        return _fit_text(f"ERROR: 文件不存在：{text_path}", max_chars)
+
     try:
         off = max(0, int(cast(int | str, offset or 0)))
     except (TypeError, ValueError):
@@ -617,60 +1043,190 @@ def _study_read(workspace_root: Path, raw_path: object, offset: object = 0, limi
         lim = min(200, max(1, int(cast(int | str, limit or 100))))
     except (TypeError, ValueError):
         lim = 100
-    chunk = "\n".join(f"{off + i + 1}→{line}" for i, line in enumerate(lines[off : off + lim]))
-    if len(chunk) > max_chars:
-        chunk = chunk[:max_chars] + "\n…[truncated]"
+
+    # 流式按行读取，避免一次性 read_bytes() 耗尽内存
+    scanned_bytes = 0
+    selected: list[str] = []
+    line_no = 0
+    reached_eof = True
+    try:
+        with resolved.open("rb") as handle:
+            head = handle.read(1024)
+            if b"\0" in head:
+                return _fit_text("ERROR: 二进制文件请用 study_python 只读查询", max_chars)
+            handle.seek(0)
+            for raw_line in handle:
+                scanned_bytes += len(raw_line)
+                if scanned_bytes > MAX_READ_SCAN_BYTES:
+                    reached_eof = False
+                    break
+                line_no += 1
+                if line_no <= off:
+                    continue
+                if len(selected) < lim:
+                    decoded = raw_line.decode("utf-8", "replace").rstrip("\r\n")
+                    selected.append(f"{line_no}→{decoded}")
+                else:
+                    reached_eof = False
+                    break
+    except OSError as error:
+        return _fit_text(f"ERROR: 读取失败：{error}", max_chars)
+
     rel = resolved.relative_to(ws)
-    return f"[{rel} lines {off + 1}-{min(len(lines), off + lim)} / {len(lines)}]\n{chunk}"
+    end_line = off + len(selected)
+    total_tag = str(line_no) if reached_eof else f"{line_no}+"
+    header = f"[{rel} lines {off + 1}-{end_line} / {total_tag}]\n"
+    body = "\n".join(selected)
+    return _fit_text(header + body, max_chars)
 
 
-def _study_python(workspace_root: Path, code: object, *, timeout_s: float = 20.0, max_chars: int = 2400) -> str:
+def _read_bounded_stream(stream: object, max_bytes: int, on_overflow: Callable[[], None] | None = None) -> tuple[bytes, bool]:
+    buf = bytearray()
+    truncated = False
+    reader = getattr(stream, "read")
+    while True:
+        chunk = reader(4096)
+        if not chunk:
+            break
+        remaining = max_bytes - len(buf)
+        if remaining > 0:
+            buf.extend(chunk[:remaining])
+        if len(chunk) > remaining:
+            truncated = True
+            if on_overflow is not None:
+                on_overflow()
+            break
+    return bytes(buf), truncated
+
+
+def _kill_proc_group(proc: subprocess.Popen[bytes]) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+def _study_python(
+    workspace_root: Path,
+    code: object,
+    *,
+    timeout_s: float = 20.0,
+    max_chars: int = 2400,
+    memory_bytes: int = 512 * 1024 * 1024,
+) -> str:
+    """在 OS 级隔离（unshare -r -n + Linux Landlock + RLIMIT）子进程内执行只读 Python 统计脚本。"""
     src = str(code or "").strip()
     if not src:
-        return "ERROR: code 不能为空"
-    for pattern, label in _FORBIDDEN_CODE_PATTERNS:
-        if re.search(pattern, src, re.IGNORECASE):
-            return f"ERROR: 代码命中只读/安全限制（{label}），仅允许只读统计与聚合计算。"
+        return _fit_text("ERROR: code 不能为空", max_chars)
+
+    sandbox_ok, sandbox_reason = probe_python_sandbox()
+    if not sandbox_ok:
+        return _fit_text(f"ERROR: 当前环境缺少 OS 级隔离（{sandbox_reason}），已关闭 study_python。", max_chars)
+
+    unshare_bin = shutil.which("unshare")
+    if not unshare_bin:
+        return _fit_text("ERROR: 找不到 unshare，已关闭 study_python。", max_chars)
 
     ws = workspace_root.resolve()
-    with tempfile.TemporaryDirectory(prefix="watch-study-py-") as tmpdir:
-        tmp = Path(tmpdir)
-        boot_path = tmp / "_boot.py"
-        user_path = tmp / "_query.py"
-        boot_path.write_text(_SANDBOX_BOOTSTRAP, encoding="utf-8")
-        user_path.write_text(src, encoding="utf-8")
-        clean_env = {
-            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-            "HOME": tmpdir,
-            "TMPDIR": tmpdir,
-            "STUDY_WORKSPACE": str(ws),
-            "PYTHONUTF8": "1",
-        }
+    ro_dirs, ro_files = _build_readonly_whitelist(ws)
+    payload = json.dumps(
+        {
+            "workspace": str(ws),
+            "ro_dirs": ro_dirs,
+            "ro_files": ro_files,
+            "code": src,
+            "cpu_seconds": max(2, int(timeout_s)),
+            "mem_bytes": memory_bytes,
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+
+    clean_env = {
+        "PATH": "/usr/bin:/bin",
+        "PYTHONUTF8": "1",
+        "LC_ALL": "C.UTF-8",
+    }
+    max_stdout_bytes = max(16_384, max_chars * 4)
+    max_stderr_bytes = 8_192
+
+    try:
+        proc = subprocess.Popen(
+            [unshare_bin, "-r", "-n", sys.executable, "-I", "-c", _SANDBOX_RUNNER],
+            cwd="/",
+            env=clean_env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+    except OSError as error:
+        return _fit_text(f"ERROR: 无法启动隔离分析子进程：{error}", max_chars)
+
+    stdout_holder: list[tuple[bytes, bool]] = [(b"", False)]
+    stderr_holder: list[tuple[bytes, bool]] = [(b"", False)]
+    overflow_killed = threading.Event()
+
+    def _on_stdout_overflow() -> None:
+        overflow_killed.set()
+        _kill_proc_group(proc)
+
+    def _drain(stream: object, cap: int, holder: list[tuple[bytes, bool]], cb: Callable[[], None] | None) -> None:
         try:
-            proc = subprocess.run(
-                [sys.executable, "-I", str(boot_path), str(user_path)],
-                cwd=tmpdir,
-                env=clean_env,
-                capture_output=True,
-                text=True,
-                timeout=timeout_s,
-            )
+            holder[0] = _read_bounded_stream(stream, cap, cb)
+        except OSError:
+            pass
+
+    t_out = threading.Thread(target=_drain, args=(proc.stdout, max_stdout_bytes, stdout_holder, _on_stdout_overflow), daemon=True)
+    t_err = threading.Thread(target=_drain, args=(proc.stderr, max_stderr_bytes, stderr_holder, None), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    try:
+        assert proc.stdin is not None
+        try:
+            proc.stdin.write(payload)
+            proc.stdin.close()
+        except BrokenPipeError:
+            pass
+        proc.wait(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        _kill_proc_group(proc)
+        try:
+            proc.wait(timeout=2.0)
         except subprocess.TimeoutExpired:
-            return f"ERROR: 脚本超时（>{int(timeout_s)}s），请缩小扫描范围或加 SQL LIMIT/索引。"
-        except OSError as error:
-            return f"ERROR: 无法启动只读分析子进程：{error}"
+            pass
+        t_out.join(timeout=1.0)
+        t_err.join(timeout=1.0)
+        return _fit_text(f"ERROR: 脚本超时（>{int(timeout_s)}s），请缩小扫描范围或加 SQL LIMIT。", max_chars)
+    finally:
+        t_out.join(timeout=1.0)
+        t_err.join(timeout=1.0)
+        if proc.stdout is not None:
+            proc.stdout.close()
+        if proc.stderr is not None:
+            proc.stderr.close()
+
+    raw_out, out_trunc = stdout_holder[0]
+    raw_err, _ = stderr_holder[0]
+    out_text = raw_out.decode("utf-8", "replace").strip()
+    err_text = raw_err.decode("utf-8", "replace").strip()
+
+    if overflow_killed.is_set() and out_text:
+        return _fit_text(out_text, max_chars, suffix="\n…[truncated: 输出超出上限已中止，请仅打印聚合统计]")
 
     if proc.returncode != 0:
-        err_lines = [line.strip() for line in proc.stderr.splitlines() if line.strip()]
+        err_lines = [line.strip() for line in err_text.splitlines() if line.strip()]
         brief = " | ".join(err_lines[-3:]) if err_lines else f"exit_code={proc.returncode}"
-        return f"ERROR ({proc.returncode}): {brief[:400]}"
+        return _fit_text(f"ERROR ({proc.returncode}): {brief}", max_chars)
 
-    out = proc.stdout.strip()
-    if not out:
-        return "OK (no stdout)"
-    if len(out) > max_chars:
-        out = out[:max_chars] + "\n…[truncated: 请只打印精炼聚合表格与统计值，不要打印原始明细行]"
-    return out
+    if not out_text:
+        return _fit_text("OK (no stdout)", max_chars)
+    if out_trunc or len(out_text) > max_chars:
+        return _fit_text(out_text, max_chars, suffix="\n…[truncated: 请仅打印精炼聚合表与统计值]")
+    return out_text
 
 
 def _tool_def(name: str, description: str, properties: Mapping[str, object], required: Sequence[str] = ()) -> Mapping[str, object]:
@@ -688,63 +1244,78 @@ def _tool_def(name: str, description: str, properties: Mapping[str, object], req
     }
 
 
-STUDY_TOOLS: tuple[Mapping[str, object], ...] = (
-    _tool_def(
-        "study_read",
-        "只读分页读取工作区 watch/ 或 memory/ 下的文本文件。",
-        {
-            "path": {"type": "string", "description": "相对工作区或绝对路径（限 watch/ 与 memory/）"},
-            "offset": {"type": "integer", "description": "起始行号（0-based），默认 0"},
-            "limit": {"type": "integer", "description": "读取行数，最多 200，默认 100"},
-        },
-        ("path",),
-    ),
-    _tool_def(
-        "study_python",
-        "在无网只读沙箱中执行 Python 3 统计脚本（读取工作区 timeline/journal/events 与 plugin-data 只读 SQLite，计算对照组、分位数与反例）。请仅打印精炼统计表，输出上限 2400 字。",
-        {
-            "code": {"type": "string", "description": "只读 Python 3 脚本（内置变量 WORKSPACE 指向工作区根目录，SQLite 自动以只读模式打开）"},
-        },
-        ("code",),
-    ),
-    _tool_def(
-        "submit_pattern",
-        "校验并原子提交 1 条新增或修订的行为规律到 watch/patterns.md（每轮最多 1 条）。",
-        {
-            "pattern_id": {"type": "string", "description": "修订已有规律时填如 P001；新增留空由系统分配"},
-            "title": {"type": "string", "description": "简短标题（≤60字）"},
-            "status": {"type": "string", "enum": list(VALID_STATUSES)},
-            "kind": {"type": "string", "description": "类型，如 行为关联 / 时间分布 / 测量校准 / 策略分化"},
-            "recheck": {"type": "string", "description": "下次复验日期 YYYY-MM-DD"},
-            "scope": {"type": "string", "description": "适用情境与边界"},
-            "evidence": {"type": "string", "description": "观察窗口、独立样本量 n、对照组与核心数字"},
-            "limits": {"type": "string", "description": "数据缺口、采样粒度或口径限制"},
-            "counterexample": {"type": "string", "description": "最强反例（必须诚实填写，无则说明核查范围）"},
-            "alternatives": {"type": "string", "description": "至少 2 个竞争解释及区分方式"},
-            "impact": {"type": "string", "description": "可改变的未来判断或陪伴方式（不得制造无缘由推送）"},
-            "next_check": {"type": "string", "description": "下一次可证伪验证方案"},
-            "evidence_summary": {"type": "object", "description": "可选：精简 JSON 统计底表（≤32KB，仅存口径与汇总，严禁放聊天/定位原文）"},
-            "retire_id": {"type": "string", "description": "可选：若需归档某条失效/被替代旧规律，填其 ID 如 P002"},
-            "retire_reason": {"type": "string", "description": "归档理由"},
-        },
-        ("title", "status", "recheck", "scope", "evidence", "limits", "counterexample", "alternatives", "impact", "next_check"),
-    ),
-    _tool_def(
-        "finish_study",
-        "以无变化（no_change）或证据不足（inconclusive）合法结束本轮研究，不改 patterns.md。",
-        {
-            "outcome": {"type": "string", "enum": ["no_change", "inconclusive"]},
-            "summary": {"type": "string", "description": "简明说明核查了什么、为何无增量或证据不足"},
-        },
-        ("outcome", "summary"),
-    ),
+STUDY_READ_TOOL = _tool_def(
+    "study_read",
+    "只读分页读取工作区 watch/ 或 memory/ 下的非敏感文本文件。",
+    {
+        "path": {"type": "string", "description": "相对工作区或绝对路径（限 watch/ 与 memory/ 非敏感文件）"},
+        "offset": {"type": "integer", "description": "起始行号（0-based），默认 0"},
+        "limit": {"type": "integer", "description": "读取行数，最多 200，默认 100"},
+    },
+    ("path",),
 )
 
-FINALIZE_TOOLS: tuple[Mapping[str, object], ...] = STUDY_TOOLS[2:]
+STUDY_PYTHON_TOOL = _tool_def(
+    "study_python",
+    "在 OS 级无网只读隔离沙箱（unshare+Landlock+RLIMIT）中执行 Python 3 统计脚本，读取白名单只读数据源（timeline/journal/events 与 plugin-data 只读 SQLite）计算对照组、分位数与反例。请仅打印精炼聚合表。",
+    {
+        "code": {"type": "string", "description": "只读 Python 3 脚本（内置变量 WORKSPACE 指向工作区根目录，SQLite 自动以只读不可变模式打开）"},
+    },
+    ("code",),
+)
+
+SUBMIT_PATTERN_TOOL = _tool_def(
+    "submit_pattern",
+    "校验并原子提交 1 条新增或修订的行为规律到 watch/patterns.md（每轮最多 1 条）。",
+    {
+        "pattern_id": {"type": "string", "description": "修订已有活跃规律时填如 P001；新增留空由系统分配"},
+        "title": {"type": "string", "description": "简短标题（≤60字）"},
+        "status": {"type": "string", "enum": list(VALID_STATUSES)},
+        "kind": {"type": "string", "description": "类型，如 行为关联 / 时间分布 / 测量校准 / 策略分化"},
+        "recheck": {"type": "string", "description": "下次复验日期 YYYY-MM-DD"},
+        "scope": {"type": "string", "description": "适用情境与边界"},
+        "evidence": {"type": "string", "description": "观察窗口、独立样本量 n、对照组与核心数字"},
+        "limits": {"type": "string", "description": "数据缺口、采样粒度或口径限制"},
+        "counterexample": {"type": "string", "description": "最强反例（必须诚实填写，无则说明核查范围）"},
+        "alternatives": {"type": "string", "description": "至少 2 个竞争解释及区分方式"},
+        "impact": {"type": "string", "description": "可改变的未来判断或陪伴方式（不得制造无缘由推送）"},
+        "next_check": {"type": "string", "description": "下一次可证伪验证方案"},
+        "evidence_summary": {"type": "object", "description": "可选：精简 JSON 统计底表（≤32KB，仅存口径与汇总，严禁放聊天/定位原文）"},
+        "retire_id": {"type": "string", "description": "可选：若需归档某条失效/被替代的活跃旧规律，填其 ID 如 P002"},
+        "retire_reason": {"type": "string", "description": "归档理由"},
+    },
+    ("title", "status", "recheck", "scope", "evidence", "limits", "counterexample", "alternatives", "impact", "next_check"),
+)
+
+FINISH_STUDY_TOOL = _tool_def(
+    "finish_study",
+    "以无变化（no_change）或证据不足（inconclusive）合法结束本轮研究，不改 patterns.md。",
+    {
+        "outcome": {"type": "string", "enum": ["no_change", "inconclusive"]},
+        "summary": {"type": "string", "description": "简明说明核查了什么、为何无增量或证据不足"},
+    },
+    ("outcome", "summary"),
+)
+
+STUDY_TOOLS: tuple[Mapping[str, object], ...] = (
+    STUDY_READ_TOOL,
+    STUDY_PYTHON_TOOL,
+    SUBMIT_PATTERN_TOOL,
+    FINISH_STUDY_TOOL,
+)
+STUDY_TOOLS_NO_PYTHON: tuple[Mapping[str, object], ...] = (
+    STUDY_READ_TOOL,
+    SUBMIT_PATTERN_TOOL,
+    FINISH_STUDY_TOOL,
+)
+FINALIZE_TOOLS: tuple[Mapping[str, object], ...] = (
+    SUBMIT_PATTERN_TOOL,
+    FINISH_STUDY_TOOL,
+)
 
 
 def build_data_inventory(workspace_root: Path) -> str:
-    """扫描当前工作区可用的只读历史数据源，避免硬编码特定用户的私人应用或路径。"""
+    """扫描当前工作区可用的白名单只读历史数据源，避免硬编码特定用户的私人应用或路径。"""
     lines: list[str] = [f"工作区根目录（只读，Python 中可用 `WORKSPACE` 变量）：`{workspace_root}`"]
     watch_dir = workspace_root / "watch"
     for label, rel, glob_pat in (
@@ -786,6 +1357,11 @@ def _estimate_messages_tokens(messages: Sequence[Mapping[str, object]]) -> int:
     return max(1, chars // 3)
 
 
+def _estimate_reply_tokens(reply: StudyReply) -> int:
+    chars = len(reply.content) + sum(len(c.name) + len(_encode_args(c.arguments)) for c in reply.calls)
+    return max(1, chars // 3)
+
+
 async def run_study(
     *,
     watch_root: Path,
@@ -796,244 +1372,293 @@ async def run_study(
     budget: StudyBudget = StudyBudget(),
     requested_reasoning_effort: str | None = None,
     effective_reasoning_effort: str | None = None,
+    python_sandbox_probe: Callable[[], tuple[bool, str]] | None = None,
 ) -> StudyResult:
-    """在硬预算、无网只读隔离边界内跑完一轮跨源行为研究并提交结构化成果。"""
+    """在硬预算、OS 只读禁网隔离边界与提交临界区一致性保护下跑完一轮跨源行为研究。"""
     workspace_root = watch_root.parent
+    probe_fn = python_sandbox_probe or probe_python_sandbox
+    python_ok, python_reason = await asyncio.to_thread(probe_fn)
+
+    initial_user = user_prompt
+    if not python_ok:
+        initial_user += f"\n\n[系统说明] 当前运行环境缺少 OS 级隔离（{python_reason}），`study_python` 已关闭；请仅用 `study_read` 核查并在证据不足时以 `finish_study(inconclusive)` 结束。"
+
     messages: list[Mapping[str, object]] = [
         {"role": "system", "content": system_prompt},
-        {"role": "user", "content": user_prompt},
+        {"role": "user", "content": initial_user},
     ]
     t0 = time.monotonic()
+    deadline = t0 + budget.max_wall_seconds
     model_calls = 0
     query_calls = 0
     total_tool_chars = 0
     input_tokens = 0
     output_tokens = 0
     used_model = ""
+    actual_effort = effective_reasoning_effort
     tool_actions: list[str] = []
+    finalize_notified = False
+    normal_tools = STUDY_TOOLS if python_ok else STUDY_TOOLS_NO_PYTHON
 
-    try:
-        async with asyncio.timeout(budget.max_wall_seconds):
-            for step in range(1, budget.max_model_calls + 1):
-                remaining = budget.max_model_calls - step
-                finalize_only = (
-                    step >= budget.max_model_calls - 1
-                    or query_calls >= budget.max_query_calls
-                    or total_tool_chars >= budget.max_total_tool_chars
-                    or input_tokens >= int(budget.max_input_tokens * 0.85)
-                )
-                if finalize_only:
-                    messages.append({
-                        "role": "user",
-                        "content": (
-                            "[系统预算收口] 查数预算已满，不再允许继续查询。请立即基于已获得的可复现数据，"
-                            "调用 `submit_pattern` 提交 1 条严谨规律，或调用 `finish_study` 以 no_change/inconclusive 结束。"
-                        ),
-                    })
-                elif step == max(2, budget.max_model_calls - 4):
-                    messages.append({
-                        "role": "user",
-                        "content": f"[系统提示] 剩余最多 {remaining} 步模型调用，请尽快完成反例校验并收口提交。",
-                    })
-
-                if input_tokens >= budget.max_input_tokens and not finalize_only:
-                    return StudyResult(
-                        status="budget_exhausted",
-                        outcome="inconclusive",
-                        changed_files=[],
-                        tool_actions=tool_actions,
-                        pattern_ids=[],
-                        model=used_model,
-                        requested_reasoning_effort=requested_reasoning_effort,
-                        effective_reasoning_effort=effective_reasoning_effort,
-                        model_calls=model_calls,
-                        query_calls=query_calls,
-                        input_tokens=input_tokens,
-                        output_tokens=output_tokens,
-                        stop_reason="input_token_budget",
-                        summary="达到单轮输入 token 预算上限，未改动规律本。",
-                    )
-
-                active_tools = FINALIZE_TOOLS if finalize_only else STUDY_TOOLS
-                reply = await complete(messages, active_tools, budget.max_output_tokens_per_call)
-                model_calls += 1
-                if reply.model:
-                    used_model = reply.model
-                if reply.usage is not None:
-                    input_tokens += int(reply.usage.input_tokens or 0)
-                    output_tokens += int(reply.usage.output_tokens or 0)
-                else:
-                    input_tokens += _estimate_messages_tokens(messages)
-                    output_tokens += max(1, len(reply.content) // 3)
-
-                if not reply.calls:
-                    if finalize_only:
-                        return StudyResult(
-                            status="complete",
-                            outcome="inconclusive",
-                            changed_files=[],
-                            tool_actions=tool_actions,
-                            pattern_ids=[],
-                            model=used_model,
-                            requested_reasoning_effort=requested_reasoning_effort,
-                            effective_reasoning_effort=effective_reasoning_effort,
-                            model_calls=model_calls,
-                            query_calls=query_calls,
-                            input_tokens=input_tokens,
-                            output_tokens=output_tokens,
-                            stop_reason="text_only_finalize",
-                            summary=(reply.content or "本轮未提交规律变更。")[:200],
-                        )
-                    messages.append({"role": "assistant", "content": reply.content or "…"})
-                    messages.append({
-                        "role": "user",
-                        "content": "请调用工具继续统计分析，或调用 submit_pattern / finish_study 正式收口。",
-                    })
-                    continue
-
-                messages.append({
-                    "role": "assistant",
-                    "content": reply.content,
-                    "tool_calls": [
-                        {
-                            "id": call.id,
-                            "type": "function",
-                            "function": {"name": call.name, "arguments": _encode_args(call.arguments)},
-                        }
-                        for call in reply.calls
-                    ],
-                })
-
-                for call in reply.calls:
-                    args = call.arguments
-                    if isinstance(args, str):
-                        result_text = "ERROR: 参数不是合法 JSON，请修正后重试。"
-                    elif call.name == "study_read":
-                        if finalize_only or query_calls >= budget.max_query_calls:
-                            result_text = "ERROR: 查数配额已用尽，请直接调用 submit_pattern 或 finish_study。"
-                        else:
-                            query_calls += 1
-                            tool_actions.append("study_read")
-                            result_text = await asyncio.to_thread(
-                                _study_read,
-                                workspace_root,
-                                args.get("path"),
-                                args.get("offset", 0),
-                                args.get("limit", 100),
-                                budget.max_tool_output_chars,
-                            )
-                    elif call.name == "study_python":
-                        if finalize_only or query_calls >= budget.max_query_calls:
-                            result_text = "ERROR: 查数配额已用尽，请直接调用 submit_pattern 或 finish_study。"
-                        else:
-                            query_calls += 1
-                            tool_actions.append("study_python")
-                            result_text = await asyncio.to_thread(
-                                _study_python,
-                                workspace_root,
-                                args.get("code"),
-                                timeout_s=budget.python_timeout_seconds,
-                                max_chars=budget.max_tool_output_chars,
-                            )
-                    elif call.name == "submit_pattern":
-                        ok, msg, changed_rels, pid = await asyncio.to_thread(
-                            commit_pattern, watch_root, now.date(), args
-                        )
-                        if ok:
-                            tool_actions.append(f"submit_pattern:{pid}")
-                            return StudyResult(
-                                status="complete",
-                                outcome="updated",
-                                changed_files=changed_rels,
-                                tool_actions=tool_actions,
-                                pattern_ids=[pid],
-                                model=used_model,
-                                requested_reasoning_effort=requested_reasoning_effort,
-                                effective_reasoning_effort=effective_reasoning_effort,
-                                model_calls=model_calls,
-                                query_calls=query_calls,
-                                input_tokens=input_tokens,
-                                output_tokens=output_tokens,
-                                stop_reason="submitted",
-                                summary=msg,
-                            )
-                        result_text = f"ERROR: {msg}"
-                    elif call.name == "finish_study":
-                        out_kind = str(args.get("outcome") or "inconclusive")
-                        if out_kind not in ("no_change", "inconclusive"):
-                            out_kind = "inconclusive"
-                        summary = _clean_field(args.get("summary") or "本轮无实质更新", 200)
-                        tool_actions.append(f"finish_study:{out_kind}")
-                        return StudyResult(
-                            status="complete",
-                            outcome=cast(Literal["no_change", "inconclusive"], out_kind),
-                            changed_files=[],
-                            tool_actions=tool_actions,
-                            pattern_ids=[],
-                            model=used_model,
-                            requested_reasoning_effort=requested_reasoning_effort,
-                            effective_reasoning_effort=effective_reasoning_effort,
-                            model_calls=model_calls,
-                            query_calls=query_calls,
-                            input_tokens=input_tokens,
-                            output_tokens=output_tokens,
-                            stop_reason=out_kind,
-                            summary=summary,
-                        )
-                    else:
-                        result_text = f"ERROR: 不允许调用未授权工具 {call.name}"
-
-                    total_tool_chars += len(result_text)
-                    messages.append({"role": "tool", "tool_call_id": call.id, "content": result_text})
-
-            return StudyResult(
-                status="budget_exhausted",
-                outcome="inconclusive",
-                changed_files=[],
-                tool_actions=tool_actions,
-                pattern_ids=[],
-                model=used_model,
-                requested_reasoning_effort=requested_reasoning_effort,
-                effective_reasoning_effort=effective_reasoning_effort,
-                model_calls=model_calls,
-                query_calls=query_calls,
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
-                stop_reason="max_model_calls",
-                summary=f"达到最大步数（{budget.max_model_calls} 步，耗时 {round(time.monotonic() - t0, 1)}s）未提交变更。",
-            )
-    except TimeoutError:
+    def _make_result(
+        status: Literal["complete", "budget_exhausted", "timeout", "error"],
+        outcome: Literal["updated", "no_change", "inconclusive", "error"],
+        stop_reason: str,
+        summary: str,
+        *,
+        changed_files: list[str] | None = None,
+        pattern_ids: list[str] | None = None,
+    ) -> StudyResult:
         return StudyResult(
-            status="timeout",
-            outcome="inconclusive",
-            changed_files=[],
+            status=status,
+            outcome=outcome,
+            changed_files=changed_files or [],
             tool_actions=tool_actions,
-            pattern_ids=[],
+            pattern_ids=pattern_ids or [],
             model=used_model,
             requested_reasoning_effort=requested_reasoning_effort,
-            effective_reasoning_effort=effective_reasoning_effort,
+            effective_reasoning_effort=actual_effort,
             model_calls=model_calls,
             query_calls=query_calls,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
-            stop_reason="wall_timeout",
-            summary=f"研究执行超过 {int(budget.max_wall_seconds)}s 超时中止，未改动规律本。",
+            stop_reason=stop_reason,
+            summary=summary,
+        )
+
+    try:
+        for step in range(1, budget.max_model_calls + 1):
+            remaining_wall = deadline - time.monotonic()
+            if remaining_wall <= 0:
+                return _make_result(
+                    "timeout",
+                    "inconclusive",
+                    "wall_timeout",
+                    f"研究执行超过 {int(budget.max_wall_seconds)}s 墙钟上限中止，未改动规律本。",
+                )
+
+            # 独立硬输入 token 预算拦截（绝不因 finalize_only 变为不可达）
+            est_next = _estimate_messages_tokens(messages)
+            if input_tokens >= budget.max_input_tokens or (model_calls > 0 and input_tokens + est_next > budget.max_input_tokens):
+                return _make_result(
+                    "budget_exhausted",
+                    "inconclusive",
+                    "input_token_budget",
+                    f"达到单轮输入 token 硬预算（已用 {input_tokens} / 上限 {budget.max_input_tokens}），未改动规律本。",
+                )
+
+            remaining_steps = budget.max_model_calls - step
+            finalize_only = (
+                step >= budget.max_model_calls - 1
+                or query_calls >= budget.max_query_calls
+                or total_tool_chars >= budget.max_total_tool_chars
+                or input_tokens >= int(budget.max_input_tokens * 0.85)
+                or (model_calls > 0 and input_tokens + est_next * 2 > budget.max_input_tokens)
+            )
+            if finalize_only and not finalize_notified:
+                finalize_notified = True
+                messages.append({
+                    "role": "user",
+                    "content": (
+                        "[系统预算收口] 查数或 token 预算已接近上限，不再允许继续查询。请立即基于已获得的可复现数据，"
+                        "调用 `submit_pattern` 提交 1 条严谨规律，或调用 `finish_study` 以 no_change/inconclusive 结束。"
+                    ),
+                })
+                est_next = _estimate_messages_tokens(messages)
+                if model_calls > 0 and input_tokens + est_next > budget.max_input_tokens:
+                    return _make_result(
+                        "budget_exhausted",
+                        "inconclusive",
+                        "input_token_budget",
+                        f"收口预计超出输入 token 硬预算（已用 {input_tokens} + 预计 {est_next} > {budget.max_input_tokens}），未改动规律本。",
+                    )
+            elif not finalize_only and step == max(2, budget.max_model_calls - 4):
+                messages.append({
+                    "role": "user",
+                    "content": f"[系统提示] 剩余最多 {remaining_steps} 步模型调用，请尽快完成反例校验并收口提交。",
+                })
+
+            active_tools = FINALIZE_TOOLS if finalize_only else normal_tools
+            call_timeout = min(budget.model_call_timeout_seconds, remaining_wall)
+            try:
+                async with asyncio.timeout(call_timeout):
+                    reply = await complete(messages, active_tools, budget.max_output_tokens_per_call)
+            except TimeoutError:
+                if time.monotonic() >= deadline - 0.5:
+                    return _make_result(
+                        "timeout",
+                        "inconclusive",
+                        "wall_timeout",
+                        f"研究执行超过 {int(budget.max_wall_seconds)}s 墙钟上限中止，未改动规律本。",
+                    )
+                return _make_result(
+                    "timeout",
+                    "inconclusive",
+                    "model_call_timeout",
+                    f"第 {step} 步单次模型请求超时（>{int(call_timeout)}s），未改动规律本。",
+                )
+
+            model_calls += 1
+            if reply.model:
+                used_model = reply.model
+            if reply.reasoning_effort is not None:
+                actual_effort = reply.reasoning_effort
+
+            rep_in = (
+                int(reply.usage.input_tokens)
+                if reply.usage is not None and reply.usage.input_tokens is not None and reply.usage.input_tokens > 0
+                else est_next
+            )
+            rep_out = (
+                int(reply.usage.output_tokens)
+                if reply.usage is not None and reply.usage.output_tokens is not None and reply.usage.output_tokens > 0
+                else _estimate_reply_tokens(reply)
+            )
+            input_tokens += rep_in
+            output_tokens += rep_out
+
+            if not reply.calls:
+                if finalize_only:
+                    return _make_result(
+                        "complete",
+                        "inconclusive",
+                        "text_only_finalize",
+                        (reply.content or "本轮未提交规律变更。")[:200],
+                    )
+                messages.append({"role": "assistant", "content": reply.content or "…"})
+                messages.append({
+                    "role": "user",
+                    "content": "请调用工具继续统计分析，或调用 submit_pattern / finish_study 正式收口。",
+                })
+                continue
+
+            messages.append({
+                "role": "assistant",
+                "content": reply.content,
+                "tool_calls": [
+                    {
+                        "id": call.id,
+                        "type": "function",
+                        "function": {"name": call.name, "arguments": _encode_args(call.arguments)},
+                    }
+                    for call in reply.calls
+                ],
+            })
+
+            for call in reply.calls:
+                args = call.arguments
+                if isinstance(args, str):
+                    result_text = _fit_text("ERROR: 参数不是合法 JSON，请修正后重试。", budget.max_tool_output_chars)
+                elif call.name == "study_read":
+                    rem_chars = budget.max_total_tool_chars - total_tool_chars
+                    if finalize_only or query_calls >= budget.max_query_calls or rem_chars <= 0:
+                        result_text = "ERROR: 查数或输出字符配额已用尽，请直接调用 submit_pattern 或 finish_study。"
+                    elif time.monotonic() >= deadline:
+                        return _make_result(
+                            "timeout",
+                            "inconclusive",
+                            "wall_timeout",
+                            f"研究执行超过 {int(budget.max_wall_seconds)}s 墙钟上限中止，未改动规律本。",
+                        )
+                    else:
+                        query_calls += 1
+                        tool_actions.append("study_read")
+                        call_cap = min(budget.max_tool_output_chars, rem_chars)
+                        result_text = await asyncio.to_thread(
+                            _study_read,
+                            workspace_root,
+                            args.get("path"),
+                            args.get("offset", 0),
+                            args.get("limit", 100),
+                            call_cap,
+                        )
+                        result_text = _fit_text(result_text, call_cap)
+                elif call.name == "study_python":
+                    rem_chars = budget.max_total_tool_chars - total_tool_chars
+                    if not python_ok:
+                        result_text = f"ERROR: 当前环境缺少 OS 级隔离（{python_reason}），已关闭 study_python。"
+                    elif finalize_only or query_calls >= budget.max_query_calls or rem_chars <= 0:
+                        result_text = "ERROR: 查数或输出字符配额已用尽，请直接调用 submit_pattern 或 finish_study。"
+                    elif time.monotonic() >= deadline:
+                        return _make_result(
+                            "timeout",
+                            "inconclusive",
+                            "wall_timeout",
+                            f"研究执行超过 {int(budget.max_wall_seconds)}s 墙钟上限中止，未改动规律本。",
+                        )
+                    else:
+                        query_calls += 1
+                        tool_actions.append("study_python")
+                        call_cap = min(budget.max_tool_output_chars, rem_chars)
+                        py_timeout = min(budget.python_timeout_seconds, max(1.0, deadline - time.monotonic()))
+                        result_text = await asyncio.to_thread(
+                            _study_python,
+                            workspace_root,
+                            args.get("code"),
+                            timeout_s=py_timeout,
+                            max_chars=call_cap,
+                            memory_bytes=budget.python_memory_bytes,
+                        )
+                        result_text = _fit_text(result_text, call_cap)
+                elif call.name == "submit_pattern":
+                    if time.monotonic() >= deadline:
+                        return _make_result(
+                            "timeout",
+                            "inconclusive",
+                            "wall_timeout",
+                            f"提交前已超过 {int(budget.max_wall_seconds)}s 墙钟上限，未改动规律本。",
+                        )
+                    # 提交临界区：一旦进入磁盘提交，必须等提交线程完整结束并如实落账，杜绝“报 timeout 但后台落盘”。
+                    commit_task = asyncio.create_task(asyncio.to_thread(commit_pattern, watch_root, now.date(), args))
+                    try:
+                        ok, msg, changed_rels, pid = await asyncio.shield(commit_task)
+                    except asyncio.CancelledError:
+                        # 即使外层取消，也先等已进入的临界区提交落定再向上传播或回报真实状态
+                        try:
+                            await commit_task
+                        except Exception:
+                            pass
+                        raise
+                    if ok:
+                        tool_actions.append(f"submit_pattern:{pid}")
+                        return _make_result(
+                            "complete",
+                            "updated",
+                            "submitted",
+                            msg,
+                            changed_files=changed_rels,
+                            pattern_ids=[pid],
+                        )
+                    result_text = _fit_text(f"ERROR: {msg}", budget.max_tool_output_chars)
+                elif call.name == "finish_study":
+                    out_kind = str(args.get("outcome") or "inconclusive")
+                    if out_kind not in ("no_change", "inconclusive"):
+                        out_kind = "inconclusive"
+                    summary = _clean_field(args.get("summary") or "本轮无实质更新", 200)
+                    tool_actions.append(f"finish_study:{out_kind}")
+                    return _make_result(
+                        "complete",
+                        cast(Literal["no_change", "inconclusive"], out_kind),
+                        out_kind,
+                        summary,
+                    )
+                else:
+                    result_text = _fit_text(f"ERROR: 不允许调用未授权工具 {call.name}", budget.max_tool_output_chars)
+
+                total_tool_chars += len(result_text)
+                messages.append({"role": "tool", "tool_call_id": call.id, "content": result_text})
+
+        return _make_result(
+            "budget_exhausted",
+            "inconclusive",
+            "max_model_calls",
+            f"达到最大步数（{budget.max_model_calls} 步，耗时 {round(time.monotonic() - t0, 1)}s）未提交变更。",
         )
     except Exception as error:
         logger.exception("[watch/study] 研究执行器异常")
-        return StudyResult(
-            status="error",
-            outcome="error",
-            changed_files=[],
-            tool_actions=tool_actions,
-            pattern_ids=[],
-            model=used_model,
-            requested_reasoning_effort=requested_reasoning_effort,
-            effective_reasoning_effort=effective_reasoning_effort,
-            model_calls=model_calls,
-            query_calls=query_calls,
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-            stop_reason=type(error).__name__,
-            summary=f"执行异常：{error}"[:200],
+        return _make_result(
+            "error",
+            "error",
+            type(error).__name__,
+            f"执行异常：{error}"[:200],
         )

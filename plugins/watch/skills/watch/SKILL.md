@@ -185,8 +185,9 @@ description: 你在后台的主动能力。用户说到"以后"的事时先读�
   - `name`：与文件名一致（仅小写字母、数字、`-`、`_`）。
   - `label`：面板展示名称。
   - `schedule`：支持 `daily HH:MM`、`daily review_at-30m`、`every 6h`、`every 30m`、`after:<loop名>` 或 `manual`。
-  - `enabled`：`true` / `false`。
-  - `context`：按需声明上下文切片（`talk`、`state`、`trail`、`inbox`、`notes`、`orders`、`questions`、`ledger`、`stream_stats`、`expiring`、`side`、`journal`）。
+  - `enabled`：`true` / `false`。内置 `study` 默认 `enabled: false`、`schedule: manual`，在工作区放 `watch/loops/study.md` 写简写 frontmatter（可省略正文，自动继承内置正文与 `reasoning_effort: high`）即可启用；`study` 不进入每日自动链与手动 `loops` 全链，且当 `review_at=off` 时其所有自动调度均不触发（仅允许显式手动触发）。
+  - `reasoning_effort`：可选 `low` / `medium` / `high` / `xhigh` / `inherit`（`inherit` 用于取消内置覆写；目标模型不支持时自动安全回退）。
+  - `context`：按需声明上下文切片（`talk`、`state`、`trail`、`inbox`、`notes`、`orders`、`questions`、`patterns`、`ledger`、`stream_stats`、`expiring`、`side`、`journal`）。
   - `expires`：可选 `YYYY-MM-DD`，省略即永久 Loop。
 - **大粒度正交原则**：面向单一对象、某台设备或单个频道的监控/提醒放进 `watch/WATCH.md` 或来源脚本，不另建微 Loop；仅在存在跨对象的系统级正交职能缺口时才新建永久 Loop。
 - **客观运行账本**：`watch/loop_ledger.md` 由系统纯代码维护各 Loop 近 14 次运行成功率、耗时、有效产出与连续空转次数，供最后执行的 `meta` 回合做剪枝与校准依据。
