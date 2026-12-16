@@ -94,12 +94,20 @@ class Scene:
     root: str
     trail: str
     questions: int = 0
+    guidance: str = ""
 
 
 def _scene(scene: Scene) -> str:
-    return "\n\n".join((
+    parts: list[str] = [
         f"现在：{scene.now:%Y-%m-%d %H:%M}（周{'一二三四五六日'[scene.now.weekday()]}）",
         "用户当前状态：\n" + scene.state,
+    ]
+    if scene.guidance:
+        parts.append(
+            "当前生效的判断与开口规则（优先级：用户明确要求与紧急事项 > 当下新鲜事实 > 已验证历史规律）：\n"
+            + scene.guidance
+        )
+    parts.extend((
         "你和用户最近的对话（从旧到新）：\n" + scene.talk,
         scene.stats,
         f"待看列表 watch/inbox.md 有 {scene.inbox} 条；你的便签 watch/notes.md 有 {scene.notes} 行；没想明白的事 watch/questions.md 有 {scene.questions} 条。",
@@ -107,6 +115,7 @@ def _scene(scene: Scene) -> str:
         f"这里说到的 watch/ 和 memory/ 都在 {scene.root} 下。改文件、跑命令时写完整路径，相对路径会落到别处。",
         _FREEDOM.format(channel=scene.channel, chat_id=scene.chat_id),
     ))
+    return "\n\n".join(parts)
 
 
 # 事件触发的唤醒：给出值班员的理由和事件全文（截断），其余由主 Agent 自己读。
@@ -152,7 +161,7 @@ _QUESTION = """没有事件在催你。你留在 watch/questions.md 里的一个
    - 答上了：你亲眼看到了分得出两头的东西，或者他自己说过。把这一行行首的日期换成 `[中]` 或 `[不中]`（保留 `[猜]` 等种类标签，和你押的相反就是 `[不中]`，同样是答上了），不要删掉它，系统靠这个标记数你押得准不准；结果写进记忆里它该在的专题，带上依据；记忆、嘱托里照原来的猜法写的话一并改掉。
    - 还答不上：把行首的日期改成你认为会有新东西的那一天，行尾补一句这回看了哪里、在等什么。日子你自己定，按这件事的节奏；已经回来看过几回还是没有新东西，就该想想是不是放下。
    - 够不着。只有两条都满足才去问他：换了办法也看不到，而且两种答案会让你之后做的事不一样（说得出各自怎么不一样）。满足，就在 WATCH.md 的「叫醒我」留一行，定一个他有空的时间，写清到时候问哪一句，这一行的日期改到那之后；不满足，把这一行删掉。
-   没看到分得出两头的东西，不要因为押了某一头就当作答上；只看到和依据同一类的东西，不算新的。一件有期限的事占着他的那段日子里看到的反常，不算他变了：把日期改到那段过去之后。
+   没看到分得出两头的东西，不要因为押了某一头就当作答上；只看到和依据同一类的东西，不算新的。一件有期限的事占着他的那段日子里看到的反常，不算他变了：把日期改到那段过去之后。若这一行关联了 `watch/patterns.md` 的研究规律（如 `P003`），本次只记录事实与反例，不因单次押中就把整条研究假设直接晋升为长期记忆；研究证据不足时也不要专门去问用户。
 
 """ + _FILES
 
@@ -299,6 +308,7 @@ def loop_prompt(
     inbox_text: str = "",
     notes_text: str = "",
     questions_text: str = "",
+    patterns_text: str = "",
     journal_text: str = "",
     journal_label: str = "",
     manual: bool = False,
@@ -332,7 +342,7 @@ def loop_prompt(
     if "ledger" in ctx and ledger:
         parts.append("Loop 客观运行账本（watch/loop_ledger.md，已附完整当前内容，无需重读）：\n" + ledger)
     if "orders" in ctx and orders:
-        parts.append("当前嘱托（watch/WATCH.md，已附当前内容，仅需修改定位时再重读）：\n" + orders)
+        parts.append("当前嘱托（watch/WATCH.md；如末尾标注已截断，修改前请读完整原文）：\n" + orders)
     if "expiring" in ctx and expiring:
         parts.append("将要到期的嘱托（三天内）：\n" + "\n".join(expiring))
     if "inbox" in ctx:
@@ -350,6 +360,8 @@ def loop_prompt(
             parts.append("开放问题与自测账本（watch/questions.md，已附当前内容，仅需修改定位时再重读）：\n" + questions_text)
         elif scene.questions:
             parts.append(f"开放问题账本（watch/questions.md）当前有 {scene.questions} 条。")
+    if "patterns" in ctx and patterns_text:
+        parts.append("行为规律研究记录（watch/patterns.md，优先级低于用户明确要求与当下新鲜事实）：\n" + patterns_text)
     if "side" in ctx and side:
         parts.append("近期跨源并排摘要：\n" + side)
     if "journal" in ctx and journal_text:

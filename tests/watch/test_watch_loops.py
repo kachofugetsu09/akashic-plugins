@@ -30,9 +30,13 @@ CST = timezone(timedelta(hours=8))
 def test_load_builtin_loops_order_and_fields(tmp_path: Path) -> None:
     specs, warnings = loops.load_loops(tmp_path, date(2026, 12, 14))
     assert not warnings
-    assert [s.name for s in specs] == ["curate", "explore", "memory", "meta"]
-    assert all(s.source == "builtin" and s.enabled and s.body for s in specs)
+    assert [s.name for s in specs] == ["curate", "explore", "memory", "meta", "study"]
+    assert all(s.source == "builtin" and s.body for s in specs)
     by_name = {s.name: s for s in specs}
+    assert all(by_name[n].enabled for n in ("curate", "explore", "memory", "meta"))
+    assert by_name["study"].enabled is False
+    assert by_name["study"].schedule == "manual"
+    assert by_name["study"].reasoning_effort == "high"
     assert by_name["curate"].schedule == "daily review_at-30m"
     assert by_name["explore"].schedule == "after:curate"
     assert by_name["memory"].schedule == "after:explore"
@@ -42,6 +46,10 @@ def test_load_builtin_loops_order_and_fields(tmp_path: Path) -> None:
     assert "journal" in by_name["memory"].context
     assert "journal" in by_name["meta"].context
     assert "questions" in by_name["meta"].context
+    assert "patterns" in by_name["study"].context
+    assert "patterns" in by_name["explore"].context
+    assert "patterns" in by_name["memory"].context
+    assert "patterns" in by_name["meta"].context
 
 
 def test_override_custom_corrupt_disable_shorthand_and_expiry(tmp_path: Path) -> None:
@@ -477,11 +485,11 @@ async def test_watch_loop_tool_list_status_run_and_guards(
     rt = Runtime(ctx, cfg)  # type: ignore[arg-type]
     tool = WatchLoopTool(rt, cfg)
 
-    # list 返回 4 个内置 Loop 及正确顺序
+    # list 返回 5 个内置 Loop 及正确顺序（含默认关闭的 study）
     res_list = await tool.invoke("k1", {"action": "list"})
     assert res_list.outcome == "success"
     data_list = json.loads(str(res_list.parts[0].value))
-    assert [item["name"] for item in data_list["loops"]] == ["curate", "explore", "memory", "meta"]
+    assert [item["name"] for item in data_list["loops"]] == ["curate", "explore", "memory", "meta", "study"]
     assert data_list["busy"] is False
 
     # 后台值班会话内禁止递归触发 run

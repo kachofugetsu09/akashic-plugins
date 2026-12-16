@@ -6,7 +6,7 @@ import logging
 import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Literal
@@ -16,7 +16,7 @@ from .events import read_day
 logger = logging.getLogger(__name__)
 
 BUILTIN_DIR = Path(__file__).resolve().parent / "loops"
-BUILTIN_ORDER = ("curate", "explore", "memory", "meta")
+BUILTIN_ORDER = ("curate", "explore", "memory", "meta", "study")
 RESERVED_NAMES = frozenset({"wake", "review", "dream", "inbox", "question", "loops"})
 VALID_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 CLOCK_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
@@ -35,13 +35,23 @@ VALID_CONTEXTS = frozenset({
     "notes",
     "orders",
     "questions",
+    "patterns",
     "ledger",
     "stream_stats",
     "expiring",
     "side",
     "journal",
 })
-VALID_FRONTMATTER_KEYS = frozenset({"name", "label", "schedule", "enabled", "context", "expires"})
+VALID_FRONTMATTER_KEYS = frozenset({
+    "name",
+    "label",
+    "schedule",
+    "enabled",
+    "context",
+    "expires",
+    "reasoning_effort",
+})
+VALID_REASONING_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "inherit"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,6 +65,7 @@ class LoopSpec:
     source: Literal["builtin", "override", "custom"]
     path: Path
     expires: str | None = None
+    reasoning_effort: str | None = None
 
 
 def _strip_quotes(value: str) -> str:
@@ -150,10 +161,10 @@ def parse_loop_file(
 
     body = "\n".join(lines[end_idx + 1 :]).strip()
     if not body:
-        if enabled:
-            return None, "正文为空"
         if builtin_fallback is not None:
             body = builtin_fallback.body
+        elif enabled:
+            return None, "正文为空"
 
     label = _strip_quotes(meta.get("label", "")) or (builtin_fallback.label if builtin_fallback else stem)
 
@@ -186,6 +197,16 @@ def parse_loop_file(
             return None, f"expires 不是 YYYY-MM-DD：{exp_text}"
         expires = exp_text
 
+    reasoning_effort: str | None = builtin_fallback.reasoning_effort if builtin_fallback is not None else None
+    if "reasoning_effort" in meta:
+        raw_effort = _strip_quotes(meta["reasoning_effort"]).strip().lower()
+        if not raw_effort or raw_effort == "inherit":
+            reasoning_effort = None
+        elif raw_effort in VALID_REASONING_EFFORTS:
+            reasoning_effort = raw_effort
+        else:
+            return None, f"reasoning_effort 无效：{raw_effort}"
+
     return LoopSpec(
         name=stem,
         label=label,
@@ -196,6 +217,7 @@ def parse_loop_file(
         source=source,
         path=path,
         expires=expires,
+        reasoning_effort=reasoning_effort,
     ), None
 
 
@@ -287,17 +309,7 @@ def load_loops(
                     warnings.append(f"工作区覆写 {spec.name} 已于 {spec.expires} 过期，已恢复内置默认")
                     continue
                 warnings.append(f"工作区 loop {spec.name} 已于 {spec.expires} 过期，已自动停用")
-                specs[spec.name] = LoopSpec(
-                    name=spec.name,
-                    label=spec.label,
-                    schedule=spec.schedule,
-                    enabled=False,
-                    context=spec.context,
-                    body=spec.body,
-                    source=spec.source,
-                    path=spec.path,
-                    expires=spec.expires,
-                )
+                specs[spec.name] = replace(spec, enabled=False)
                 continue
             specs[spec.name] = spec
 
@@ -324,17 +336,7 @@ def load_loops(
                 msg = f"工作区 loop {name}（schedule: {cur_spec.schedule}）形成 after 依赖环，已自动停用"
                 warnings.append(msg)
                 logger.warning("[watch/loops] %s", msg)
-                specs[name] = LoopSpec(
-                    name=cur_spec.name,
-                    label=cur_spec.label,
-                    schedule="manual",
-                    enabled=False,
-                    context=cur_spec.context,
-                    body=cur_spec.body,
-                    source=cur_spec.source,
-                    path=cur_spec.path,
-                    expires=cur_spec.expires,
-                )
+                specs[name] = replace(cur_spec, schedule="manual", enabled=False)
                 disabled_any = True
         if not disabled_any:
             break
@@ -463,6 +465,8 @@ def due_loops(
         s = spec.schedule.strip().lower()
         if s == "manual":
             continue
+        if spec.name == "study" and review_at == "off":
+            continue
         if s.startswith("daily "):
             if loop_days.get(spec.name) == today:
                 continue
@@ -548,6 +552,8 @@ def record_loop_run(
     session_id: str,
     run_id: str = "",
     tool_actions: Sequence[str] = (),
+    effective: bool | None = None,
+    extra: Mapping[str, object] | None = None,
 ) -> None:
     """记录单次 Loop 运行的纯客观指标，每个 Loop 仅保留最近 14 条。"""
     actions = list(tool_actions)
@@ -558,13 +564,17 @@ def record_loop_run(
         "duration_s": round(max(0.0, duration_s), 1),
         "changed": list(changed_files),
         "pushed": pushed,
-        "effective": bool(changed_files or actions or pushed),
+        "effective": bool(changed_files or actions or pushed) if effective is None else bool(effective),
         "session": session_id,
     }
     if actions:
         entry["tool_actions"] = actions
     if run_id:
         entry["run_id"] = run_id
+    if extra:
+        for key, value in extra.items():
+            if key not in entry:
+                entry[key] = value
     bucket = list(runs.get(name) or [])
     bucket.append(entry)
     runs[name] = bucket[-RUN_HISTORY_KEEP:]

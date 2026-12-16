@@ -165,7 +165,14 @@ class Files:
 
     def __init__(self, workspace: Path, roots: Sequence[str]) -> None:
         self._workspace = workspace.resolve()
-        self._roots = tuple((self._workspace / root).resolve() for root in roots)
+        valid_roots: list[Path] = []
+        for root in roots:
+            cand = (self._workspace / root).resolve()
+            if cand == self._workspace or self._workspace in cand.parents:
+                valid_roots.append(cand)
+            else:
+                logger.warning("[watch] 忽略越出工作区边界的授权目录：%s -> %s", root, cand)
+        self._roots = tuple(valid_roots)
 
     def _resolve(self, value: object) -> Path | None:
         path = (self._workspace / str(value or ".")).resolve()
@@ -176,6 +183,91 @@ class Files:
         if path is None or not path.is_file():
             return None
         return path.read_text(encoding="utf-8", errors="replace")[:20000]
+
+    def read_bounded(self, value: object, *, max_bytes: int = 256_000) -> str | None:
+        """在允许目录边界内有界读取文本（供需要完整语义裁剪的场景使用）。"""
+        path = self._resolve(value) if value else None
+        if path is None or not path.is_file():
+            return None
+        try:
+            with path.open("rb") as handle:
+                raw = handle.read(max(0, max_bytes))
+            return raw.decode("utf-8", errors="replace")
+        except OSError:
+            return None
+
+    def scan_timing_rules(
+        self,
+        value: object,
+        *,
+        section: str = "## 留意",
+        marker: str = "开口时机：",
+    ) -> list[str] | None:
+        """流式全量扫描受保护的开口时机规则，不受截断上限约束；越界或读失败返回 None。"""
+        path = self._resolve(value) if value else None
+        if path is None:
+            return None
+        try:
+            if not path.exists():
+                return []
+            if not path.is_file():
+                return None
+            rules: list[str] = []
+            found_section = not section
+            tail = ""
+            line_buf = ""
+            skip_line = False
+            keep_tail = max(0, len(section) - 1)
+
+            def _consume_line(raw_line: str) -> None:
+                stripped = raw_line.strip()
+                if stripped.startswith("- ") and marker in stripped:
+                    rules.append(stripped)
+
+            def _feed_text(text: str) -> None:
+                nonlocal line_buf, skip_line
+                pos = 0
+                while True:
+                    nl = text.find("\n", pos)
+                    if nl == -1:
+                        part = text[pos:]
+                        if not skip_line and part:
+                            line_buf += part
+                            if len(line_buf) > 16_384:
+                                lstripped = line_buf.lstrip()
+                                if not lstripped:
+                                    line_buf = " "
+                                elif lstripped != "-" and not lstripped.startswith("- "):
+                                    line_buf = ""
+                                    skip_line = True
+                        break
+                    if not skip_line:
+                        _consume_line(line_buf + text[pos:nl])
+                    line_buf = ""
+                    skip_line = False
+                    pos = nl + 1
+
+            with path.open("r", encoding="utf-8", errors="replace") as handle:
+                while True:
+                    chunk = handle.read(65_536)
+                    if not chunk:
+                        break
+                    if not found_section:
+                        window = tail + chunk
+                        idx = window.find(section)
+                        if idx == -1:
+                            tail = window[-keep_tail:] if keep_tail else ""
+                            continue
+                        found_section = True
+                        tail = ""
+                        _feed_text(window[idx + len(section) :])
+                    else:
+                        _feed_text(chunk)
+            if found_section and not skip_line and line_buf:
+                _consume_line(line_buf)
+            return rules
+        except OSError:
+            return None
 
     def read(self, value: object) -> str:
         text = self.text(value)
@@ -195,8 +287,19 @@ class Files:
         except re.error as error:
             return f"正则无效：{error}"
         start = self._resolve(value) if value else None
-        files = [path for root in ([start] if start else self._roots) if root.exists()
-                 for path in ([root] if root.is_file() else sorted(root.rglob("*"))) if path.is_file() and path.stat().st_size < 2_000_000]
+        files = []
+        for root in [start] if start else self._roots:
+            if not root.exists():
+                continue
+            for cand in [root] if root.is_file() else sorted(root.rglob("*")):
+                try:
+                    resolved_cand = cand.resolve()
+                    if not any(resolved_cand == r or r in resolved_cand.parents for r in self._roots):
+                        continue
+                    if resolved_cand.is_file() and resolved_cand.stat().st_size < 2_000_000:
+                        files.append(resolved_cand)
+                except OSError:
+                    continue
         hits: list[str] = []
         for path in files:
             raw = path.read_bytes()

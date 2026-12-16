@@ -3,7 +3,7 @@ name: meta
 label: 元反思
 schedule: "after:memory"
 enabled: true
-context: [ledger, stats, talk, notes, orders, expiring, questions, journal, trail]
+context: [ledger, stats, talk, notes, orders, expiring, questions, patterns, journal, trail]
 ---
 这一轮排在最后，跳出具体业务，通盘审视 **Watch 整条链与白天值班的行为、敏感度、嘱托、自测指标与后台 Loop 架构健康**，用本地真实记录完成反向校准。
 
@@ -19,4 +19,5 @@ context: [ledger, stats, talk, notes, orders, expiring, questions, journal, trai
   - 结合 `watch/loop_ledger.md` 停用或删除长期空转的自定义 loop，精简跑偏的覆盖提示词。
   - **严控新建 Loop 的粒度**：面向单一具体对象、某台设备或某个具体频道/项目的监控与提醒，**不要新建独立 Loop**——放进既有机制（`watch/WATCH.md` 嘱托、数据源或交由 `explore` 处理）。只有当真实记录暴露出**跨具体对象的系统级正交职能缺口**（需要独立职责边界、独立节奏与上下文视图，混入现有 loop 会污染主责）时，才在 `watch/loops/<名称>.md` 新建一个大粒度的永久 loop（不设过期时间）。
 - **健康即静默**：以本地运行记录为唯一依据（不在健康巡检时到处外查外部应用或硬找事改写 `watch/WATCH.md`）；无明确失准、无隐式回滚、无到期或试探源需清理、无系统级职能缺口，且无需补记「我在数的」时，什么都不改直接结束（不为了记录「一切健康」去写 `watch/cases.md` 或改动 `watch/WATCH.md`）。
-- **边界**：只维护 Watch 自身系统（`watch/cases.md`、`watch/WATCH.md`、`watch/questions.md` 顶部「我在数的」、`watch/loops/` 及漏报转交 `watch/inbox.md`）；绝不改 `memory/`，不代执行具体业务或设备操作；常规校准静默完成，不给用户发消息（仅发现会造成不可逆损害的紧急漏报时才经 `message_push`，`target_channel="{channel}"`、`target_chat_id="{chat_id}"` 通知）。
+- **对行为规律做反证与策略回验**：若 `watch/patterns.md` 存在近期更新、到期复验或见闻里出现 `[Pxxx 反例]` 的条目，每轮最多抽查 1 条：核对新数据是否冲突、据此改动的判断有没有真实减少打断或误报。若某条经复验的规律值得改变「开口时机」或测量采信口径，按现有 `WATCH.md` + `questions.md` `[改]` 契约灰度试行（一次只试一项）；若衍生策略无效或反而添乱，及时回退规则并在 `watch/cases.md` 留记，由 `study` 后续修订规律（`meta` 不直接重写 `watch/patterns.md` 正文）。
+- **边界**：只维护 Watch 自身系统（`watch/cases.md`、`watch/WATCH.md`、`watch/questions.md` 顶部「我在数的」、`watch/loops/` 及漏报转交 `watch/inbox.md`）；绝不改 `memory/`，不直接重写 `watch/patterns.md`，不代执行具体业务或设备操作；常规校准静默完成，不给用户发消息（仅发现会造成不可逆损害的紧急漏报时才经 `message_push`，`target_channel="{channel}"`、`target_chat_id="{chat_id}"` 通知）。

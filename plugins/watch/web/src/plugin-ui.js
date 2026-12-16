@@ -428,7 +428,9 @@ function ledgerTabView(data, state) {
   const waiting = ledger.waiting ?? [];
   const unseen = ledger.unseen ?? [];
   const changes = ledger.changes ?? [];
+  const patterns = ledger.patterns ?? { total: 0, due_recheck: 0, by_status: {}, items: [] };
   const archive = ledger.archive ?? { total: 0, by_result: {}, items: [] };
+  const studyLoop = Array.isArray(data.loops) ? data.loops.find((loop) => loop && loop.name === "study") : null;
   const out = [];
 
   if (metrics.snapshots?.length || metrics.defs?.length) {
@@ -514,6 +516,59 @@ function ledgerTabView(data, state) {
     out.push(section("等回音与未看清", `${waiting.length + unseen.length} 条`, [h("div", "watch-ledger watch-agenda", null, queueRows)]));
   }
 
+  if (patterns.items?.length || studyLoop?.last_run) {
+    const pItems = patterns.items ?? [];
+    const studyLast = studyLoop?.last_run ?? null;
+    const studyStateText = studyLast
+      ? (studyLast.status && studyLast.status !== "complete"
+          ? `${studyLast.status}${studyLast.outcome ? `/${studyLast.outcome}` : ""}`
+          : (studyLast.outcome || studyLast.status))
+      : "";
+    const pHeadStat = [
+      pItems.length ? `${pItems.length} 条活跃` : "暂无记录",
+      patterns.due_recheck ? `${patterns.due_recheck} 条待复验` : "",
+      studyLast ? `最近研究：${studyStateText} · ${studyLast.model_calls ?? "?"}步 · ${studyLast.duration_s ?? "?"}s` : "",
+    ].filter(Boolean).join(" · ");
+    const pRows = pItems.map((p) => {
+      const due = p.days_left != null && p.days_left <= 0;
+      const statusCls = p.status === "受质疑" ? "watch-tag watch-tag--warn" : "watch-tag";
+      const right = p.recheck ? (due ? `待复验 ${p.recheck.slice(5)}` : `复验 ${p.recheck.slice(5)}`) : p.updated;
+      const bodyParts = [
+        p.scope ? h("p", "watch-sub", `适用：${p.scope}`) : null,
+        p.evidence ? h("p", "watch-said", null, [h("strong", null, "证据："), ...rich(p.evidence)]) : null,
+        p.limits ? h("p", "watch-sub", `限制：${p.limits}`) : null,
+        p.counterexample ? h("p", "watch-sub", `反例：${p.counterexample}`) : null,
+        p.alternatives ? h("p", "watch-sub", `竞争解释：${p.alternatives}`) : null,
+        p.impact ? h("p", "watch-sub", `判断影响：${p.impact}`) : null,
+        p.next_check ? h("p", "watch-sub", `下次验证：${p.next_check}`) : null,
+      ].filter(Boolean);
+      return h("details", "watch-r", null, [
+        h("summary", null, null, [
+          h("time", due ? "watch-soon" : null, p.id),
+          h("p", null, null, [h("span", statusCls, p.status), ...rich(p.title)]),
+          h("span", `watch-to${due ? " watch-soon" : ""}`, right),
+        ]),
+        h("div", "watch-round-body", null, bodyParts),
+      ]);
+    });
+    const studyMeta = studyLast
+      ? h("p", "watch-why", [
+          `最近 study（${String(studyLast.at || "").slice(5, 16).replace("T", " ")}）：`,
+          `${studyLast.reasoning_effort || "default"} · ${studyLast.model_calls ?? 0}步/${studyLast.query_calls ?? 0}查`,
+          studyLast.input_tokens ? ` · 输入 ${Math.round(Number(studyLast.input_tokens) / 1000)}k` : "",
+          studyLast.summary ? ` · ${studyLast.summary}` : "",
+        ].join(""))
+      : null;
+    out.push(h("details", "watch-box", null, [
+      h("summary", null, null, [
+        h("span", null, "行为规律（study）"),
+        h("span", "watch-stat", pHeadStat),
+      ]),
+      pRows.length ? h("div", "watch-ledger watch-agenda", null, pRows) : h("p", "watch-why", "尚无活跃行为规律"),
+      studyMeta,
+    ]));
+  }
+
   if (changes.length) {
     out.push(h("details", "watch-fold", null, [
       h("summary", null, `开口规矩改动记录（${changes.length} 次）`),
@@ -572,11 +627,11 @@ function mount(host, context) {
     const running = Boolean(data.busy) || allRounds(data).some((round) => round.status === "进行中");
     const watchEnabled = data.watch_enabled !== false;
     const hasLoopsField = Array.isArray(data.loops);
-    const loopButtons = (hasLoopsField ? data.loops : [])
-      .filter((loop) => loop && loop.enabled && loop.name)
-      .map((loop) => [loop.name, loop.label || loop.name]);
+    const enabledLoops = (hasLoopsField ? data.loops : []).filter((loop) => loop && loop.enabled && loop.name);
+    const loopButtons = enabledLoops.map((loop) => [loop.name, loop.label || loop.name]);
+    const hasChainLoop = enabledLoops.some((loop) => loop.schedule !== "manual" && loop.name !== "study");
     const runTargets = hasLoopsField
-      ? [...loopButtons, ...(loopButtons.length ? [["loops", "全链重跑"]] : []), ["inbox", "过一眼待看"], ["question", "回看一行"]]
+      ? [...loopButtons, ...(hasChainLoop ? [["loops", "全链重跑"]] : []), ["inbox", "过一眼待看"], ["question", "回看一行"]]
       : [["review", "现在复盘"], ["dream", "整理记忆"], ["inbox", "过一眼待看"], ["question", "回看一行"]];
     const runNote = state.note || (!watchEnabled ? "值班未开启" : (data.busy && data.running_kind ? `正在运行：${data.running_kind}` : ""));
     const runs = data.date === data.today ? h("div", "watch-runs", null, runTargets.map(([kind, label]) => {
