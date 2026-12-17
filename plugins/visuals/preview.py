@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import asyncio
 import os
+import sys
 from collections.abc import Callable
+from pathlib import Path
+
 from playwright.async_api import Browser, BrowserContext, Error, Playwright, async_playwright
 
 
@@ -19,11 +22,25 @@ class PreviewFailed(ValueError):
     """调用者可修正文档或浏览器配置后重试。"""
 
 
+def _compatible_browser(declared: str | None) -> str | None:
+    # 旧版 Core 只读 resources.json，在 Mac 上也会给出 Linux 的 ELF 入口。
+    if sys.platform != "darwin" or (declared and Path(declared).parent.name != "chrome-headless-shell-linux64"):
+        return declared
+    for app in ("Google Chrome", "Chromium"):
+        path = Path(f"/Applications/{app}.app/Contents/MacOS/{app}")
+        if path.is_file() and os.access(path, os.X_OK):
+            return str(path)
+    return None  # 交给 Playwright 使用本机缓存。
+
+
 # 把 Playwright 的启动失败整理成一行原因加可操作的修复办法（原始提示里的"playwright install"对发行镜像是误导）。
 def launch_failure(error: Error, executable_path: str | None) -> str:
     reason = next((line.strip() for line in str(error).splitlines()
                    if line.strip() and not line.lstrip().startswith(("\u2554", "\u2551", "\u255a"))), "未知原因")
     where = executable_path or f"PLAYWRIGHT_BROWSERS_PATH={os.environ.get('PLAYWRIGHT_BROWSERS_PATH') or '(默认缓存)'}"
+    if sys.platform == "darwin":
+        return (f"macOS 无法启动预检浏览器（{where}）：{reason}。"
+                "请在「可视化 → 预检浏览器路径」填写本机 Chrome/Chromium 可执行文件的绝对路径，或设置 AKASHIC_BROWSER_EXECUTABLE。")
     return (f"找不到或无法启动 Chromium（{where}）：{reason}。插件随安装取回自己声明的浏览器（resources.json）；"
             "资源缺失时请重新安装或升级本插件，自行部署时也可以设置环境变量 AKASHIC_BROWSER_EXECUTABLE 为 Chrome/Chromium 的绝对路径。")
 
@@ -34,7 +51,7 @@ class PreviewUnavailable(RuntimeError):
 
 class Preview:
     def __init__(self, executable_path: str | None = None, declared: Callable[[], str | None] = lambda: None) -> None:
-        # 优先级：设置项 > 环境变量 AKASHIC_BROWSER_EXECUTABLE > 本插件 resources.json 声明的浏览器 > Playwright 自带的浏览器。
+        # 显式设置优先，其次用插件资源、macOS 系统浏览器或 Playwright 缓存。
         # declared 在每次启动浏览器时才求值：资源缺失只影响用到浏览器的功能，插件照常加载。
         self._explicit = executable_path or os.environ.get("AKASHIC_BROWSER_EXECUTABLE") or None
         self._declared = declared
@@ -61,7 +78,7 @@ class Preview:
             if self._browser is not None and self._browser.is_connected():
                 return self._browser
             await self.close()
-            self._executable_path = self._explicit or self._declared()
+            self._executable_path = self._explicit or _compatible_browser(self._declared())
             self._playwright = await async_playwright().start()
             try:
                 self._browser = await self._playwright.chromium.launch(

@@ -16,4 +16,6 @@
   `https://api.iconify.design` 一个来源，其余协议、端口与域名照旧拒绝；JSX 求值沙箱仍不能连网。
 - open-pencil 自带的 AI 对话、云同步、协作房间、图库、统计上报与更新检查都不接入。
 
+服务端与 `visuals` 共用同一平台的 Chromium。macOS 上支持平台清单的 Core 会安装对应架构的浏览器。资源缺失或旧版 Core 只提供了 Linux 版时，插件依次尝试 `/Applications` 中的 Google Chrome、Chromium 和 Playwright 本机缓存。可通过 `AKASHIC_BROWSER_EXECUTABLE` 优先指定浏览器可执行文件的绝对路径。
+
 依赖：`ui`（`conversation.tools.v2` 工作台标签）、`tools`、`working_directory`。
