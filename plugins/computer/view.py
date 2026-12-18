@@ -6,8 +6,9 @@ from typing import Literal, cast
 
 import httpx
 
-ViewAction = Literal["activity", "wake", "restart", "show", "navigate", "open", "close", "touch"]
+ViewAction = Literal["activity", "wake", "restart", "show", "navigate", "open", "close", "cleanup", "touch"]
 NAVIGATE_ACTIONS = ("go", "back", "forward", "reload")
+CLEANUP_MODES = ("idle", "others")
 
 # 每个动作的网关方法、路径与放行的载荷键；GET 不带请求体。
 _ROUTES: dict[ViewAction, tuple[str, str, tuple[str, ...]]] = {
@@ -18,6 +19,7 @@ _ROUTES: dict[ViewAction, tuple[str, str, tuple[str, ...]]] = {
     "navigate": ("POST", "/view/navigate", ("target", "action", "url")),
     "open": ("POST", "/view/open", ("url",)),
     "close": ("POST", "/view/close", ("target",)),
+    "cleanup": ("POST", "/view/cleanup", ("mode",)),
     "touch": ("POST", "/view/touch", ("input",)),
 }
 

@@ -65,10 +65,12 @@ const computer = new ComputerLifecycle({
     // 重启后旧一代可能还有迟到的事件；只转发当前这一代的。
     const owner = new ComputerDriver({
       anonymousIdleMs: duration("COMPUTER_ANONYMOUS_IDLE_MS", 600000),
+      sessionIdleMs: duration("COMPUTER_SESSION_IDLE_MS", 600000),
       maxSpaceConcurrency: Number(process.env.COMPUTER_SPACE_CONCURRENCY) || 4,
       // 只有后台 OpenCLI 或定时 auth 刷新在跑时才拦截外部无 opener 新页的焦点；
       // 其余时刻外部新页都是人在浏览器里点开的（如 x.com rel="noopener" 登录跳转）。
       shouldAllowExternalFocus: () => foregroundOpenCliCount > 0 || (backgroundOpenCliCount === 0 && !refreshingIdentity),
+      isExternalBusy: () => foregroundOpenCliCount > 0 || backgroundOpenCliCount > 0 || refreshingIdentity,
     });
     driver = owner;
     owner.on("cursor", (state) => { if (driver === owner) publishCursor(state); });
@@ -149,10 +151,10 @@ async function stateEvent() {
   return `data: ${JSON.stringify(state)}\n\n`;
 }
 
-/** 运行时、活动、控制权和目录变化时触发；合并 50ms 内的变化，内容不变就不推送。 */
+/** 运行时、活动、控制权和目录变化时触发；合并 80ms 内的变化，内容不变就不推送。 */
 function scheduleState() {
   stateDirty = true;
-  if (!stateTimer) stateTimer = setTimeout(publishState, 50);
+  if (!stateTimer) stateTimer = setTimeout(publishState, 80);
 }
 
 async function publishState() {
@@ -682,17 +684,32 @@ async function proxyOpenCli(request, response) {
       if (isReadOnly) {
         return await forward();
       }
+      const beforeTargets = new Set(driver.browser.tabs.keys());
+      const markNewExternalTabs = () => {
+        if (!driver || computer.state !== "ready") return;
+        for (const [targetId, tab] of driver.browser.tabs.entries()) {
+          if (beforeTargets.has(targetId) || tab.created || tab.claimed || tab.origin === "user") continue;
+          driver.tabManager.markEphemeral(targetId);
+        }
+      };
       if (isBackgroundCommand) {
         backgroundOpenCliCount++;
         try {
           return await forward();
         } finally {
           backgroundOpenCliCount--;
+          // 后台 OpenCLI 命令（如 feed/抓取）若忘记关页或异常退出，把新留下的外部页标为 ephemeral 尽快收口。
+          await driver.browser.listTabs().catch(() => {});
+          markNewExternalTabs();
         }
       }
       foregroundOpenCliCount++;
       try {
         return await driver.agentOperation(forward, controller.signal);
+      } catch (err) {
+        await driver.browser.listTabs().catch(() => {});
+        markNewExternalTabs();
+        throw err;
       } finally {
         foregroundOpenCliCount--;
       }
@@ -850,11 +867,19 @@ const server = createServer(async (request, response) => {
       request.method === "GET" &&
       url.pathname === "/driver/status"
     ) {
+      const tabs = driver?.browser?.tabs;
+      let frozenTabs = 0;
+      if (tabs) {
+        for (const tab of tabs.values()) if (tab.frozen) frozenTabs++;
+      }
       json(response, 200, {
         version: 3,
         source: true,
         ready: computer.state !== "failed",
         browser: computer.status(),
+        sessions: driver?.sessions.size ?? 0,
+        tabs: tabs?.size ?? 0,
+        frozenTabs,
       });
     } else if (request.method === "GET" && url.pathname === "/health") {
       await daemonStatus();
@@ -902,6 +927,15 @@ const server = createServer(async (request, response) => {
         await humanAction(() => driver.navigate(target, payload.action, address));
       }
       json(response, 200, { done: true });
+    } else if (request.method === "POST" && url.pathname === "/view/cleanup") {
+      const payload = await body(request);
+      if (!driver || computer.state !== "ready") throw new InputError("Computer is not awake");
+      const mode = payload.mode === undefined ? "idle" : payload.mode;
+      if (mode !== "idle" && mode !== "others") {
+        throw new InputError("mode must be idle or others");
+      }
+      const result = await humanAction(() => driver.cleanupTabs(mode));
+      json(response, 200, { done: true, ...result });
     } else if (request.method === "POST" && url.pathname === "/view/touch") {
       // 观看者直接操作页面不经过网关：续期防止休眠；input 表示人刚按下键鼠，持有租约让 Agent 停下。
       const payload = await body(request);
@@ -1023,15 +1057,20 @@ async function refreshIdentity() {
               const opened = (await pages()).filter(page => !before.has(page.targetId)
                 && !agent.has(page.targetId) && !hidden.has(page.targetId) && !hiddenRoots.has(page.targetId) && !page.openerId);
               let closed = 0;
+              let deferred = 0;
               for (const { targetId } of opened) {
-                // 并行有活跃 Agent、后台 OpenCLI 或隐藏 Space 时保守跳过不确定清理，避免误关他人页面。
+                // 并行有活跃 Agent、后台 OpenCLI 或隐藏 Space 时不立即强关，而是标为 ephemeral 交由 TabLifecycleManager 随后收口。
                 if (driver.actives.size || driver.agentJobs.size > 1 || backgroundOpenCliCount > 0
-                  || driver.spaces.activeCount > 0 || driver.controlVersion !== controlVersion) break;
+                  || driver.spaces.activeCount > 0 || driver.controlVersion !== controlVersion) {
+                  driver.tabManager.markEphemeral(targetId);
+                  deferred++;
+                  continue;
+                }
                 const result = await driver.browser.browser.send("Target.closeTarget", { targetId });
                 if (!result.success) throw new Error(`OpenCLI refresh could not close page ${targetId}`);
                 closed++;
               }
-              console.log(`OpenCLI refresh closed ${closed} pages; kept ${before.size}`);
+              console.log(`OpenCLI refresh closed ${closed} pages${deferred ? `, deferred ${deferred}` : ""}; kept ${before.size}`);
             });
           }
         }

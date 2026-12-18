@@ -274,8 +274,75 @@ export class BrowserBackend extends EventEmitter {
   hiddenTargetRoots = new Map();
   creatingInternalTargets = 0;
   tabActivity = new Map();
+  windowIds = new Map();
+  pendingTabMeta = new Map();
+  keptGraceMs = 15 * 60_000;
   listChain = Promise.resolve();
   connectedViaStart = false;
+  noteTabMeta(targetId, meta = {}) {
+    if (!targetId) return;
+    const existing = this.tabs.get(targetId);
+    if (existing) {
+      if (meta.origin) existing.origin = meta.origin;
+      if (meta.created) existing.created = meta.created;
+      if (meta.ephemeral !== undefined) existing.ephemeral = Boolean(meta.ephemeral);
+      if (meta.lastActiveAt !== undefined) existing.lastActiveAt = meta.lastActiveAt;
+      if (meta.keptUntil !== undefined) existing.keptUntil = meta.keptUntil;
+      return;
+    }
+    const pending = this.pendingTabMeta.get(targetId) ?? {};
+    this.pendingTabMeta.set(targetId, { ...pending, ...meta });
+  }
+  touchTab(targetId, now = Date.now()) {
+    if (!targetId) return;
+    const tab = this.tabs.get(targetId);
+    if (tab) {
+      tab.lastActiveAt = now;
+      return;
+    }
+    this.noteTabMeta(targetId, { lastActiveAt: now });
+  }
+  async setTabLifecycleState(targetId, state) {
+    if (!this.browser || !targetId) return false;
+    const tab = this.tabs.get(targetId);
+    if (!tab) return false;
+    const wantFrozen = state === "frozen";
+    if (tab.frozen === wantFrozen) return true;
+    // 已有常驻页面 CDP 连接时直接复用，否则临时附着并立刻释放，不额外驻留 WebSocket。
+    const existingConn = this.connections.get(tab.id);
+    if (existingConn) {
+      try {
+        await existingConn.send("Page.setWebLifecycleState", { state }, undefined, 3000);
+        tab.frozen = wantFrozen;
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    let sessionId = null;
+    try {
+      ({ sessionId } = await this.browser.send("Target.attachToTarget", { targetId, flatten: true }, undefined, 3000));
+      await this.browser.send("Page.setWebLifecycleState", { state }, sessionId, 3000);
+      tab.frozen = wantFrozen;
+      return true;
+    } catch {
+      return false;
+    } finally {
+      if (sessionId) {
+        await this.browser.send("Target.detachFromTarget", { sessionId }, undefined, 2000).catch(() => {});
+      }
+    }
+  }
+  async freezeTab(targetId) {
+    return this.setTabLifecycleState(targetId, "frozen");
+  }
+  async unfreezeTab(targetId) {
+    const tab = this.tabs.get(targetId);
+    if (!tab || !tab.frozen) return true;
+    const ok = await this.setTabLifecycleState(targetId, "active");
+    if (!ok) tab.frozen = false;
+    return ok;
+  }
   async start() {
     const response = await fetch(`${this.url}/json/version`, {
       signal: AbortSignal.timeout(5000),
@@ -414,8 +481,8 @@ export class BrowserBackend extends EventEmitter {
     const seenBefore = new Set(this.tabs.keys());
     const { targetInfos } = await this.browser.send("Target.getTargets");
     const live = new Set();
-    const results = [];
-    for (const target of targetInfos.filter(
+    const now = Date.now();
+    const matched = targetInfos.filter(
       (item) =>
         item.type === "page" &&
         !this.hiddenTargets.has(item.targetId) &&
@@ -423,28 +490,51 @@ export class BrowserBackend extends EventEmitter {
         (this.browserContextId
           ? item.browserContextId === this.browserContextId
           : !this.excluded.has(item.browserContextId)),
-    )) {
+    );
+    // 仅对尚未缓存 windowId 的新目标并发查询一次 Browser.getWindowForTarget，
+    // 稳态下把 O(N) 串行 CDP 降为 O(1)（零额外往返）。
+    const missingWindowTargets = matched.filter((item) => !this.windowIds.has(item.targetId));
+    if (missingWindowTargets.length > 0) {
+      await Promise.all(
+        missingWindowTargets.map(async (target) => {
+          try {
+            const { windowId } = await this.browser.send(
+              "Browser.getWindowForTarget",
+              { targetId: target.targetId },
+            );
+            this.windowIds.set(target.targetId, windowId);
+          } catch {
+            // 单目标窗口查询瞬时失败不删除已有归属。
+          }
+        }),
+      );
+    }
+    const results = [];
+    for (const target of matched) {
       // 以 Target.getTargets 结果为准认定存活；单目标窗口查询瞬时失败不删除已有归属。
       live.add(target.targetId);
-      let windowId;
-      try {
-        ({ windowId } = await this.browser.send(
-          "Browser.getWindowForTarget",
-          { targetId: target.targetId },
-        ));
-      } catch {
-        continue;
-      }
+      const windowId = this.windowIds.get(target.targetId);
+      if (windowId === undefined) continue;
       let tab = this.tabs.get(target.targetId);
       if (!tab) {
+        const pending = this.pendingTabMeta.get(target.targetId);
+        this.pendingTabMeta.delete(target.targetId);
         tab = {
           id: this.nextTab++,
           targetId: target.targetId,
-          created: null,
+          created: pending?.created ?? null,
           claimed: null,
           status: null,
+          origin: pending?.origin ?? (pending?.created ? "agent" : "external"),
+          createdAt: pending?.createdAt ?? now,
+          lastActiveAt: pending?.lastActiveAt ?? now,
+          frozen: false,
+          ephemeral: Boolean(pending?.ephemeral),
+          keptUntil: pending?.keptUntil ?? null,
         };
         this.tabs.set(target.targetId, tab);
+      } else if (tab.url && target.url && tab.url !== target.url) {
+        tab.lastActiveAt = now;
       }
       Object.assign(tab, {
         url: target.url,
@@ -464,6 +554,8 @@ export class BrowserBackend extends EventEmitter {
         this.connections.get(tab.id)?.close();
         this.connections.delete(tab.id);
         this.tabs.delete(id);
+        this.windowIds.delete(id);
+        this.pendingTabMeta.delete(id);
         const activity = this.tabActivity.get(id);
         if (activity?.timer) clearTimeout(activity.timer);
         this.tabActivity.delete(id);
@@ -537,6 +629,8 @@ export class BrowserBackend extends EventEmitter {
   async execute(params, context) {
     const { target, method, commandParams = {} } = params;
     const tab = this.tab(target.tabId);
+    if (tab.frozen) await this.unfreezeTab(tab.targetId);
+    tab.lastActiveAt = Date.now();
     const connection = await this.attach(target.tabId);
     const key = JSON.stringify([context?.session_id, target.tabId, target.sessionId ?? ""]);
     let input = this.inputs.get(key);
@@ -743,13 +837,25 @@ export class BrowserBackend extends EventEmitter {
         } finally {
           this.creatingInternalTargets--;
         }
+        const now = Date.now();
+        this.noteTabMeta(targetId, {
+          origin: "agent",
+          created: {
+            session_id: context.session_id,
+            turn_id: context.turn_id,
+          },
+          createdAt: now,
+          lastActiveAt: now,
+        });
         await this.screen.place(this.browser, targetId);
         await this.listTabs();
         const tab = this.tabs.get(targetId);
+        tab.origin = "agent";
         tab.created = {
           session_id: context.session_id,
           turn_id: context.turn_id,
         };
+        tab.lastActiveAt = now;
         return { id: tab.id, title: tab.title, url: tab.url };
       }
       case "claimUserTab": {
@@ -758,10 +864,12 @@ export class BrowserBackend extends EventEmitter {
         const owner = tab.created ?? tab.claimed;
         if (owner && owner.session_id !== context.session_id)
           throw new Error("Tab belongs to another live Session");
+        if (tab.frozen) await this.unfreezeTab(tab.targetId);
         tab.claimed = {
           session_id: context.session_id,
           turn_id: context.turn_id,
         };
+        tab.lastActiveAt = Date.now();
         return { id: tab.id, title: tab.title, url: tab.url };
       }
       case "markTab":
@@ -795,19 +903,55 @@ export class BrowserBackend extends EventEmitter {
     }
   }
   async endTurn({ session_id, turn_id }) {
-    for (const tab of this.tabs.values()) {
+    const now = Date.now();
+    for (const tab of [...this.tabs.values()]) {
       const owned = tab.created ?? tab.claimed;
       if (owned?.session_id !== session_id || owned?.turn_id !== turn_id)
         continue;
-      if (tab.created && !["deliverable", "handoff"].includes(tab.status)) {
-        await this.browser.send("Target.closeTarget", {
-          targetId: tab.targetId,
-        });
+      const keep = ["deliverable", "handoff"].includes(tab.status);
+      if (tab.created && !keep) {
+        try {
+          await this.browser.send("Target.closeTarget", {
+            targetId: tab.targetId,
+          });
+        } catch {
+          // 目标可能已被页面脚本或用户关闭。
+        }
+      } else if (keep) {
+        // deliverable / handoff 保留一段保护宽限期，之后仍纳入统一的冻结与空闲治理，不再成为永久孤儿。
+        tab.lastActiveAt = now;
+        tab.keptUntil = now + this.keptGraceMs;
+        tab.ephemeral = false;
       }
       tab.created = null;
       tab.claimed = null;
       tab.status = null;
     }
+  }
+  /** reset Session 时同步关闭该 Session 遗留且未标记保留的 Agent 标签，防止会话重置后泄漏。 */
+  async closeSessionTabs(sessionId) {
+    if (!this.browser || !sessionId) return 0;
+    let closed = 0;
+    for (const tab of [...this.tabs.values()]) {
+      if (tab.created?.session_id !== sessionId) continue;
+      if (["deliverable", "handoff"].includes(tab.status)) {
+        tab.created = null;
+        tab.claimed = null;
+        tab.status = null;
+        tab.keptUntil = Date.now() + this.keptGraceMs;
+        continue;
+      }
+      try {
+        const res = await this.browser.send("Target.closeTarget", { targetId: tab.targetId }, undefined, 5000);
+        if (res?.success !== false) closed++;
+      } catch {
+        // 已关闭则忽略。
+      }
+      tab.created = null;
+      tab.claimed = null;
+      tab.status = null;
+    }
+    return closed;
   }
   /** 只松开这个 Session 按住的键鼠；不给 Session 时松开全部（人工接管与关闭）。 */
   async releaseInputs(sessionId) {
@@ -892,6 +1036,8 @@ export class BrowserBackend extends EventEmitter {
       if (entry.timer) clearTimeout(entry.timer);
     }
     this.tabActivity.clear();
+    this.windowIds.clear();
+    this.pendingTabMeta.clear();
     for (const connection of this.connections.values()) connection.close();
     this.connections.clear();
     this.browser?.close();

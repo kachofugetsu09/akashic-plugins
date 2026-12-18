@@ -7,18 +7,38 @@ import { EventEmitter } from "node:events";
 import { BrowserBackend, SPACE_SENTINEL_URL } from "./cdp.mjs";
 import { AnonymousBrowsers } from "./anonymous.mjs";
 import { BackgroundSpaces } from "./spaces.mjs";
+import { TabLifecycleManager, policyFromEnv } from "./tab-manager.mjs";
 
 // Core 的硬超时是 170s，调用本身最多 110s，等人的时间要留在余量里。
 const HUMAN_WAIT_MS = 40_000;
+const DEFAULT_SESSION_IDLE_MS = 10 * 60_000;
+const MAX_SESSIONS = 16;
 
 /** 一个容器只有一个带个人 profile 的浏览器；各 Session 隔离 JS 绑定并各自串行，Session 之间并行。 */
 export class ComputerDriver extends EventEmitter {
-  constructor({ anonymousIdleMs = 600000, maxSpaceConcurrency = 4, shouldAllowExternalFocus = null } = {}) {
+  constructor({
+    anonymousIdleMs = 600000,
+    maxSpaceConcurrency = 4,
+    shouldAllowExternalFocus = null,
+    isExternalBusy = null,
+    tabPolicy = null,
+    sessionIdleMs = DEFAULT_SESSION_IDLE_MS,
+  } = {}) {
     super();
     this.anonymous = new AnonymousBrowsers(anonymousIdleMs);
     this.browser = new BrowserBackend(undefined, undefined, null, this.anonymous.contexts);
     this.spaces = new BackgroundSpaces({ browser: this.browser, maxConcurrency: maxSpaceConcurrency });
     this.shouldAllowExternalFocus = shouldAllowExternalFocus;
+    this.sessionIdleMs = sessionIdleMs;
+    const resolvedPolicy = tabPolicy ? policyFromEnv(process.env, tabPolicy) : policyFromEnv();
+    this.browser.keptGraceMs = resolvedPolicy.keptGraceMs;
+    this.tabManager = new TabLifecycleManager({
+      browser: this.browser,
+      isExternalBusy: () => Boolean(isExternalBusy?.()),
+      onTargetsChanged: () => this.emit("targets"),
+      policy: resolvedPolicy,
+    });
+    this.sessionReapTimer = null;
     this.anonymous.on("targets", () => this.emit("targets"));
     this.anonymous.on("cursor", (state) => this.emit("cursor", state));
     this.anonymous.on("closed", ({ browserId, reason, context }) => {
@@ -208,7 +228,7 @@ export class ComputerDriver extends EventEmitter {
         } catch {
           continue;
         }
-        const { targetId, created, claimed, status } = info;
+        const { targetId, created, claimed, status, frozen } = info;
         const op = backend.tabOperationState(targetId);
         const owner = instance?.context ?? created ?? claimed ?? null;
         targets.push({ id: `${id}:${tab.id}`, title: tab.title, url: tab.url,
@@ -216,6 +236,7 @@ export class ComputerDriver extends EventEmitter {
           anonymous: Boolean(instance), agent: Boolean(created),
           operating: op.operating, inFlight: Boolean(op.inFlight), action: op.operating ? op.action : "",
           kept: Boolean(status),
+          frozen: Boolean(frozen),
           front: targetId === frontTargetId,
           sessionId: owner?.session_id ?? null,
           turn: owner ? JSON.stringify([owner.session_id, owner.turn_id]) : null });
@@ -269,11 +290,13 @@ export class ComputerDriver extends EventEmitter {
   /** 把一个标签提到屏幕最前；所有观看者看到的是同一块屏幕。串行激活 + latest-wins，杜绝旧请求反向补偿激活。 */
   async show(id) {
     const seq = ++this.showSeq;
-    const { targetId } = await this.viewTarget(id);
+    const { backend, targetId } = await this.viewTarget(id);
     if (seq !== this.showSeq) return;
     await this.enqueueActivation(async () => {
       if (seq !== this.showSeq) return;
       const previousFront = this.browser.screen.front;
+      await backend.unfreezeTab(targetId);
+      backend.touchTab(targetId);
       await this.browser.browser.send("Target.activateTarget", { targetId });
       if (seq !== this.showSeq) {
         // 已有更新的切页在队列后方排队，绝不用旧 screen.front 做补偿激活；让后续最新请求直接接管屏幕。
@@ -291,7 +314,9 @@ export class ComputerDriver extends EventEmitter {
 
   /** 人工导航：在标签里打开地址、后退、前进或刷新；临时附着，用完就断开。 */
   async navigate(id, action, url = "") {
-    const { targetId } = await this.viewTarget(id);
+    const { backend, targetId } = await this.viewTarget(id);
+    await backend.unfreezeTab(targetId);
+    backend.touchTab(targetId);
     const connection = this.browser.browser;
     const { sessionId } = await connection.send("Target.attachToTarget", { targetId, flatten: true });
     try {
@@ -321,6 +346,8 @@ export class ComputerDriver extends EventEmitter {
     } finally {
       this.browser.creatingInternalTargets--;
     }
+    const now = Date.now();
+    this.browser.noteTabMeta(targetId, { origin: "user", createdAt: now, lastActiveAt: now });
     await this.enqueueActivation(async () => {
       const activate = seq === this.showSeq;
       await this.browser.screen.place(connection, targetId, { activate });
@@ -336,6 +363,10 @@ export class ComputerDriver extends EventEmitter {
     const { targetId } = await this.viewTarget(id);
     const result = await this.browser.browser.send("Target.closeTarget", { targetId });
     if (!result.success) throw new Error("Browser page could not be closed");
+  }
+
+  async cleanupTabs(mode = "idle") {
+    return this.tabManager.cleanup(mode);
   }
 
   // 最前的标签被关掉时，按 Chrome 直觉依次回到 opener、最近访问过的标签，最后才兜底第一个或新建空白页。
@@ -398,6 +429,10 @@ export class ComputerDriver extends EventEmitter {
             }
           }
           try {
+            if (!createdBlank) {
+              await this.browser.unfreezeTab(next);
+              this.browser.touchTab(next);
+            }
             const ok = createdBlank
               ? await screen.place(connection, next, { activate: true, expectedVersion })
               : await screen.show(connection, next, { expectedVersion });
@@ -464,11 +499,18 @@ export class ComputerDriver extends EventEmitter {
       const targetId = info?.targetId ?? params.targetId;
       if (method === "Target.targetDestroyed") {
         this.browser.hiddenTargetRoots.delete(targetId);
+        this.browser.windowIds.delete(targetId);
+        this.browser.pendingTabMeta.delete(targetId);
         if (this.browser.hiddenTargets.delete(targetId)) return;
+        const trackedPage = this.browser.tabs.has(targetId) || this.browser.screen.front === targetId
+          || this.browser.screen.history.includes(targetId) || this.browser.screen.openers.has(targetId);
+        if (!trackedPage) return;
         void this.recoverFront(targetId);
         this.emit("targets");
         return;
       }
+      // 忽略 iframe / service_worker / shared_worker / browser_ui 等非 page 噪声，避免频繁重查全量标签目录。
+      if (info && info.type !== "page") return;
       const isHiddenSubtree =
         this.browser.hiddenTargets.has(targetId) ||
         info?.url === SPACE_SENTINEL_URL ||
@@ -490,9 +532,24 @@ export class ComputerDriver extends EventEmitter {
         return;
       }
       if (method === "Target.targetCreated" && info?.type === "page") {
+        const now = Date.now();
         const allowExternal = Boolean(this.control) || (this.shouldAllowExternalFocus ? Boolean(this.shouldAllowExternalFocus()) : true);
         if (info.openerId) {
           this.browser.screen.recordOpener(targetId, info.openerId);
+          // 若父标签是当前 Turn 的 Agent 标签，子弹窗继承其 created 归属，endTurn 时一并收口，不再漏关弹窗。
+          const openerTab = this.browser.tabs.get(info.openerId);
+          if (openerTab?.created) {
+            this.browser.noteTabMeta(targetId, {
+              origin: "agent",
+              created: { ...openerTab.created },
+              createdAt: now,
+              lastActiveAt: now,
+            });
+          } else if (this.control || openerTab?.origin === "user") {
+            this.browser.noteTabMeta(targetId, { origin: "user", createdAt: now, lastActiveAt: now });
+          } else {
+            this.browser.noteTabMeta(targetId, { origin: "external", createdAt: now, lastActiveAt: now });
+          }
           // 只有当前前台标签弹出的窗口（如 OAuth 弹窗）且非后台维护期才跟着切到前台；后台标签弹窗不抢用户画面。
           if ((!this.browser.screen.front || info.openerId === this.browser.screen.front) && allowExternal) {
             const version = this.browser.screen.noteFront(targetId);
@@ -503,6 +560,11 @@ export class ComputerDriver extends EventEmitter {
           }
         } else if (!this.isCreatingInternalTarget()) {
           const allowNoOpener = Boolean(this.control) || Boolean(this.shouldAllowExternalFocus?.());
+          this.browser.noteTabMeta(targetId, {
+            origin: this.control ? "user" : "external",
+            createdAt: now,
+            lastActiveAt: now,
+          });
           if (allowNoOpener) {
             // 用户点击 rel="noopener" 登录/跳转链接等：顺应 Chromium 前台焦点、铺满窗口并同步记录 front。
             const version = this.browser.screen.noteFront(targetId);
@@ -519,22 +581,89 @@ export class ComputerDriver extends EventEmitter {
     // 2. 启动时屏幕上只有个人 profile 的首个窗口。
     const [first] = await this.browser.listTabs();
     if (first) this.browser.screen.noteFront(this.browser.tab(first.id).targetId);
+    this.tabManager.start();
+    this.startSessionReaper();
     this.browser.on("event", (event) => {
       for (const session of this.sessions.values())
         session.worker.postMessage({ kind: "event", event });
     });
     this.browser.on("disconnected", () => {
+      this.tabManager.stop();
+      this.stopSessionReaper();
       this.closed = true;
       this.rejectAll(
         new Error("Chromium disconnected; restart the Computer workload"),
       );
     });
   }
+  startSessionReaper() {
+    if (this.sessionReapTimer || !Number.isFinite(this.sessionIdleMs) || this.sessionIdleMs <= 0) return;
+    const interval = Math.min(this.sessionIdleMs, 60_000);
+    this.sessionReapTimer = setInterval(() => {
+      void this.reapIdleSessions().catch((error) => {
+        console.error("Computer idle session cleanup failed:", error?.message ?? error);
+      });
+    }, interval);
+    this.sessionReapTimer.unref?.();
+  }
+  stopSessionReaper() {
+    if (this.sessionReapTimer) {
+      clearInterval(this.sessionReapTimer);
+      this.sessionReapTimer = null;
+    }
+  }
+  isSessionIdle(sessionId) {
+    if (this.actives.has(sessionId)) return false;
+    for (const tab of this.browser.tabs.values()) {
+      if (tab.created?.session_id === sessionId || tab.claimed?.session_id === sessionId) return false;
+    }
+    for (const instance of this.anonymous.instances.values()) {
+      if (instance.context.session_id === sessionId && !instance.closing) return false;
+    }
+    return true;
+  }
+  async reapIdleSessions(now = Date.now()) {
+    let reaped = 0;
+    for (const [sessionId, session] of [...this.sessions.entries()]) {
+      if (!this.isSessionIdle(sessionId)) continue;
+      if (now - (session.lastUsed ?? 0) < this.sessionIdleMs) continue;
+      this.sessions.delete(sessionId);
+      await session.worker.terminate().catch(() => {});
+      await rm(session.directory, { recursive: true, force: true }).catch(() => {});
+      reaped++;
+    }
+    return reaped;
+  }
+  async evictOldestIdleSession() {
+    let oldestId = null;
+    let oldestAt = Infinity;
+    for (const [sessionId, session] of this.sessions.entries()) {
+      if (!this.isSessionIdle(sessionId)) continue;
+      const at = session.lastUsed ?? 0;
+      if (at < oldestAt) {
+        oldestAt = at;
+        oldestId = sessionId;
+      }
+    }
+    if (!oldestId) return false;
+    const session = this.sessions.get(oldestId);
+    this.sessions.delete(oldestId);
+    await session.worker.terminate().catch(() => {});
+    await rm(session.directory, { recursive: true, force: true }).catch(() => {});
+    return true;
+  }
   async session(id) {
-    if (this.sessions.has(id)) return this.sessions.get(id);
-    if (this.sessions.size >= 16)
+    if (this.sessions.has(id)) {
+      const existing = this.sessions.get(id);
+      existing.lastUsed = Date.now();
+      return existing;
+    }
+    if (this.sessions.size >= MAX_SESSIONS) {
+      await this.evictOldestIdleSession();
+    }
+    if (this.sessions.size >= MAX_SESSIONS)
       throw new Error(
-        "Computer has 16 live JS sessions; reset an unused session first",
+        `Computer has ${MAX_SESSIONS} live JS sessions; reset an unused session first`,
       );
     const directory = await mkdtemp(join(tmpdir(), "akashic-computer-driver-"));
     const pipePath = join(directory, "cdp");
@@ -542,7 +671,7 @@ export class ComputerDriver extends EventEmitter {
     const worker = new Worker(new URL("./worker.mjs", import.meta.url), {
       workerData: { directory, pipePath },
     });
-    const session = { worker, directory, id };
+    const session = { worker, directory, id, lastUsed: Date.now() };
     this.sessions.set(id, session);
     worker.on("message", (message) => this.message(session, message));
     worker.on("error", (error) => {
@@ -742,6 +871,8 @@ export class ComputerDriver extends EventEmitter {
         await active.session.worker.terminate();
         this.sessions.delete(context.session_id);
         await rm(active.session.directory, { recursive: true, force: true });
+      } else if (active.session) {
+        active.session.lastUsed = Date.now();
       }
       this.actives.delete(context.session_id);
       await this.syncInterception();
@@ -799,6 +930,7 @@ export class ComputerDriver extends EventEmitter {
     await this.anonymous.cleanup(
       (instance) => instance.context.session_id === sessionId,
     );
+    await this.browser.closeSessionTabs(sessionId).catch(() => {});
     const session = this.sessions.get(sessionId);
     if (!session) return;
     await session.worker.terminate();
@@ -807,6 +939,8 @@ export class ComputerDriver extends EventEmitter {
   }
   /** 0115：close 失败后由重启调用。只结束本 driver 创建的 worker 和匿名进程，不碰主 profile。 */
   async abandon() {
+    this.tabManager.stop();
+    this.stopSessionReaper();
     this.closed = true;
     this.rejectAll(new Error("Computer is restarting"));
     const control = this.control;
@@ -826,6 +960,8 @@ export class ComputerDriver extends EventEmitter {
   }
 
   async close() {
+    this.tabManager.stop();
+    this.stopSessionReaper();
     this.closed = true;
     const actives = [...this.actives.values()];
     this.rejectAll(new Error("Computer driver is stopping"));

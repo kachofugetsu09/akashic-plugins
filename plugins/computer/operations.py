@@ -12,7 +12,7 @@ from plugins.operations.contract import (
     OPERATIONS_V1, OperationHandler, OperationRequest, OperationResult, OperationSpec, OptionSpec,
 )
 
-from .view import NAVIGATE_ACTIONS, GatewayError, ViewAction, call_view
+from .view import CLEANUP_MODES, NAVIGATE_ACTIONS, GatewayError, ViewAction, call_view
 
 _TARGET = OptionSpec("target", "标签 ID（来自 computer activity 的 targets）")
 
@@ -77,6 +77,12 @@ async def register_operations(ctx: Context, gateway: Callable[[], str]) -> None:
         operation_id="computer.close", path=("computer", "close"), summary="关闭一个标签",
         handler=_handler(gateway, "close"), options=(OptionSpec("target", "标签 ID", required=True),),
         mirrors=("http:computer:POST /api/dashboard/computer/close",),
+    ))
+    _ = await operations.register(ctx, OperationSpec(
+        operation_id="computer.cleanup", path=("computer", "cleanup"), summary="清理多余或空闲标签页（保留当前页与运行中标签）",
+        handler=_handler(gateway, "cleanup"),
+        options=(OptionSpec("mode", "清理模式（idle 清理空闲/重复页，others 关闭其他页）", choices=CLEANUP_MODES, default="idle"),),
+        mirrors=("http:computer:POST /api/dashboard/computer/cleanup",),
     ))
     # 续期代表“人正在面板前操作”：Agent 的下一步会等人停手，Agent 不能替人声明在场。
     _ = await operations.register(ctx, OperationSpec(

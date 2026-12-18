@@ -170,6 +170,14 @@
   background: color-mix(in srgb, var(--computer-agent) 10%, var(--ak-paper-canvas));
 }
 
+.computer-tab[data-frozen]:not([aria-selected="true"]) {
+  color: var(--ak-ink-muted);
+}
+
+.computer-tab[data-frozen]:not([aria-selected="true"]) .computer-tab-icon {
+  opacity: 0.62;
+}
+
 .computer-tab[data-anonymous][aria-selected="true"] {
   box-shadow: inset 0 2px 0 var(--computer-anonymous), inset 1px 0 0 var(--ak-rule-subtle), inset -1px 0 0 var(--ak-rule-subtle);
 }
@@ -445,6 +453,44 @@
 
 .computer-switcher-item[data-operating] {
   background: color-mix(in srgb, var(--computer-agent) 10%, transparent);
+}
+
+.computer-switcher-item[data-frozen] .computer-switcher-icon,
+.computer-switcher-item[data-frozen] .computer-switcher-title {
+  opacity: 0.72;
+}
+
+.computer-switcher-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-block-start: 6px;
+  padding-block-start: 6px;
+  border-block-start: 1px solid var(--ak-rule-subtle);
+}
+
+.computer-switcher-clear {
+  flex: 1 1 0;
+  height: 28px;
+  padding-inline: 8px;
+  border: 0;
+  border-radius: var(--ak-radius-sm);
+  color: var(--ak-ink-secondary);
+  background: transparent;
+  font-size: 0.75rem;
+  font-weight: 500;
+  transition: background-color 120ms var(--computer-ease), color 120ms var(--computer-ease);
+}
+
+.computer-switcher-clear:hover:not(:disabled) {
+  color: var(--ak-ink-primary);
+  background: color-mix(in srgb, var(--ak-ink-primary) 7%, transparent);
+}
+
+.computer-switcher-clear:disabled {
+  opacity: 0.45;
+  cursor: default;
 }
 
 .computer-switcher-row {

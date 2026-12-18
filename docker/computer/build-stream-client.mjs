@@ -85,3 +85,34 @@ await patch(webrtcPath, "console.warn(`[webrtc] connection ${st}; reloading to r
   `console.warn(\`[webrtc] connection \${st}; reloading to reconnect.\`);\n\t\t\t\t\t\t\t${reload}`, "WebRTC failure reload");
 await patch(webrtcPath, "\t\t\t\tlocation.reload();\n\t\t\t};\n\t\t\twebrtc = new WebRTCClient",
   `\t\t\t\t${reload}\n\t\t\t};\n\t\t\twebrtc = new WebRTCClient`, "WebRTC signaling reload");
+
+// 容器固定禁用音频（--audio-enabled false）：WebRTC <video> 必须始终静音，
+// 避免侧栏自动展开（无用户媒体手势）被 Chrome 自动播放策略拦截而停在黑屏 "Play Stream"。
+await patch(webrtcPath,
+  "\t\t\tvideoElement.autoplay = true;\n\t\t\tvideoElement.playsInline = true;",
+  "\t\t\tvideoElement.autoplay = true;\n\t\t\tvideoElement.muted = true;\n\t\t\tvideoElement.defaultMuted = true;\n\t\t\tvideoElement.playsInline = true;",
+  "WebRTC muted autoplay");
+await patch(webrtcPath,
+  "\t\t\t\t\tvideoElement.muted = false;\n\t\t\t\t\twebrtc.reset();",
+  "\t\t\t\t\tvideoElement.muted = true;\n\t\t\t\t\twebrtc.reset();",
+  "WebRTC reconnect keep muted");
+await patch(webrtcPath,
+  "\t\t\twebrtc.onplaystreamrequired = () => {\n\t\t\t\tshowStart = true;\n\t\t\t}",
+  `\t\t\twebrtc.onplaystreamrequired = () => {
+\t\t\t\tif (videoElement) {
+\t\t\t\t\tvideoElement.muted = true;
+\t\t\t\t\tconst attempt = videoElement.play();
+\t\t\t\t\tif (attempt && typeof attempt.then === 'function') {
+\t\t\t\t\t\tattempt.then(() => {
+\t\t\t\t\t\t\tshowStart = false;
+\t\t\t\t\t\t\tif (playButtonElement) playButtonElement.classList.add('hidden');
+\t\t\t\t\t\t}).catch(() => {
+\t\t\t\t\t\t\tshowStart = true;
+\t\t\t\t\t\t\tupdateStatusDisplay();
+\t\t\t\t\t\t});
+\t\t\t\t\t\treturn;
+\t\t\t\t\t}
+\t\t\t\t}
+\t\t\t\tshowStart = true;
+\t\t\t}`,
+  "WebRTC autoplay retry muted");

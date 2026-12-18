@@ -111,6 +111,10 @@ def register(app: FastAPI, context: DashboardContext) -> httpx.Client:
     def close_page(payload: dict[str, str]) -> Response:
         return view("close", payload)
 
+    @app.post("/api/dashboard/computer/cleanup")
+    def cleanup_pages(payload: dict[str, str] | None = None) -> Response:
+        return view("cleanup", payload or {})
+
     @app.get("/api/dashboard/computer/stream-client")
     def stream_client() -> Response:
         result = forward("GET", stream_http.rstrip("/") + "/selkies-core.js")

@@ -14,11 +14,12 @@ export interface Target {
   readonly action: string;
   readonly turn: string | null;
   readonly front: boolean;
+  readonly frozen?: boolean;
 }
 
 export type ToolId = "shot" | "fullscreen" | "copy-url" | "open-url";
-/** 人工导航：地址栏打开、后退、前进、刷新，以及新开和关闭标签。 */
-export type NavAction = "go" | "back" | "forward" | "reload" | "open" | "close";
+/** 人工导航：地址栏打开、后退、前进、刷新，以及新开、关闭和清理标签。 */
+export type NavAction = "go" | "back" | "forward" | "reload" | "open" | "close" | "cleanup-idle" | "cleanup-others";
 
 const ICONS: Record<Icon | "mask" | "clipboard" | "expand" | "more" | "copy" | "external"
   | "back" | "forward" | "plus" | "close" | "chevronDown" | "globe" | "tune" | "search" | "check", string> = {
@@ -191,6 +192,9 @@ export class PanelSurface {
   private readonly switcher = element("section", "computer-switcher");
   private readonly switcherSearch = element("input", "computer-switcher-search");
   private readonly switcherList = element("div", "computer-switcher-list");
+  private readonly switcherFooter = element("div", "computer-switcher-footer");
+  private readonly switcherCleanIdle = element("button", "computer-switcher-clear");
+  private readonly switcherCloseOthers = element("button", "computer-switcher-clear");
   private readonly back = iconButton("后退（Alt+←）", "back");
   private readonly forward = iconButton("前进（Alt+→）", "forward");
   private readonly reload = iconButton("刷新（Ctrl+R）", "refresh");
@@ -351,7 +355,23 @@ export class PanelSurface {
       }
     });
     this.switcherList.className = "computer-switcher-list";
-    this.switcher.append(this.switcherSearch, this.switcherList);
+    this.switcherCleanIdle.type = "button";
+    this.switcherCleanIdle.textContent = "清理多余标签";
+    this.switcherCleanIdle.title = "关闭重复、空白和空闲的后台标签";
+    this.switcherCleanIdle.addEventListener("click", () => {
+      this.onNav("cleanup-idle");
+      this.closeSwitcher(false);
+    });
+    this.switcherCloseOthers.type = "button";
+    this.switcherCloseOthers.textContent = "关闭其他标签";
+    this.switcherCloseOthers.title = "仅保留当前页与运行中的标签";
+    this.switcherCloseOthers.addEventListener("click", () => {
+      this.onNav("cleanup-others");
+      this.closeSwitcher(false);
+    });
+    this.switcherFooter.hidden = true;
+    this.switcherFooter.append(this.switcherCleanIdle, this.switcherCloseOthers);
+    this.switcher.append(this.switcherSearch, this.switcherList, this.switcherFooter);
     return this.switcher;
   }
 
@@ -462,6 +482,7 @@ export class PanelSurface {
     entry.item.toggleAttribute("data-selected", isSelected);
     entry.item.toggleAttribute("data-operating", target.operating);
     entry.item.toggleAttribute("data-anonymous", target.anonymous);
+    entry.item.toggleAttribute("data-frozen", Boolean(target.frozen && !isSelected));
 
     const iconKey = `${target.anonymous ? "a" : "n"}|${isBlankUrl(target.url) ? "blank" : host}|${target.favicon}`;
     if (entry.iconKey !== iconKey) {
@@ -473,6 +494,11 @@ export class PanelSurface {
       const subText = `${describeAction(target.action)}${host ? ` · ${host}` : ""}`;
       if (entry.subEl.textContent !== subText) entry.subEl.textContent = subText;
       entry.subEl.classList.add("is-operating");
+      entry.subEl.hidden = false;
+    } else if (target.frozen && !isSelected) {
+      const subText = host ? `已省电休眠 · ${host}` : "已省电休眠";
+      if (entry.subEl.textContent !== subText) entry.subEl.textContent = subText;
+      entry.subEl.classList.remove("is-operating");
       entry.subEl.hidden = false;
     } else if (host && host !== name) {
       if (entry.subEl.textContent !== host) entry.subEl.textContent = host;
@@ -557,6 +583,10 @@ export class PanelSurface {
         cursor = cursor?.nextSibling ?? null;
       }
     }
+    this.switcherFooter.hidden = this.allTargets.length <= 1;
+    this.switcherCleanIdle.disabled = !this.navEnabled;
+    this.switcherCloseOthers.disabled = !this.navEnabled;
+
     this.switcherList.scrollTop = prevScrollTop;
 
     // 若之前聚焦的项因跨分组重排（如 Agent 刚接手）被 insertBefore 移位，立刻还原原聚焦控件；
@@ -893,9 +923,11 @@ export class PanelSurface {
     entry.root.toggleAttribute("data-anonymous", target.anonymous);
     entry.root.toggleAttribute("data-agent", target.agent);
     entry.root.toggleAttribute("data-operating", target.operating);
+    entry.root.toggleAttribute("data-frozen", Boolean(target.frozen && !isSelected));
     const statusLine = target.operating
       ? `Akashic ${describeAction(target.action)}\n`
-      : target.anonymous ? "匿名 · 不带你的登录\n" : "";
+      : target.anonymous ? "匿名 · 不带你的登录\n"
+        : target.frozen && !isSelected ? "已省电休眠 · 点击恢复\n" : "";
     entry.root.title = `${statusLine}${name}${host && host !== name ? `\n${host}` : ""}`;
 
     const iconKey = `${target.anonymous ? "a" : "n"}|${isBlankUrl(target.url) ? "blank" : host}|${target.favicon}`;
