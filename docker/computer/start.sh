@@ -93,7 +93,7 @@ while [ ! -S /tmp/.X11-unix/X99 ]; do
   sleep 0.1
 done
 
-# 有人看才编码：60fps、恒定质量，静止时补一帧高质量画面让文字清晰；光标由观看端本地绘制。
+# 有人看才编码：默认 30fps + I420 4:2:0，兼顾侧栏顺滑度与 CPU 软编负载，静止时由 paintover 补高质量帧保持文字清晰；光标由观看端本地绘制。
 # 默认 WebSocket；Dashboard 按连接切到 WebRTC（媒体走 UDP 30000，Workload 按原端口号发布到宿主）。
 # ICE 服务器只来自网关写入的文件，默认为空：只用本机候选，宿主地址由 Dashboard 补进候选；
 # 不用 selkies 自带的公网 STUN 列表，容器里连不上时每次建连要等 5 秒超时。
@@ -106,8 +106,8 @@ mkdir -p -m 700 "$(dirname "$COMPUTER_RTC_FILE")"
   --webrtc-udp-mux-port 30000 --rtc-config-json "$COMPUTER_RTC_FILE" \
   --web-root /opt/computer/stream-web \
   --encoder h264enc --gpu-id=-1 \
-  --framerate 60,15-60 --rate-control-mode crf --video-crf 25,18-35 \
-  --video-paintover-crf 18 --video-fullcolor true \
+  --framerate 30,10-30 --rate-control-mode crf --video-crf 26,20-36 \
+  --video-paintover-crf 18 --video-fullcolor false \
   --manual-resolution false --enable-resize true --use-css-scaling false \
   --use-browser-cursors true \
   --audio-enabled false --microphone-enabled false --webcam-enabled false \

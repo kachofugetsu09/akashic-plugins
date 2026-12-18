@@ -30,7 +30,8 @@ function checkState(value: Partial<ComputerState>): ComputerState {
       || (target.operating !== undefined && typeof target.operating !== "boolean")
       || (target.inFlight !== undefined && typeof target.inFlight !== "boolean")
       || (target.action !== undefined && typeof target.action !== "string")
-      || (target.favicon !== undefined && typeof target.favicon !== "string")))
+      || (target.favicon !== undefined && typeof target.favicon !== "string")
+      || (target.frozen !== undefined && typeof target.frozen !== "boolean")))
     throw new Error("Computer 状态回执无效");
   const hasPerTabOperating = value.targets.some(target => typeof target.operating === "boolean");
   const normalized = value.targets.map(target => ({
@@ -39,6 +40,7 @@ function checkState(value: Partial<ComputerState>): ComputerState {
     inFlight: target.inFlight === undefined ? target.operating === true : target.inFlight === true,
     action: typeof target.action === "string" ? target.action : "",
     favicon: typeof target.favicon === "string" ? target.favicon : "",
+    frozen: target.frozen === true,
   }));
   return { ...(value as ComputerState), targets: normalized, hasPerTabOperating };
 }

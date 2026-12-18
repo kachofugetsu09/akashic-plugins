@@ -261,14 +261,15 @@ export class ComputerDisplay extends EventTarget {
     return null;
   }
 
-  /** 首帧和输入一起就绪才报告连接；断线交给面板的唯一重连 owner。 */
+  /** 首帧和输入一起就绪才报告连接；连上后切到轻量 500ms 链路守护，不再轮询 DOM / getComputedStyle。 */
   private watch() {
     if (this.closed || this.timer) return;
-    this.timer = window.setInterval(() => {
+    const poll = () => {
       const stream = this.stream;
       // 1. 接管转移与普通断线采用不同重连语义。
       if (this.mode === "websockets") this.watchSocket(stream?.selkiesTransport);
       else if (this.watchWebRTC(stream?.selkiesWebRTC)) return;
+      if (this.connected) return;
       const input = stream?.webrtcInput;
       const document = this.frame.contentDocument;
       if (input && document && !this.inputReady) {
@@ -279,20 +280,34 @@ export class ComputerDisplay extends EventTarget {
         }
         stream?.addEventListener("blur", this.handlers.blur);
       }
-      // 2. 就绪依赖已显示画面，而非空白 canvas 的默认尺寸。
+      // 2. 静音兜底：无音频场景若 video 被浏览器策略暂停，强制静音并尝试播放，避免停在黑屏 Play Stream。
       const video = document?.querySelector("video");
+      if (video) {
+        if (!video.muted) video.muted = true;
+        if (video.paused && video.readyState >= 2) {
+          void video.play().catch(() => {});
+        }
+      }
+      const playButton = document?.getElementById("playButton");
+      if (playButton && video && !video.paused && !playButton.classList.contains("hidden")) {
+        playButton.classList.add("hidden");
+      }
+      // 3. 就绪依赖已显示画面，而非空白 canvas 的默认尺寸。
       const canvas = document?.querySelector<HTMLCanvasElement>("#videoCanvas");
       const hasFrame = (video && video.videoWidth > 0 && video.readyState >= 2
-        && getComputedStyle(video).display !== "none")
+        && !video.paused && getComputedStyle(video).display !== "none")
         || (canvas && getComputedStyle(canvas).display !== "none" && (stream?.fps ?? 0) > 0);
       if (!this.connected && this.linkOpen() && input && hasFrame) {
         this.connected = true;
         window.clearTimeout(this.startupTimer);
+        window.clearInterval(this.timer);
+        this.timer = window.setInterval(poll, 500);
         this.cursor = new AgentCursor(this.host, this.events, () => this.viewport());
         this.governor = new LinkGovernor(linkOf(stream!), this.frame);
         this.dispatchEvent(new Event("connect"));
       }
-    }, 100);
+    };
+    this.timer = window.setInterval(poll, 100);
   }
 
   private watchSocket(transport: StreamTransport | undefined) {
@@ -447,16 +462,17 @@ export class ComputerDisplay extends EventTarget {
 }
 
 // 远程链路上，视频帧一旦塞满带宽，输入和回声都排在它们后面，延迟会累积到几秒。
-// 按回声往返相对近期最低值的膨胀判断拥塞：膨胀就降一档帧率和画质，持续畅通再升一档（同视频通话的拥塞控制）。
-// 局域网里往返不会膨胀，始终停在最高档。回声借用 `_gz,1`：服务端只是重复确认已开启的压缩，可以安全重发。
-// 最高档与 start.sh 的默认值一致；服务端会把帧率记成会话默认，所以每次连上都先回到最高档。
-const LEVELS = [{ fps: 60, crf: 25 }, { fps: 30, crf: 30 }, { fps: 20, crf: 35 }, { fps: 15, crf: 35 }] as const;
-const PROBE_MS = 500;
+// 按回声往返相对近期最低值的膨胀判断拥塞：膨胀就降一档帧率和画质，持续畅通再按指数退避升档，
+// 避免软编在 60fps↔15fps 之间反复震荡导致 GOP reset 与丢包。
+// 最高档与 start.sh 的默认值一致（30fps / CRF 26），侧栏浏览顺滑且 CPU 负载减半。
+const LEVELS = [{ fps: 30, crf: 26 }, { fps: 20, crf: 30 }, { fps: 15, crf: 34 }, { fps: 10, crf: 36 }] as const;
+const PROBE_MS = 1000;
 const CONGESTED_MS = 150;
 const SEVERE_MS = 500;
 const CALM_MS = 40;
-const STEP_UP_AFTER_MS = 8000;
-const STEP_DOWN_GAP_MS = 1000;
+const STEP_UP_BASE_MS = 8_000;
+const STEP_UP_MAX_MS = 45_000;
+const STEP_DOWN_GAP_MS = 1500;
 
 // 回声与调档所走的通道：WebSocket 本身，或 WebRTC 与画面同一条 UDP 路径上的数据通道。
 interface LinkChannel {
@@ -498,6 +514,7 @@ class LinkGovernor {
   private sentAt = 0;
   private calmSince = performance.now();
   private changedAt = 0;
+  private stepUpAfterMs = STEP_UP_BASE_MS;
 
   // 当前档位和最近一次往返写在画面 iframe 的 data-link-* 上，排查远程卡顿时可以直接看。
   constructor(private readonly link: LinkChannel, private readonly report: HTMLElement) {
@@ -533,21 +550,26 @@ class LinkGovernor {
     // 1. 最近 30 秒的最低往返当作链路本身的延迟。
     this.samples.push(rtt);
     if (this.samples.length > 30_000 / PROBE_MS) this.samples.shift();
-    // 2. 明显高于它就是在排队；一直贴着它就逐级恢复。
+    // 2. 明显高于它就是在排队；一直贴着它就逐级恢复，持续畅通后退避逐步回落。
     const inflation = rtt - this.floor();
     if (inflation > CONGESTED_MS) this.congested(now, inflation);
     else if (inflation > CALM_MS) this.calmSince = now;
-    else if (now - this.calmSince > STEP_UP_AFTER_MS && this.level > 0) this.apply(this.level - 1, now);
+    else if (now - this.calmSince > this.stepUpAfterMs) {
+      if (this.level > 0) this.apply(this.level - 1, now);
+      else this.stepUpAfterMs = Math.max(STEP_UP_BASE_MS, Math.floor(this.stepUpAfterMs / 2));
+      this.calmSince = now;
+    }
   };
 
   private floor(): number {
     return this.samples.length ? Math.min(...this.samples) : 0;
   }
 
-  // 严重排队一次降两档，尽快把积压的帧排空。
+  // 严重排队一次降两档，尽快把积压的帧排空，同时拉长升档冷静期防止锯齿抖动。
   private congested(now: number, inflation: number) {
     this.calmSince = now;
     if (now - this.changedAt <= STEP_DOWN_GAP_MS || this.level === LEVELS.length - 1) return;
+    this.stepUpAfterMs = Math.min(STEP_UP_MAX_MS, this.stepUpAfterMs * 2);
     this.apply(Math.min(LEVELS.length - 1, this.level + (inflation > SEVERE_MS ? 2 : 1)), now);
   }
 

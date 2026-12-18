@@ -21,6 +21,21 @@ function addressToUrl(text: string): string {
   return `https://www.google.com/search?q=${encodeURIComponent(value)}`;
 }
 
+function targetsEqual(a: readonly Target[], b: readonly Target[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i]!;
+    const y = b[i]!;
+    if (x.id !== y.id || x.title !== y.title || x.url !== y.url || x.favicon !== y.favicon
+      || x.anonymous !== y.anonymous || x.agent !== y.agent || x.operating !== y.operating
+      || x.inFlight !== y.inFlight || x.action !== y.action || x.turn !== y.turn
+      || x.front !== y.front || Boolean(x.frozen) !== Boolean(y.frozen)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /** 控制器：采集事实、维持连接、执行动作。呈现规则在 panel-state，DOM 在 panel-view。 */
 function renderComputer(ctx: WebHostContextV1, host: HTMLElement, rawView: unknown): WebUiDisposer {
   const view = rawView as ConversationTabView;
@@ -261,11 +276,14 @@ function renderComputer(ctx: WebHostContextV1, host: HTMLElement, rawView: unkno
     update();
   }
 
-  // 地址栏、前进后退、新开和关闭标签：网关等 Agent 做完当前这一步再执行。
+  // 地址栏、前进后退、新开、关闭和批量清理标签：网关等 Agent 做完当前这一步再执行。
   async function navigate(action: NavAction, value = "") {
-    const path = action === "open" ? "open" : action === "close" ? "close" : "navigate";
-    const body = action === "open" ? {} : action === "close" ? { target: value }
-      : { target: selected, action, ...(action === "go" ? { url: addressToUrl(value) } : {}) };
+    const isCleanup = action === "cleanup-idle" || action === "cleanup-others";
+    const path = action === "open" ? "open" : action === "close" ? "close" : isCleanup ? "cleanup" : "navigate";
+    const body = action === "open" ? {}
+      : action === "close" ? { target: value }
+        : isCleanup ? { mode: action === "cleanup-others" ? "others" : "idle" }
+          : { target: selected, action, ...(action === "go" ? { url: addressToUrl(value) } : {}) };
     const openSeq = action === "open" ? ++selectSeq : 0;
     const preServerFront = latestServerFront;
     if (action === "open") {
@@ -278,6 +296,11 @@ function renderComputer(ctx: WebHostContextV1, host: HTMLElement, rawView: unkno
       if (!response.ok) {
         const detail = await response.json().then((data: { detail?: unknown }) => data.detail, () => undefined);
         throw new Error(typeof detail === "string" && detail ? detail : `操作失败（${response.status}）`);
+      }
+      if (isCleanup) {
+        const { closed = 0 } = await response.json() as { closed?: number };
+        surface.notify(closed > 0 ? `已清理 ${closed} 个标签页` : "没有可清理的多余标签页");
+        return;
       }
       // 新开的标签立即选中并聚焦地址栏，像本地浏览器的 Ctrl+T；若等待期间用户已手动切去别页，则不抢焦点。
       if (action === "open") {
@@ -410,7 +433,7 @@ function renderComputer(ctx: WebHostContextV1, host: HTMLElement, rawView: unkno
     const first = !receivedTargets;
     receivedTargets = true;
     known = new Set(state.targets.filter(target => target.agent).map(target => target.id));
-    if (JSON.stringify(targets) !== JSON.stringify(state.targets) || front !== selected) {
+    if (!targetsEqual(targets, state.targets) || front !== selected) {
       targets = state.targets;
       selected = front;
       surface.renderTargets(targets, selected);
