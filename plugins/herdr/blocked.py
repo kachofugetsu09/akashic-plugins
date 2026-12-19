@@ -30,6 +30,19 @@ _DANGEROUS_CMD_RE = re.compile(
 )
 _ALWAYS_ALLOW_RE = re.compile(r"(?:\balways\b|don'?t\s+ask|for\s+this\s+session|始终允许|不再询问|永久允许)", re.IGNORECASE)
 _CUSTOM_INPUT_RE = re.compile(r"(?:type\s+something|custom|other|其他|输入自定义)", re.IGNORECASE)
+_STARTUP_WAITING_RE = re.compile(r"^\s*Waiting\s+for\s+startup(?:\s*[·•]\s*esc\s+cancel)?\s*$", re.IGNORECASE)
+_IDLE_COMPOSER_RE = re.compile(
+    r"^\s*(?:[›>❯]\s*Ask\s+\w+\s+to\s+do\s+anything|\?\s+for\s+shortcuts)\s*$", re.IGNORECASE
+)
+_STRONG_DIALOG_RE = re.compile(
+    r"(?:"
+    r"folder\s+access.{0,300}trust\s+this\s+folder\?.{0,400}(?:trust\s+and\s+continue|enter\s+continue)"
+    r"|do\s+you\s+trust\s+the\s+contents\s+of\s+this\s+(?:directory|project)\?"
+    r"|yes,\s*i\s+trust\s+this\s+folder"
+    r"|update\s+available.{0,300}(?:update\s+now|skip\s+until\s+next\s+version|enter\s+continue\s*[·•]\s*esc\s+skip)"
+    r")",
+    re.IGNORECASE,
+)
 
 
 def _annotate_prompt_safety(prompt: dict[str, Any]) -> dict[str, Any]:
@@ -222,6 +235,37 @@ def parse_blocked_screen(visible_text: str) -> dict[str, Any] | None:
             "cursor": 0,
             "fingerprint": prompt_fingerprint(non_empty[-1], yn_opts),
         })
+    return None
+
+
+def is_startup_waiting_screen(visible_text: str) -> bool:
+    """识别 Codex 等 CLI 刚启动或刚放行信任弹窗后短暂出现的 Waiting for startup 状态栏。"""
+    lines = [ln.strip() for ln in strip_ansi(visible_text).splitlines() if ln.strip()]
+    if not lines:
+        return False
+    return any(_STARTUP_WAITING_RE.match(ln) for ln in lines[-5:])
+
+
+def detect_missed_blocker(visible_text: str, *, allow_generic: bool = False) -> dict[str, Any] | None:
+    """补充识别 Herdr 检测规则漏掉的换行信任弹窗或启动阻塞屏，避免监控静默空等。"""
+    clean = strip_ansi(visible_text)
+    if not clean.strip():
+        return None
+    prompt = parse_blocked_screen(clean)
+    if not prompt:
+        return None
+    tail = "\n".join(clean.splitlines()[-40:])
+    collapsed = " ".join(tail.split())
+    if _STRONG_DIALOG_RE.search(collapsed):
+        return prompt
+    if not allow_generic:
+        return None
+    non_empty = [ln.strip() for ln in clean.splitlines() if ln.strip()]
+    if any(_IDLE_COMPOSER_RE.match(ln) or _STARTUP_WAITING_RE.match(ln) for ln in non_empty[-4:]):
+        return None
+    has_cursor = any(o.get("selected") for o in (prompt.get("options") or []))
+    if prompt.get("kind") == "choices" and has_cursor and prompt.get("hints"):
+        return prompt
     return None
 
 

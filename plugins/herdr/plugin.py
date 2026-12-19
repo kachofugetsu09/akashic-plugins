@@ -27,7 +27,7 @@ class HerdrConfig(BaseModel):
 
 api_version = 3
 name = "herdr"
-version = "1.1.1"
+version = "1.1.2"
 desc = "多机器 Herdr 编排空间：直连本机与 SSH 远端 Herdr，将 Codex、Agy 等渲染为统一纸墨对话"
 inject = ()
 
