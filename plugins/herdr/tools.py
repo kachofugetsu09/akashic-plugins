@@ -1,0 +1,421 @@
+"""Direct Herdr tools for Akashic sessions."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import AsyncIterator, Mapping
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, Literal
+
+from agent.plugin_composition import Context
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from plugins.jobs.contract import JOB_NOTICES
+from plugins.ledger.contract import ContentPart
+from plugins.tools.contract import TOOLS, CallSource, Result
+
+from .adapters import normalize_permission_mode
+from .blocked import strip_ansi
+from .protocol import HerdrError
+from .service import HerdrService
+from .watches import AgentWatch
+
+
+class Args(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    machine_id: str = "local"
+
+
+class ListArgs(Args):
+    machine_id: str = ""
+    refresh: bool = False
+    status: Literal["", "working", "blocked", "idle", "done", "exited", "unknown"] = ""
+
+
+class Action(Args):
+    done_file: str = Field(
+        "", description="目标机器（含 SSH）上的绝对路径。要求 Agent 最后创建或更新此文件才通知完成。"
+    )
+    settle_seconds: float = Field(3.0, ge=0, le=60, description="空闲持续秒数，期满复查状态。")
+
+
+class Spawn(Action):
+    notify: bool = Field(True, description="完成或等待输入时唤醒本会话。每个窗格只保留最新监听。")
+    cwd: str = Field("", description="新项目目录，或已有 workspace 内的工作目录。")
+    workspace_id: str = ""
+    worktree_branch: str = Field("", description="从已有 workspace 创建新 worktree 的分支名。")
+    agent_kind: Literal["codex", "agy", "claude", "opencode"] = "codex"
+    model: str = ""
+    effort: str = ""
+    permission: str = Field("", description="留空用原生默认。仅明确授权时用 bypass（YOLO，Codex/Agy/Claude）。")
+    title: str = ""
+    prompt: str = ""
+
+
+class Send(Action):
+    notify: bool = Field(True, description="完成或等待输入时唤醒本会话。每个窗格只保留最新监听。")
+    pane_id: str
+    text: str
+
+
+class Read(Args):
+    pane_id: str
+    mode: Literal["chat", "screen"] = "chat"
+    offset: int = Field(0, ge=0, description="0 读最新消息，正数从上次 next_offset 增量读取。")
+    limit: int = Field(40, ge=1, le=200)
+    lines: int = Field(80, ge=10, le=400)
+    max_chars: int = Field(8000, ge=500, le=24000)
+
+
+class Answer(Action):
+    pane_id: str
+    option: int | None = Field(None, ge=1)
+    text: str | None = None
+    cancel: bool = False
+    expected_fingerprint: str = Field("", description="传入 approval.fingerprint，防止回答已经变化的问题。")
+    keys: list[str] | None = Field(None, description='原始按键，例如 ["ctrl+c"] 中断现场。不可与回答混用。')
+    notify: bool | None = Field(None, description="回答默认继续监听，取消或按键默认不监听。")
+
+
+def _validate(a: Args) -> None:
+    a.machine_id = a.machine_id.strip()
+    if not isinstance(a, ListArgs) and not a.machine_id:
+        raise ValueError("请指定 machine_id，如 local")
+    if isinstance(a, (Read, Send, Answer)):
+        a.pane_id = a.pane_id.strip()
+        if not a.pane_id:
+            raise ValueError("请用 herdr_list 查找 pane_id")
+    if isinstance(a, Spawn):
+        if not (a.cwd.strip() or a.workspace_id.strip()):
+            raise ValueError("请提供 cwd 或已有的 workspace_id")
+        if a.worktree_branch.strip() and not a.workspace_id.strip():
+            raise ValueError("创建 worktree 需要 workspace_id")
+        a.permission = normalize_permission_mode(a.agent_kind, a.permission, strict=True)
+    if isinstance(a, Send) and not a.text.strip():
+        raise ValueError("发送内容不能为空")
+    if isinstance(a, Answer):
+        answer = a.option is not None or a.text is not None
+        if a.keys is not None:
+            if not a.keys or any(not k.strip() for k in a.keys) or answer or a.cancel or a.expected_fingerprint:
+                raise ValueError("keys 需为非空按键列表，不能与回答、取消或指纹混用")
+        elif (not answer and not a.cancel) or (answer and a.cancel) or (a.text is not None and not a.text.strip()):
+            raise ValueError("请选择 option、text、cancel=true 或 keys，取消不能同时回答")
+        if a.notify is None:
+            a.notify = not a.cancel and a.keys is None
+    if isinstance(a, (Spawn, Send, Answer)) and a.done_file and (not a.notify or not Path(a.done_file).is_absolute()):
+        raise ValueError("done_file 需要 notify=true 和目标机器上的绝对路径")
+
+
+def _approval(prompt: dict[str, Any]) -> dict[str, Any]:
+    result = {k: prompt.get(k) for k in ("kind", "question", "options", "fingerprint", "dangerous")}
+    if prompt.get("context"):
+        result["context"] = prompt["context"][-1200:]
+    return result
+
+
+def _clip_chat_text(text: str, limit: int, *, first: bool) -> str:
+    if len(text) <= limit:
+        return text
+    omitted = len(text) - limit
+    if first and limit >= 120:
+        marker = f"\n…[已截断 {omitted} 字]…\n"
+        budget = limit - len(marker)
+        if budget > 40:
+            head = int(budget * 0.45)
+            return text[:head] + marker + text[-(budget - head) :]
+    marker = f"…[前文已截断 {omitted} 字]\n"
+    keep = max(1, limit - len(marker))
+    return marker + text[-keep:]
+
+
+def _chat(chat: dict[str, Any], a: Read) -> dict[str, Any]:
+    rows: list[dict[str, str]] = []
+    seen: set[str] = set()
+    left = a.max_chars
+    truncated = False
+    for item in reversed(chat.get("items", [])):
+        role = item.get("role") or item.get("kind") or "notice"
+        if role == "thinking":
+            continue
+        tool = item.get("tool") or {}
+        text = str(item.get("text") or tool.get("summary") or tool.get("name") or "").strip()
+        uid = item.get("id")
+        if not text or (uid and uid in seen):
+            continue
+        if uid:
+            seen.add(uid)
+        if left <= 0 or len(rows) >= a.limit:
+            truncated = True
+            break
+        truncated |= len(text) > left
+        rows.append({"role": role, "text": _clip_chat_text(text, left, first=not rows)})
+        left -= len(text)
+    return {
+        "items": rows[::-1],
+        "next_offset": chat["offset"],
+        "has_older": bool(chat.get("has_older") or truncated),
+        "truncated": truncated,
+    }
+
+
+class HerdrTool:
+    def __init__(self, ctx: Context, service: HerdrService, schema: type[Args]) -> None:
+        self.ctx = ctx
+        self.service = service
+        self.schema = schema
+        self.idempotent = schema in (ListArgs, Read)
+
+    async def prepare(
+        self, arguments: Mapping[str, object], source: CallSource | None = None
+    ) -> Mapping[str, object] | str:
+        try:
+            a = self.schema.model_validate(arguments)
+            _validate(a)
+        except ValidationError as exc:
+            err = exc.errors()[0]
+            field = ".".join(map(str, err["loc"]))
+            if err["type"] == "extra_forbidden":
+                return f"参数错误：不支持 {field}"
+            if err["type"] == "missing":
+                return f"参数错误：请提供 {field}"
+            return f"参数错误：{field} 不符合要求（{err['msg']}）"
+        except ValueError as exc:
+            return f"参数错误：{exc}"
+        session = source.messages[-1].session_id if source and source.messages else ""
+        return {**a.model_dump(), "_session": session or ""}
+
+    async def query(self, key: str) -> Result | None:
+        return None
+
+    async def invoke(self, key: str, arguments: Mapping[str, object]) -> Result:
+        try:
+            args = dict(arguments)
+            session = str(args.pop("_session", ""))
+            a = self.schema.model_validate(args)
+            _validate(a)
+            data = await self._run(a, session)
+        except Exception as exc:  # noqa: BLE001 - map provider failures to a tool result
+            data = {"ok": False, "error": str(exc) or type(exc).__name__}
+        text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+        return Result("error" if data.get("error") else "success", (ContentPart("text", text),))
+
+    def _meta(self, p: dict[str, Any]) -> dict[str, Any]:
+        w = self.service.watches.active(p["machine_id"], p["pane_id"])
+        status = "exited" if p.get("exited") else p["agent_status"]
+        return {
+            **{
+                k: p.get(k) for k in ("machine_id", "pane_id", "agent", "agent_name", "state_change_seq", "terminal_id")
+            },
+            "status": status,
+            "watching": bool(w),
+            "waiting_for_done_file": bool(w and w.waiting_for_done_file),
+        }
+
+    async def _list(self, a: ListArgs) -> dict[str, Any]:
+        machines: list[dict[str, Any]] = []
+        panes: list[dict[str, Any]] = []
+        for cfg in self.service.registry.list():
+            if a.machine_id and cfg.id != a.machine_id:
+                continue
+            snap = await self.service.machine_snapshot(cfg.id, a.refresh)
+            machines.append({k: snap.get(k) for k in ("id", "label", "transport", "online", "error")})
+            for project in snap["projects"]:
+                for p in project["sessions"]:
+                    row = self._meta(p)
+                    if not a.status or row["status"] == a.status:
+                        panes.append(
+                            {
+                                **row,
+                                **{k: p.get(k) for k in ("workspace_id", "cwd", "title", "exited")},
+                                "has_approval": row["status"] == "blocked",
+                            }
+                        )
+        if a.machine_id and not machines:
+            raise ValueError(f"未知机器 {a.machine_id}，请用 herdr_list 查看机器")
+        return {"machines": machines, "panes": panes}
+
+    async def _run(self, a: Args, session: str) -> dict[str, Any]:
+        if isinstance(a, ListArgs):
+            return await self._list(a)
+        machine = a.machine_id
+        pane: dict[str, Any] = {}
+        if isinstance(a, (Read, Send, Answer)):
+            snap = await self.service.refresh_machine(machine, broadcast=False)
+            if not snap["online"]:
+                raise ValueError(snap["error"] or "机器离线")
+            pane = self.service.pane_meta(machine, a.pane_id) or {}
+            if not pane or (pane.get("exited") and not isinstance(a, Read)):
+                fleet = await self._list(ListArgs())
+                suggestions = [
+                    f"{p['machine_id']}/{p['pane_id']} · {p['title']}" for p in fleet["panes"] if not p["exited"]
+                ]
+                return {"ok": False, "error": f"未找到活动窗格 {machine}/{a.pane_id}", "suggestions": suggestions[:8]}
+            if isinstance(a, Read):
+                return await self._read(a, pane)
+            if isinstance(a, Send) and pane["agent_status"] == "blocked":
+                return {
+                    "ok": False,
+                    "error": "当前等待输入，请用 herdr_read 查看并用 herdr_answer 回答",
+                    **self._meta(pane),
+                    "approval": await self._visible(machine, a.pane_id),
+                }
+        assert isinstance(a, (Spawn, Send, Answer))
+        return await self._act(a, pane, session)
+
+    async def _visible(self, machine: str, pid: str) -> dict[str, Any]:
+        try:
+            return _approval(await self.service.visible_approval(machine, pid))
+        except HerdrError as exc:
+            return {"error": str(exc), "hint": "请用 herdr_read 重新查看"}
+
+    async def _read(self, a: Read, p: dict[str, Any]) -> dict[str, Any]:
+        result = self._meta(p)
+        if a.mode == "screen":
+            screen = await self.service.read_screen(a.machine_id, a.pane_id, lines=a.lines, fmt="text")
+            text = strip_ansi(screen["text"]).rstrip()
+            result.update(text=text[-a.max_chars :], truncated=bool(screen.get("truncated") or len(text) > a.max_chars))
+        else:
+            chat = await self.service.get_chat(
+                a.machine_id, a.pane_id, from_offset=a.offset, mode="since" if a.offset else "tail", limit=a.limit
+            )
+            result.update(_chat(chat, a))
+            if chat.get("approval"):
+                result["approval"] = _approval(chat["approval"])
+        if result["status"] == "blocked" and "approval" not in result:
+            result["approval"] = await self._visible(a.machine_id, a.pane_id)
+        return result
+
+    async def _act(self, a: Spawn | Send | Answer, p: dict[str, Any], session: str) -> dict[str, Any]:
+        svc = self.service
+        machine = a.machine_id
+        watch: AgentWatch | None = None
+        receipt: dict[str, Any] = {
+            "ok": True,
+            "machine_id": machine,
+            "watching": False,
+            "watch_id": None,
+            "job_id": None,
+        }
+
+        notify = bool(a.notify)
+        if notify:
+            with self.ctx.borrow(JOB_NOTICES) as jobs:
+                if jobs is None:
+                    receipt["notice"] = "jobs plugin unavailable"
+                    notify = False
+                elif not session:
+                    receipt["notice"] = "缺少调用会话，无法通知"
+                    notify = False
+
+        async def register(pane: dict[str, Any], *, answering: bool = False) -> None:
+            nonlocal watch
+            if not notify:
+                return
+            mtime = await svc.file_mtime(machine, a.done_file) if a.done_file else None
+            offset = await svc.chat_offset(pane) if isinstance(a, Send) else None
+            with self.ctx.borrow(JOB_NOTICES) as jobs:
+                if jobs is not None:
+                    watch = svc.watches.start(
+                        session,
+                        pane,
+                        done_file=a.done_file,
+                        mtime=mtime,
+                        chat_offset=offset,
+                        settle_seconds=a.settle_seconds,
+                        answering=answering,
+                    )
+            if watch:
+                receipt.update(
+                    watching=True,
+                    watch_id=watch.watch_id,
+                    job_id=watch.job_id,
+                    note=(
+                        "启动等待审批，请先用 herdr_answer 处理；已挂载监听，通过后会继续等待任务完成。"
+                        if answering and isinstance(a, Spawn)
+                        else "完成、等待输入或异常退出时会唤醒本会话，无需轮询。"
+                    ),
+                )
+            else:
+                receipt["notice"] = "jobs plugin unavailable"
+
+        async def before_send(info: dict[str, Any]) -> None:
+            assert isinstance(a, Spawn)
+            await register(
+                {
+                    **info,
+                    "title": a.title,
+                    "state_change_seq": info["baseline_seq"],
+                    "agent_status": info["baseline_status"],
+                },
+                answering=bool(info.get("blocked_on_start")),
+            )
+
+        try:
+            if isinstance(a, Spawn):
+                kwargs = a.model_dump(exclude={"notify", "done_file", "settle_seconds"})
+                created = await svc.create_session(**kwargs, before_send=before_send if notify else None)
+                receipt.update(created)
+            else:
+                receipt.update(pane_id=a.pane_id)
+                await register(p, answering=isinstance(a, Answer))
+                if isinstance(a, Send):
+                    await svc.send_prompt(machine, a.pane_id, a.text)
+                    receipt.update(
+                        agent=p["agent"],
+                        agent_name=p["agent_name"],
+                        baseline_seq=p.get("state_change_seq"),
+                        chat_offset=watch.chat_offset if watch else None,
+                    )
+                elif a.keys:
+                    await svc.send_keys(machine, a.pane_id, a.keys)
+                else:
+                    await svc.answer_blocked(
+                        machine,
+                        a.pane_id,
+                        option=a.option,
+                        text=a.text,
+                        cancel=a.cancel,
+                        expected_fingerprint=a.expected_fingerprint,
+                    )
+        except (Exception, asyncio.CancelledError):
+            if watch:
+                svc.watches.cancel(watch)
+            raise
+        pid = receipt["pane_id"]
+        if isinstance(a, Answer):
+            receipt["status"] = (svc.pane_meta(machine, pid) or {}).get("agent_status", "unknown")
+        if receipt.get("blocked_on_start") or receipt.get("status") == "blocked":
+            receipt["approval"] = await self._visible(machine, pid)
+        return receipt
+
+
+async def register_tools(ctx: Context, service: HerdrService) -> None:
+    tools = ctx.require(TOOLS)
+    await tools.declare_group(
+        ctx, always_on=False, description="在本机或 SSH 机器上派发编码任务、查阅结果并处理审批。", icon="terminal"
+    )
+
+    async def add(name: str, schema: type[Args], description: str) -> None:
+        tool = HerdrTool(ctx, service, schema)
+
+        @asynccontextmanager
+        async def open_tool(_options: Mapping[str, object]) -> AsyncIterator[HerdrTool]:
+            yield tool
+
+        _ = await tools.register(
+            ctx,
+            name=name,
+            parameters=schema.model_json_schema(),
+            description=description,
+            open=open_tool,
+            idempotent=tool.idempotent,
+            parallel=tool.idempotent,
+        )
+
+    await add("herdr_list", ListArgs, "列出机器和窗格，可按状态筛选。需要最新状态时用 refresh=true。")
+    await add("herdr_spawn", Spawn, "指定 cwd 或 workspace_id 启动编码 Agent。默认被动通知，启动审批见 approval。")
+    await add("herdr_send", Send, "向已有 Agent 发送下一轮任务，默认替换该窗格的监听。等待输入时用 herdr_answer。")
+    await add("herdr_read", Read, "查看最新对话、增量消息或终端尾部。审批时读取 approval 和 fingerprint。")
+    await add("herdr_answer", Answer, "按指纹回答审批、取消或发送原始按键。回答后默认继续监听。")

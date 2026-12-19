@@ -10,8 +10,8 @@ import pytest
 from plugins.herdr.client import LocalHerdrClient
 from plugins.herdr.protocol import (
     EVENT_KINDS,
-    MachineConfig,
     PANE_EVENT_KINDS,
+    MachineConfig,
     build_event_subscriptions,
     extract_snapshot_pane_ids,
 )
@@ -162,22 +162,84 @@ async def test_client_subscribe_falls_back_on_stale_pane_not_found(tmp_path: Pat
     assert [e["event"] for e in events] == ["pane.updated"]
 
 
+@pytest.mark.asyncio
+async def test_client_subscribe_ignores_herdr_replay_without_loop(tmp_path: Path) -> None:
+    sock_path = tmp_path / "herdr-replay.sock"
+    subscribe_calls: list[list[dict[str, str]]] = []
+    panes = ["w1:p1"]
+
+    async def handle_conn(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            while True:
+                line = await reader.readline()
+                if not line:
+                    break
+                req = json.loads(line.decode("utf-8"))
+                method = req.get("method")
+                if method == "session.snapshot":
+                    resp = {
+                        "id": req["id"],
+                        "result": {"snapshot": {"panes": [{"pane_id": pid} for pid in panes], "agents": [], "workspaces": []}},
+                    }
+                    writer.write((json.dumps(resp) + "\n").encode("utf-8"))
+                    await writer.drain()
+                elif method == "events.subscribe":
+                    subs = req["params"]["subscriptions"]
+                    subscribe_calls.append(subs)
+                    writer.write((json.dumps({"id": req["id"], "result": {"type": "subscription_started"}}) + "\n").encode("utf-8"))
+                    await writer.drain()
+                    replay = [
+                        {"event": "pane_created", "data": {"pane": {"pane_id": "w1:p1"}}},
+                        {"event": "pane_created", "data": {"pane": {"pane_id": "w0:gone"}}},
+                        {"event": "pane_agent_detected", "data": {"pane_id": "w1:p1"}},
+                        {"event": "pane.agent_status_changed", "data": {"pane_id": "w1:p1", "agent_status": "working"}},
+                    ]
+                    if len(subscribe_calls) == 1:
+                        replay.append({"event": "pane_created", "data": {"pane": {"pane_id": "w2:p2"}}})
+                        panes[:] = ["w1:p1", "w2:p2"]
+                    else:
+                        replay.append({"event": "pane_created", "data": {"pane": {"pane_id": "w2:p2"}}})
+                        replay.append({"event": "pane.agent_status_changed", "data": {"pane_id": "w2:p2", "agent_status": "idle"}})
+                    for ev in replay:
+                        writer.write((json.dumps(ev) + "\n").encode("utf-8"))
+                        await writer.drain()
+                    await asyncio.sleep(0.2)
+                    break
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    server = await asyncio.start_unix_server(handle_conn, path=str(sock_path))
+    try:
+        cfg = MachineConfig(id="local", label="local", transport="local", socket_path=str(sock_path))
+        client = LocalHerdrClient(cfg)
+        events: list[dict[str, Any]] = []
+        stop = asyncio.Event()
+
+        async def on_event(ev: dict[str, Any]) -> None:
+            events.append(ev)
+            if ev.get("event") == "pane.agent_status_changed" and (ev.get("data") or {}).get("pane_id") == "w2:p2":
+                stop.set()
+
+        await asyncio.wait_for(client.subscribe(on_event, stop), timeout=3.0)
+    finally:
+        server.close()
+        await server.wait_closed()
+
+    assert len(subscribe_calls) == 2
+    assert {"type": "pane.agent_status_changed", "pane_id": "w2:p2"} in subscribe_calls[1]
+
+
 def test_service_has_active_work() -> None:
     svc = HerdrService.__new__(HerdrService)
     svc._snapshots = {
-        "m1": {
+        "local": {
             "online": True,
-            "projects": [{"sessions": [{"pane_id": "p1", "agent_status": "done"}]}],
-        },
-        "m2": {
-            "online": True,
-            "projects": [{"sessions": [{"pane_id": "p2", "agent_status": "working"}]}],
-        },
-        "m3": {
-            "online": False,
-            "projects": [{"sessions": [{"pane_id": "p3", "agent_status": "working"}]}],
-        },
+            "projects": [{"sessions": [{"pane_id": "w1:p1", "agent_status": "idle"}]}],
+        }
     }
-    assert svc._has_active_work("m1") is False
-    assert svc._has_active_work("m2") is True
-    assert svc._has_active_work("m3") is False
+    assert svc._has_active_work("local") is False
+    svc._snapshots["local"]["projects"][0]["sessions"][0]["agent_status"] = "working"
+    assert svc._has_active_work("local") is True
+    svc._snapshots["local"]["projects"][0]["sessions"][0]["agent_status"] = "blocked"
+    assert svc._has_active_work("local") is True

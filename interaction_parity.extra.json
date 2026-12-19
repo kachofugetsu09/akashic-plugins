@@ -59,6 +59,7 @@
     "tool:goal/CREATE_GOAL_TOOL": {"reason": "模型按用户要求为当前会话建目标，依赖调用所在会话；用户侧由 goal.set 镜像"},
     "tool:goal/GET_GOAL_TOOL": {"reason": "模型读当前会话目标，依赖调用所在会话；用户侧由 goal.show 镜像"},
     "tool:goal/UPDATE_GOAL_TOOL": {"reason": "模型按验证结果更新目标状态，依赖调用所在会话；用户侧由 goal.pause/resume/clear 镜像"},
+    "tool:herdr/name": {"reason": "herdr_list/herdr_spawn/herdr_send/herdr_read/herdr_answer 依赖调用所在会话挂载 JOB_NOTICES 持久化被动监听与防漏回调；界面动作已由 herdr.* operation 镜像"},
     "tool:message_push/agent_restart": {"reason": "在本轮最终回复送达后重启，依赖调用所在轮次的回复时序"},
     "tool:message_push/message_push": {"reason": "模型向渠道主动发消息或文件，走工具授权；用户发消息走各渠道本身"},
     "tool:phone_use/device_subscribe": {"reason": "手机端侧事件订阅规则的增删改，走工具授权；用户在手机上没有对应的网页入口"},

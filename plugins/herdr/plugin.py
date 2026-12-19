@@ -1,12 +1,14 @@
 """Herdr 多机器 Agent 编排空间插件：聚合本机与 SSH 远端 Herdr，将多 Harness 渲染为统一纸墨界面。"""
 from __future__ import annotations
 
+from agent.plugin_composition import RUNTIME_STARTED, RUNTIME_STOPPING, Context
 from pydantic import BaseModel, Field
 
-from agent.plugin_composition import RUNTIME_STARTED, RUNTIME_STOPPING, Context
 from plugins.design.contract import DESIGN_BRIDGE
 from plugins.host_execution.contract import PROCESS_STREAMS
+from plugins.jobs.contract import JOB_NOTICES
 from plugins.operations.contract import OPERATIONS_V1
+from plugins.tools.contract import TOOLS
 from plugins.ui.contract import UI
 from plugins.visuals.contract import VISUAL_RENDERER
 
@@ -14,6 +16,7 @@ from . import dashboard
 from .contract import HERDR_SERVICE
 from .operations import register_operations
 from .service import HerdrService
+from .tools import register_tools
 
 
 class HerdrConfig(BaseModel):
@@ -23,7 +26,7 @@ class HerdrConfig(BaseModel):
 
 api_version = 3
 name = "herdr"
-version = "1.0.0"
+version = "1.1.0"
 desc = "多机器 Herdr 编排空间：直连本机与 SSH 远端 Herdr，将 Codex、Agy 等渲染为统一纸墨对话"
 inject = ()
 skill_roots = ("skills",)
@@ -36,6 +39,13 @@ async def apply(ctx: Context) -> None:
     _ = await ctx.effect(lambda: service.close, label="herdr-service")
     _ = await ctx.on(RUNTIME_STARTED, lambda _: service.start())
     _ = await ctx.on(RUNTIME_STOPPING, lambda _: service.close())
+
+    async def attach_jobs(child: Context) -> None:
+        service.watches.bind(child.require(JOB_NOTICES))
+        _ = await child.effect(lambda: lambda: service.watches.bind(None), label="herdr-jobs-cleanup")
+
+    _ = await ctx.inject((JOB_NOTICES, HERDR_SERVICE), attach_jobs, name="herdr-jobs")
+    _ = await ctx.inject((TOOLS, HERDR_SERVICE), lambda child: register_tools(child, service), name="herdr-tools")
 
     async def register_ui(child: Context) -> None:
         _ = await child.require(UI).register(
