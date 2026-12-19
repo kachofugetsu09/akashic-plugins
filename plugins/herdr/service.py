@@ -36,6 +36,8 @@ from .adapters import (
 from .blocked import (
     build_answer_steps,
     classify_visible_screen,
+    detect_missed_blocker,
+    is_startup_waiting_screen,
     parse_blocked_screen,
     raw_fallback_prompt,
 )
@@ -53,7 +55,7 @@ from .mcp_bridge import (
 )
 from .protocol import HerdrError, is_valid_image_bytes, normalize_snapshot
 from .remote_bridge import RemoteHerdrClient
-from .watches import WatchManager, now_ms
+from .watches import AgentWatch, WatchManager, now_ms
 
 logger = logging.getLogger(__name__)
 
@@ -533,6 +535,7 @@ class HerdrService:
                 "projects": [],
             }
         prev = self._snapshots.get(machine_id)
+        blockers: dict[str, str] = {}
         # 刷新快照时保留已确认设置，并对落定窗格调度非破坏性排队切换排空
         if snap.get("online"):
             if (
@@ -545,6 +548,8 @@ class HerdrService:
                     self._background_sync_mcp_assets(machine_id),
                     name=f"herdr-mcp-sync-{machine_id}",
                 )
+            if targets:
+                blockers = await self._probe_watch_screens(client, machine_id, snap, targets)
             for proj in snap.get("projects") or []:
                 for sess in proj.get("sessions") or []:
                     pid = str(sess.get("pane_id") or "")
@@ -560,7 +565,7 @@ class HerdrService:
                         if cached_cfg.get("permission") and not sess.get("permission"):
                             sess["permission"] = cached_cfg["permission"]
                     st = str(sess.get("agent_status") or "")
-                    if st in ("idle", "done") and (
+                    if st in ("idle", "done") and not sess.get("launch_pending") and (
                         q_key in self._pending_model_switches or q_key in self._pending_permission_switches
                     ):
                         self._schedule_pending_drain(machine_id, pid)
@@ -575,7 +580,7 @@ class HerdrService:
                     except (HerdrError, OSError, ValueError):
                         logger.warning("Cannot check done_file %s on %s", path, machine_id, exc_info=True)
             try:
-                self.watches.on_snapshot(machine_id, snap, mtimes, sampled_at=sampled_at)
+                self.watches.on_snapshot(machine_id, snap, mtimes, sampled_at=sampled_at, blockers=blockers)
             except OSError:
                 logger.exception("Herdr watch persistence failed on %s, will retry", machine_id)
         was_active = self._has_active_work(machine_id)
@@ -585,6 +590,46 @@ class HerdrService:
         if broadcast and snap != prev:
             self._broadcast({"type": "snapshot", "machine_id": machine_id})
         return snap
+
+    async def _probe_watch_screens(
+        self, client: Any, machine_id: str, snap: dict[str, Any], targets: dict[str, str]
+    ) -> dict[str, str]:
+        """Complement herdr status detection when watched panes sit idle on a wrapped trust/startup dialog."""
+        watched_panes: dict[str, AgentWatch] = {}
+        for wid in targets:
+            w = self.watches.records.get(wid)
+            if w and w.machine_id == machine_id and w.state == "watching":
+                watched_panes.setdefault(w.pane_id, w)
+        if not watched_panes:
+            return {}
+        blockers: dict[str, str] = {}
+        for proj in snap.get("projects") or []:
+            for sess in proj.get("sessions") or []:
+                pid = str(sess.get("pane_id") or "")
+                w = watched_panes.get(pid)
+                if not w or sess.get("exited") or sess.get("launch_pending"):
+                    continue
+                if str(sess.get("agent_status") or "") not in ("idle", "unknown"):
+                    continue
+                try:
+                    vis = await client.call(
+                        "pane.read", {"pane_id": pid, "source": "visible", "format": "text"}, timeout=2.5
+                    )
+                except (HerdrError, OSError, ValueError, TimeoutError):
+                    continue
+                vis_text = str(((vis.get("read") if isinstance(vis, dict) else None) or {}).get("text") or "")
+                if not vis_text:
+                    continue
+                allow_generic = not w.seen_working and not w.seen_seq_advance
+                prompt = detect_missed_blocker(vis_text, allow_generic=allow_generic)
+                if prompt:
+                    sess["agent_status"] = "blocked"
+                    q = str(prompt.get("question") or "").strip()
+                    if q:
+                        blockers[pid] = q
+                elif is_startup_waiting_screen(vis_text):
+                    sess["launch_pending"] = True
+        return blockers
 
     @staticmethod
     def _apply_session_meta(sess: dict[str, Any], meta: dict[str, Any]) -> None:
