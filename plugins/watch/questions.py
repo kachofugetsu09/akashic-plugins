@@ -5,6 +5,7 @@
 每一句发出去的话等去向的时候放在 waiting.md。了结的行都带着结果进 archive.md。"""
 from __future__ import annotations
 
+import bisect
 import os
 import re
 import threading
@@ -366,19 +367,139 @@ def observe(root: Path, seen: Iterable[Mapping[str, object]], today: date) -> in
         return 0
 
 
-# 说出去的话的去向，按一天里的时段原样数出来。只报数，够不够下结论不归这里管。
+_SAID_AT = re.compile(r"^(\S+) (\d\d)-(\d\d) (\d\d):(\d\d)「(.*)」$")
+_TIMELINE_USER = re.compile(r"^- \[(\d{4}-\d{2}-\d{2}) [^\]]+? (\d\d):(\d\d)\] 他说：")
+
+
+def _parse_said_moment(ref_day: date, month: int, dom: int, hour: int, minute: int) -> datetime | None:
+    year = ref_day.year
+    try:
+        candidate = date(year, month, dom)
+    except ValueError:
+        return None
+    if candidate > ref_day + timedelta(days=30):
+        try:
+            candidate = date(year - 1, month, dom)
+        except ValueError:
+            return None
+    try:
+        return datetime(candidate.year, candidate.month, candidate.day, hour, minute)
+    except ValueError:
+        return None
+
+
+def _timeline_user_moments(root: Path, months: set[str]) -> list[datetime]:
+    tl_dir = root / "timeline"
+    if not tl_dir.is_dir():
+        return []
+    moments: list[datetime] = []
+    for ym in sorted(months):
+        path = tl_dir / f"{ym}.md"
+        if not path.is_file():
+            continue
+        for line in _read(path).splitlines():
+            m = _TIMELINE_USER.match(line)
+            if m is None:
+                continue
+            try:
+                moments.append(datetime.fromisoformat(f"{m.group(1)}T{m.group(2)}:{m.group(3)}"))
+            except ValueError:
+                continue
+    moments.sort()
+    return moments
+
+
+# 说出去的话的反馈统计：客户端真回传过阅读回执时按回执报数；若全为「没动静」（埋点未上报假阴性），
+# 停用失真口径，改按 watch/timeline/ 中推后 30m/60m/120m 用户发声统计。
 def stats(root: Path) -> str:
-    counts: dict[str, dict[str, int]] = {}
-    days: list[date] = []
+    records: list[tuple[datetime, str, str, str]] = []
+    seen_keys: set[tuple[datetime, str]] = set()
     for day, text, result in _done(root, SAID, date.min):
-        if match := _SAID.match(text):
-            band = next((name for start, name in reversed(_BANDS) if int(match[3]) >= start), "深夜")
-            counts.setdefault(band, {})[result] = counts.setdefault(band, {}).get(result, 0) + 1
-            days.append(day)
-    if not counts:
+        m = _SAID_AT.match(text)
+        if m is None:
+            continue
+        dt = _parse_said_moment(day, int(m[2]), int(m[3]), int(m[4]), int(m[5]))
+        if dt is None:
+            continue
+        key = (dt, m[6])
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        records.append((dt, m[6], result, day.isoformat()))
+    for row in parse(_read(root / WAITING)):
+        if row.kind != SAID:
+            continue
+        m = _SAID_AT.match(row.text)
+        if m is None:
+            continue
+        ref = (row.day - timedelta(days=1)) if row.day is not None else date.today()
+        dt = _parse_said_moment(ref, int(m[2]), int(m[3]), int(m[4]), int(m[5]))
+        if dt is None:
+            continue
+        key = (dt, m[6])
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        records.append((dt, m[6], "", ref.isoformat()))
+    if not records:
         return ""
-    rows = [f"- {band}：共 {sum(counts[band].values())} 条，" + "、".join(f"{name} {counts[band][name]}" for name in _OUTCOMES if counts[band].get(name)) for _, band in _BANDS if band in counts]
-    return f"你主动说出去的话的去向（{min(days)} 到 {max(days)}，他那边的界面报回来、系统数的；逐条在 watch/archive.md）：\n" + "\n".join(rows)
+
+    min_day = min(r[0].date() for r in records)
+    max_day = max(r[0].date() for r in records)
+    has_real_receipt = any(r[2] in ("点开", "看了", "划走") for r in records)
+
+    if has_real_receipt:
+        counts: dict[str, dict[str, int]] = {}
+        for dt, _, result, _ in records:
+            if not result:
+                continue
+            band = next((name for start, name in reversed(_BANDS) if dt.hour >= start), "深夜")
+            counts.setdefault(band, {})[result] = counts.setdefault(band, {}).get(result, 0) + 1
+        if counts:
+            rows = [
+                f"- {band}：共 {sum(counts[band].values())} 条，"
+                + "、".join(f"{name} {counts[band][name]}" for name in _OUTCOMES if counts[band].get(name))
+                for _, band in _BANDS
+                if band in counts
+            ]
+            return f"你主动说出去的话的去向（{min_day} 到 {max_day}，他那边的界面报回来、系统数的；逐条在 watch/archive.md）：\n" + "\n".join(rows)
+
+    months: set[str] = set()
+    for dt, _, _, _ in records:
+        months.add(f"{dt:%Y-%m}")
+        next_day = dt + timedelta(hours=3)
+        months.add(f"{next_day:%Y-%m}")
+    user_moments = _timeline_user_moments(root, months)
+    if not user_moments:
+        return (
+            f"主动消息反馈（{min_day} 到 {max_day}，共 {len(records)} 条）："
+            "界面阅读回执未上报，且暂无 watch/timeline/ 发声记录可对照（已停用失真的「没动静」计数）。"
+        )
+
+    band_totals: dict[str, list[int]] = {}
+    for dt, _, _, _ in records:
+        band = next((name for start, name in reversed(_BANDS) if dt.hour >= start), "深夜")
+        bucket = band_totals.setdefault(band, [0, 0, 0, 0])  # total, <=30m, <=60m, <=120m
+        bucket[0] += 1
+        idx = bisect.bisect_left(user_moments, dt)
+        if idx < len(user_moments):
+            delta_min = (user_moments[idx] - dt).total_seconds() / 60.0
+            if delta_min <= 30.0:
+                bucket[1] += 1
+            if delta_min <= 60.0:
+                bucket[2] += 1
+            if delta_min <= 120.0:
+                bucket[3] += 1
+    rows = [
+        f"- {band}：共 {band_totals[band][0]} 条，30m内发声 {band_totals[band][1]} / 60m内 {band_totals[band][2]} / 120m内 {band_totals[band][3]}"
+        for _, band in _BANDS
+        if band in band_totals
+    ]
+    return (
+        f"主动消息与时间线发声对照（{min_day} 到 {max_day}，共 {len(records)} 条；"
+        "界面阅读回执未上报，已停用「没动静」失真口径，改按 watch/timeline/ 推后发声统计）：\n"
+        + "\n".join(rows)
+    )
 
 
 def guess_summary(root: Path, today: date) -> str:

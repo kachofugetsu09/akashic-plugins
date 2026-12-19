@@ -23,6 +23,7 @@ CLOCK_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
 REVIEW_OFFSET_RE = re.compile(r"^review_at(?:([+-])(\d{1,3})m)?$")
 EVERY_RE = re.compile(r"^every\s+(\d{1,3})\s*([hm])$")
 AFTER_RE = re.compile(r"^after:([a-z0-9][a-z0-9_-]{0,39})$")
+ONCE_RE = re.compile(r"^once(?:\s+(\d{4}-\d{2}-\d{2})[ t](\d{1,2}):(\d{2}))?$")
 HISTORY_KEEP = 20
 RUN_HISTORY_KEEP = 14
 
@@ -92,9 +93,36 @@ def _parse_list(raw: str) -> tuple[str, ...]:
     return tuple(item for item in items if item)
 
 
+def parse_once_schedule(schedule: str, ref: datetime | None = None) -> tuple[bool, datetime | None]:
+    """解析 once / once YYYY-MM-DD HH:MM（兼容 T 分隔）；非法日期返回 (False, None)。"""
+    s = schedule.strip().lower()
+    m = ONCE_RE.fullmatch(s)
+    if not m:
+        return False, None
+    if not m.group(1):
+        return True, None
+    hour, minute = int(m.group(2)), int(m.group(3))
+    if hour > 23 or minute > 59:
+        return False, None
+    try:
+        dt = datetime.fromisoformat(f"{m.group(1)}T{hour:02d}:{minute:02d}")
+    except ValueError:
+        return False, None
+    if ref is not None and ref.tzinfo is not None:
+        dt = dt.replace(tzinfo=ref.tzinfo)
+    return True, dt
+
+
+def is_once_schedule(schedule: str) -> bool:
+    ok, _ = parse_once_schedule(schedule)
+    return ok
+
+
 def validate_schedule(schedule: str) -> bool:
     s = schedule.strip().lower()
     if s == "manual":
+        return True
+    if is_once_schedule(s):
         return True
     if s.startswith("daily "):
         arg = s[6:].strip()
@@ -392,6 +420,92 @@ def snapshot_workspace_loops(
     return updated
 
 
+def snapshot_watch_md(
+    workspace_watch_root: Path,
+    known_hash: str,
+    now: datetime,
+) -> str:
+    """检测 workspace/watch/WATCH.md 变化并自动存档至 watch/.history/，防止跨环改写失误无法回退。"""
+    watch_md = workspace_watch_root / "WATCH.md"
+    if not watch_md.is_file():
+        return known_hash
+    try:
+        content = watch_md.read_bytes()
+    except OSError:
+        return known_hash
+    digest = hashlib.sha256(content).hexdigest()
+    if digest == known_hash:
+        return known_hash
+    history_dir = workspace_watch_root / ".history"
+    history_dir.mkdir(parents=True, exist_ok=True)
+    stamp = f"{now:%Y%m%d-%H%M%S}"
+    snap = history_dir / f"WATCH-{stamp}-{digest[:8]}.md"
+    snap.write_bytes(content)
+    snap_re = re.compile(r"^WATCH-\d{8}-\d{6}-[0-9a-f]{8}\.md$")
+    existing = sorted(p for p in history_dir.iterdir() if p.is_file() and snap_re.fullmatch(p.name))
+    for stale in existing[:-HISTORY_KEEP]:
+        try:
+            stale.unlink()
+        except OSError:
+            pass
+    return digest
+
+
+def retire_once_loop(path: Path, *, expected_sha256: str | None = None) -> bool:
+    """将工作区一次性 Loop 文件的 frontmatter 原子置为 enabled: false 以自动退役；若提供 expected_sha256 且文件已变则不误停新版。"""
+    if not path.is_file():
+        return False
+    try:
+        raw_bytes = path.read_bytes()
+    except OSError:
+        return False
+    if expected_sha256 is not None and hashlib.sha256(raw_bytes).hexdigest() != expected_sha256:
+        return False
+    try:
+        raw = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    lines = raw.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return False
+    end_idx = -1
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() == "---":
+            end_idx = idx
+            break
+    if end_idx == -1:
+        return False
+
+    replaced = False
+    new_lines: list[str] = [lines[0]]
+    for line in lines[1:end_idx]:
+        stripped = line.strip()
+        if ":" in stripped and not stripped.startswith("#"):
+            key, _ = stripped.split(":", 1)
+            if key.strip().lower() == "enabled":
+                new_lines.append("enabled: false")
+                replaced = True
+                continue
+        new_lines.append(line)
+    if not replaced:
+        new_lines.append("enabled: false")
+    new_lines.extend(lines[end_idx:])
+    updated = "\n".join(new_lines) + ("\n" if raw.endswith("\n") else "")
+    if updated == raw:
+        return True
+    tmp = path.with_name(f".{path.name}.retire.tmp")
+    try:
+        tmp.write_text(updated, encoding="utf-8")
+        tmp.replace(path)
+        return True
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
+
+
 def _resolve_daily_minutes(arg: str, review_at: str) -> int | None:
     m_clock = CLOCK_RE.fullmatch(arg)
     if m_clock:
@@ -465,6 +579,11 @@ def due_loops(
         s = spec.schedule.strip().lower()
         if s == "manual":
             continue
+        is_once, once_dt = parse_once_schedule(s, now)
+        if is_once:
+            if once_dt is None or now >= once_dt:
+                due.append(spec)
+            continue
         if s.startswith("daily "):
             if loop_days.get(spec.name) == today:
                 continue
@@ -480,7 +599,7 @@ def due_loops(
                 continue
 
             dep = m_after.group(1)
-            if EVERY_RE.fullmatch(root_sched):
+            if EVERY_RE.fullmatch(root_sched) or is_once_schedule(root_sched):
                 # 挂在 every 周期上的下游链：比较上游最近完成时间与自身最近完成时间
                 visited = {spec.name}
                 cur = dep
@@ -536,6 +655,55 @@ def due_loops(
                 due.append(spec)
 
     return due
+
+
+def next_due_at(
+    specs: Sequence[LoopSpec],
+    *,
+    loop_days: Mapping[str, str],
+    loop_last: Mapping[str, str],
+    now: datetime,
+    review_at: str,
+    strictly_after_now: bool = False,
+) -> datetime | None:
+    """计算启用中的后台 Loop 下一次最近到期时刻（用于动态缩短轮询等待，及时响应 once/短时预约）。"""
+    today = f"{now:%Y-%m-%d}"
+    earliest: datetime | None = None
+
+    for spec in specs:
+        if not spec.enabled:
+            continue
+        s = spec.schedule.strip().lower()
+        candidate: datetime | None = None
+        is_once, once_dt = parse_once_schedule(s, now)
+        if is_once:
+            candidate = now if (once_dt is None or once_dt <= now) else once_dt
+        elif s.startswith("daily "):
+            target = _resolve_daily_minutes(s[6:].strip(), review_at)
+            if target is not None:
+                h, m = divmod(target, 60)
+                if loop_days.get(spec.name) == today:
+                    next_day = now.date() + timedelta(days=1)
+                    candidate = datetime(next_day.year, next_day.month, next_day.day, h, m, tzinfo=now.tzinfo)
+                else:
+                    moment = datetime(now.year, now.month, now.day, h, m, tzinfo=now.tzinfo)
+                    candidate = now if moment <= now else moment
+        else:
+            m_every = EVERY_RE.fullmatch(s)
+            if m_every:
+                val, unit = int(m_every.group(1)), m_every.group(2)
+                interval = timedelta(hours=val) if unit == "h" else timedelta(minutes=val)
+                last_dt = _parse_iso_dt(loop_last.get(spec.name), now)
+                if last_dt is None:
+                    candidate = now
+                else:
+                    moment = last_dt + interval
+                    candidate = now if moment <= now else moment
+        if candidate is not None and strictly_after_now and candidate <= now:
+            continue
+        if candidate is not None and (earliest is None or candidate < earliest):
+            earliest = candidate
+    return earliest
 
 
 def record_loop_run(
@@ -604,14 +772,15 @@ def render_ledger(
     lines = [
         f"# Watch Loop 运行账本（更新于 {now:%Y-%m-%d %H:%M}）",
         "",
-        "| Loop | 名称 | 来源 | 调度 | 状态 | 近14次(成功/总) | 有效产出 | 连续空转 | 平均耗时 | 最近运行 |",
-        "|---|---|---|---|---|---:|---:|---:|---:|---|",
+        "| Loop | 名称 | 来源 | 调度 | 状态 | 近14次(成功/总) | 改动/动作 | 连续空转 | 推送 | 平均耗时 | 最近运行 |",
+        "|---|---|---|---|---|---:|---:|---:|---:|---:|---|",
     ]
     for spec in specs:
         history = list(runs.get(spec.name) or [])
         total = len(history)
         ok = sum(1 for item in history if item.get("status") == "complete")
         effective = sum(1 for item in history if item.get("effective"))
+        pushed_cnt = sum(1 for item in history if item.get("pushed"))
         idle_streak = 0
         for item in reversed(history):
             if item.get("effective"):
@@ -631,7 +800,7 @@ def render_ledger(
         state_str = "启用" if spec.enabled else "停用"
         lines.append(
             f"| `{spec.name}` | {spec.label} | {spec.source} | `{spec.schedule}` | {state_str} | "
-            f"{ok}/{total} | {effective} | {idle_streak} | {avg_s} | {last_str} |"
+            f"{ok}/{total} | {effective} | {idle_streak} | {pushed_cnt} | {avg_s} | {last_str} |"
         )
 
     if warnings:
