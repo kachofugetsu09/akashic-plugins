@@ -31,7 +31,7 @@ description: 你在后台的主动能力。用户说到"以后"的事时先读�
 - 主动对用户说话，或者静默把事做完。
 
 做不到的：
-- 你不是一直醒着。两轮值班之间约十分钟，做不到秒级响应。
+- 你不是一直醒着。平常值班轮询间隔约十分钟，但已写入的定时嘱托与 `once` Loop 会按最近到期时间自动提前唤醒（最小 5 秒），短时预约不再被 10 分钟死等拖迟。
 - 值班员只会分拣，不会执行动作；要做事必须把你叫醒。
 - 没有来源交进来的事，谁也看不到。答应盯一件事之前先确认有来源。
 - 有些地方接不成来源，只能你自己去打开看：那就给自己定几个时间，醒来去看一眼。每看一次是完整的一轮，按事情本身的节奏定，不要十分钟看一次。
@@ -175,19 +175,19 @@ description: 你在后台的主动能力。用户说到"以后"的事时先读�
 
 ## 声明式后台 Loop 与覆写
 
-值班的周期性后台回合由插件内置的默认宏 Loop 驱动（`curate` 数据降噪 → `explore` 主动探索与行为学习 → `memory` 记忆整理 → `meta` 元反思），支持在工作区 `watch/loops/` 下按需覆写与扩展：
+值班的周期性后台回合由插件内置的默认宏 Loop 驱动（`curate` 数据降噪 → `explore` 主动探索与行为学习 → `study` 跨源行为研究 → `memory` 记忆整理 → `meta` 元反思），支持在工作区 `watch/loops/` 下按需覆写、降频与派生短期/一次性专注 Loop：
 
 - **直接调用接口**：可通过 `load_tools("watch@release")` 加载 `watch_loop` 工具（`action="list"` 列出全部 Loop 与运行统计，`action="run", name="<loop名或loops/inbox/question>"` 直接触发任意已启用 Loop 或整条链，`action="status"` 查询实时运行状态、当前 `run_id` 与 `session_id`；`watch_enabled=false`、目标停用或已有回合在跑时会拒绝启动），也可在侧栏值班面板直接点击对应 Loop 按钮或调用面板 RPC `loops` / `run`。
 - **跨会话按需查阅**：同一工具组内提供只读工具 `watch_sessions`——`action="list"` 返回近 72 小时 Akashic 非主会话的轻量标题目录（仅 `learning=eligible` 与 `visibility=listed`，自动跳过无记忆项目、已删除与后台内部会话）；`action="read"` 按需提取单个会话的首条目标与近期人话骨架（剥离系统/技能注入块并跳过工具流与中间输出），绝不往提示词硬塞全文。
 - **双层覆写**：在 `watch/loops/<名称>.md` 放同名文件即覆写对应内置 Loop；写 `enabled: false` 即停用；删掉工作区文件即恢复内置默认。文件格式损坏或 `after:` 调度成环时会自动记录提醒并安全回退。
-- **自动快照**：每次 Loop 执行前后若检测到 `watch/loops/*.md` 内容变化，运行时会自动把快照保存到 `watch/loops/.history/`，便于随时回滚。
+- **自动快照**：每次 Loop 执行前后若检测到 `watch/loops/*.md` 或 `watch/WATCH.md` 内容变化，运行时会自动把快照分别保存到 `watch/loops/.history/` 与 `watch/.history/`，便于随时回滚。
 - **Frontmatter 格式**：
   - `name`：与文件名一致（仅小写字母、数字、`-`、`_`）。
   - `label`：面板展示名称。
-  - `schedule`：支持 `daily HH:MM`、`daily review_at-30m`、`every 6h`、`every 30m`、`after:<loop名>` 或 `manual`。
-  - `enabled`：`true` / `false`。内置 Loop（含 `study`）默认全部启用并按 `curate → explore → study → memory → meta` 串联；工作区放同名 `watch/loops/<名>.md` 写简写 frontmatter（可省略正文，自动继承内置正文与 `reasoning_effort`）即可覆写调度或停用。
+  - `schedule`：支持 `daily HH:MM`、`daily review_at-30m`、`every 6h`、`every 30m`、`after:<loop名>`、`once`（立即可执行一次，成功后自动将文件置 `enabled: false` 退役）、`once YYYY-MM-DD HH:MM`（到指定本地时间执行一次并自动退役）或 `manual`。
+  - `enabled`：`true` / `false`。内置 Loop（含 `study`）默认全部启用并按 `curate → explore → study → memory → meta` 串联；工作区放同名 `watch/loops/<名>.md` 写简写 frontmatter（可省略正文，自动继承内置正文与 `reasoning_effort`）即可覆写调度、降频或停用。
   - `reasoning_effort`：可选 `low` / `medium` / `high` / `xhigh` / `inherit`（`inherit` 用于取消内置覆写；目标模型不支持时自动安全回退）。
   - `context`：按需声明上下文切片（`talk`、`state`、`trail`、`inbox`、`notes`、`orders`、`questions`、`patterns`、`ledger`、`stream_stats`、`expiring`、`side`、`journal`）。
-  - `expires`：可选 `YYYY-MM-DD`，省略即永久 Loop。
-- **大粒度正交原则**：面向单一对象、某台设备或单个频道的监控/提醒放进 `watch/WATCH.md` 或来源脚本，不另建微 Loop；仅在存在跨对象的系统级正交职能缺口时才新建永久 Loop。
-- **客观运行账本**：`watch/loop_ledger.md` 由系统纯代码维护各 Loop 近 14 次运行成功率、耗时、有效产出与连续空转次数，供最后执行的 `meta` 回合做剪枝与校准依据。
+  - `expires`：可选 `YYYY-MM-DD`，省略即永久 Loop；短期专项/验证 Loop 建议标明到期日与退出条件。
+- **涌现式专注 Loop 与 `WATCH.md` 分工**：依赖实时事件/状态触发的规则留在 `watch/WATCH.md` 并保持精简（只留触发条件、动作、例外）；独立阶段性定时巡检、规则短期验证或需要零杂活上下文啃透的一次性跨源深挖，可直接在 `watch/loops/<名称>.md` 创建 `schedule: once` 或带 `expires` 的自建 Loop，结题即撤。所有后台 Loop 均可在查实偏差时对 `WATCH.md` 做最小可逆修正（改动「开口时机：」仍受 `[改]` 回验契约保护）。
+- **客观运行账本**：`watch/loop_ledger.md` 由系统纯代码维护各 Loop 近 14 次运行成功率、改动/动作、连续空转、主动推送与耗时，并结合 `watch/timeline/` 自动汇总推送推后发声对照（替代失真的客户端空回执），供 `meta` 复核剪枝。

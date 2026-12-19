@@ -62,6 +62,7 @@ class State:
     loop_tries: dict[str, int] = field(default_factory=dict)
     loop_runs: dict[str, list[dict[str, object]]] = field(default_factory=dict)
     loop_hashes: dict[str, str] = field(default_factory=dict)
+    watch_md_hash: str = ""
 
 
 class Runtime:
@@ -108,6 +109,8 @@ class Runtime:
         self._rule_writer_active = 0
         self._contract_lock = asyncio.Lock()
         self._session_edits: dict[str, tuple[set[str], set[str], list[str]]] = {}
+        self._retired_once_fallback: dict[str, str] = {}
+        self._last_judge_failed = False
 
     def _sync_keys(self, log_keys: dict[tuple[str, str], str], live_ids: set[str]) -> None:
         cleaned_aliases: dict[str, dict[str, str]] = {}
@@ -123,6 +126,60 @@ class Runtime:
         self.state.aliases = cleaned_aliases
         self._keys = keys
 
+    def _is_once_fallback_retired(self, spec: watch_loops.LoopSpec) -> bool:
+        expected = self._retired_once_fallback.get(spec.name)
+        if not expected:
+            return False
+        try:
+            cur = hashlib.sha256(spec.path.read_bytes()).hexdigest()
+        except OSError:
+            return True
+        if cur != expected:
+            self._retired_once_fallback.pop(spec.name, None)
+            return False
+        return True
+
+    async def _next_sleep_seconds(self, now: datetime) -> float:
+        default_s = max(5.0, float(self.config.interval_minutes * 60))
+        if self._last_judge_failed:
+            return default_s
+        earliest: datetime | None = None
+        try:
+            def _probe() -> datetime | None:
+                best: datetime | None = None
+                watch_path = self.root / "WATCH.md"
+                if watch_path.is_file():
+                    parsed_orders = watch_orders.parse(watch_path.read_text(encoding="utf-8"))
+                    after = datetime.fromisoformat(self.state.orders_checked) if self.state.orders_checked else now
+                    if after.tzinfo is None and now.tzinfo is not None:
+                        after = after.replace(tzinfo=now.tzinfo)
+                    order_due = watch_orders.next_due(parsed_orders, after, now)
+                    if order_due is not None:
+                        best = order_due
+                busy = self._busy()
+                specs, _ = watch_loops.load_loops(self.root, now.date())
+                active_specs = [spec for spec in specs if not self._is_once_fallback_retired(spec)]
+                loop_due = watch_loops.next_due_at(
+                    active_specs,
+                    loop_days=self.state.loop_days,
+                    loop_last=self.state.loop_last,
+                    now=now,
+                    review_at=self.config.review_at,
+                    strictly_after_now=busy,
+                )
+                if loop_due is not None and (best is None or loop_due < best):
+                    best = loop_due
+                return best
+
+            earliest = await run_file_io(_probe)
+        except Exception:
+            logger.debug("计算动态下一次唤醒间隔失败，回退默认间隔", exc_info=True)
+            return default_s
+        if earliest is None:
+            return default_s
+        delta = (earliest - now).total_seconds() + 1.0
+        return max(5.0, min(default_s, delta))
+
     async def follow(self) -> None:
         while True:
             try:
@@ -132,7 +189,7 @@ class Runtime:
                 # 一次轻唤醒失败不终止值班；事件留在原处，下一次再判。
                 logger.exception("值班轻唤醒失败")
                 _ = self.ctx.report_incident("watch_tick_failed", f"{type(error).__name__}: {error}"[:500])
-            await asyncio.sleep(self.config.interval_minutes * 60)
+            await asyncio.sleep(await self._next_sleep_seconds(datetime.now(self.zone)))
 
     # 事件入口：其他插件经 WATCH_EVENTS 交事件，和文件来源落在同一处。
     async def emit(self, source: str, *, title: str = "", text: str = "", url: str = "", at: datetime | None = None,
@@ -286,6 +343,7 @@ class Runtime:
         chain: tuple[str | None, ...] = self.config.watch_models or (None,)
         fired: set[str] = set()
         wakes: list[Verdict] = []
+        self._last_judge_failed = False
         for start in range(0, len(batch), CHUNK):
             chunk = batch[start:start + CHUNK]
             lookup = {event.id: event for event in chunk}
@@ -293,7 +351,8 @@ class Runtime:
                                   lambda event_id: lookup.get(event_id) or self.log.get(event_id, now))
             await self._record(now, outcome)
             if outcome.model is None:
-                # 整条模型链都失败：这批留到下一次轻唤醒再判
+                # 整条模型链都失败：这批留到下一次轻唤醒再判，并恢复默认间隔避免 5s 重试风暴
+                self._last_judge_failed = True
                 logger.warning("[paused] 值班模型链全部失败，这批事件留到下一轮再判：失败数=%s 本批=%s 条", len(outcome.failures), len(chunk))
                 _ = self.ctx.report_incident("watch_models_failed", "; ".join(outcome.failures)[:500])
                 break
@@ -730,8 +789,9 @@ class Runtime:
 
     async def _loops_due(self, now: datetime, chain_day: str | None = None) -> bool:
         specs, _ = await run_file_io(lambda: watch_loops.load_loops(self.root, now.date()))
+        active_specs = [spec for spec in specs if not self._is_once_fallback_retired(spec)]
         due = watch_loops.due_loops(
-            specs,
+            active_specs,
             loop_days=self.state.loop_days,
             loop_last=self.state.loop_last,
             now=now,
@@ -752,10 +812,11 @@ class Runtime:
             for _ in range(16):
                 cur = datetime.now(self.zone)
                 specs, warnings = await run_file_io(lambda c=cur: watch_loops.load_loops(self.root, c.date()))
+                active_specs = [spec for spec in specs if not self._is_once_fallback_retired(spec)]
                 due = [
                     spec
                     for spec in watch_loops.due_loops(
-                        specs,
+                        active_specs,
                         loop_days=self.state.loop_days,
                         loop_last=self.state.loop_last,
                         now=cur,
@@ -881,18 +942,27 @@ class Runtime:
         changed: list[str] = []
         tool_actions: list[str] = []
 
-        # 记录本次执行前最近一次运行的归属日，用于日调度跨日重置重试计数
+        # 记录本次执行前最近一次运行的归属日，用于日调度跨日重置重试计数；同时记录 once 启动时文件指纹防误停新版
         prev_runs = self.state.loop_runs.get(spec.name) or []
         prev_run_day = str(prev_runs[-1].get("day") or "") if prev_runs else ""
+        once_start_digest: str | None = None
+        if watch_loops.is_once_schedule(spec.schedule):
+            try:
+                once_start_digest = await run_file_io(lambda: hashlib.sha256(spec.path.read_bytes()).hexdigest())
+            except OSError:
+                once_start_digest = None
 
         try:
-            # 执行前存档工作区 loop 定义，保证改写前必有可回滚历史快照
+            # 执行前存档工作区 loop 定义与 WATCH.md，保证任何跨环改写前必有可回滚历史快照
             try:
                 self.state.loop_hashes = await run_file_io(
                     lambda: watch_loops.snapshot_workspace_loops(self.root, self.state.loop_hashes, now)
                 )
+                self.state.watch_md_hash = await run_file_io(
+                    lambda: watch_loops.snapshot_watch_md(self.root, self.state.watch_md_hash, now)
+                )
             except OSError as error:
-                logger.warning("[skipped] 执行前保存 watch/loops 快照失败：%s", error)
+                logger.warning("[skipped] 执行前保存 watch/loops 或 WATCH.md 快照失败：%s", error)
 
             stream_stats = await run_file_io(lambda: watch_loops.build_stream_stats(self.root, now))
             q_stats, g_stats = await run_file_io(
@@ -954,7 +1024,7 @@ class Runtime:
                 prompt,
                 label,
                 skip_contract=False,
-                free_rules=(spec.name == "meta"),
+                free_rules=True,
                 touches_inbox=inject_inbox,
                 track_running=True,
                 model_selection=resolved_model,
@@ -988,11 +1058,15 @@ class Runtime:
         duration_s = time.monotonic() - t0
         # 执行后再快照一次，留存刚改出的新版本；快照失败绝不阻塞落账
         try:
+            snap_now = datetime.now(self.zone)
             self.state.loop_hashes = await run_file_io(
-                lambda: watch_loops.snapshot_workspace_loops(self.root, self.state.loop_hashes, datetime.now(self.zone))
+                lambda: watch_loops.snapshot_workspace_loops(self.root, self.state.loop_hashes, snap_now)
+            )
+            self.state.watch_md_hash = await run_file_io(
+                lambda: watch_loops.snapshot_watch_md(self.root, self.state.watch_md_hash, snap_now)
             )
         except OSError as error:
-            logger.warning("[skipped] 执行后保存 watch/loops 快照失败：%s", error)
+            logger.warning("[skipped] 执行后保存 watch/loops 或 WATCH.md 快照失败：%s", error)
 
         watch_loops.record_loop_run(
             self.state.loop_runs,
@@ -1007,7 +1081,48 @@ class Runtime:
             tool_actions=tool_actions,
         )
 
-        if not manual:
+        is_once = watch_loops.is_once_schedule(spec.schedule)
+        if is_once:
+            prev_tries = int(self.state.loop_tries.get(spec.name, 0))
+            tries = 0 if status == "complete" else (prev_tries if manual else prev_tries + 1)
+            self.state.loop_tries[spec.name] = tries
+            should_retire = status == "complete" or (not manual and tries >= 3)
+            if should_retire:
+                self.state.loop_tries[spec.name] = 0
+                if status != "complete":
+                    logger.warning("[paused] 一次性 Loop %s 连续 3 次没有成功，已自动退役：最后状态=%s", spec.name, status)
+                done_at = datetime.now(self.zone).isoformat()
+                self.state.loop_last[spec.name] = done_at
+                workspace_loops_dir = (self.root / "loops").resolve()
+                retired = False
+                file_changed_during_run = False
+                try:
+                    if spec.path.resolve().parent == workspace_loops_dir:
+                        if once_start_digest is not None and spec.path.is_file():
+                            cur_digest = await run_file_io(lambda: hashlib.sha256(spec.path.read_bytes()).hexdigest())
+                            file_changed_during_run = cur_digest != once_start_digest
+                        if not file_changed_during_run:
+                            retired = await run_file_io(
+                                lambda: watch_loops.retire_once_loop(spec.path, expected_sha256=once_start_digest)
+                            )
+                except OSError:
+                    retired = False
+                if retired or file_changed_during_run:
+                    self._retired_once_fallback.pop(spec.name, None)
+                    if retired:
+                        try:
+                            self.state.loop_hashes = await run_file_io(
+                                lambda: watch_loops.snapshot_workspace_loops(self.root, self.state.loop_hashes, datetime.now(self.zone))
+                            )
+                        except OSError:
+                            pass
+                else:
+                    try:
+                        digest = await run_file_io(lambda: hashlib.sha256(spec.path.read_bytes()).hexdigest())
+                    except OSError:
+                        digest = "missing"
+                    self._retired_once_fallback[spec.name] = digest
+        elif not manual:
             is_every = spec.schedule.startswith("every ")
             prev_tries = int(self.state.loop_tries.get(spec.name, 0))
             if not is_every and prev_run_day and prev_run_day != day_key:

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -181,3 +182,57 @@ def maintain(root: Path, today: date, fired: frozenset[str] = frozenset()) -> li
 # 三天内到期的行，复盘时请主 Agent 决定续不续。
 def expiring(orders: list[Order], today: date, days: int = 3) -> list[Order]:
     return [order for order in orders if order.until is not None and order.until <= today + timedelta(days=days)]
+
+
+# 返回所有定时嘱托中，严格晚于 after 的最近一次到期时刻；已逾期在 (after, now] 内的返回 now。
+def next_due(orders: Sequence[Order], after: datetime, now: datetime) -> datetime | None:
+    earliest: datetime | None = None
+    start_day = min(after.date(), now.date())
+    end_day = now.date() + timedelta(days=7)
+
+    for order in orders:
+        if order.when is None:
+            continue
+        candidate: datetime | None = None
+        once = _ONCE.fullmatch(order.when)
+        if once is not None:
+            try:
+                moment = datetime.fromisoformat(
+                    f"{once.group(1)}T{int(once.group(2)):02d}:{once.group(3)}"
+                ).replace(tzinfo=now.tzinfo)
+            except ValueError:
+                continue
+            if moment > after and (order.until is None or moment.date() <= order.until):
+                candidate = now if moment <= now else moment
+        else:
+            clock = _CLOCK.fullmatch(order.when)
+            if clock is None:
+                continue
+            days = clock.group(1)
+            day = start_day
+            while day <= end_day:
+                if order.until is not None and day > order.until:
+                    break
+                allowed = (
+                    days == "每天"
+                    or (days == "工作日" and day.weekday() < 5)
+                    or (days == "周末" and day.weekday() >= 5)
+                    or (days.startswith("周") and _WEEK[day.weekday()] in days[1:])
+                )
+                if allowed:
+                    try:
+                        moment = datetime(
+                            day.year, day.month, day.day,
+                            int(clock.group(2)), int(clock.group(3)),
+                            tzinfo=now.tzinfo,
+                        )
+                    except ValueError:
+                        day += timedelta(days=1)
+                        continue
+                    if moment > after:
+                        candidate = now if moment <= now else moment
+                        break
+                day += timedelta(days=1)
+        if candidate is not None and (earliest is None or candidate < earliest):
+            earliest = candidate
+    return earliest
