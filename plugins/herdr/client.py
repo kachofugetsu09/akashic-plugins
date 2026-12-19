@@ -6,6 +6,7 @@ import json
 import os
 import secrets
 import shutil
+import stat
 import sys
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -13,14 +14,15 @@ from typing import Any
 
 from .model_catalog import PROBE_SOURCE, read_probe_output
 from .protocol import (
-    PANE_TOPOLOGY_EVENTS,
+    MAX_LINE_BYTES,
     HerdrError,
     HerdrTimeoutError,
     HerdrUnavailableError,
-    MAX_LINE_BYTES,
     MachineConfig,
     build_event_subscriptions,
     extract_snapshot_pane_ids,
+    extract_snapshot_topology_ids,
+    is_topology_resubscribe_candidate,
     resolve_local_socket,
 )
 from .workspace_ops import (
@@ -68,6 +70,12 @@ def _safe_filename(raw: str) -> str:
     return base[:160]
 
 
+def _read_window(target: Path, offset: int, size: int, *, line: bool = False) -> bytes:
+    with target.open("rb") as fh:
+        fh.seek(offset)
+        return fh.readline(size) if line else fh.read(size)
+
+
 class LocalHerdrClient:
     """直连本机 Herdr Unix socket，提供 NDJSON RPC、事件订阅与本地磁盘增量读。"""
 
@@ -88,7 +96,7 @@ class LocalHerdrClient:
             raise HerdrUnavailableError(f"herdr socket 不存在: {sock}")
         try:
             reader, writer = await asyncio.wait_for(asyncio.open_unix_connection(str(sock), limit=MAX_LINE_BYTES), timeout=timeout)
-        except asyncio.TimeoutError as exc:
+        except TimeoutError as exc:
             raise HerdrTimeoutError(f"连接 herdr socket 超时: {method}") from exc
         except OSError as exc:
             raise HerdrUnavailableError(f"无法连接 herdr socket ({sock}): {exc}") from exc
@@ -97,7 +105,7 @@ class LocalHerdrClient:
             writer.write((payload + "\n").encode("utf-8"))
             await asyncio.wait_for(writer.drain(), timeout=timeout)
             raw = await asyncio.wait_for(reader.readline(), timeout=timeout)
-        except asyncio.TimeoutError as exc:
+        except TimeoutError as exc:
             raise HerdrTimeoutError(f"herdr {method} 超时") from exc
         except OSError as exc:
             raise HerdrUnavailableError(f"herdr 连接中断 ({method}): {exc}") from exc
@@ -110,7 +118,7 @@ class LocalHerdrClient:
         if not raw:
             raise HerdrUnavailableError(f"herdr 关闭了连接 ({method})")
         msg = json.loads(raw.decode("utf-8", errors="replace"))
-        if "error" in msg and msg["error"]:
+        if msg.get("error"):
             err = msg["error"]
             raise HerdrError(str(err.get("code") or "error"), str(err.get("message") or "herdr error"))
         return dict(msg.get("result") or {})
@@ -175,14 +183,18 @@ class LocalHerdrClient:
         include_panes = True
         while not stop.is_set():
             pane_ids: list[str] = []
+            subscribed_panes: set[str] = set()
+            subscribed_ws: set[str] = set()
+            subscribed_tabs: set[str] = set()
             if include_panes:
                 try:
                     raw_snap = await self.snapshot()
                     pane_ids = extract_snapshot_pane_ids(raw_snap)
+                    subscribed_panes, subscribed_ws, subscribed_tabs = extract_snapshot_topology_ids(raw_snap)
                 except HerdrUnavailableError:
                     raise
                 except HerdrError:
-                    pane_ids = []
+                    include_panes = False
             reader, writer = await asyncio.open_unix_connection(str(sock), limit=MAX_LINE_BYTES)
             resubscribe = False
             try:
@@ -201,13 +213,20 @@ class LocalHerdrClient:
                         include_panes = False
                         continue
                     raise HerdrError(code, str(err.get("message") or "subscribe failed"))
+                retry = None if include_panes else asyncio.get_running_loop().time() + 5
                 include_panes = True
                 while not stop.is_set():
                     read_task = asyncio.create_task(reader.readline())
                     stop_task = asyncio.create_task(stop.wait())
-                    done, pending = await asyncio.wait({read_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
-                    for task in pending:
-                        task.cancel()
+                    try:
+                        timeout = None if retry is None else max(0, retry - asyncio.get_running_loop().time())
+                        done, _ = await asyncio.wait({read_task, stop_task}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+                    finally:
+                        read_task.cancel()
+                        stop_task.cancel()
+                    if not done or (retry is not None and asyncio.get_running_loop().time() >= retry):
+                        resubscribe = True
+                        break
                     if stop_task in done:
                         break
                     line = read_task.result()
@@ -219,9 +238,20 @@ class LocalHerdrClient:
                         continue
                     if isinstance(event, dict) and isinstance(event.get("event"), str):
                         await on_event(event)
-                        if event["event"] in PANE_TOPOLOGY_EVENTS:
-                            resubscribe = True
-                            break
+                        if is_topology_resubscribe_candidate(event, subscribed_panes, subscribed_ws, subscribed_tabs):
+                            try:
+                                next_snap = await self.snapshot()
+                            except HerdrUnavailableError:
+                                raise
+                            except HerdrError:
+                                resubscribe = True
+                                break
+                            next_panes, next_ws, next_tabs = extract_snapshot_topology_ids(next_snap)
+                            if next_panes != subscribed_panes:
+                                resubscribe = True
+                                break
+                            subscribed_ws = next_ws
+                            subscribed_tabs = next_tabs
             finally:
                 writer.close()
                 try:
@@ -231,6 +261,15 @@ class LocalHerdrClient:
             if not resubscribe:
                 break
 
+    async def file_mtime(self, path: str) -> int | None:
+        try:
+            info = Path(path).stat()
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("需要普通文件")
+        return info.st_mtime_ns // 1_000_000
+
     async def read_file_slice(self, path: str, offset: int = 0, limit: int = 512 * 1024) -> dict[str, Any]:
         target = Path(path)
         if not target.is_file():
@@ -239,18 +278,14 @@ class LocalHerdrClient:
         size = stat.st_size
         start = min(max(0, offset), size)
         read_len = max(0, min(limit, size - start))
-        with target.open("rb") as fh:
-            fh.seek(start)
-            chunk = fh.read(read_len)
+        chunk = _read_window(target, start, read_len)
         # 仅提交完整 NDJSON 行，防止切在半行或 UTF-8 多字节字符中间导致丢消息。
         last_nl = chunk.rfind(b"\n")
         if last_nl >= 0:
             chunk = chunk[: last_nl + 1]
         elif start + len(chunk) < size and len(chunk) >= limit:
             # 单行本身超过分页上限时跳至下一换行符，避免游标永久卡死。
-            with target.open("rb") as fh:
-                fh.seek(start + len(chunk))
-                extra = fh.readline(4 * 1024 * 1024)
+            extra = _read_window(target, start + len(chunk), 4 * 1024 * 1024, line=True)
             chunk = chunk + extra
         else:
             chunk = b""
@@ -268,9 +303,7 @@ class LocalHerdrClient:
         if end == 0:
             return {"exists": True, "size": size, "start_offset": 0, "end_offset": 0, "has_older": False, "data": b""}
         read_start = max(0, end - max(16 * 1024, max_bytes))
-        with target.open("rb") as fh:
-            fh.seek(read_start)
-            raw = fh.read(end - read_start)
+        raw = _read_window(target, read_start, end - read_start)
         # 尾部对齐到最后一个完整换行符（避免写入中的半行 JSONL）
         if before_offset < 0:
             last_nl = raw.rfind(b"\n")

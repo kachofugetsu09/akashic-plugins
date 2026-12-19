@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 import secrets
 from collections.abc import Callable, Coroutine
 from pathlib import Path
@@ -12,14 +13,16 @@ from typing import Any
 from .model_catalog import PROBE_SOURCE
 from .protocol import (
     EVENT_KINDS,
+    MAX_LINE_BYTES,
     PANE_EVENT_KINDS,
     PANE_TOPOLOGY_EVENTS,
     HerdrError,
     HerdrTimeoutError,
     HerdrUnavailableError,
-    MAX_LINE_BYTES,
     MachineConfig,
 )
+
+logger = logging.getLogger(__name__)
 
 EventCallback = Callable[[dict[str, Any]], Coroutine[Any, Any, None]]
 ReverseHandler = Callable[[str, dict[str, Any]], Coroutine[Any, Any, dict[str, Any]]]
@@ -212,6 +215,9 @@ def _extract_pane_ids(snap):
     for ag in (snap or {}).get("agents") or []:
         if isinstance(ag, dict):
             add(ag.get("pane_id"))
+    for pane in (snap or {}).get("panes") or []:
+        if isinstance(pane, dict):
+            add(pane.get("pane_id"))
     for ws in (snap or {}).get("workspaces") or []:
         if not isinstance(ws, dict):
             continue
@@ -223,23 +229,72 @@ def _extract_pane_ids(snap):
                     add(pane.get("pane_id"))
     return out
 
+def _extract_topology_ids(snap):
+    pane_ids = set(_extract_pane_ids(snap))
+    ws_ids = set()
+    tab_ids = set()
+    for ws in (snap or {}).get("workspaces") or []:
+        if isinstance(ws, dict):
+            wid = ws.get("workspace_id")
+            if isinstance(wid, str) and wid.strip():
+                ws_ids.add(wid.strip())
+            for tab in ws.get("tabs") or []:
+                if isinstance(tab, dict):
+                    tid = tab.get("tab_id")
+                    if isinstance(tid, str) and tid.strip():
+                        tab_ids.add(tid.strip())
+    for tab in (snap or {}).get("tabs") or []:
+        if isinstance(tab, dict):
+            tid = tab.get("tab_id")
+            if isinstance(tid, str) and tid.strip():
+                tab_ids.add(tid.strip())
+    return pane_ids, ws_ids, tab_ids
+
+def _is_topology_candidate(ev, sub_panes, sub_ws, sub_tabs):
+    name = ev.get("event")
+    if not isinstance(name, str) or name not in PANE_TOPOLOGY_EVENTS:
+        return False
+    kind = name.replace(".", "_")
+    data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
+    pane_obj = data.get("pane") if isinstance(data.get("pane"), dict) else {}
+    ws_obj = data.get("workspace") if isinstance(data.get("workspace"), dict) else {}
+    tab_obj = data.get("tab") if isinstance(data.get("tab"), dict) else {}
+    pid = str(data.get("pane_id") or pane_obj.get("pane_id") or "").strip()
+    wid = str(data.get("workspace_id") or ws_obj.get("workspace_id") or "").strip()
+    tid = str(data.get("tab_id") or tab_obj.get("tab_id") or "").strip()
+    if kind in ("pane_created", "pane_agent_detected"):
+        return not (pid and pid in sub_panes)
+    if kind in ("pane_closed", "pane_exited"):
+        return not (pid and pid not in sub_panes)
+    if kind == "workspace_closed":
+        return not (wid and wid not in sub_ws)
+    if kind == "tab_closed":
+        return not (tid and tid not in sub_tabs)
+    return True
+
 def start_sub_thread():
     def loop():
         include_panes = True
         while True:
-            s = None
+            s = fh = None
             try:
                 sp = sock_path()
                 if not sp.exists():
                     time.sleep(1.5)
                     continue
                 pane_ids = []
+                sub_panes = set()
+                sub_ws = set()
+                sub_tabs = set()
                 if include_panes and PANE_EVENT_KINDS:
                     try:
-                        pane_ids = _extract_pane_ids((rpc_once("session.snapshot", {}, 5.0) or {}).get("snapshot"))
+                        raw_snap = (rpc_once("session.snapshot", {}, 5.0) or {}).get("snapshot")
+                        pane_ids = _extract_pane_ids(raw_snap)
+                        sub_panes, sub_ws, sub_tabs = _extract_topology_ids(raw_snap)
                     except Exception:
-                        pane_ids = []
+                        include_panes = False
                 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                s.settimeout(5)
                 s.connect(str(sp))
                 subs = [{"type": k} for k in EVENT_KINDS]
                 if include_panes:
@@ -260,10 +315,18 @@ def start_sub_thread():
                         s.close()
                         continue
                     raise RuntimeError(f"{code}:{err.get('message') or 'subscribe failed'}")
+                retry = None if include_panes else time.monotonic() + 5
                 include_panes = True
+                s.settimeout(None if retry is None else 5)
                 emit({"kind": "ready"})
-                for raw in fh:
-                    if not raw:
+                while True:
+                    try:
+                        raw = fh.readline()
+                    except socket.timeout:
+                        if retry is not None:
+                            break
+                        raise
+                    if not raw or (retry is not None and time.monotonic() >= retry):
                         break
                     try:
                         ev = json.loads(raw.decode("utf-8", errors="replace"))
@@ -271,17 +334,24 @@ def start_sub_thread():
                         continue
                     if isinstance(ev, dict) and isinstance(ev.get("event"), str):
                         emit({"kind": "event", "payload": ev})
-                        if ev["event"] in PANE_TOPOLOGY_EVENTS:
-                            break
-                s.close()
+                        if _is_topology_candidate(ev, sub_panes, sub_ws, sub_tabs):
+                            try:
+                                next_snap = (rpc_once("session.snapshot", {}, 5.0) or {}).get("snapshot")
+                            except Exception:
+                                break
+                            next_panes, next_ws, next_tabs = _extract_topology_ids(next_snap)
+                            if next_panes != sub_panes:
+                                break
+                            sub_ws = next_ws
+                            sub_tabs = next_tabs
             except Exception as exc:
-                if s is not None:
-                    try:
-                        s.close()
-                    except Exception:
-                        pass
                 emit({"kind": "sub_error", "message": str(exc)})
                 time.sleep(1.5)
+            finally:
+                if fh is not None:
+                    fh.close()
+                if s is not None:
+                    s.close()
     t = threading.Thread(target=loop, daemon=True)
     t.start()
 
@@ -916,6 +986,14 @@ def _collect_session_metas(items):
 def handle(req):
     op = req.get("op")
     p = req.get("params") or {}
+    if op == "file_stat":
+        try:
+            info = Path(p["path"]).stat()
+        except FileNotFoundError:
+            return {}
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("需要普通文件")
+        return {"mtime_ms": info.st_mtime_ns // 1000000}
     if op == "model_catalog":
         return probe_catalog(p.get("kind"))
     if op == "rpc":
@@ -1725,6 +1803,8 @@ class RemoteHerdrClient:
         self._callbacks: set[EventCallback] = set()
         self._lock = asyncio.Lock()
         self._write_lock = asyncio.Lock()
+        self.last_sub_error = ""
+        self._subscription_ready = False
         self.remote_home: str = ""
         self.remote_mcp_socket: str = ""
 
@@ -1771,13 +1851,19 @@ class RemoteHerdrClient:
                         fut.set_exception(HerdrError(code, message))
                 else:
                     fut.set_result(dict(msg.get("result") or {}))
-        elif kind == "event":
-            payload = msg.get("payload")
+        elif kind == "sub_error":
+            self._subscription_ready = False
+            self.last_sub_error = str(msg.get("message") or "subscription failed")
+        elif kind in ("ready", "event"):
+            if kind == "ready":
+                self._subscription_ready = True
+            payload = {"event": "ready"} if kind == "ready" else msg.get("payload")
             if isinstance(payload, dict):
                 for cb in list(self._callbacks):
                     asyncio.create_task(cb(payload))
 
     def _fail_pending(self) -> None:
+        self._subscription_ready = False
         self._conn_gen += 1
         err = self._disconnect_error()
         for fut in list(self._pending.values()):
@@ -1800,6 +1886,7 @@ class RemoteHerdrClient:
             except asyncio.CancelledError:
                 return
             except Exception as exc:
+                logger.debug("Reverse request failed", exc_info=True)
                 reply = {"kind": "reverse_res", "id": rid, "error": {"code": "error", "message": str(exc)}}
         if conn_gen != self._conn_gen or self._disconnected.is_set():
             return
@@ -1807,7 +1894,7 @@ class RemoteHerdrClient:
             payload = (json.dumps(reply, ensure_ascii=False) + "\n").encode("utf-8")
             await self._write_payload(payload, timeout=15.0)
         except Exception:
-            pass
+            logger.debug("Reverse reply failed", exc_info=True)
 
     def _build_argv(self) -> tuple[str, ...]:
         script_b64 = base64.b64encode(REMOTE_BRIDGE_SCRIPT.encode("utf-8")).decode("ascii")
@@ -1816,7 +1903,7 @@ class RemoteHerdrClient:
                 {
                     "event_kinds": list(EVENT_KINDS),
                     "pane_event_kinds": list(PANE_EVENT_KINDS),
-                    "pane_topology_events": sorted(PANE_TOPOLOGY_EVENTS),
+                    "pane_topology_events": sorted(PANE_TOPOLOGY_EVENTS | {k.replace(".", "_") for k in PANE_TOPOLOGY_EVENTS}),
                     "session": self.machine.session or "default",
                     "socket_path": self.machine.socket_path or "",
                     "herdr_bin": self.machine.herdr_bin or "",
@@ -1872,8 +1959,10 @@ class RemoteHerdrClient:
                 offset = out.next_offset
                 if out.eof:
                     return
-        except (asyncio.CancelledError, Exception):
+        except asyncio.CancelledError:
             return
+        except Exception:
+            logger.debug("Herdr stderr stream closed", exc_info=True)
 
     async def _ensure_bridge(self) -> None:
         async with self._lock:
@@ -1958,7 +2047,7 @@ class RemoteHerdrClient:
         except asyncio.CancelledError:
             raise
         except Exception:
-            pass
+            logger.debug("Herdr stdout stream closed", exc_info=True)
         finally:
             disconnected.set()
             if self._stream_id == identity:
@@ -1966,7 +2055,7 @@ class RemoteHerdrClient:
             try:
                 await streams.close(ctx, owner_key, identity=identity)
             except Exception:
-                pass
+                logger.debug("Herdr stream cleanup failed", exc_info=True)
             self._fail_pending()
 
     async def _write_payload(self, data: bytes, timeout: float) -> None:
@@ -2000,7 +2089,7 @@ class RemoteHerdrClient:
         try:
             await self._write_payload(payload, timeout)
             return await asyncio.wait_for(fut, timeout=timeout)
-        except asyncio.TimeoutError as exc:
+        except TimeoutError as exc:
             raise HerdrTimeoutError(f"远端操作超时: {op}") from exc
         finally:
             self._pending.pop(rid, None)
@@ -2025,15 +2114,18 @@ class RemoteHerdrClient:
         await self._ensure_bridge()
         disconnected = self._disconnected
         self._callbacks.add(on_event)
+        stop_task = asyncio.create_task(stop.wait())
+        disc_task = asyncio.create_task(disconnected.wait())
         try:
-            stop_task = asyncio.create_task(stop.wait())
-            disc_task = asyncio.create_task(disconnected.wait())
-            done, pending = await asyncio.wait({stop_task, disc_task}, return_when=asyncio.FIRST_COMPLETED)
-            for t in pending:
-                t.cancel()
+            # The initial snapshot RPC may have started the bridge before subscribe().
+            if self._subscription_ready:
+                await on_event({"event": "ready"})
+            done, _ = await asyncio.wait({stop_task, disc_task}, return_when=asyncio.FIRST_COMPLETED)
             if disc_task in done and not stop.is_set():
                 raise self._disconnect_error()
         finally:
+            stop_task.cancel()
+            disc_task.cancel()
             self._callbacks.discard(on_event)
 
     async def locate_transcript(
@@ -2083,6 +2175,9 @@ class RemoteHerdrClient:
         if not isinstance(raw_recs, dict):
             return {}
         return {int(k): v for k, v in raw_recs.items() if str(k).isdigit() and isinstance(v, dict)}
+
+    async def file_mtime(self, path: str) -> int | None:
+        return (await self._request("file_stat", {"path": path}, timeout=3.0)).get("mtime_ms")
 
     async def read_file_slice(self, path: str, offset: int = 0, limit: int = 512 * 1024) -> dict[str, Any]:
         res = await self._request("read_slice", {"path": path, "offset": offset, "limit": limit})
@@ -2164,10 +2259,7 @@ class RemoteHerdrClient:
         for task in (self._reader_task, self._stderr_task):
             if task:
                 task.cancel()
-                try:
-                    await task
-                except (asyncio.CancelledError, Exception):
-                    pass
+                await asyncio.gather(task, return_exceptions=True)
         self._reader_task = None
         self._stderr_task = None
         if self._stream_id and self._host_streams is not None:
@@ -2178,15 +2270,15 @@ class RemoteHerdrClient:
                 async with ctx.runtime_scope():
                     await streams.close(ctx, self._owner_key(), identity=identity)
             except Exception:
-                pass
+                logger.debug("Herdr stream cleanup failed", exc_info=True)
         if self._proc and self._proc.returncode is None:
             self._proc.terminate()
             try:
                 await asyncio.wait_for(self._proc.wait(), timeout=2.0)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 self._proc.kill()
                 try:
                     await asyncio.wait_for(self._proc.wait(), timeout=2.0)
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     pass
         self._proc = None

@@ -4,13 +4,15 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 import mimetypes
 import os
 import posixpath
 import re
 import secrets
 import time
-from datetime import datetime, timezone
+from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -31,7 +33,12 @@ from .adapters import (
     parse_transcript_chunk,
     search_transcript_snippet,
 )
-from .blocked import build_answer_steps, classify_visible_screen, parse_blocked_screen, raw_fallback_prompt
+from .blocked import (
+    build_answer_steps,
+    classify_visible_screen,
+    parse_blocked_screen,
+    raw_fallback_prompt,
+)
 from .client import LocalHerdrClient
 from .codex_model import _EFFORT, switch_model
 from .machines import MachineRegistry, default_local_machine
@@ -46,6 +53,9 @@ from .mcp_bridge import (
 )
 from .protocol import HerdrError, is_valid_image_bytes, normalize_snapshot
 from .remote_bridge import RemoteHerdrClient
+from .watches import WatchManager, now_ms
+
+logger = logging.getLogger(__name__)
 
 ALLOWED_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
@@ -73,6 +83,11 @@ class HerdrService:
         self._mcp_script_by_machine: dict[str, str] = {}
         self._mcp_sync_tasks: dict[str, asyncio.Task[None]] = {}
         self._snapshots: dict[str, dict[str, Any]] = {}
+        self._refresh_locks: dict[str, asyncio.Lock] = {}
+        self._dirty: set[str] = set()
+        self._broadcast_requested: set[str] = set()
+        self._reconcile_wake: dict[str, asyncio.Event] = {}
+        self.watches = WatchManager(data_root, self._wake)
         self._watchers: dict[str, tuple[asyncio.Event, asyncio.Task[None]]] = {}
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
         self._pending_tools: dict[str, dict[str, dict[str, Any]]] = {}
@@ -202,7 +217,28 @@ class HerdrService:
         self._clients[machine_id] = new_client
         return new_client
 
+    async def file_mtime(self, machine: str, path: str) -> int | None:
+        return await self._client_for(machine).file_mtime(path)
+
+    async def chat_offset(self, pane: dict[str, Any]) -> int | None:
+        machine, pid = pane["machine_id"], pane["pane_id"]
+        agent = pane["agent"].lower()
+        session = pane.get("agent_session")
+        if not isinstance(session, dict):
+            session = {}
+        path = self._transcript_cache.get((machine, agent, str(session.get("value") or "")))
+        if not path:
+            path = self._pane_transcript_cache.get((machine, agent, pid), (0, ""))[1]
+        if path:
+            try:
+                async with asyncio.timeout(0.3):
+                    return (await self._client_for(machine).read_file_tail(path, max_bytes=16384)).get("end_offset")
+            except (OSError, HerdrError, TimeoutError):
+                return None
+        return None
+
     async def start(self) -> None:
+        self.watches.restore()
         if os.environ.get("AKASHIC_EXECUTION_MODE") != "host-bridge":
             if self._local_mcp_server is None:
                 self._local_mcp_server = LocalMcpSocketServer(
@@ -248,6 +284,7 @@ class HerdrService:
 
     async def close(self) -> None:
         self._closed = True
+        self.watches.bind(None)
         for task in list(self._mcp_sync_tasks.values()):
             task.cancel()
         self._mcp_sync_tasks.clear()
@@ -260,10 +297,12 @@ class HerdrService:
         for task in list(self._pending_drain_tasks.values()):
             task.cancel()
         self._pending_drain_tasks.clear()
-        for stop, task in list(self._watchers.values()):
+        watchers = list(self._watchers.values())
+        for stop, task in watchers:
             stop.set()
             task.cancel()
         self._watchers.clear()
+        await asyncio.gather(*(task for _, task in watchers), return_exceptions=True)
         for client in list(self._clients.values()):
             if isinstance(client, RemoteHerdrClient):
                 await client.close()
@@ -373,7 +412,12 @@ class HerdrService:
                     excluded.add(cid)
         return since_ms, excluded, has_rival
 
+    def _wake(self, machine_id: str) -> None:
+        self._reconcile_wake.setdefault(machine_id, asyncio.Event()).set()
+
     def _has_active_work(self, machine_id: str) -> bool:
+        if hasattr(self, "watches") and self.watches.active(machine_id):
+            return True
         snap = self._snapshots.get(machine_id)
         if not isinstance(snap, dict) or not snap.get("online"):
             return False
@@ -391,6 +435,8 @@ class HerdrService:
             for sess in proj.get("sessions") or []:
                 if str(sess.get("pane_id") or "") == pane_id:
                     sess["agent_status"] = status
+                    if status in ("working", "blocked"):
+                        self._wake(machine_id)
                     return
 
     async def _watch_machine(self, machine_id: str, stop: asyncio.Event) -> None:
@@ -399,7 +445,6 @@ class HerdrService:
             cfg = self.registry.get(machine_id)
             if not cfg:
                 break
-            reconcile_stop = asyncio.Event()
             reconcile_task: asyncio.Task[None] | None = None
             try:
                 await self.refresh_machine(machine_id)
@@ -411,12 +456,15 @@ class HerdrService:
                     self._broadcast({"type": "event", "machine_id": machine_id, "event": ev.get("event")})
 
                 async def reconcile_loop() -> None:
-                    while not stop.is_set() and not reconcile_stop.is_set():
+                    wake = self._reconcile_wake.setdefault(machine_id, asyncio.Event())
+                    while not stop.is_set():
+                        wake.clear()
                         interval = 3.0 if self._has_active_work(machine_id) else 30.0
+                        if self._snapshots.get(machine_id, {}).get("online"):
+                            interval = self.watches.interval(machine_id, interval)
                         try:
-                            await asyncio.wait_for(reconcile_stop.wait(), timeout=interval)
-                            break
-                        except asyncio.TimeoutError:
+                            await asyncio.wait_for(wake.wait(), timeout=interval)
+                        except TimeoutError:
                             await self.refresh_machine(machine_id)
 
                 reconcile_task = asyncio.create_task(reconcile_loop(), name=f"herdr-reconcile-{machine_id}")
@@ -424,6 +472,7 @@ class HerdrService:
             except asyncio.CancelledError:
                 break
             except Exception as exc:
+                logger.debug("Herdr subscription failed", exc_info=True)
                 self._snapshots[machine_id] = {
                     "id": cfg.id,
                     "label": cfg.label,
@@ -437,26 +486,42 @@ class HerdrService:
                 self._broadcast({"type": "status", "machine_id": machine_id, "online": False})
                 try:
                     await asyncio.wait_for(stop.wait(), timeout=backoff)
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     backoff = min(15.0, backoff * 1.8)
             finally:
-                reconcile_stop.set()
                 if reconcile_task is not None:
                     reconcile_task.cancel()
-                    try:
-                        await reconcile_task
-                    except (asyncio.CancelledError, Exception):
-                        pass
+                    await asyncio.gather(reconcile_task, return_exceptions=True)
 
     async def refresh_machine(self, machine_id: str, *, broadcast: bool = True) -> dict[str, Any]:
+        # One caller consumes all requests made since the last fetch began.
+        self._dirty.add(machine_id)
+        if broadcast:
+            self._broadcast_requested.add(machine_id)
+        async with self._refresh_locks.setdefault(machine_id, asyncio.Lock()):
+            if machine_id not in self._dirty:
+                return self._snapshots[machine_id]
+            self._dirty.remove(machine_id)
+            notify = machine_id in self._broadcast_requested
+            self._broadcast_requested.discard(machine_id)
+            return await self._refresh_once(machine_id, notify)
+
+    async def _refresh_once(self, machine_id: str, broadcast: bool) -> dict[str, Any]:
         cfg = self.registry.get(machine_id)
         if not cfg:
             raise HerdrError("not_found", f"未知机器: {machine_id}")
         client = self._client_for(machine_id)
+        targets = self.watches.targets(machine_id)
+        sampled_at = now_ms()
         try:
             raw = await client.snapshot()
+            if raw.get("online") is False:
+                raise HerdrError("offline", str(raw.get("error") or "Herdr 离线"))
+            if not all(isinstance(raw.get(key), list) for key in ("workspaces", "tabs", "panes")):
+                raise HerdrError("invalid_snapshot", "Herdr 快照缺少窗格拓扑")
             snap = normalize_snapshot(cfg, raw)
         except Exception as exc:
+            logger.debug("Herdr snapshot failed", exc_info=True)
             snap = {
                 "id": cfg.id,
                 "label": cfg.label,
@@ -499,7 +564,24 @@ class HerdrService:
                         q_key in self._pending_model_switches or q_key in self._pending_permission_switches
                     ):
                         self._schedule_pending_drain(machine_id, pid)
+        if snap["online"] and targets:
+            # Only protocol/file RPCs run under the refresh lock. Watch transitions
+            # are synchronous and wake jobs through events after persisting.
+            mtimes: dict[str, int | None] = dict.fromkeys(targets)
+            for wid, path in targets.items():
+                if path:
+                    try:
+                        mtimes[wid] = await client.file_mtime(path)
+                    except (HerdrError, OSError, ValueError):
+                        logger.warning("Cannot check done_file %s on %s", path, machine_id, exc_info=True)
+            try:
+                self.watches.on_snapshot(machine_id, snap, mtimes, sampled_at=sampled_at)
+            except OSError:
+                logger.exception("Herdr watch persistence failed on %s, will retry", machine_id)
+        was_active = self._has_active_work(machine_id)
         self._snapshots[machine_id] = snap
+        if not was_active and self._has_active_work(machine_id):
+            self._wake(machine_id)
         if broadcast and snap != prev:
             self._broadcast({"type": "snapshot", "machine_id": machine_id})
         return snap
@@ -552,22 +634,28 @@ class HerdrService:
                 if changed and not self._closed:
                     self._broadcast({"type": "meta_updated", "machine_id": machine_id})
             except Exception:
-                pass
+                logger.debug("Remote metadata refresh failed", exc_info=True)
             finally:
                 if self._remote_meta_tasks.get(machine_id) is asyncio.current_task():
                     self._remote_meta_tasks.pop(machine_id, None)
 
         self._remote_meta_tasks[machine_id] = asyncio.create_task(_run(), name=f"herdr-meta-{machine_id}")
 
+    async def machine_snapshot(self, machine_id: str, refresh: bool = False) -> dict[str, Any]:
+        if refresh or machine_id not in self._snapshots:
+            return await self.refresh_machine(machine_id)
+        return self._snapshots[machine_id]
+
+    def pane_meta(self, machine_id: str, pane_id: str) -> dict[str, Any] | None:
+        pane = self._find_pane_meta(machine_id, pane_id)
+        return pane.copy() if pane else None
+
     async def fleet_snapshot(self, refresh: bool = False) -> dict[str, Any]:
         machines: list[dict[str, Any]] = []
         blocked_count = 0
         working_count = 0
         for cfg in self.registry.list():
-            if refresh or cfg.id not in self._snapshots:
-                snap = await self.refresh_machine(cfg.id)
-            else:
-                snap = self._snapshots[cfg.id]
+            snap = await self.machine_snapshot(cfg.id, refresh)
             machines.append(snap)
             use_host_local = (
                 cfg.transport == "local"
@@ -650,11 +738,8 @@ class HerdrService:
                                 "has_cwd_rival": has_cwd_rival,
                             }
                         )
-                        if cached_meta is None:
-                            need_remote_refresh = True
-                        elif is_generic_pane_title(str(sess.get("title") or "")) and (now_mono - last_meta_fetch) >= 2.5:
-                            need_remote_refresh = True
-                        elif (now_mono - last_meta_fetch) >= 10.0:
+                        age = now_mono - last_meta_fetch
+                        if cached_meta is None or age >= 10.0 or (age >= 2.5 and is_generic_pane_title(str(sess.get("title") or ""))):
                             need_remote_refresh = True
                     if agent and not sess.get("permission"):
                         sess["permission"] = default_permission_mode(agent)
@@ -820,6 +905,7 @@ class HerdrService:
         title: str = "",
         prompt: str = "",
         image_paths: list[str] | None = None,
+        before_send: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     ) -> dict[str, Any]:
         client = self._client_for(machine_id)
         await client.ensure_server()
@@ -921,6 +1007,21 @@ class HerdrService:
             except HerdrError:
                 pass
 
+        created = {
+            "machine_id": machine_id, "workspace_id": ws_id, "pane_id": pane_id,
+            "agent": agent_kind, "agent_name": agent_name, "blocked_on_start": blocked_on_start,
+        }
+        if before_send:
+            await self.refresh_machine(machine_id, broadcast=False)
+            pane = self._find_pane_meta(machine_id, pane_id) or {}
+            if pane.get("agent_status") == "blocked":
+                blocked_on_start = created["blocked_on_start"] = True
+            await before_send({
+                **created, "baseline_seq": pane.get("state_change_seq"),
+                "terminal_id": pane.get("terminal_id", ""),
+                "baseline_status": pane.get("agent_status", "unknown"),
+            })
+
         if prompt.strip() or image_paths:
             if blocked_on_start:
                 self._queued_prompts[f"{machine_id}/{pane_id}"] = (prompt, image_paths, agent_name)
@@ -944,14 +1045,7 @@ class HerdrService:
             self._save_ui_state()
 
         await self.refresh_machine(machine_id)
-        return {
-            "machine_id": machine_id,
-            "workspace_id": ws_id,
-            "pane_id": pane_id,
-            "agent": agent_kind,
-            "agent_name": agent_name,
-            "blocked_on_start": blocked_on_start,
-        }
+        return created
 
     def _compose_prompt_with_images(self, text: str, image_paths: list[str] | None) -> str:
         imgs = [p.strip() for p in (image_paths or []) if isinstance(p, str) and p.strip()]
@@ -1152,6 +1246,7 @@ class HerdrService:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            logger.debug("Herdr switch failed", exc_info=True)
             self._broadcast({"type": "switch_failed", "machine_id": machine_id, "pane_id": pane_id, "error": str(exc)})
         finally:
             if self._pending_drain_tasks.get(q_key) is asyncio.current_task():
@@ -1537,18 +1632,24 @@ class HerdrService:
                     steps: list[dict[str, Any]] = [{"keys": ["esc"]}]
                 elif option == 1:
                     steps = [{"keys": ["enter"]}]
+                elif text and option is None and (self._find_pane_meta(machine_id, pane_id) or {}).get("agent_status") == "blocked":
+                    steps = [{"text": text}, {"keys": ["enter"]}]
                 else:
                     raise HerdrError("no_prompt", "当前屏幕未检测到等待确认的选项")
             else:
                 if expected_fingerprint and prompt.get("fingerprint") != expected_fingerprint:
                     raise HerdrError("stale_prompt", "屏幕上的确认内容已变化，请刷新后再确认")
+                if option is None and text:
+                    custom = [o["number"] for o in prompt["options"] if o.get("allows_text")]
+                    if len(custom) == 1:
+                        option = custom[0]
                 try:
                     steps = build_answer_steps(prompt, option=option, text=text, cancel=cancel)
                 except ValueError as exc:
                     raise HerdrError("bad_answer", str(exc)) from exc
 
             for step in steps:
-                if "keys" in step and step["keys"]:
+                if step.get("keys"):
                     await client.call("pane.send_keys", {"pane_id": pane_id, "keys": step["keys"]}, timeout=5.0)
                 elif "text" in step:
                     await client.call("pane.send_text", {"pane_id": pane_id, "text": step["text"]}, timeout=5.0)
@@ -1579,6 +1680,13 @@ class HerdrService:
             res = await client.call("pane.send_keys", {"pane_id": pane_id, "keys": keys}, timeout=5.0)
             await self.refresh_machine(machine_id)
             return res
+
+    async def visible_approval(self, machine_id: str, pane_id: str) -> dict[str, Any]:
+        res = await self._client_for(machine_id).call(
+            "pane.read", {"pane_id": pane_id, "source": "visible", "format": "text"}, timeout=4.0,
+        )
+        text = str((res.get("read") or {}).get("text") or "")
+        return parse_blocked_screen(text) or raw_fallback_prompt(text)
 
     async def read_screen(self, machine_id: str, pane_id: str, lines: int = 120, fmt: str = "text") -> dict[str, Any]:
         client = self._client_for(machine_id)
@@ -2025,6 +2133,7 @@ class HerdrService:
             self._pr_cache[key] = (now, prs)
             return {"prs": prs}
         except Exception:
+            logger.debug("PR lookup failed", exc_info=True)
             self._pr_cache[key] = (now, [])
             return {"prs": []}
 
@@ -2064,7 +2173,7 @@ class HerdrService:
         try:
             await self.ensure_machine_mcp_assets(machine_id)
         except Exception:
-            pass
+            logger.debug("Background MCP sync failed", exc_info=True)
         finally:
             self._mcp_sync_tasks.pop(machine_id, None)
 
@@ -2094,6 +2203,7 @@ class HerdrService:
                 self._mcp_script_by_machine[machine_id] = script_path
             return script_path
         except Exception:
+            logger.debug("MCP asset sync failed", exc_info=True)
             if machine_id == "local":
                 return str(default_mcp_script())
             return ""
@@ -2110,7 +2220,7 @@ class HerdrService:
             "summary": summary,
             "machine_id": machine_id,
             "pane_id": pane_id,
-            "created_at": datetime.now(timezone.utc).isoformat(),
+            "created_at": datetime.now(UTC).isoformat(),
             "size_bytes": len(document.encode("utf-8")),
         }
         tmp_html = html_path.with_suffix(".html.tmp")
@@ -2293,6 +2403,7 @@ class HerdrService:
                     file_res = await self.read_workspace_file(machine_id, cwd, raw_path, max_bytes=2 * 1024 * 1024)
                     html_content = str(file_res.get("text") or "")
                 except Exception as exc:
+                    logger.debug("Herdr HTML read failed", exc_info=True)
                     return {"content": [{"type": "text", "text": f"读取 HTML 失败：{exc}"}], "isError": True}
             res = await bridge.publish_html(
                 design_session,
@@ -2304,7 +2415,8 @@ class HerdrService:
             )
             if not res.get("ok"):
                 return {"content": [{"type": "text", "text": str(res.get("error") or "发布网页预览失败")}], "isError": True}
-            doc = res.get("document") if isinstance(res.get("document"), dict) else {}
+            document = res.get("document")
+            doc = document if isinstance(document, dict) else {}
             doc_id = str(doc.get("id") or "")
             doc_name = str(doc.get("name") or title)
             view = str(res.get("view") or "preview")
