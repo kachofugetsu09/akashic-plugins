@@ -4,6 +4,7 @@ from __future__ import annotations
 from agent.plugin_composition import RUNTIME_STARTED, RUNTIME_STOPPING, Context
 from pydantic import BaseModel, Field
 
+from plugins.assets.contract import INSTALLED_ASSETS
 from plugins.design.contract import DESIGN_BRIDGE
 from plugins.host_execution.contract import PROCESS_STREAMS
 from plugins.jobs.contract import JOB_NOTICES
@@ -26,10 +27,9 @@ class HerdrConfig(BaseModel):
 
 api_version = 3
 name = "herdr"
-version = "1.1.0"
+version = "1.1.1"
 desc = "多机器 Herdr 编排空间：直连本机与 SSH 远端 Herdr，将 Codex、Agy 等渲染为统一纸墨对话"
 inject = ()
-skill_roots = ("skills",)
 
 
 async def apply(ctx: Context) -> None:
@@ -44,6 +44,11 @@ async def apply(ctx: Context) -> None:
         service.watches.bind(child.require(JOB_NOTICES))
         _ = await child.effect(lambda: lambda: service.watches.bind(None), label="herdr-jobs-cleanup")
 
+    _ = await ctx.inject(
+        (INSTALLED_ASSETS,),
+        lambda child: child.require(INSTALLED_ASSETS).register(child, "skills", "skills"),
+        name="herdr-skills",
+    )
     _ = await ctx.inject((JOB_NOTICES, HERDR_SERVICE), attach_jobs, name="herdr-jobs")
     _ = await ctx.inject((TOOLS, HERDR_SERVICE), lambda child: register_tools(child, service), name="herdr-tools")
 
