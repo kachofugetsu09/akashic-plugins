@@ -106,7 +106,7 @@ export class ComputerDisplay extends EventTarget {
     }, 15_000);
     void this.load().catch((error: unknown) => {
       if (this.closed) return;
-      this.fail(String(error));
+      this.fail(error instanceof Error ? error.message : String(error));
     });
   }
 
@@ -122,8 +122,8 @@ export class ComputerDisplay extends EventTarget {
 
   /** 只从当前 generation 读取客户端，再交入同一身份的完整 WebSocket 地址。 */
   private async load() {
-    if (!window.isSecureContext) {
-      throw new Error("Computer 需要安全连接。请通过 HTTPS 地址打开 Akashic；局域网 HTTP 地址无法显示桌面。");
+    if (!window.isSecureContext && typeof RTCPeerConnection === "undefined") {
+      throw new Error("当前浏览器无法直连桌面，请通过 HTTPS 打开 Akashic。");
     }
     // 1. 资源与 WebSocket 必须来自同一 activation。
     const response = await this.ctx.http.request("/api/dashboard/computer/stream-client", {
@@ -182,15 +182,23 @@ export class ComputerDisplay extends EventTarget {
   private async session(): Promise<StreamSession> {
     let failedAt = 0;
     try { failedAt = Number(localStorage.getItem(FALLBACK_KEY) ?? 0); } catch { /* 存储不可用时照常尝试 */ }
-    const prefer = Date.now() - failedAt < FALLBACK_MS ? "?prefer=websockets" : "";
+    // HTTP 没有 WebCodecs，但原生 WebRTC 视频可用；不能沿用 WebSocket 回退记录。
+    const prefer = !window.isSecureContext ? "?prefer=lan" : Date.now() - failedAt < FALLBACK_MS ? "?prefer=websockets" : "";
     const response = await this.ctx.http.request(`/api/dashboard/computer/stream-session${prefer}`, {
       method: "POST", signal: this.abort.signal });
+    if (response.status === 409 && !window.isSecureContext) {
+      throw new Error("请用宿主的局域网 IP 或 HTTPS 地址打开 Akashic。");
+    }
     if (!response.ok) throw new Error(`Computer 画面传输不可用（${response.status}）`);
     return await response.json() as StreamSession;
   }
 
   // WebRTC 首帧前断开：记下失败并断开，面板一秒后重连时改用 WebSocket。
   private fallback() {
+    if (!window.isSecureContext) {
+      this.fail("桌面直连失败，请检查局域网 UDP 30000 端口，或通过 HTTPS 打开 Akashic。");
+      return;
+    }
     try { localStorage.setItem(FALLBACK_KEY, String(Date.now())); } catch { /* 下次仍会先试 WebRTC */ }
     this.disconnect();
   }

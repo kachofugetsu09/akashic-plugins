@@ -10,7 +10,7 @@ from typing import cast
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
-from fastapi import FastAPI, HTTPException, Response, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from starlette.websockets import WebSocketState
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed, InvalidHandshake
@@ -19,7 +19,7 @@ from websockets.typing import Subprotocol
 from agent.plugin_composition import DashboardContext
 
 from .view import GatewayError, ViewAction, call_view, gateway_request
-from .stream import STREAM_CONFIG, IceServer, StreamAccess, StreamMode, lan_candidate, relay_only, signaling_hello
+from .stream import STREAM_CONFIG, IceServer, StreamAccess, StreamMode, http_lan_address, lan_candidate, relay_only, signaling_hello
 
 inject = (STREAM_CONFIG,)
 
@@ -167,14 +167,18 @@ def register(app: FastAPI, context: DashboardContext) -> httpx.Client:
                 await socket.close(code=1013, reason="Computer events are unavailable")
 
     @app.post("/api/dashboard/computer/stream-session")
-    async def stream_session(prefer: str = "") -> dict[str, object]:
+    async def stream_session(request: Request, prefer: str = "") -> dict[str, object]:
         """选定这次连接的传输：能直连或有中继就用 WebRTC；面板回退时改用 WebSocket。"""
         settings = context.require(STREAM_CONFIG)
         servers: list[IceServer] = []
-        if settings.webrtc and prefer != "websockets":
+        # HTTP 只走局域网直连，不下发 TURN 凭据，也不切到无法解码的 WebSocket。
+        if prefer == "lan":
+            if not http_lan_address(request.headers.get("origin", ""), request.headers.get("host", "")):
+                raise HTTPException(status_code=409, detail="LAN HTTP origin required")
+        elif settings.webrtc and prefer != "websockets":
             servers = await settings.ice_servers()
         # 中继凭据没拿到又没有局域网地址，WebRTC 注定连不上，直接用网页连接。
-        webrtc = bool(servers) or (settings.config.lan_address is not None and prefer != "websockets")
+        webrtc = prefer == "lan" or bool(servers) or (settings.config.lan_address is not None and prefer != "websockets")
         mode: StreamMode = "webrtc" if webrtc else "websockets"
         _note_stream_mode(forced=settings.webrtc and prefer != "websockets" and not webrtc)
         try:
@@ -229,6 +233,8 @@ def register(app: FastAPI, context: DashboardContext) -> httpx.Client:
             tasks = {_display_up(view, upstream), _display_down(view, upstream)}
         else:
             lan = context.require(STREAM_CONFIG).config.lan_address
+            headers = view.socket.headers
+            lan = lan or http_lan_address(headers.get("origin", ""), headers.get("host", ""))
             tasks = {_signal_up(view, upstream), _signal_down(view, upstream, lan)}
         tasks.add(view.watch_input(upstream))
         if view.mode == "websockets":
