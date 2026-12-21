@@ -159,15 +159,34 @@ def reply(message: dict[str, Any]) -> dict[str, object] | None:
     }
 
 
+_IMAGE_REF_ENABLED = os.environ.get("AKASHIC_BU_IMAGE_REF", "1") != "0"
+
+
 def driver_content(value: dict[str, Any]) -> dict[str, object]:
     """驱动图片继续使用原截图 owner 保存，避免绕开保留与路径合同。"""
+    items = value["content"]
+    image_count = sum(1 for item in items if item.get("type") == "image")
+    # 同一调用超过 32 张时旧截图会被缓存淘汰，此时回退为内联原字节，保持路径与保留合同。
+    use_image_ref = _IMAGE_REF_ENABLED and image_count <= _MAX_SCREENSHOT_FILES
     content = []
-    for item in value["content"]:
+    for item in items:
         if item.get("type") == "image":
-            path = save_screenshot(base64.b64decode(item["data"], validate=True), item["mimeType"])
+            raw = base64.b64decode(item["data"], validate=True)
+            path = save_screenshot(raw, item["mimeType"])
             content.append({"type": "text", "text": f"Screenshot: {path}"})
-            # 同一调用可能超过 32 张；附件导入使用原字节，不依赖可能被缓存淘汰的路径。
-            content.append(item)
+            if use_image_ref:
+                # 控制流仅传轻量句柄，避免把整张 Base64 塞回 Unix socket 并二次解码写盘。
+                content.append(
+                    {
+                        "type": "image_ref",
+                        "path": path,
+                        "mimeType": item["mimeType"],
+                        "size": len(raw),
+                    }
+                )
+            else:
+                # 兼容旧协议：保留原字节，不依赖缓存路径。
+                content.append(item)
         elif isinstance(item.get("text"), str):
             content.append({**item, "text": plain_text(item["text"])})
         else:
@@ -180,12 +199,15 @@ class DriverResponseError(RuntimeError):
 
 
 async def control_connection(
-    reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    shared_client: httpx.AsyncClient | None = None,
 ) -> None:
     """控制连接断开或取消时，等待容器 drain 后才给调用者回执。"""
     task = None
     cancellation = None
     context = None
+    owned_client = None
     try:
         peer = writer.get_extra_info("socket")
         _, uid, _ = struct.unpack(
@@ -196,51 +218,54 @@ async def control_connection(
         raw = await reader.readline()
         payload = json.loads(raw)
         context = payload["context"]
-        async with httpx.AsyncClient(
-            base_url=BASE_URL, timeout=330 if payload["op"] == "end_turn" else 170
-        ) as client:
+        req_timeout = 330 if payload["op"] == "end_turn" else 170
+        if shared_client is None:
+            owned_client = httpx.AsyncClient(base_url=BASE_URL, timeout=req_timeout)
+            client = owned_client
+        else:
+            client = shared_client
 
-            async def send(path, body):
-                response = await client.post(path, json=body)
-                if response.status_code >= 400:
-                    raise DriverResponseError(
-                        f"Computer returned {response.status_code}: {response.text[:16000]}"
-                    )
-                if len(response.content) > 8 * 1024 * 1024:
-                    raise RuntimeError("Computer response is too large")
-                return response.json()
-
-            if payload["op"] not in {"run", "end_turn"}:
-                raise ValueError("Unknown Computer control operation")
-            if payload.get("reset") is True:
-                await send("/driver/reset", {"session_id": context["session_id"]})
-            task = asyncio.create_task(
-                send(
-                    "/driver/run",
-                    {
-                        "context": context,
-                        "code": payload.get("code", ""),
-                        "endTurn": payload["op"] == "end_turn",
-                        "timeoutMs": payload.get("timeoutMs", 60000),
-                    },
+        async def send(path, body, *, timeout: float = req_timeout):
+            response = await client.post(path, json=body, timeout=timeout)
+            if response.status_code >= 400:
+                raise DriverResponseError(
+                    f"Computer returned {response.status_code}: {response.text[:16000]}"
                 )
+            if len(response.content) > 8 * 1024 * 1024:
+                raise RuntimeError("Computer response is too large")
+            return response.json()
+
+        if payload["op"] not in {"run", "end_turn"}:
+            raise ValueError("Unknown Computer control operation")
+        if payload.get("reset") is True:
+            await send("/driver/reset", {"session_id": context["session_id"]}, timeout=30)
+        task = asyncio.create_task(
+            send(
+                "/driver/run",
+                {
+                    "context": context,
+                    "code": payload.get("code", ""),
+                    "endTurn": payload["op"] == "end_turn",
+                    "timeoutMs": payload.get("timeoutMs", 60000),
+                },
             )
-            cancellation = asyncio.create_task(reader.readline())
-            try:
-                done, _ = await asyncio.wait(
-                    {task, cancellation}, return_when=asyncio.FIRST_COMPLETED
-                )
-            except asyncio.CancelledError:
-                await send("/driver/cancel", {"call_id": context["call_id"]})
-                await asyncio.gather(task, return_exceptions=True)
-                raise
-            if cancellation in done:
-                await send("/driver/cancel", {"call_id": context["call_id"]})
-                # 原请求仍须读完，确认它不再执行；副作用不当作已经回滚。
-                await asyncio.gather(task, return_exceptions=True)
-                result = {"cancelled": True, "released": True, "effects": "may_remain"}
-            else:
-                result = driver_content(await task)
+        )
+        cancellation = asyncio.create_task(reader.readline())
+        try:
+            done, _ = await asyncio.wait(
+                {task, cancellation}, return_when=asyncio.FIRST_COMPLETED
+            )
+        except asyncio.CancelledError:
+            await send("/driver/cancel", {"call_id": context["call_id"]}, timeout=30)
+            await asyncio.gather(task, return_exceptions=True)
+            raise
+        if cancellation in done:
+            await send("/driver/cancel", {"call_id": context["call_id"]}, timeout=30)
+            # 原请求仍须读完，确认它不再执行；副作用不当作已经回滚。
+            await asyncio.gather(task, return_exceptions=True)
+            result = {"cancelled": True, "released": True, "effects": "may_remain"}
+        else:
+            result = driver_content(await task)
         writer.write(json_line(result))
         await writer.drain()
     except (
@@ -273,14 +298,21 @@ async def control_connection(
         if task is not None and not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+        if owned_client is not None:
+            await owned_client.aclose()
         writer.close()
         await writer.wait_closed()
 
 
 async def serve() -> None:
     """通过现有 MCP 生命周期管理驱动连接，不向模型发布 MCP 工具。"""
-    async with httpx.AsyncClient(base_url=BASE_URL, timeout=15) as client:
-        status = await client.get("/driver/status")
+    shared_client = httpx.AsyncClient(
+        base_url=BASE_URL,
+        timeout=170,
+        limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
+    )
+    try:
+        status = await shared_client.get("/driver/status", timeout=15)
         status.raise_for_status()
         info = status.json()
         if (
@@ -291,64 +323,66 @@ async def serve() -> None:
             raise RuntimeError(
                 "Computer requires the v3 on-demand driver image; publish it and update the plugin image digest"
             )
-    data_root = os.environ.get("AKA_PLUGIN_DATA_DIR") or os.environ.get(
-        "AKASHIC_PLUGIN_DATA_DIR"
-    )
-    scope_id = os.environ.get("AKASHIC_MCP_SCOPE_ID")
-    if data_root and not scope_id:
-        raise RuntimeError("Computer MCP scope id is missing")
-    control_name = endpoint_name(Path(data_root), scope_id) if data_root and scope_id else None
-    active_connections = set()
-
-    async def connection(reader, writer):
-        task = asyncio.current_task()
-        active_connections.add(task)
-        try:
-            await control_connection(reader, writer)
-        finally:
-            active_connections.remove(task)
-
-    control = None
-    if control_name:
-        control = await asyncio.start_unix_server(
-            connection, path="\0" + control_name, limit=256 * 1024
+        data_root = os.environ.get("AKA_PLUGIN_DATA_DIR") or os.environ.get(
+            "AKASHIC_PLUGIN_DATA_DIR"
         )
-    reader = asyncio.StreamReader(limit=256 * 1024)
-    transport, _ = await asyncio.get_running_loop().connect_read_pipe(
-        lambda: asyncio.StreamReaderProtocol(reader), sys.stdin
-    )
-    try:
-        while line := await reader.readline():
-            request_id: object = None
+        scope_id = os.environ.get("AKASHIC_MCP_SCOPE_ID")
+        if data_root and not scope_id:
+            raise RuntimeError("Computer MCP scope id is missing")
+        control_name = endpoint_name(Path(data_root), scope_id) if data_root and scope_id else None
+        active_connections = set()
+
+        async def connection(reader, writer):
+            task = asyncio.current_task()
+            active_connections.add(task)
             try:
-                message = json.loads(line)
-                if not isinstance(message, dict):
-                    raise TypeError("message must be an object")
-                request_id = message.get("id")
-                response = await asyncio.to_thread(reply, message)
-            except Exception as error:  # noqa: BLE001 - JSON-RPC 边界将工具失败显式返回。
-                response = {
-                    "jsonrpc": "2.0",
-                    "id": request_id,
-                    "error": {"code": -32603, "message": str(error)},
-                }
-            if response is not None:
-                sys.stdout.write(json_line(response).decode("utf-8"))
-                sys.stdout.flush()
+                await control_connection(reader, writer, shared_client=shared_client)
+            finally:
+                active_connections.remove(task)
+
+        control = None
+        if control_name:
+            control = await asyncio.start_unix_server(
+                connection, path="\0" + control_name, limit=256 * 1024
+            )
+        reader = asyncio.StreamReader(limit=256 * 1024)
+        transport, _ = await asyncio.get_running_loop().connect_read_pipe(
+            lambda: asyncio.StreamReaderProtocol(reader), sys.stdin
+        )
+        try:
+            while line := await reader.readline():
+                request_id: object = None
+                try:
+                    message = json.loads(line)
+                    if not isinstance(message, dict):
+                        raise TypeError("message must be an object")
+                    request_id = message.get("id")
+                    response = await asyncio.to_thread(reply, message)
+                except Exception as error:  # noqa: BLE001 - JSON-RPC 边界将工具失败显式返回。
+                    response = {
+                        "jsonrpc": "2.0",
+                        "id": request_id,
+                        "error": {"code": -32603, "message": str(error)},
+                    }
+                if response is not None:
+                    sys.stdout.write(json_line(response).decode("utf-8"))
+                    sys.stdout.flush()
+        finally:
+            transport.close()
+            if control is not None:
+                control.close()
+                await control.wait_closed()
+            # 每条连接有自己的 HTTP deadline；停止接收后先收完回执再退出进程。
+            if active_connections:
+                pending = list(active_connections)
+                for task in pending:
+                    task.cancel()
+                results = await asyncio.gather(*pending, return_exceptions=True)
+                for result in results:
+                    if isinstance(result, Exception):
+                        raise result
     finally:
-        transport.close()
-        if control is not None:
-            control.close()
-            await control.wait_closed()
-        # 每条连接有自己的 HTTP deadline；停止接收后先收完回执再退出进程。
-        if active_connections:
-            pending = list(active_connections)
-            for task in pending:
-                task.cancel()
-            results = await asyncio.gather(*pending, return_exceptions=True)
-            for result in results:
-                if isinstance(result, Exception):
-                    raise result
+        await shared_client.aclose()
 
 
 def main() -> None:

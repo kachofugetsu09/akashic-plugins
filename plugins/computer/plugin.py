@@ -223,20 +223,35 @@ class _ComputerTool:
             return Result("error", (ContentPart("text", cast(str, value["error"])),))
         # 2. 文本与图片保持驱动顺序；Ledger 拥有持久附件，截图缓存仍由 MCP 管理。
         parts = []
-        for item in cast(list[dict[str, str]], value["content"]):
-            if item["type"] == "text":
-                parts.append(ContentPart("text", item["text"]))
-            elif item["type"] == "image":
+        screenshot_root = (self._control.ctx.data_root / "screenshots").resolve()
+        for item in cast(list[dict[str, object]], value["content"]):
+            item_type = item.get("type")
+            if item_type == "text":
+                parts.append(ContentPart("text", cast(str, item["text"])))
+            elif item_type == "image_ref":
+                raw_path = item.get("path")
+                if not isinstance(raw_path, str) or not raw_path:
+                    raise ValueError("Computer returned invalid image reference path")
+                resolved = Path(raw_path).resolve()
+                if not resolved.is_relative_to(screenshot_root):
+                    raise ValueError("Computer image reference escaped screenshot directory")
+                ref = await self._control.ctx.require(ARTIFACT_IMPORT).import_source(
+                    str(resolved), AttachmentKind.IMAGE
+                )
+                if ref.kind is not AttachmentKind.IMAGE:
+                    raise ValueError("Computer returned invalid image reference")
+                parts.append(ContentPart("artifact_ref", ref.artifact_id))
+            elif item_type == "image":
                 with TemporaryDirectory(prefix="akashic-computer-image-") as folder:
                     path = Path(folder) / "screenshot"
-                    raw = base64.b64decode(item["data"], validate=True)
+                    raw = base64.b64decode(cast(str, item["data"]), validate=True)
                     _ = await run_file_io(lambda: path.write_bytes(raw))
                     ref = await self._control.ctx.require(ARTIFACT_IMPORT).import_source(str(path), AttachmentKind.IMAGE)
                 if ref.kind is not AttachmentKind.IMAGE:
                     raise ValueError("Computer returned invalid image bytes")
                 parts.append(ContentPart("artifact_ref", ref.artifact_id))
             else:
-                raise ValueError(f"Unknown Computer content type: {item['type']}")
+                raise ValueError(f"Unknown Computer content type: {item_type}")
         return Result("success", tuple(parts))
 
     async def query(self, key: str) -> Result | None:
@@ -326,7 +341,9 @@ async def apply(ctx: Context) -> None:
             "Use agent.browsers.create() for an anonymous BrowserContext and close() to release it. "
             "Reuse anonymous browser bindings across calls; browsers.get(browserId) reselects the same instance. "
             "Ordinary script errors keep pages and bindings when cleanup succeeds; the receipt says when reset. "
-            "REPL shares top-level scope across calls: always use var (never top-level const/let, which throws Identifier already declared on retry) for reusable bindings, browser.tabs.list() and browser.tabs.new(); verify a tab exists before calling tab.playwright; read API documentation before actions. "
+            "REPL shares top-level scope across calls: always use var (never top-level const/let, which throws Identifier already declared on retry) for reusable bindings, browser.tabs.list() and browser.tabs.new(); verify a tab exists before calling tab.playwright. "
+            "Common APIs are summarized in the computer skill; do not spend a separate call on browser.documentation() unless an unfamiliar method is needed. "
+            "Prefer event-driven waitUntil(tab, condition, {timeoutMs}) over fixed sleeps; tab.ax.write() emits compact semantic diffs on unchanged large pages. "
             "Idle anonymous instances release after 10 minutes. Call nodeRepl.write(value) or "
             "nodeRepl.emitImage(bytes) for output. Read the computer skill first. "
             "Do logins, captchas and verification codes yourself when the task needs them: use account details "

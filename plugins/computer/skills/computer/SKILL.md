@@ -33,26 +33,31 @@ first is unclear or contradicted. Do not keep inspecting a completed task, look 
 or repeat it to improve a displayed score. A highlighted row alone does not prove its checkbox or
 icon changed; inspect the specific control's selected/checked state.
 
-Before the first browser action, read the installed API in a separate call:
+## Browser API Quick Reference (Ready on Call 1)
 
-```js
-nodeRepl.write(await browser.documentation());
-```
+You do **NOT** need a separate first call to `browser.documentation()` — the common API is already ready below. Only call `nodeRepl.write(await browser.documentation())` if you need an uncommon method not listed here.
 
-Use only methods shown by that API. Create a tab with `await browser.tabs.new()`;
-`browser.tabs.create()` does not exist. For example:
+- **Tabs**: `var tabs = await browser.tabs.list()`, `var tab = await browser.tabs.get(id)`, `var tab = await browser.tabs.new()`, `await tab.goto(url)`, `await tab.url()`, `await tab.close()`, `await tab.markDeliverable()`, `await tab.markHandoff()`.
+- **Accessibility (AX, preferred)**:
+  - `await tab.ax.write()` — outputs the accessibility tree. On large pages, subsequent calls on the same page automatically emit a compact semantic diff (`[AX-DIFF ...]`, `+` added, `~` changed, `- removed_ids`); **unchanged element IDs remain valid**. Pass `await tab.ax.write("full")` only if you explicitly need the full tree again.
+  - `await tab.ax.click(id)` / `await tab.ax.setValue(id, text)` / `await tab.ax.pressKey(key)` / `await tab.ax.typeText(text)`.
+- **Playwright locators & read-only DOM**:
+  - `tab.playwright.locator(css)` / `getByRole(role, {name, exact})` / `getByText(text)` -> `.click()`, `.fill(val)`, `.selectOption(...)`, `.waitFor({state, timeoutMs})`, `.evaluate(el => ...)`.
+  - `await tab.playwright.evaluate(fn, arg)` (short read-only DOM reads), `await tab.playwright.waitForURL(pattern)`, `await tab.playwright.waitForLoadState({state})`.
+- **Event-driven waiting (NEVER blind-sleep)**:
+  - **Do NOT write `await new Promise(r => setTimeout(r, 3000))` or `waitForTimeout(3000)`.** Fixed sleeps waste seconds and cause flaky timeouts.
+  - Use `await waitUntil(tab, condition, { timeoutMs: 8000 })` — event-driven (`MutationObserver` + bounded fallback + cross-navigation safe), returns `{ ok, waitedMs, via }` the instant the condition holds:
+    - Wait for text: `await waitUntil(tab, "确认提交")`
+    - Wait for visible selector / text: `await waitUntil(tab, { selector: "#modal", text: "详情" })`
+    - Wait for URL: `await waitUntil(tab, { urlIncludes: "/instance/" })`
+    - Wait for element to disappear: `await waitUntil(tab, { selector: ".loading", gone: true })`
+    - Custom read-only predicate: `await waitUntil(tab, () => document.querySelectorAll(".card").length > 0)`
+- **Output & Screenshots**: `nodeRepl.write(val)`, `nodeRepl.emitImage(await tab.screenshot())` (only take screenshots when visual inspection is actually needed).
 
-```js
-var tab = await browser.tabs.new();
-await tab.goto("about:blank");
-await tab.ax.write();
-```
-
-To inspect an existing tab:
+Example (observe + act + event-driven wait + verify in minimal turns):
 
 ```js
 var tabs = await browser.tabs.list();
-nodeRepl.write(tabs);
 var tab = await browser.tabs.get(tabs[0].id);
 await tab.ax.write();
 ```
