@@ -2075,9 +2075,6 @@ button.tool-step-summary:active {
   .shared-message-actions button {
     opacity: 1;
   }
-
-  /* 左滑引用松手后消息回弹原位。 */
-  .web-message-anchor { transition: translate var(--ak-sys-duration-short) var(--ak-sys-motion-standard, ease); }
 }
 
 @media (prefers-reduced-motion: reduce) {
