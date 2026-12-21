@@ -367,11 +367,7 @@ const TimelineRows = React.memo(function TimelineRows({
 }: TimelineProps & Pick<StickToBottomContext, "stopScroll" | "scrollRef">) {
   const byId = useMemo(() => new Map(messages.map((message) => [message.id, message])), [messages]);
   const lookupMessage = useCallback((id: string) => byId.get(id), [byId]);
-  const swipeReply = useCallback((id: string) => {
-    const message = byId.get(id);
-    if (message && actionsEnabled && (message.body.kind === "input" || message.body.kind === "output")) onReply(timelineReply(message));
-  }, [byId, onReply, actionsEnabled]);
-  useNarrowMessageGestures(scrollRef, swipeReply);
+  useNarrowMessageGestures(scrollRef);
   useMessageContextMenu(scrollRef, !standalone);
   const toolResults = useMemo(() => timelineToolResults(messages), [messages]);
   const groups = useMemo(() => timelineReplyGroups(messages, activities, replySynced), [messages, activities, replySynced]);
@@ -571,29 +567,26 @@ function FailureRetry({ inputId, earlier = [], disabled, onRetry }: {
   </>;
 }
 
-type TouchGesture = { x: number; y: number; anchor: HTMLElement | null; fromEdge: boolean; axis: "x" | "y" | null; dx: number };
+type TouchGesture = { x: number; y: number; axis: "x" | "y" | null; dx: number };
 
-// 窄屏触控：点消息显示它的时间与操作；在消息上左滑引用；离开屏幕边缘右滑打开会话抽屉。
-function useNarrowMessageGestures(scrollRef: React.RefObject<HTMLElement | null>, onSwipeReply: (id: string) => void) {
-  const replyRef = useRef(onSwipeReply);
-  useEffect(() => { replyRef.current = onSwipeReply; }, [onSwipeReply]);
-
+// 窄屏触控：点消息显示它的时间与操作；离开屏幕边缘右滑打开会话抽屉。
+function useNarrowMessageGestures(scrollRef: React.RefObject<HTMLElement | null>) {
   // 必要 effect：在滚动区上委托触摸与点击（DOM 手势只能在原生事件里读取几何）
   useEffect(() => {
     const scroller = scrollRef.current;
     if (!scroller) return;
     let gesture: TouchGesture | null = null;
-    // 1. 代码块和表格保留自己的横向滚动，不参与手势。
+    // 1. 代码块、表格与屏幕边缘保留各自手势，不触发抽屉右滑。
     const onStart = (event: TouchEvent) => {
       const target = event.target instanceof Element ? event.target : null;
       gesture = null;
-      // 选择模式里点按与把手归选择层，左滑引用、右滑开抽屉都停用。
+      // 选择模式里点按与把手归选择层，右滑开抽屉停用。
       if (!chatLayout().narrow || event.touches.length !== 1 || !target || target.closest("pre, table, .reading-table, input, textarea, [data-message-selecting]")) return;
       const touch = event.touches[0];
-      gesture = { x: touch.clientX, y: touch.clientY, anchor: target.closest<HTMLElement>(".web-message-anchor"),
-        fromEdge: touch.clientX < 24, axis: null, dx: 0 };
+      if (touch.clientX < 24) return;
+      gesture = { x: touch.clientX, y: touch.clientY, axis: null, dx: 0 };
     };
-    // 2. 先判定方向；横向时消息跟手左移，给出引用反馈。
+    // 2. 先判定方向，记录横向滑动距离。
     const onMove = (event: TouchEvent) => {
       if (!gesture) return;
       const dx = event.touches[0].clientX - gesture.x;
@@ -601,23 +594,13 @@ function useNarrowMessageGestures(scrollRef: React.RefObject<HTMLElement | null>
       if (!gesture.axis && Math.hypot(dx, dy) > 10) gesture.axis = Math.abs(dx) > Math.abs(dy) * 1.5 ? "x" : "y";
       if (gesture.axis !== "x") return;
       gesture.dx = dx;
-      if (gesture.anchor && dx < 0) {
-        gesture.anchor.style.transition = "none";
-        gesture.anchor.style.translate = `${Math.max(dx, -64)}px 0`;
-      }
     };
-    // 3. 松手时按距离决定引用或打开抽屉，消息回弹到原位。
+    // 3. 松手时向右滑过阈值打开抽屉。
     const onEnd = () => {
       if (!gesture) return;
-      const { anchor, axis, dx, fromEdge } = gesture;
+      const { axis, dx } = gesture;
       gesture = null;
-      if (axis !== "x") return;
-      if (anchor) {
-        anchor.style.transition = "";
-        anchor.style.translate = "";
-      }
-      if (dx < -56 && anchor?.dataset.messageId) replyRef.current(anchor.dataset.messageId);
-      else if (dx > 72 && !fromEdge) scroller.closest(".chat-main")?.querySelector<HTMLButtonElement>(".compact-navigation-trigger")?.click();
+      if (axis === "x" && dx > 72) scroller.closest(".chat-main")?.querySelector<HTMLButtonElement>(".compact-navigation-trigger")?.click();
     };
     // 4. 点在正文上切换该条的时间与操作；可交互元素和选中文字不受影响。
     const onClick = (event: MouseEvent) => {
