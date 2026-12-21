@@ -310,7 +310,168 @@ const repl = startRepl({
   ignoreUndefined: true,
   useGlobal: false,
 });
-// Reference service 使用私有 host；用户 REPL 只获得公开的输出与临时目录接口。
+// Reference service 使用私有 host；用户 REPL 只获得公开的输出、条件等待与临时目录接口。
+const waitUntilEnabled = process.env.AKASHIC_BU_WAIT_UNTIL !== "0";
+
+async function waitUntil(tab, condition, options = {}) {
+  requireCall();
+  if (!tab || !tab.playwright) {
+    throw new TypeError("waitUntil(tab, condition, options) expects a valid Tab as first argument");
+  }
+  const timeoutMs = Number(options.timeoutMs ?? (typeof condition === "object" && condition?.timeoutMs) ?? 10000);
+  const start = Date.now();
+  const deadline = start + Math.max(50, timeoutMs);
+
+  // 1. 纯 URL 条件（不碰页面上下文，跨导航最稳）
+  if (typeof condition === "object" && condition !== null && condition.urlIncludes && !condition.selector && !condition.text && !condition.gone) {
+    const backoffs = [50, 100, 150, 200];
+    let step = 0;
+    while (true) {
+      const u = await tab.url();
+      if (typeof u === "string" && u.includes(condition.urlIncludes)) {
+        return { ok: true, waitedMs: Date.now() - start, via: "url_match", url: u };
+      }
+      const rem = deadline - Date.now();
+      if (rem <= 0) return { ok: false, waitedMs: Date.now() - start, via: "timeout", url: u };
+      await new Promise((r) => setTimeout(r, Math.min(rem, backoffs[Math.min(step++, backoffs.length - 1)])));
+    }
+  }
+
+  // 2. 自定义函数断言：在外层用自适应退避轮询调用只读 evaluate（不依赖 unsafe-eval）
+  if (typeof condition === "function") {
+    const backoffs = [40, 80, 120, 200];
+    let step = 0;
+    while (true) {
+      const rem = deadline - Date.now();
+      if (rem <= 0) return { ok: false, waitedMs: Date.now() - start, via: "timeout" };
+      try {
+        const hit = await tab.playwright.evaluate(condition);
+        if (hit) {
+          return { ok: true, waitedMs: Date.now() - start, via: step === 0 ? "immediate" : "fn_poll" };
+        }
+      } catch (error) {
+        const msg = String(error?.message ?? error);
+        if (!/context|destroyed|navigation|target closed/i.test(msg)) throw error;
+      }
+      const left = deadline - Date.now();
+      if (left <= 0) return { ok: false, waitedMs: Date.now() - start, via: "timeout" };
+      await new Promise((r) => setTimeout(r, Math.min(left, backoffs[Math.min(step++, backoffs.length - 1)])));
+    }
+  }
+
+  // 3. 字符串或结构化对象：用页面内 MutationObserver 事件唤醒 + 有界兜底（零 eval/new Function，兼容严格 CSP）
+  let spec;
+  if (typeof condition === "string") {
+    spec = { selector: null, text: condition, urlIncludes: null, gone: false, matchUrlToo: true };
+  } else if (typeof condition === "object" && condition !== null) {
+    spec = {
+      selector: condition.selector ?? null,
+      text: condition.text ?? null,
+      urlIncludes: condition.urlIncludes ?? null,
+      gone: Boolean(condition.gone),
+      matchUrlToo: false,
+    };
+  } else {
+    throw new TypeError("waitUntil condition must be a string, function, or {selector, text, urlIncludes, gone}");
+  }
+
+  while (true) {
+    const rem = deadline - Date.now();
+    if (rem <= 0) return { ok: false, waitedMs: Date.now() - start, via: "timeout" };
+    try {
+      const res = await tab.playwright.evaluate(
+        ([s, budgetMs]) =>
+          new Promise((resolve) => {
+            const check = () => {
+              try {
+                if (s.urlIncludes && !location.href.includes(s.urlIncludes)) return false;
+                let matched = true;
+                if (s.selector) {
+                  const el = document.querySelector(s.selector);
+                  if (!el) {
+                    matched = false;
+                  } else {
+                    const style = getComputedStyle(el);
+                    const rect = el.getBoundingClientRect();
+                    const visible =
+                      style.display !== "none" &&
+                      style.visibility !== "hidden" &&
+                      (rect.width > 0 || rect.height > 0);
+                    matched =
+                      visible &&
+                      (!s.text || (el.innerText || el.textContent || "").includes(s.text));
+                  }
+                } else if (s.text) {
+                  const bodyText = document.body ? document.body.innerText : "";
+                  matched =
+                    bodyText.includes(s.text) ||
+                    (s.matchUrlToo && location.href.includes(s.text));
+                }
+                return s.gone ? !matched : matched;
+              } catch {
+                return false;
+              }
+            };
+            if (check()) return resolve({ ok: true, via: "immediate" });
+            let done = false;
+            let timer = null;
+            const endAt = performance.now() + budgetMs;
+            const finish = (ok, via) => {
+              if (done) return;
+              done = true;
+              observer.disconnect();
+              if (timer) clearTimeout(timer);
+              resolve({ ok, via });
+            };
+            const observer = new MutationObserver(() => {
+              if (check()) finish(true, "mutation_event");
+            });
+            if (document.documentElement) {
+              observer.observe(document.documentElement, {
+                childList: true,
+                subtree: true,
+                attributes: true,
+                characterData: true,
+              });
+            }
+            const backoffs = [50, 100, 200];
+            let step = 0;
+            const poll = () => {
+              if (done) return;
+              if (check()) return finish(true, "fallback_poll");
+              const left = endAt - performance.now();
+              if (left <= 0) return finish(false, "timeout");
+              timer = setTimeout(poll, Math.min(left, backoffs[Math.min(step++, backoffs.length - 1)]));
+            };
+            timer = setTimeout(poll, Math.min(budgetMs, backoffs[0]));
+          }),
+        [spec, Math.min(rem, 4000)],
+      );
+      if (res?.ok) {
+        return { ok: true, waitedMs: Date.now() - start, via: res.via };
+      }
+      if (Date.now() >= deadline) {
+        return { ok: false, waitedMs: Date.now() - start, via: "timeout" };
+      }
+    } catch (error) {
+      const msg = String(error?.message ?? error);
+      // 跨页跳转瞬间旧上下文被销毁，短等后在新页面继续检测
+      if (/context|destroyed|navigation|target closed/i.test(msg) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, Math.min(80, Math.max(10, deadline - Date.now()))));
+        continue;
+      }
+      throw error;
+    }
+  }
+}
+
+if (waitUntilEnabled) {
+  Object.defineProperty(repl.context, "waitUntil", {
+    value: waitUntil,
+    enumerable: true,
+  });
+}
+
 Object.defineProperty(repl.context, "nodeRepl", {
   value: Object.freeze({
     write: nodeRepl.write,

@@ -17,6 +17,7 @@ const MAX_SESSIONS = 16;
 /** 一个容器只有一个带个人 profile 的浏览器；各 Session 隔离 JS 绑定并各自串行，Session 之间并行。 */
 export class ComputerDriver extends EventEmitter {
   constructor({
+    cdpUrl = undefined,
     anonymousIdleMs = 600000,
     maxSpaceConcurrency = 4,
     shouldAllowExternalFocus = null,
@@ -26,7 +27,7 @@ export class ComputerDriver extends EventEmitter {
   } = {}) {
     super();
     this.anonymous = new AnonymousBrowsers(anonymousIdleMs);
-    this.browser = new BrowserBackend(undefined, undefined, null, this.anonymous.contexts);
+    this.browser = new BrowserBackend(cdpUrl, undefined, null, this.anonymous.contexts);
     this.spaces = new BackgroundSpaces({ browser: this.browser, maxConcurrency: maxSpaceConcurrency });
     this.shouldAllowExternalFocus = shouldAllowExternalFocus;
     this.sessionIdleMs = sessionIdleMs;
