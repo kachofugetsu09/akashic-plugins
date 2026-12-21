@@ -173,7 +173,9 @@ def register(app: FastAPI, context: DashboardContext) -> httpx.Client:
         servers: list[IceServer] = []
         # HTTP 只走局域网直连，不下发 TURN 凭据，也不切到无法解码的 WebSocket。
         if prefer == "lan":
-            if not http_lan_address(request.headers.get("origin", ""), request.headers.get("host", "")):
+            # HTTP 经外壳转到 Unix socket，Host 已是内部地址；WebSocket 则保留原 Host。
+            host = request.headers.get("x-akashic-host", request.headers.get("host", ""))
+            if not http_lan_address(request.headers.get("origin", ""), host):
                 raise HTTPException(status_code=409, detail="LAN HTTP origin required")
         elif settings.webrtc and prefer != "websockets":
             servers = await settings.ice_servers()
