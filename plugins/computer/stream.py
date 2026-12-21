@@ -10,6 +10,7 @@ import secrets
 import time
 from collections.abc import Awaitable, Callable
 from typing import Literal, cast
+from urllib.parse import urlsplit
 
 import httpx
 from pydantic import BaseModel, ConfigDict, field_validator
@@ -48,7 +49,7 @@ STREAM_FORM = SettingsForm(
     fields=(
         SettingsField(
             "lan_address", "宿主局域网地址",
-            hint=f"例如 192.168.0.107。填写后，同一局域网的浏览器经 UDP {MEDIA_PORT} 直连画面；留空只用网页连接。",
+            hint=f"例如 192.168.0.107。填写后，同一局域网的浏览器经 UDP {MEDIA_PORT} 直连画面；留空时，局域网 HTTP 访问自动使用地址栏中的内网 IPv4。",
         ),
         SettingsField("turn_key_id", "Cloudflare TURN Key ID",
                       hint="在 Cloudflare 后台 Realtime → TURN 创建；填写后不在局域网时画面经 Cloudflare 中继。"),
@@ -193,6 +194,21 @@ def signaling_hello(text: str, token: str) -> str:
     meta = cast(dict[str, object], json.loads(raw))
     meta.update(client_token=token, client_type="controller")
     return f"HELLO {kind} {json.dumps(meta)}"
+
+
+_LAN_NETWORKS = tuple(ipaddress.IPv4Network(net) for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+
+
+def http_lan_address(origin: str, host: str) -> str | None:
+    """只取同源 HTTP 的 RFC 1918 字面地址；不解析域名、不采信代理转发头。"""
+    try:
+        url = urlsplit(origin)
+        if url.scheme != "http" or url.netloc != host or url.username is not None or not url.hostname:
+            return None
+        address = ipaddress.IPv4Address(url.hostname)
+    except ValueError:
+        return None
+    return str(address) if any(address in network for network in _LAN_NETWORKS) else None
 
 
 def lan_candidate(text: str, address: str | None) -> str | None:
