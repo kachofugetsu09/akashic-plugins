@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import cast
@@ -33,6 +33,44 @@ _TRY_FIELD = re.compile(r"(?:^|[｜；;\n])\s*(我在试|预期验证|截止前�
 _CHECK_VISITS = re.compile(r"去了 (\d+) 轮")
 _LEDGER_TAG_DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
 _LEDGER_KINDS = frozenset((questions.GUESS, questions.CHECK, questions.SAID, questions.CHANGE, questions.TRY, questions.JOIN))
+_ONCE_TAG = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d$")
+_ORDER_TAG = re.compile(r"^\[([^\]]+)\]\s*")
+_ORDER_LEAD = re.compile(r"^到点(?:叫我|查看|提醒)[：:]\s*")
+_ORDER_TITLE_SPLIT = re.compile(r"[，。；（]")
+
+# 宿主 ui@release/queries.py 对单次插件 UI RPC 的硬上限为 192 KiB；这里留出 64 KiB 安全余量。
+RPC_SOFT_BUDGET = 128 * 1024
+ALLOWED_PANEL_FILES = frozenset(("WATCH.md", "notes.md", "inbox.md", "questions.md"))
+
+
+def json_bytes(value: object) -> int:
+    """与宿主 ui/queries.py 保持一致的 UTF-8 JSON 字节计量。"""
+    return len(
+        json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    )
+
+
+def parse_panel_file_name(payload: Mapping[str, object]) -> str:
+    raw = payload.get("name")
+    if not isinstance(raw, str) or raw not in ALLOWED_PANEL_FILES:
+        raise PluginUiRpcInvalidRequest("文件名无效或不在允许列表中")
+    return raw
+
+
+def parse_pattern_id(payload: Mapping[str, object]) -> str:
+    raw = payload.get("id")
+    if not isinstance(raw, str) or not raw.strip() or len(raw.strip()) > 64:
+        raise PluginUiRpcInvalidRequest("规律 id 无效")
+    return raw.strip()
+
+
+def parse_optional_str(payload: Mapping[str, object], key: str, *, max_len: int = 128) -> str | None:
+    raw = payload.get(key)
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or len(raw) > max_len:
+        raise PluginUiRpcInvalidRequest(f"{key} 必须是有效字符串")
+    return raw
 
 
 # 一天的值班记录按轮次归拢：同一分钟写下的判断、值班用量、模型失败和主 Agent 的回合是同一轮。
@@ -137,7 +175,7 @@ def read_day_usage(
     watcher_items: list[Mapping[str, object]] = []
     agent_items: list[Mapping[str, object]] = []
     for tick in ticks:
-        raw_watcher = tick["watcher"]
+        raw_watcher = tick.pop("watcher", None)
         if isinstance(raw_watcher, list):
             for entry in raw_watcher:
                 if isinstance(entry, Mapping):
@@ -154,7 +192,6 @@ def read_day_usage(
                 round_item["said"] = next((step["text"] for step in reversed(steps) if step["kind"] == "text"), "")
                 round_item["steps"] = sum(step["kind"] == "call" for step in steps)
                 round_item["left"] = read_left(messages)
-                round_item["usage"] = usage
                 models = usage.get("models")
                 if isinstance(models, list):
                     for entry in models:
@@ -236,6 +273,47 @@ def read_round_detail(
 ) -> tuple[list[dict[str, str]], dict[str, object]]:
     messages = read_tail_messages(reader, pages)
     return _read_steps(messages, name), _collect_usage(messages, call_stats)
+
+
+def read_round_detail_page(
+    reader: MessageReader,
+    name: Callable[[str], str],
+    call_stats: Callable[[str], ModelCallStats],
+    *,
+    offset: int = 0,
+    limit: int = 120,
+    max_bytes: int = RPC_SOFT_BUDGET,
+    pages: int = 5,
+) -> dict[str, object]:
+    """按统一字节预算分页返回回合步骤，防止超长回合突破 192 KiB RPC 上限。"""
+    steps, usage = read_round_detail(reader, name, call_stats, pages=pages)
+    total = len(steps)
+    off = max(0, min(offset, total))
+    lim = max(1, min(limit, 200))
+    selected: list[dict[str, str]] = []
+    resp: dict[str, object] = {
+        "steps": selected,
+        "usage": usage if off == 0 else {},
+        "total": total,
+        "offset": off,
+        "next_offset": None,
+    }
+    for step in steps[off : off + lim]:
+        candidate = dict(step)
+        selected.append(candidate)
+        resp["next_offset"] = off + len(selected) if off + len(selected) < total else None
+        if json_bytes(resp) > max_bytes:
+            if len(selected) > 1:
+                selected.pop()
+                resp["next_offset"] = off + len(selected) if off + len(selected) < total else None
+                break
+            # 单条步骤超大：收紧文本长度确保游标能前进且不超预算
+            candidate["text"] = clip(candidate.get("text", ""), 300)
+            if "result" in candidate:
+                candidate["result"] = clip(candidate.get("result", ""), 120)
+            resp["next_offset"] = off + len(selected) if off + len(selected) < total else None
+            break
+    return resp
 
 
 def _read_steps(messages: Iterable[Message], name: Callable[[str], str]) -> list[dict[str, str]]:
@@ -569,24 +647,30 @@ def read_log_verdicts(
     lim = max(1, min(limit, 200))
 
     items: list[dict[str, str]] = []
-    used_bytes = 64
-    for row in selected[off:off + lim]:
-        encoded_len = len(json.dumps(row, ensure_ascii=False).encode("utf-8")) + 2
-        if items and used_bytes + encoded_len > max_bytes:
-            break
-        if encoded_len > max_bytes:
-            row = {**row, "title": clip(row["title"], 240), "why": clip(row["why"], 240)}
-            encoded_len = len(json.dumps(row, ensure_ascii=False).encode("utf-8")) + 2
-        items.append(row)
-        used_bytes += encoded_len
-
-    next_offset = off + len(items)
-    return {
+    resp: dict[str, object] = {
         "items": items,
         "total": total,
         "offset": off,
-        "next_offset": next_offset if next_offset < total else None,
+        "next_offset": None,
     }
+    for row in selected[off:off + lim]:
+        candidate = dict(row)
+        items.append(candidate)
+        resp["next_offset"] = off + len(items) if off + len(items) < total else None
+        if json_bytes(resp) > max_bytes:
+            if len(items) > 1:
+                items.pop()
+                resp["next_offset"] = off + len(items) if off + len(items) < total else None
+                break
+            candidate["title"] = clip(candidate["title"], 240)
+            candidate["why"] = clip(candidate["why"], 240)
+            while json_bytes(resp) > max_bytes and (len(candidate["title"]) > 24 or len(candidate["why"]) > 24):
+                candidate["title"] = clip(candidate["title"], max(24, len(candidate["title"]) // 2))
+                candidate["why"] = clip(candidate["why"], max(24, len(candidate["why"]) // 2))
+            resp["next_offset"] = off + len(items) if off + len(items) < total else None
+            break
+
+    return resp
 
 
 def parse_int_arg(
@@ -751,7 +835,7 @@ def _parse_archive_ledger(content: str) -> dict[str, object]:
     return {"total": len(items), "by_result": by_result, "items": items[:30]}
 
 
-def read_ledger(root: Path, today: date) -> dict[str, object]:
+def _parse_active_and_own(root: Path, today: date) -> tuple[list[str], list[dict[str, object]]]:
     q_text = _read_text(root / "questions.md")
     own_lines: list[str] = []
     ledger_lines: list[str] = []
@@ -791,8 +875,10 @@ def read_ledger(root: Path, today: date) -> dict[str, object]:
             if parts := _split_try_parts(row.text):
                 entry["parts"] = parts
         deduped[key] = entry
-    active = list(deduped.values())
+    return own_lines, list(deduped.values())
 
+
+def _parse_waiting_rows(root: Path, today: date) -> list[dict[str, object]]:
     waiting_rows = questions.parse(_read_text(root / questions.WAITING))
     waiting: list[dict[str, object]] = []
     for row in waiting_rows:
@@ -807,7 +893,79 @@ def read_ledger(root: Path, today: date) -> dict[str, object]:
             item["at"] = f"{match.group(2)} {match.group(3)}"
             item["head"] = match.group(4)
         waiting.append(item)
+    return waiting
 
+
+def _count_inbox_items(content: str) -> int:
+    return sum(1 for raw in content.splitlines() if raw.strip().startswith("- "))
+
+
+def read_panel_counts(root: Path, today: date) -> dict[str, object]:
+    """轻量读取侧栏徽标与紧凑视图所需的账本/待看计数（不读 patterns.md / archive.md / changes.md）。"""
+    _, active = _parse_active_and_own(root, today)
+    waiting = _parse_waiting_rows(root, today)
+    unseen = _parse_unseen(_read_text(root / "unseen.md"))
+    inbox_count = _count_inbox_items(_read_text(root / "inbox.md"))
+    counts = {
+        "guess": sum(1 for row in active if row["kind"] == questions.GUESS),
+        "try": sum(1 for row in active if row["kind"] == questions.TRY),
+        "check": sum(1 for row in active if row["kind"] == questions.CHECK),
+        "say": sum(1 for row in active if row["kind"] == questions.SAID),
+        "change": sum(1 for row in active if row["kind"] == questions.CHANGE),
+        "join": sum(1 for row in active if row["kind"] == questions.JOIN),
+        "waiting": len(waiting),
+        "unseen": len(unseen),
+        "total_active": len(active),
+    }
+    return {"counts": counts, "inbox_count": inbox_count}
+
+
+def read_upcoming_orders(
+    root: Path,
+    today: date,
+    now_hhmm: str,
+    *,
+    max_items: int = 30,
+) -> list[dict[str, str]]:
+    """提取 WATCH.md 中今日尚未到点的一次性叫醒嘱托摘要，供「这一天」顶部展示。"""
+    content = _read_text(root / "WATCH.md")
+    if not content:
+        return []
+    today_prefix = today.isoformat()
+    in_wake = False
+    upcoming: list[dict[str, str]] = []
+    for raw in content.splitlines():
+        if raw.startswith("## "):
+            in_wake = "叫醒" in raw
+            continue
+        if not in_wake or not raw.startswith("- "):
+            continue
+        rest = raw[2:]
+        tags: list[str] = []
+        while match := _ORDER_TAG.match(rest):
+            tags.append(match.group(1))
+            rest = rest[match.end() :]
+        at = next((tag for tag in tags if _ONCE_TAG.fullmatch(tag)), None)
+        if at is None or not at.startswith(today_prefix) or at[11:] <= now_hhmm:
+            continue
+        rest = _ORDER_LEAD.sub("", rest).strip()
+        colon = -1
+        for idx, ch in enumerate(rest):
+            if ch in "：:":
+                colon = idx
+                break
+        if 0 < colon <= 18:
+            title = rest[:colon]
+        else:
+            title = _ORDER_TITLE_SPLIT.split(rest, maxsplit=1)[0]
+        upcoming.append({"at": at, "title": clip(title.strip(), 200)})
+    upcoming.sort(key=lambda item: item["at"], reverse=True)
+    return upcoming[:max_items]
+
+
+def read_ledger(root: Path, today: date) -> dict[str, object]:
+    own_lines, active = _parse_active_and_own(root, today)
+    waiting = _parse_waiting_rows(root, today)
     unseen = _parse_unseen(_read_text(root / "unseen.md"))
     changes = _parse_changes(_read_text(root / questions.CHANGES))
     archive = _parse_archive_ledger(_read_text(root / "archive.md"))
@@ -835,6 +993,419 @@ def read_ledger(root: Path, today: date) -> dict[str, object]:
         "archive": archive,
         "counts": counts,
     }
+
+
+def read_ledger_page(
+    root: Path,
+    today: date,
+    *,
+    patterns_offset: int = 0,
+    patterns_limit: int = 50,
+    max_bytes: int = RPC_SOFT_BUDGET,
+) -> dict[str, object]:
+    """账本 RPC 专用读取：规律仅返回摘要列表并支持分页，整包严格控制在字节预算内。"""
+    own_lines, active = _parse_active_and_own(root, today)
+    waiting = _parse_waiting_rows(root, today)
+    unseen = _parse_unseen(_read_text(root / "unseen.md"))
+    changes = _parse_changes(_read_text(root / questions.CHANGES))
+    archive = _parse_archive_ledger(_read_text(root / "archive.md"))
+    patterns = watch_patterns.parse_patterns_summary_for_panel(
+        _read_text(root / watch_patterns.PATTERNS_FILE),
+        today,
+        offset=patterns_offset,
+        limit=patterns_limit,
+        max_bytes=min(32 * 1024, max_bytes // 2),
+    )
+    metrics = _parse_metrics(own_lines)
+    counts = {
+        "guess": sum(1 for row in active if row["kind"] == questions.GUESS),
+        "try": sum(1 for row in active if row["kind"] == questions.TRY),
+        "check": sum(1 for row in active if row["kind"] == questions.CHECK),
+        "say": sum(1 for row in active if row["kind"] == questions.SAID),
+        "change": sum(1 for row in active if row["kind"] == questions.CHANGE),
+        "join": sum(1 for row in active if row["kind"] == questions.JOIN),
+        "waiting": len(waiting),
+        "unseen": len(unseen),
+        "total_active": len(active),
+        "settled": _as_int(archive["total"]),
+        "patterns": _as_int(patterns["total"]),
+    }
+    resp: dict[str, object] = {
+        "metrics": metrics,
+        "active": active,
+        "waiting": waiting,
+        "unseen": unseen,
+        "changes": changes,
+        "patterns": patterns,
+        "archive": archive,
+        "counts": counts,
+        "truncated": False,
+    }
+    if json_bytes(resp) <= max_bytes:
+        return resp
+
+    # 防御性预算收紧：保留完整 counts，优先裁剪历史列表项，绝不突破 128 KiB 预算。
+    resp["truncated"] = True
+    archive_items = archive.get("items")
+    if isinstance(archive_items, list):
+        while archive_items and json_bytes(resp) > max_bytes:
+            archive_items.pop()
+    while changes and json_bytes(resp) > max_bytes:
+        changes.pop()
+    while unseen and json_bytes(resp) > max_bytes:
+        unseen.pop()
+    while waiting and json_bytes(resp) > max_bytes:
+        waiting.pop()
+    while active and json_bytes(resp) > max_bytes:
+        active.pop()
+    p_items = patterns.get("items")
+    if isinstance(p_items, list):
+        while len(p_items) > 1 and json_bytes(resp) > max_bytes:
+            p_items.pop()
+        p_off = _as_int(patterns.get("offset"))
+        p_total = _as_int(patterns.get("total"))
+        patterns["next_offset"] = p_off + len(p_items) if p_off + len(p_items) < p_total else None
+    snaps = metrics.get("snapshots")
+    if isinstance(snaps, list):
+        while snaps and json_bytes(resp) > max_bytes:
+            snaps.pop()
+    defs = metrics.get("defs")
+    if isinstance(defs, list):
+        while defs and json_bytes(resp) > max_bytes:
+            defs.pop()
+    return resp
+
+
+def _decode_utf8_prefix(raw: bytes) -> tuple[str, int]:
+    """解码字节块的最大合法 UTF-8 前缀，返回 (text, consumed_bytes)。"""
+    if not raw:
+        return "", 0
+    end = len(raw)
+    # UTF-8 单字符最多 4 字节，最多回退 3 字节即可去掉尾部截断字符
+    for trim in range(min(4, end)):
+        try:
+            text = raw[: end - trim].decode("utf-8")
+            return text, end - trim
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace"), len(raw)
+
+
+def read_panel_file(
+    root: Path,
+    name: str,
+    *,
+    offset: int = 0,
+    revision: str | None = None,
+    chunk_bytes: int = 64 * 1024,
+    max_bytes: int = RPC_SOFT_BUDGET,
+) -> dict[str, object]:
+    """按 UTF-8 字节安全分片读取白名单面板文件，不受 20k 字符截断且带 revision 一致性校验。"""
+    if name not in ALLOWED_PANEL_FILES:
+        raise PluginUiRpcInvalidRequest("文件名无效或不在允许列表中")
+    root_resolved = root.resolve()
+    target = (root / name).resolve()
+    if target.parent != root_resolved:
+        raise PluginUiRpcInvalidRequest("文件路径越界")
+    if not target.is_file():
+        return {
+            "name": name,
+            "text": "",
+            "revision": "missing:0",
+            "offset": 0,
+            "next_offset": None,
+            "total_bytes": 0,
+            "stale": False,
+        }
+
+    stat = target.stat()
+    current_rev = f"{stat.st_mtime_ns}:{stat.st_size}"
+    total_bytes = stat.st_size
+    if revision is not None and offset > 0 and revision != current_rev:
+        return {
+            "name": name,
+            "text": "",
+            "revision": current_rev,
+            "offset": offset,
+            "next_offset": 0,
+            "total_bytes": total_bytes,
+            "stale": True,
+        }
+
+    off = max(0, min(offset, total_bytes))
+    if off >= total_bytes:
+        return {
+            "name": name,
+            "text": "",
+            "revision": current_rev,
+            "offset": off,
+            "next_offset": None,
+            "total_bytes": total_bytes,
+            "stale": False,
+        }
+
+    step = max(64, min(chunk_bytes, total_bytes - off))
+    with target.open("rb") as handle:
+        handle.seek(off)
+        raw_window = handle.read(step)
+
+    while True:
+        chunk = raw_window[:step]
+        # 未到文件尾时优先在换行处切分，减少跨片断行
+        if off + step < total_bytes:
+            nl = chunk.rfind(b"\n")
+            if nl >= max(1, len(chunk) // 2):
+                chunk = chunk[: nl + 1]
+        text, consumed = _decode_utf8_prefix(chunk)
+        if consumed == 0 and raw_window:
+            # 极端异常偏移：至少前进 1 个字符避免死循环
+            text = raw_window[:4].decode("utf-8", errors="replace")[:1]
+            consumed = max(1, len(text.encode("utf-8")))
+        next_off = off + consumed if off + consumed < total_bytes else None
+        resp: dict[str, object] = {
+            "name": name,
+            "text": text,
+            "revision": current_rev,
+            "offset": off,
+            "next_offset": next_off,
+            "total_bytes": total_bytes,
+            "stale": False,
+        }
+        if json_bytes(resp) <= max_bytes or step <= 64:
+            return resp
+        step = max(64, step // 2)
+
+
+def project_loops_for_panel(loops_list: Iterable[Mapping[str, object]]) -> list[dict[str, object]]:
+    """仅保留面板按钮与 study 摘要真正用到的 Loop 字段。"""
+    out: list[dict[str, object]] = []
+    for item in loops_list:
+        raw_last = item.get("last_run")
+        last_run: dict[str, object] | None = None
+        if isinstance(raw_last, Mapping):
+            last_run = {
+                "at": raw_last.get("at"),
+                "status": raw_last.get("status"),
+                "duration_s": raw_last.get("duration_s"),
+                "changed": raw_last.get("changed") if isinstance(raw_last.get("changed"), list) else [],
+            }
+        out.append({
+            "name": item.get("name"),
+            "label": item.get("label"),
+            "enabled": bool(item.get("enabled")),
+            "schedule": item.get("schedule"),
+            "last_run": last_run,
+        })
+    return out
+
+
+def _compute_day_summary(
+    ticks: Sequence[Mapping[str, object]],
+    talk: Sequence[Mapping[str, object]],
+) -> dict[str, object]:
+    verdicts_total = 0
+    quiet_total = 0
+    rounds_total = 0
+    did_total = 0
+    running = False
+    recent_items: list[dict[str, str]] = []
+    status_label = {"进行中": "进行中…", "complete": "做完了", "timeout": "超时", "failed": "失败", "error": "出错", "cancelled": "被取消"}
+
+    for tick in ticks:
+        at = str(tick.get("at") or "")
+        raw_verdicts = tick.get("verdicts")
+        if isinstance(raw_verdicts, list):
+            for item in raw_verdicts:
+                if not isinstance(item, Mapping):
+                    continue
+                if item.get("to") == "log_summary":
+                    cnt = _as_int(item.get("count"))
+                    verdicts_total += cnt
+                    quiet_total += cnt
+                else:
+                    verdicts_total += 1
+                    if item.get("to") == "log":
+                        quiet_total += 1
+        raw_rounds = tick.get("rounds")
+        if isinstance(raw_rounds, list):
+            for r in raw_rounds:
+                if not isinstance(r, Mapping):
+                    continue
+                rounds_total += 1
+                st = str(r.get("status") or "")
+                if st == "进行中":
+                    running = True
+                left = r.get("left")
+                if isinstance(left, list):
+                    did_total += sum(1 for it in left if isinstance(it, Mapping) and it.get("kind") != "said")
+                label = str(r.get("label") or "")
+                q_note = str(r.get("question_note") or "")
+                said_txt = str(r.get("said") or "")
+                desc = q_note or said_txt or status_label.get(st, st)
+                recent_items.append({"at": at, "text": clip(f"{label}：{desc}", 160)})
+
+    said_total = 0
+    for row in talk:
+        if row.get("kind") == "push":
+            said_total += 1
+            recent_items.append({"at": str(row.get("at") or ""), "text": clip(f"说了一句：{row.get('text') or ''}", 160)})
+
+    recent_items.sort(key=lambda it: it["at"], reverse=True)
+    last_tick = str(ticks[-1].get("at") or "") if ticks else ""
+    return {
+        "verdicts": verdicts_total,
+        "quiet": quiet_total,
+        "rounds": rounds_total,
+        "said": said_total,
+        "did": did_total,
+        "last_tick": last_tick,
+        "running": running,
+        "recent": recent_items[:4],
+    }
+
+
+def _shrink_tick_copy(tick: Mapping[str, object], text_cap: int = 300) -> dict[str, object]:
+    copied = dict(tick)
+    raw_rounds = tick.get("rounds")
+    if isinstance(raw_rounds, list):
+        new_rounds: list[dict[str, object]] = []
+        for r in raw_rounds:
+            if not isinstance(r, Mapping):
+                continue
+            rc = dict(r)
+            if isinstance(rc.get("said"), str):
+                rc["said"] = clip(str(rc["said"]), text_cap)
+            left = rc.get("left")
+            if isinstance(left, list):
+                rc["left"] = [
+                    {**it, "text": clip(str(it.get("text") or ""), min(160, text_cap))}
+                    if isinstance(it, Mapping) and isinstance(it.get("text"), str)
+                    else dict(it)
+                    for it in left
+                    if isinstance(it, Mapping)
+                ][:20]
+            new_rounds.append(rc)
+        copied["rounds"] = new_rounds
+    raw_verdicts = tick.get("verdicts")
+    if isinstance(raw_verdicts, list):
+        copied["verdicts"] = [
+            {**it, "title": clip(str(it.get("title") or ""), 120), "why": clip(str(it.get("why") or ""), 120)}
+            if isinstance(it, Mapping) and it.get("to") != "log_summary"
+            else dict(it)
+            for it in raw_verdicts
+            if isinstance(it, Mapping)
+        ]
+    return copied
+
+
+def build_day_page(
+    *,
+    day: date,
+    today: date,
+    now_hhmm: str,
+    interval: int,
+    ticks: list[dict[str, object]],
+    lanes: list[dict[str, object]],
+    talk: list[dict[str, str]],
+    usage: dict[str, object],
+    counts: dict[str, int],
+    inbox_count: int,
+    upcoming: list[dict[str, str]],
+    loops: list[dict[str, object]],
+    loop_state: Mapping[str, object],
+    watch_enabled: bool,
+    offset: int = 0,
+    max_bytes: int = RPC_SOFT_BUDGET,
+) -> dict[str, object]:
+    """组装 day RPC 响应：正常天一次返回完，极端大天按最新优先自动分页，确保永不超限。"""
+    summary = _compute_day_summary(ticks, talk)
+    base: dict[str, object] = {
+        "date": day.isoformat(),
+        "today": today.isoformat(),
+        "now": now_hhmm,
+        "interval": interval,
+        "usage": usage,
+        "ledger": {"counts": counts},
+        "inbox_count": inbox_count,
+        "upcoming": upcoming,
+        "summary": summary,
+        "loops": loops,
+        "busy": loop_state.get("busy", False),
+        "running_kind": loop_state.get("running_kind"),
+        "running_since": loop_state.get("running_since"),
+        "running_run_id": loop_state.get("running_run_id"),
+        "running_session_id": loop_state.get("running_session_id"),
+        "watch_enabled": watch_enabled,
+    }
+    if offset == 0:
+        full_resp = {
+            **base,
+            "ticks": ticks,
+            "lanes": lanes,
+            "talk": talk,
+            "offset": 0,
+            "next_offset": None,
+        }
+        if json_bytes(full_resp) <= max_bytes:
+            return full_resp
+
+    # 超出软预算或请求续页：按最新优先对 ticks 分页（offset=0 附带受预算保护的 lanes 与 talk）。
+    rev_ticks = list(reversed(ticks))
+    total_ticks = len(rev_ticks)
+    off = max(0, min(offset, total_ticks))
+
+    page_lanes: list[dict[str, object]] = [
+        {"source": lane["source"], "segments": list(cast(list[dict[str, str]], lane["segments"]))}
+        for lane in lanes
+    ] if off == 0 else []
+    page_talk: list[dict[str, str]] = list(talk) if off == 0 else []
+    page_ticks_rev: list[dict[str, object]] = []
+
+    resp: dict[str, object] = {
+        **base,
+        "ticks": page_ticks_rev,
+        "lanes": page_lanes,
+        "talk": page_talk,
+        "offset": off,
+        "next_offset": None,
+    }
+    # 如果仅基础字段 + lanes/talk 就已过半预算，先给 ticks 腾出至少一半空间（保留最新 talk 与每源最新 segments）
+    non_tick_cap = max(max_bytes // 2, max_bytes - 48 * 1024)
+    if off == 0 and json_bytes(resp) > non_tick_cap:
+        while len(page_talk) > 10 and json_bytes(resp) > non_tick_cap:
+            page_talk.pop(0)
+        for lane in page_lanes:
+            segs = cast(list[dict[str, str]], lane["segments"])
+            while len(segs) > 4 and json_bytes(resp) > non_tick_cap:
+                # 保留零点继承与最新段，淘汰中间较早段
+                del segs[1]
+        while page_talk and json_bytes(resp) > non_tick_cap:
+            page_talk.pop(0)
+
+    for raw_tick in rev_ticks[off:]:
+        page_ticks_rev.append(raw_tick)
+        resp["next_offset"] = off + len(page_ticks_rev) if off + len(page_ticks_rev) < total_ticks else None
+        if json_bytes(resp) > max_bytes:
+            if len(page_ticks_rev) > 1:
+                page_ticks_rev.pop()
+                resp["next_offset"] = off + len(page_ticks_rev) if off + len(page_ticks_rev) < total_ticks else None
+                break
+            # 单条 tick 超过剩余预算：逐步裁剪预览文本，确保游标推进且不超 max_bytes
+            shrunk = _shrink_tick_copy(raw_tick, text_cap=300)
+            page_ticks_rev[-1] = shrunk
+            if json_bytes(resp) > max_bytes:
+                shrunk = _shrink_tick_copy(raw_tick, text_cap=80)
+                page_ticks_rev[-1] = shrunk
+            for list_key in ("notes", "failures", "memory", "verdicts", "rounds"):
+                arr = shrunk.get(list_key)
+                if isinstance(arr, list):
+                    while len(arr) > 1 and json_bytes(resp) > max_bytes:
+                        arr.pop()
+            resp["next_offset"] = off + len(page_ticks_rev) if off + len(page_ticks_rev) < total_ticks else None
+            break
+
+    resp["ticks"] = list(reversed(page_ticks_rev))
+    return resp
 
 
 def _match_said_outcome(text: str, candidates: list[tuple[str, str]]) -> str:
