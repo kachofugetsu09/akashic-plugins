@@ -1074,7 +1074,10 @@ async def apply(ctx: Context) -> None:
                     or (tried is not None and tried.gap == latest.message_id)):
                 return False
             # 只读当前摘要覆盖之后的窗口：之前的消息已被覆盖，空闲压缩只在窗口内选新增覆盖。
-            parent = await run_file_io(lambda: current_head(read_state, session_id))
+            if read_state is None:
+                return False
+            summary_state = read_state
+            parent = await run_file_io(lambda: current_head(summary_state, session_id))
             raw_snapshot = await reader.committed_window_async(await covered_window(session_id, parent))
             history_after = raw_snapshot.after_seq
             snapshot = _visible_messages(tuple(raw_snapshot), "conversation", None if parent is None else parent.coverage)
