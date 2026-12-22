@@ -52,7 +52,7 @@ class _FakeModel:
         replies: list[LLMResponse | Exception],
         *,
         window: int = 64_000,
-        max_output: int = 16_384,
+        max_output: int = 32_768,
         model_id: str = "fake-reasoning-model",
     ):
         self._replies = list(replies)
@@ -90,14 +90,14 @@ async def test_length_expands_output_headroom_without_changing_prompt_or_omittin
     assert calls == ("call-2",)
     assert selected == groups
     assert len(model.requests) == 2
-    assert model.requests[0].max_output_tokens == 8192
-    assert model.requests[1].max_output_tokens == 16384
+    assert model.requests[0].max_output_tokens == 16384
+    assert model.requests[1].max_output_tokens == 32768
     assert model.requests[0].messages == model.requests[1].messages
 
 
 @pytest.mark.asyncio
 async def test_length_with_empty_content_recovers_on_expanded_retry() -> None:
-    groups = ((_msg(1, "隐藏 reasoning 吃光 8192 预算"),),)
+    groups = ((_msg(1, "隐藏 reasoning 吃光默认预算"),),)
     model = _FakeModel([
         LLMResponse(content="", finish_reason="length", call_record_id="call-1"),
         LLMResponse(content=VALID_SUMMARY, finish_reason="stop", call_record_id="call-2"),
@@ -109,7 +109,7 @@ async def test_length_with_empty_content_recovers_on_expanded_retry() -> None:
 
     assert text == VALID_SUMMARY.strip()
     assert calls == ("call-2",)
-    assert [req.max_output_tokens for req in model.requests] == [8192, 16384]
+    assert [req.max_output_tokens for req in model.requests] == [16384, 32768]
 
 
 @pytest.mark.asyncio
@@ -150,7 +150,7 @@ async def test_length_exhausts_bounded_retries_and_never_publishes_truncated_sum
         )
 
     assert len(model.requests) == 3
-    assert [req.max_output_tokens for req in model.requests] == [8192, 16384, 16384]
+    assert [req.max_output_tokens for req in model.requests] == [16384, 32768, 32768]
     assert "约 2,048 tokens" in model.requests[2].messages[1]["content"]
 
 
@@ -174,22 +174,35 @@ async def test_nudge_truncated_by_length_shares_bounded_recovery() -> None:
 
     assert text == VALID_SUMMARY.strip()
     assert calls == ("call-3",)
-    assert [req.max_output_tokens for req in model.requests] == [8192, 8192, 16384]
+    assert [req.max_output_tokens for req in model.requests] == [16384, 16384, 32768]
 
 
 @pytest.mark.asyncio
-async def test_optional_summary_does_not_add_extra_length_retries() -> None:
-    groups = ((_msg(1, "后台可选压缩"),),)
+async def test_optional_summary_recovers_once_from_length_and_stops_bounded() -> None:
+    groups = ((_msg(1, "软水位可选压缩"),),)
     model = _FakeModel([
         LLMResponse(content=VALID_SUMMARY, finish_reason="length", call_record_id="call-1"),
+        LLMResponse(content=VALID_SUMMARY, finish_reason="stop", call_record_id="call-2"),
     ])
 
+    text, calls, _ = await summarize(
+        groups, previous="", limit=8192, model=model, fallback=model, call=OPTIONAL_SUMMARY,
+    )
+    assert text == VALID_SUMMARY.strip()
+    assert calls == ("call-2",)
+    assert [req.max_output_tokens for req in model.requests] == [16384, 32768]
+    assert all(req.max_attempts == 1 for req in model.requests)
+
+    # 连续两次 length 仍受 length_retries=1 上限约束，绝不发布截断摘要
+    model_fail = _FakeModel([
+        LLMResponse(content=VALID_SUMMARY, finish_reason="length", call_record_id="call-1"),
+        LLMResponse(content=VALID_SUMMARY, finish_reason="length", call_record_id="call-2"),
+    ])
     with pytest.raises(SummaryError, match="length"):
         await summarize(
-            groups, previous="", limit=8192, model=model, fallback=model, call=OPTIONAL_SUMMARY,
+            groups, previous="", limit=8192, model=model_fail, fallback=model_fail, call=OPTIONAL_SUMMARY,
         )
-
-    assert len(model.requests) == 1
+    assert len(model_fail.requests) == 2
 
 
 @pytest.mark.asyncio
