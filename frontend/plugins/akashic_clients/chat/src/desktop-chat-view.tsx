@@ -239,6 +239,7 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
             ready={!historyWindow && timelineMessages.at(-1)?.session_id === activeSessionId
               ? `${timelineMessages.length}:${timelineMessages[0]?.id ?? ""}` : ""} />
           <TurnRail timeline={shownTimeline} revision={`${activeSessionId}:${messages.length}`} />
+          <PluginUiSlot key={`stage:${activeSessionId ?? "new"}`} name="conversation.stage" sessionId={activeSessionId ?? undefined} quiet />
         </Conversation>
 
         <div ref={composerWrapRef} className={`composer-wrap ${!conversationLayout ? "home" : ""}`}>
