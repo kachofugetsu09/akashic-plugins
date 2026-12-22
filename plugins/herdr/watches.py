@@ -50,7 +50,9 @@ class AgentWatch:
     outcome_detail: str = ""
     answering: bool = False
 
-    def observe(self, pane: dict[str, Any] | None, mtime: int | None, sampled_at: int) -> JobOutcome | None:
+    def observe(
+        self, pane: dict[str, Any] | None, mtime: int | None, sampled_at: int, *, blocker_question: str = ""
+    ) -> JobOutcome | None:
         ready = not self.done_file or (mtime is not None and mtime != self.done_file_mtime_ms)
         if not pane or pane.get("exited") or pane.get("agent_status") == "exited":
             reason = "pane exited" if pane else "pane disappeared"
@@ -81,9 +83,12 @@ class AgentWatch:
             self.pending_since_ms = self.pending_status = None
         if status == "blocked":
             if not self.answering or self.seen_seq_advance:
-                return JobOutcome(
-                    "completed", "waiting_for_input: 用 herdr_read 查看当前问题和指纹，再用 herdr_answer 回答"
+                detail = (
+                    f"waiting_for_input: {blocker_question} — 用 herdr_read 查看当前问题和指纹，再用 herdr_answer 回答"
+                    if blocker_question
+                    else "waiting_for_input: 用 herdr_read 查看当前问题和指纹，再用 herdr_answer 回答"
                 )
+                return JobOutcome("completed", detail)
         else:
             self.answering = False
         return None
@@ -289,6 +294,7 @@ class WatchManager:
         mtimes: dict[str, int | None] | None = None,
         *,
         sampled_at: int | None = None,
+        blockers: dict[str, str] | None = None,
     ) -> None:
         if mtimes is None:
             mtimes = dict.fromkeys(self.targets(machine))
@@ -302,7 +308,8 @@ class WatchManager:
             if not w or w.machine_id != machine or w.state != "watching":
                 continue
             before = vars(w).copy()
-            outcome = w.observe(panes.get(w.pane_id), mtime, sampled_at)
+            blocker_q = (blockers or {}).get(w.pane_id, "")
+            outcome = w.observe(panes.get(w.pane_id), mtime, sampled_at, blocker_question=blocker_q)
             if outcome:
                 w.state = "settled"
                 w.outcome_status = outcome.status
