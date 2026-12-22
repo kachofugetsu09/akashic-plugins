@@ -91,6 +91,19 @@ def _origin(message: Message | None) -> tuple[str, str] | None:
     return None
 
 
+async def _finished_wake(reader: MessageReader, source: str) -> Message | None:
+    """检查该后台任务唤醒来源是否已有终态记录，避免崩溃恢复后重复执行。"""
+    messages = await reader.snapshot_async(through_seq=reader.head())
+    return next(
+        (item for item in reversed(messages)
+         if item.source == source and (
+             (isinstance(item.body, Output) and item.body.finish in {"complete", "quiet"})
+             or (isinstance(item.body, Control) and item.body.action == "failure")
+         )),
+        None,
+    )
+
+
 class Jobs:
     """持有等待任务与通知状态；结算顺序由生产方的 settled 决定。"""
 
@@ -389,6 +402,9 @@ class Jobs:
         source = "job:" + job.job_id
 
         async def report(task: Task, current: MessageReader, check_admission: SourceGuard) -> Message:
+            saved = await _finished_wake(current, source)
+            if saved is not None:
+                return saved
             latest = await current.read_async(lambda reader: _latest_user_input(reader, reader.head()))
             if latest is None:
                 raise RuntimeError("后台任务的原会话没有用户输入")
@@ -402,10 +418,17 @@ class Jobs:
             )
             try:
                 return await ctx.require(REPLY_PROGRAM)(task, current, source, reminders, check_admission=check_admission)
-            except (Exception, asyncio.CancelledError):
+            except (Exception, asyncio.CancelledError) as error:
                 # complete 会在新输入抢占后重试；领取必须在本次执行退出时释放。
                 board.release_wake(notice)
-                raise
+                if isinstance(error, CompositionError) or not task.active:
+                    raise
+                logger.warning("后台任务唤醒回合失败，将记录失败控制消息 job=%s", job.job_id, exc_info=True)
+                check_admission()
+                async with ctx.runtime_scope():
+                    return await self._failure_message(
+                        task, current, source, job.job_id, error, check_admission,
+                    )
 
         message = await ctx.require(CONVERSATION_COMPLETE)(job.session_id, report)
         if message.source == _LIMIT_SOURCE:
@@ -414,18 +437,54 @@ class Jobs:
         if message.source != source:
             return
         # 唤醒回合可能以控制消息收尾：引擎撞步数上限放弃本段时，reply program 返回的就是
-        # Control("abandon")；用户 /stop 打断时是 Control("pause")。控制没有正文，不是可
-        # 回传的答复，照原样投递只会让渠道收到一条空消息并回 rejected。这次唤醒没把结果
-        # 告诉用户，所以把结算还给下一次用户输入，而不是悄悄丢掉。
+        # Control("abandon")；用户 /stop 打断时是 Control("pause")；模型或运行时失败时是
+        # Control("failure")。控制没有正文，不是可回传的答复，照原样投递只会让渠道收到一条
+        # 空消息并回 rejected。这次唤醒没把结果告诉用户，所以把结算还给下一次用户输入，
+        # 而不是悄悄丢掉。
         if isinstance(message.body, Control):
             logger.info("后台任务唤醒没有可回传的正文 message=%s action=%s",
                         message.message_id, message.body.action)
             board.release_wake(notice)
+            if message.body.action == "failure":
+                await self._finish_host(job.job_id)
             return
         board.finish_wake(notice)
         await self._acknowledge(notice)
         await self._finish_host(job.job_id)
         _ = await self._deliver(message)
+
+    # Save one failure control message when a wake turn fails so the UI/ledger closes the turn.
+    async def _failure_message(
+        self,
+        task: Task,
+        reader: MessageReader,
+        source: str,
+        job_id: str,
+        error: BaseException,
+        check_admission: SourceGuard,
+    ) -> Message:
+        identity = f"job-wake-failure:{job_id}"
+        saved = reader.get(identity)
+        if saved is not None:
+            return saved
+        source_head = reader.head(source=source)
+        through_seq = reader.head()
+        reason = f"{type(error).__name__}: {error}" if str(error) else type(error).__name__
+        ctx = self._ctx
+        writer = ctx.require(MESSAGE_WRITERS).bind(
+            ctx, author="jobs", source=source, body_types=(Control,), content={},
+        )(reader.session_id)
+        task.on_close(writer.expire)
+        try:
+            prepared = await writer.prepare_async(identity, Control("failure", through_seq, reason))
+
+            def commit(tx: OwnerTransaction) -> Message:
+                check_admission(transaction=tx)
+                return tx.append_prepared(prepared, expected_source_head=source_head)
+
+            return await ctx.require(OWNER_STATE).open(ctx).transact_async(commit)
+        finally:
+            writer.expire()
 
     # Save one visible notice per user input without another model or tool turn.
     async def _limit_message(self, task: Task, reader: MessageReader, input_id: str,

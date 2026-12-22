@@ -1334,6 +1334,14 @@ _SAFETY_ERROR_CODES = (
     "safety",
     "moderation",
 )
+_STREAM_PROGRESS_TIMEOUT = re.compile(
+    r"(?:\bagy:\s*)?\bno (?:stream )?progress in \d+s\b|\bstream(?: idle)? timeout\b",
+    re.IGNORECASE,
+)
+_TIMEOUT_ERROR = re.compile(
+    r"\bno stream progress\b|\btimed out\b|\bstream(?: idle)? timeout\b|\brequest timeout\b|\bgateway timeout\b|\bdeadline exceeded\b",
+    re.IGNORECASE,
+)
 
 
 async def register_connection_type_ui(ctx: Context, *, web: str = "web_module.js") -> None:
@@ -1545,6 +1553,16 @@ def _classify_error(code: str, text: str, *, weak: bool) -> type[ModelError] | N
         return QuotaError
     if code in _ERROR_CODE_KINDS:
         return _ERROR_CODE_KINDS[code]
+    # 1.5 明确的流停滞诊断优先于后续屏幕片段里的文件路径/提示词关键词（如 credit.png），
+    # 但首行本身若已是明确余额不足文案（如 insufficient quota: stream timeout）仍判为额度不足。
+    diagnostic_head = own.split("\n", 1)[0]
+    if (
+        not (weak or code in _WEAK_CODES)
+        and _BALANCE_ERROR.search(diagnostic_head) is None
+        and _FIELD_ECHO.search(diagnostic_head) is None
+        and _STREAM_PROGRESS_TIMEOUT.search(diagnostic_head) is not None
+    ):
+        return ModelTimeoutError
     # 2. 弱 code 或 4xx 之下，泛词 billing、credit 可能只是回显，只认明确的余额文案。
     if _BALANCE_ERROR.search(own) is not None:
         return QuotaError
@@ -1557,6 +1575,8 @@ def _classify_error(code: str, text: str, *, weak: bool) -> type[ModelError] | N
         return ContextLengthError
     if any(marker in own.lower() for marker in _SAFETY_ERROR_CODES):
         return ContentSafetyError
+    if not (weak or code in _WEAK_CODES) and _FIELD_ECHO.search(own) is None and _TIMEOUT_ERROR.search(own) is not None:
+        return ModelTimeoutError
     return None
 
 
