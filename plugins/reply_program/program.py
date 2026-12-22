@@ -18,9 +18,9 @@ from plugins.models.contract import (
     ChatModels,
 )
 from agent.plugin_composition.tasks import Task
-from plugins.context.contract import MaterialView, ReductionStatus, SummaryCoverage
+from plugins.context.contract import MaterialView, ReductionStatus, SummaryCoverage, hidden_indexes
 from plugins.models.contract import ContentTransform, PrepareContent, ReadMessage, rejected_segments
-from plugins.ledger.contract import CallRef, ContentPart, Control, HistoryWindow, Input, Message, MessageSnapshot, Output, ToolCall, ToolResult
+from plugins.ledger.contract import ContentPart, Control, HistoryWindow, Input, Message, MessageSnapshot, Output, ToolResult
 
 from plugins.sources.contract import (
     SourceGuard,
@@ -202,8 +202,7 @@ async def run_reply(
             if history == "own":
                 result = {key: value for key, value in result.items() if key != "summary"}
             if render_content is None:
-                summary = cast(SummaryData | None, result.get("summary"))
-                coverage = None if summary is None else SummaryCoverage.decode(summary["coverage"])
+                coverage = _coverage(result)
                 covered = set() if coverage is None else {message.message_id for message in messages if coverage.covers(message)}
                 # 附件关系逐条查库，留在 worker 内，不占事件循环。
                 # 已从模型视图隐藏的内容不会渲染，它的附件不占本次视图预算。
@@ -237,7 +236,7 @@ async def run_reply(
             history_after: int = -1,
         ) -> SummaryData | None:
             # 未完成的其他来源仍不进入摘要；覆盖按真实消息身份记录，不再阻挡后续已结算批次。
-            hidden = hidden_indexes(snapshot, source)
+            hidden = hidden_indexes(snapshot, source, _coverage(prepared))
             if summary_limit is not None:
                 summary_limit -= sum(index < summary_limit for index in hidden)
             snapshot = tuple(message for index, message in enumerate(snapshot) if index not in hidden)
@@ -293,58 +292,13 @@ def own_messages(messages: Sequence[Message], source: str) -> tuple[Message, ...
     return tuple(message for message in messages if message.source == source)
 
 
-# 其他来源最后一次结束之后的消息，以及以 failure/abandon 收尾但仍含未配对调用的段，都不暴露给当前来源。
-def hidden_indexes(messages: Sequence[Message], source: str) -> set[int]:
-    resolved = {
-        message.body.call_ref
-        for message in messages
-        if isinstance(message.body, ToolResult)
-    }
-    hidden: set[int] = set()
-    segments: dict[str, list[int]] = {}
-    unresolved: dict[str, bool] = {}
-
-    def flush(other_source: str, *, hide: bool) -> None:
-        indexes = segments.pop(other_source, None)
-        has_unresolved = unresolved.pop(other_source, False)
-        if indexes and (hide or has_unresolved):
-            hidden.update(indexes)
-
-    for index, message in enumerate(messages):
-        if message.source == source:
-            continue
-        other = message.source
-        segments.setdefault(other, []).append(index)
-        body = message.body
-        if isinstance(body, Output):
-            for part_index, part in enumerate(body.parts):
-                if isinstance(part, ToolCall) and CallRef(message.message_id, part_index) not in resolved:
-                    unresolved[other] = True
-            if body.finish != "continue":
-                flush(other, hide=False)
-        elif isinstance(body, Control) and body.action in {"failure", "abandon"}:
-            flush(other, hide=False)
-
-    for other in list(segments):
-        flush(other, hide=True)
-    # 结算已可见 Output 的 ToolResult（如 abandon 之后补写的回执）必须随原调用保持可见，
-    # 避免出现可见 ToolCall 缺少配对 ToolResult。
-    hidden_output_ids = {
-        messages[idx].message_id
-        for idx in hidden
-        if isinstance(messages[idx].body, Output)
-    }
-    for index, message in enumerate(messages):
-        if message.source != source and isinstance(message.body, ToolResult):
-            if message.body.call_ref.message_id in hidden_output_ids:
-                hidden.add(index)
-            else:
-                hidden.discard(index)
-    return hidden
+def _coverage(materials: MaterialData) -> SummaryCoverage | None:
+    summary = cast(SummaryData | None, materials.get("summary"))
+    return None if summary is None else SummaryCoverage.decode(summary["coverage"])
 
 
-def visible_messages(messages: Sequence[Message], source: str) -> Sequence[Message]:
-    hidden = hidden_indexes(messages, source)
+def visible_messages(messages: Sequence[Message], source: str, coverage: SummaryCoverage | None = None) -> Sequence[Message]:
+    hidden = hidden_indexes(messages, source, coverage)
     if not hidden:
         return messages
     return tuple(message for index, message in enumerate(messages) if index not in hidden)
@@ -362,15 +316,17 @@ class RequestHistory:
         self.settled_prefixes = context.settled_prefixes
         self.reminder_content = context.reminder_content
 
-    def _view(self, snapshot: Sequence[Message]) -> Sequence[Message]:
-        return own_messages(snapshot, self._source) if self._own else visible_messages(snapshot, self._source)
+    def _view(self, snapshot: Sequence[Message], materials: MaterialData) -> Sequence[Message]:
+        if self._own:
+            return own_messages(snapshot, self._source)
+        return visible_messages(snapshot, self._source, _coverage(materials))
 
     # 窗口起点取自快照本身：账本在窗口失效时改给完整历史，组装随之按完整历史理解。
     def build(self, snapshot: Sequence[Message], **options: Any) -> ModelRequest:
-        return self._context.build(self._view(snapshot), history_after=_after(snapshot), **options)
+        return self._context.build(self._view(snapshot, options["materials"]), history_after=_after(snapshot), **options)
 
     def build_attempt(self, snapshot: Sequence[Message], **options: Any) -> tuple[ModelRequest, str | None]:
-        return self._context.build_attempt(self._view(snapshot), history_after=_after(snapshot), **options)
+        return self._context.build_attempt(self._view(snapshot, options["materials"]), history_after=_after(snapshot), **options)
 
 
 def _after(snapshot: Sequence[Message]) -> int:

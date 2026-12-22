@@ -11,7 +11,7 @@ from typing import Any, Literal, Protocol, cast
 from agent.plugin_composition import Context, Effect, ServiceKey
 from plugins.models.contract import ModelRequest
 from plugins.models.contract import BoundChatModel
-from plugins.ledger.contract import ContentPart, ContentReferences, HistoryWindow, Input, Message, Output
+from plugins.ledger.contract import CallRef, ContentPart, ContentReferences, Control, HistoryWindow, Input, Message, Output, ToolCall, ToolResult
 from plugins.models.contract import ContextModel
 
 MaterialKind = Literal["context", "recall", "profile"]
@@ -81,6 +81,62 @@ class SummaryCoverage:
             raise TypeError("摘要空洞必须是数组")
         return cls(cast(int, data["through_seq"]), cast(str, data["anchor"]), cast(int, data["count"]),
                    tuple(cast(Sequence[int], holes)))
+
+
+# 其他来源最后一次结束之后的消息，以及以 failure/abandon 收尾但仍含未配对调用的段，都不暴露给当前来源。
+def hidden_indexes(messages: Sequence[Message], source: str, coverage: SummaryCoverage | None = None) -> set[int]:
+    resolved = {
+        message.body.call_ref
+        for message in messages
+        if isinstance(message.body, ToolResult)
+    }
+    hidden: set[int] = set()
+    segments: dict[str, list[int]] = {}
+    unresolved: dict[str, bool] = {}
+
+    def flush(other_source: str, *, hide: bool) -> None:
+        indexes = segments.pop(other_source, None)
+        has_unresolved = unresolved.pop(other_source, False)
+        if indexes and (hide or has_unresolved):
+            hidden.update(indexes)
+
+    for index, message in enumerate(messages):
+        if message.source == source:
+            continue
+        other = message.source
+        segments.setdefault(other, []).append(index)
+        body = message.body
+        if isinstance(body, Output):
+            for part_index, part in enumerate(body.parts):
+                if isinstance(part, ToolCall) and CallRef(message.message_id, part_index) not in resolved:
+                    unresolved[other] = True
+            if body.finish != "continue":
+                flush(other, hide=False)
+        elif isinstance(body, Control) and body.action in {"failure", "abandon"}:
+            flush(other, hide=False)
+
+    for other in list(segments):
+        flush(other, hide=True)
+    # 已覆盖的消息留给 Context 核对，由模型投影用摘要替换。空洞和尾部仍按来源隐藏。
+    if coverage is not None and hidden:
+        hidden = {index for index in hidden if not coverage.covers(messages[index])}
+    # 结算已可见 Output 的 ToolResult（如 abandon 之后补写的回执）必须随原调用保持可见，
+    # 避免出现可见 ToolCall 缺少配对 ToolResult。
+    hidden_output_ids = {
+        messages[idx].message_id
+        for idx in hidden
+        if isinstance(messages[idx].body, Output)
+    }
+    for index, message in enumerate(messages):
+        if message.source != source and isinstance(message.body, ToolResult):
+            if message.body.call_ref.message_id in hidden_output_ids:
+                # 不能把已覆盖结果的调用藏在空洞里，绕过 Context 的配对检查。
+                if coverage is not None and coverage.covers(message):
+                    raise ValueError("摘要不能切开工具调用与结果")
+                hidden.add(index)
+            else:
+                hidden.discard(index)
+    return hidden
 
 
 def extend_coverage(
