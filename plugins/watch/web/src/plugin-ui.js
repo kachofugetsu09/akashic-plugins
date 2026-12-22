@@ -38,12 +38,16 @@ function usageList(models) {
 }
 
 function summary(data) {
+  const s = data.summary;
+  if (s) return `看了 ${s.verdicts} 件事，叫醒主 Agent ${s.rounds} 次，对你说了 ${s.said} 句`;
   const said = data.talk.filter((row) => row.kind === "push").length;
   return `看了 ${totalVerdicts(data)} 件事，叫醒主 Agent ${allRounds(data).length} 次，对你说了 ${said} 句`;
 }
 
 // 面板顶上的一句话：到你面前的有几句，它动过几处，外面的事有多少只记了一笔。
 function lede(data) {
+  const s = data.summary;
+  if (s) return `它对你说了 ${s.said} 句话，自己动了 ${s.did} 处。外面来了 ${s.verdicts} 件事，${s.quiet} 件只记了一笔。`;
   const said = data.talk.filter((row) => row.kind === "push").length;
   const did = allRounds(data).reduce((total, round) => total + round.left.filter((item) => item.kind !== "said").length, 0);
   return `它对你说了 ${said} 句话，自己动了 ${did} 处。外面来了 ${totalVerdicts(data)} 件事，${totalQuiet(data)} 件只记了一笔。`;
@@ -61,9 +65,14 @@ function section(title, hint, children) {
   return h("section", "watch-sec", null, [h("h3", null, title, [hint ? h("small", null, hint) : null]), ...children]);
 }
 
+function inboxCountOf(data) {
+  if (typeof data.inbox_count === "number") return data.inbox_count;
+  return parseInbox(data.files?.["inbox.md"]).length;
+}
+
 function ledgerPulse(data) {
   const c = data.ledger?.counts ?? {};
-  const inboxLen = parseInbox(data.files?.["inbox.md"]).length;
+  const inboxLen = inboxCountOf(data);
   const parts = [
     c.guess ? `在猜 ${c.guess}` : "",
     c.try ? `在试 ${c.try}` : "",
@@ -77,13 +86,18 @@ function ledgerPulse(data) {
 }
 
 function compactView(data, panel) {
-  const rounds = allRounds(data).map((round) => ({ at: round.at, text: `${round.label}：${round.question_note || round.said || status(round)}` }));
-  const said = data.talk.filter((row) => row.kind === "push").map((row) => ({ at: row.at, text: `说了一句：${row.text}` }));
-  const recent = [...rounds, ...said].sort((a, b) => b.at.localeCompare(a.at)).slice(0, 4);
+  const recent = Array.isArray(data.summary?.recent)
+    ? data.summary.recent
+    : (() => {
+        const rounds = allRounds(data).map((round) => ({ at: round.at, text: `${round.label}：${round.question_note || round.said || status(round)}` }));
+        const said = data.talk.filter((row) => row.kind === "push").map((row) => ({ at: row.at, text: `说了一句：${row.text}` }));
+        return [...rounds, ...said].sort((a, b) => b.at.localeCompare(a.at)).slice(0, 4);
+      })();
+  const lastAt = data.summary?.last_tick || data.ticks.at(-1)?.at || "还没有";
   const hasUsage = data.usage?.watcher?.total?.calls || data.usage?.agent?.total?.calls;
   return h("div", "watch-compact", null, [
     h("p", "watch-line", `今天${summary(data)}`),
-    h("p", "watch-sub", `每 ${data.interval} 分钟看一次 · 上次 ${data.ticks.at(-1)?.at ?? "还没有"}`),
+    h("p", "watch-sub", `每 ${data.interval} 分钟看一次 · 上次 ${lastAt}`),
     hasUsage ? h("p", "watch-sub watch-stat", `${briefUsage("值班", data.usage.watcher.total)} · ${briefUsage("唤醒", data.usage.agent.total)}`) : null,
     ledgerPulse(data),
     recent.length ? h("ul", "watch-mini", null, recent.map((row) => h("li", null, null, [h("time", null, row.at), h("span", null, row.text)]))) : null,
@@ -91,15 +105,42 @@ function compactView(data, panel) {
   ]);
 }
 
+function stepNode(step) {
+  return step.kind === "text"
+    ? h("li", "watch-said", step.text)
+    : h("li", null, null, [h("code", null, step.tool), document.createTextNode(step.text), step.result ? h("small", null, step.result) : null]);
+}
+
 // 一个回合展开后的内容：它收尾时的交代、改了记忆的哪几行、当时各来源报的状态、一步一步做了什么。
 function roundBody(data, round, query) {
   const steps = h("ol", "watch-steps", null, [h("li", "watch-why", "正在读取…")]);
-  query("round", { session: round.session }, { cache: round.status === "进行中" ? "none" : "memory" }).then((result) => {
-    steps.replaceChildren(...result.steps.map((step) => step.kind === "text"
-      ? h("li", "watch-said", step.text)
-      : h("li", null, null, [h("code", null, step.tool), document.createTextNode(step.text), step.result ? h("small", null, step.result) : null])));
-    if (!result.steps.length) steps.replaceChildren(h("li", "watch-why", "这一轮没有留下记录"));
-  }).catch((error) => steps.replaceChildren(h("li", "watch-why", `读取失败：${error instanceof Error ? error.message : error}`)));
+  const usageHost = h("div", null, null, round.usage?.models?.length ? [usageList(round.usage.models)] : []);
+  const cacheMode = round.status === "进行中" ? "none" : "memory";
+  const loadSteps = async (offset, replace) => {
+    try {
+      const result = await query("round", { session: round.session, offset }, { cache: cacheMode });
+      const items = (result?.steps ?? []).map(stepNode);
+      const more = result?.next_offset != null
+        ? button("watch-more", `继续加载（剩余 ${(result.total ?? 0) - result.next_offset} 步）`, () => {
+            more.disabled = true;
+            more.textContent = "正在读取…";
+            void loadSteps(result.next_offset, false).finally(() => more.remove());
+          })
+        : null;
+      if (replace) {
+        steps.replaceChildren(...items, ...(more ? [more] : []));
+        if (!items.length) steps.replaceChildren(h("li", "watch-why", "这一轮没有留下记录"));
+        const list = usageList(result?.usage?.models);
+        if (list) usageHost.replaceChildren(list);
+      } else {
+        steps.append(...items);
+        if (more) steps.append(more);
+      }
+    } catch (error) {
+      if (replace) steps.replaceChildren(h("li", "watch-why", `读取失败：${error instanceof Error ? error.message : error}`));
+    }
+  };
+  void loadSteps(0, true);
   const memory = round.tick.memory.map((item) => h("li", null, null, [h("span", "watch-key", item.mark === "+" ? "新增" : "删去"), h("span", null, item.text)]));
   const env = data.lanes.map((item) => {
     const segment = [...item.segments].reverse().find((row) => row.at <= round.at);
@@ -111,7 +152,7 @@ function roundBody(data, round, query) {
     memory.length ? h("div", null, null, [h("h4", null, "它改了记忆"), h("ul", "watch-env", null, memory)]) : null,
     env.length ? fold(`当时各来源报告的状态（${env.length}）`, h("ul", "watch-env", null, env)) : null,
     fold(round.steps ? `一步一步做了什么（${round.steps} 步）` : "一步一步做了什么", steps),
-    usageList(round.usage?.models),
+    usageHost,
   ]);
 }
 
@@ -205,7 +246,7 @@ function quietRow(group, date, query) {
 }
 
 // 这一天的流水，新的在上：接下来要回来的时刻、你们的对话、后台回合、要紧的事件、各来源报告的状态变化。
-function ledgerView(data, query) {
+function ledgerView(data, query, onLoadMore, loadingMore) {
   const rows = [];
   const pushed = allRounds(data).flatMap((round) => round.left.filter((item) => item.kind === "said").map((item) => item.text.slice(0, 40)));
   for (const round of allRounds(data)) rows.push({ at: round.at, rank: 2, node: roundRow(data, round, query) });
@@ -265,11 +306,27 @@ function ledgerView(data, query) {
   flush();
   rows.sort((a, b) => b.at.localeCompare(a.at) || b.rank - a.rank);
   const today = data.date === data.today;
-  const next = today ? orders(data.files["WATCH.md"]).wake.filter((item) => item.at?.startsWith(data.date) && item.at.slice(11) > data.now)
-    .sort((a, b) => b.at.localeCompare(a.at)).map((item) => h("div", "watch-r watch-r--next", null, [h("time", null, item.at.slice(11)),
-      h("p", null, null, [h("span", "watch-who", "它会自己回来"), ...rich(item.title)]), h("span", "watch-to", "今天")])) : [];
-  if (!rows.length && !next.length) return h("p", "watch-why", "这一天还没有记录");
-  return h("div", "watch-ledger", null, [...next, today ? h("div", "watch-now", `现在 ${data.now}`) : null, ...rows.map((row) => row.node)]);
+  const upcomingItems = !today
+    ? []
+    : Array.isArray(data.upcoming)
+      ? data.upcoming
+      : orders(data.files?.["WATCH.md"]).wake
+          .filter((item) => item.at?.startsWith(data.date) && item.at.slice(11) > data.now)
+          .sort((a, b) => b.at.localeCompare(a.at));
+  const next = upcomingItems.map((item) => h("div", "watch-r watch-r--next", null, [
+    h("time", null, item.at.slice(11)),
+    h("p", null, null, [h("span", "watch-who", "它会自己回来"), ...rich(item.title)]),
+    h("span", "watch-to", "今天"),
+  ]));
+  const moreBtn = data.next_offset != null && onLoadMore
+    ? (() => {
+        const node = button("watch-more", loadingMore ? "正在读取更早记录…" : "继续加载更早记录", () => onLoadMore());
+        node.disabled = Boolean(loadingMore);
+        return node;
+      })()
+    : null;
+  if (!rows.length && !next.length && !moreBtn) return h("p", "watch-why", "这一天还没有记录");
+  return h("div", "watch-ledger", null, [...next, today ? h("div", "watch-now", `现在 ${data.now}`) : null, ...rows.map((row) => row.node), moreBtn]);
 }
 
 // 嘱托文件按它自己的格式读成条目：行首的方括号是到期日、长期和回来的时刻，其余是原话。
@@ -292,9 +349,9 @@ function orders(text) {
   return groups;
 }
 
-function ordersView(data, state) {
-  const { wake, care } = orders(data.files["WATCH.md"]);
-  const days = (value) => Math.round((new Date(value.slice(0, 10)) - new Date(data.today)) / 864e5);
+function ordersView(text, todayDate, state) {
+  const { wake, care } = orders(text);
+  const days = (value) => Math.round((new Date(value.slice(0, 10)) - new Date(todayDate)) / 864e5);
   const ahead = (value) => { const left = days(value); return left < 0 ? "已过" : left === 0 ? "今天" : left === 1 ? "明天" : `${left} 天后`; };
   const timed = wake.filter((item) => item.at || item.when).sort((a, b) => (a.at ?? "9").localeCompare(b.at ?? "9"));
   const item = (row) => h("details", "watch-item", null, [h("summary", null, null, [h("span", null, null, rich(row.title)),
@@ -309,7 +366,7 @@ function ordersView(data, state) {
         h("span", "watch-to", row.at ? ahead(row.at) : "")]))) : h("p", "watch-why", "没有定下回来的时刻")]),
     section("出了这些事，它会被叫醒", `${wake.length - timed.length} 条`, [list(wake.filter((row) => !row.at && !row.when), "没有叫醒的条件")]),
     section("这些事不打扰你", `${care.length} 条`, [list(care, "没有留意的条目")]),
-    raw, state.raw ? h("pre", "watch-file", data.files["WATCH.md"] || "（空）") : null,
+    raw, state.raw ? h("pre", "watch-file", text || "（空）") : null,
   ];
 }
 
@@ -421,8 +478,68 @@ function changeDiffNode(block) {
   ]);
 }
 
-function ledgerTabView(data, state) {
-  const ledger = data.ledger ?? {};
+function renderPatternBody(detail) {
+  const bodyParts = [
+    detail.scope ? h("p", "watch-sub", `适用：${detail.scope}`) : null,
+    detail.evidence ? h("p", "watch-said", null, [h("strong", null, "证据："), ...rich(detail.evidence)]) : null,
+    detail.limits ? h("p", "watch-sub", `限制：${detail.limits}`) : null,
+    detail.counterexample ? h("p", "watch-sub", `反例：${detail.counterexample}`) : null,
+    detail.alternatives ? h("p", "watch-sub", `竞争解释：${detail.alternatives}`) : null,
+    detail.impact ? h("p", "watch-sub", `判断影响：${detail.impact}`) : null,
+    detail.next_check ? h("p", "watch-sub", `下次验证：${detail.next_check}`) : null,
+    detail.truncated ? h("p", "watch-why", "内容过长已截断，完整原文见 watch/patterns.md") : null,
+  ].filter(Boolean);
+  return bodyParts.length ? bodyParts : [h("p", "watch-why", "暂无更多详情")];
+}
+
+function patternRow(p, state, query) {
+  const due = p.days_left != null && p.days_left <= 0;
+  const statusCls = p.status === "受质疑" ? "watch-tag watch-tag--warn" : "watch-tag";
+  const right = p.recheck ? (due ? `待复验 ${p.recheck.slice(5)}` : `复验 ${p.recheck.slice(5)}`) : p.updated;
+  const hasInlineDetail = Boolean(p.scope || p.evidence || p.limits || p.counterexample || p.alternatives || p.impact || p.next_check);
+  const cached = hasInlineDetail ? p : state.patterns.get(p.id);
+  const body = h("div", "watch-round-body", null, cached ? renderPatternBody(cached) : [h("p", "watch-why", "点开后读取详情…")]);
+  const details = h("details", "watch-r", null, [
+    h("summary", null, null, [
+      h("time", due ? "watch-soon" : null, p.id),
+      h("p", null, null, [h("span", statusCls, p.status), ...rich(p.title)]),
+      h("span", `watch-to${due ? " watch-soon" : ""}`, right),
+    ]),
+    body,
+  ]);
+  if (!cached) {
+    let loading = false;
+    details.addEventListener("toggle", () => {
+      if (!details.open || loading || state.patterns.has(p.id)) return;
+      loading = true;
+      body.replaceChildren(h("p", "watch-why", "正在读取…"));
+      query("pattern", { id: p.id }, { cache: "none" })
+        .then((detail) => {
+          state.patterns.set(p.id, detail);
+          if (!state.disposed) body.replaceChildren(...renderPatternBody(detail));
+        })
+        .catch((error) => {
+          loading = false;
+          if (!state.disposed) {
+            body.replaceChildren(h("p", "watch-why", `读取失败：${error instanceof Error ? error.message : error}`));
+          }
+        });
+    });
+  }
+  return details;
+}
+
+function ledgerTabView(data, state, query, actions) {
+  if (state.ledgerError) {
+    return [
+      h("p", "watch-why", state.ledgerError),
+      button("watch-more", "重试", () => actions.ensureLedger(true)),
+    ];
+  }
+  if (!state.ledgerData) {
+    return [h("p", "watch-why", "正在读取账本…")];
+  }
+  const ledger = state.ledgerData;
   const metrics = ledger.metrics ?? { defs: [], snapshots: [] };
   const active = ledger.active ?? [];
   const waiting = ledger.waiting ?? [];
@@ -447,7 +564,7 @@ function ledgerTabView(data, state) {
     const foldItems = [
       ...(metrics.defs ?? []).map((d) => h("li", null, null, [
         h("span", "watch-key", d.name),
-        h("span", null, null, [...rich(d.detail), d.guard ? h("small", "watch-why", ` → 看住那一头：${d.guard}`) : null]),
+        h("span", null, null, [...rich(d.detail), d.guard ? h("small", "watch-why", ` → 看住那一头的数：${d.guard}`) : null]),
       ])),
       ...(metrics.snapshots ?? []).slice(1).map((snap) => h("li", null, null, [
         h("span", "watch-key", snap.date),
@@ -516,36 +633,23 @@ function ledgerTabView(data, state) {
     out.push(section("等回音与未看清", `${waiting.length + unseen.length} 条`, [h("div", "watch-ledger watch-agenda", null, queueRows)]));
   }
 
-  if (patterns.items?.length || studyLoop?.last_run) {
+  const totalPatterns = Number(patterns.total ?? patterns.items?.length ?? 0);
+  if (totalPatterns > 0 || studyLoop?.last_run) {
     const pItems = patterns.items ?? [];
     const studyLast = studyLoop?.last_run ?? null;
     const pHeadStat = [
-      pItems.length ? `${pItems.length} 条活跃` : "暂无记录",
+      totalPatterns ? `${totalPatterns} 条活跃` : "暂无记录",
       patterns.due_recheck ? `${patterns.due_recheck} 条待复验` : "",
       studyLast ? `最近研究：${studyLast.status || "?"} · ${studyLast.duration_s ?? "?"}s` : "",
     ].filter(Boolean).join(" · ");
-    const pRows = pItems.map((p) => {
-      const due = p.days_left != null && p.days_left <= 0;
-      const statusCls = p.status === "受质疑" ? "watch-tag watch-tag--warn" : "watch-tag";
-      const right = p.recheck ? (due ? `待复验 ${p.recheck.slice(5)}` : `复验 ${p.recheck.slice(5)}`) : p.updated;
-      const bodyParts = [
-        p.scope ? h("p", "watch-sub", `适用：${p.scope}`) : null,
-        p.evidence ? h("p", "watch-said", null, [h("strong", null, "证据："), ...rich(p.evidence)]) : null,
-        p.limits ? h("p", "watch-sub", `限制：${p.limits}`) : null,
-        p.counterexample ? h("p", "watch-sub", `反例：${p.counterexample}`) : null,
-        p.alternatives ? h("p", "watch-sub", `竞争解释：${p.alternatives}`) : null,
-        p.impact ? h("p", "watch-sub", `判断影响：${p.impact}`) : null,
-        p.next_check ? h("p", "watch-sub", `下次验证：${p.next_check}`) : null,
-      ].filter(Boolean);
-      return h("details", "watch-r", null, [
-        h("summary", null, null, [
-          h("time", due ? "watch-soon" : null, p.id),
-          h("p", null, null, [h("span", statusCls, p.status), ...rich(p.title)]),
-          h("span", `watch-to${due ? " watch-soon" : ""}`, right),
-        ]),
-        h("div", "watch-round-body", null, bodyParts),
-      ]);
-    });
+    const pRows = pItems.map((p) => patternRow(p, state, query));
+    const morePatternsBtn = patterns.next_offset != null
+      ? (() => {
+          const btn = button("watch-more", state.patternsLoadingMore ? "正在读取更多规律…" : `继续加载（剩余 ${Math.max(0, totalPatterns - patterns.next_offset)} 条）`, () => actions.loadMorePatterns());
+          btn.disabled = Boolean(state.patternsLoadingMore);
+          return btn;
+        })()
+      : null;
     const studyMeta = studyLast
       ? h("p", "watch-why", [
           `最近 study（${String(studyLast.at || "").slice(5, 16).replace("T", " ")}）：`,
@@ -558,7 +662,7 @@ function ledgerTabView(data, state) {
         h("span", null, "行为规律（study）"),
         h("span", "watch-stat", pHeadStat),
       ]),
-      pRows.length ? h("div", "watch-ledger watch-agenda", null, pRows) : h("p", "watch-why", "尚无活跃行为规律"),
+      pRows.length ? h("div", "watch-ledger watch-agenda", null, [...pRows, morePatternsBtn]) : h("p", "watch-why", "尚无活跃行为规律"),
       studyMeta,
     ]));
   }
@@ -585,9 +689,27 @@ function ledgerTabView(data, state) {
       : h("p", "watch-why", "还没有已结账条目", null),
   ]));
 
-  const raw = button("watch-more", state.ledgerRaw ? "收起原文" : "查看原文", () => { state.ledgerRaw = !state.ledgerRaw; state.redraw(); });
+  const raw = button("watch-more", state.ledgerRaw ? "收起原文" : "查看原文", () => {
+    state.ledgerRaw = !state.ledgerRaw;
+    if (state.ledgerRaw) void actions.ensureFile("questions.md");
+    state.redraw();
+  });
   raw.setAttribute("aria-expanded", String(Boolean(state.ledgerRaw)));
-  out.push(raw, state.ledgerRaw ? h("pre", "watch-file", data.files?.["questions.md"] || "（空）") : null);
+  let rawNode = null;
+  if (state.ledgerRaw) {
+    const qFile = state.files.get("questions.md");
+    if (qFile?.error) {
+      rawNode = h("div", null, null, [
+        h("p", "watch-why", qFile.error),
+        button("watch-more", "重试读取原文", () => actions.ensureFile("questions.md", true)),
+      ]);
+    } else if (!qFile || qFile.loading) {
+      rawNode = h("p", "watch-why", "正在读取原文…");
+    } else {
+      rawNode = h("pre", "watch-file", qFile.text || "（空）");
+    }
+  }
+  out.push(raw, rawNode);
   return out;
 }
 
@@ -597,28 +719,268 @@ function usageView(data) {
   return h("div", "watch-usage-bar", null, [card("值班员", data.usage?.watcher, "还没有调用记录"), card("主 Agent（被叫醒时）", data.usage?.agent, "这一天没有叫醒")]);
 }
 
+function renderFileTab(name, state, actions, renderReady) {
+  const entry = state.files.get(name);
+  if (entry?.error) {
+    return [
+      h("p", "watch-why", entry.error),
+      button("watch-more", "重试", () => actions.ensureFile(name, true)),
+    ];
+  }
+  if (!entry || entry.loading || entry.text == null) {
+    return [h("p", "watch-why", "正在读取…")];
+  }
+  return renderReady(entry.text);
+}
+
+function mergeDayTicks(existingTicks, olderTicks) {
+  const byAt = new Map();
+  for (const tick of [...olderTicks, ...existingTicks]) {
+    if (!tick || !tick.at) continue;
+    byAt.set(tick.at, tick);
+  }
+  return [...byAt.values()].sort((a, b) => String(a.at).localeCompare(String(b.at)));
+}
+
 function mount(host, context) {
-  const state = { data: null, tab: "today", raw: false, ledgerRaw: false, inboxRaw: false, redraw: () => {}, error: "", note: "", kicking: false, timer: 0 };
-  const shift = (days) => { const day = new Date(`${state.data.date}T00:00:00Z`); day.setUTCDate(day.getUTCDate() + days); load(day.toISOString().slice(0, 10)); };
+  const state = {
+    data: null,
+    selectedDate: null,
+    dayRequestId: 0,
+    dayLoadingMore: false,
+    tab: "today",
+    ledgerData: null,
+    ledgerLoading: false,
+    ledgerError: "",
+    ledgerDirty: true,
+    patternsLoadingMore: false,
+    files: new Map(),
+    patterns: new Map(),
+    raw: false,
+    ledgerRaw: false,
+    inboxRaw: false,
+    redraw: () => {},
+    error: "",
+    note: "",
+    kicking: false,
+    timer: 0,
+    disposed: false,
+    lastCountsSig: "",
+  };
+
+  const actions = {
+    ensureLedger: (force = false) => void loadLedger(force),
+    ensureFile: (name, force = false) => void loadFile(name, force),
+    loadMorePatterns: () => void loadMorePatterns(),
+    loadMoreDay: () => void loadMoreDay(),
+  };
+
+  function isDayRunning(data) {
+    if (!data) return false;
+    return Boolean(data.busy) || Boolean(data.summary?.running) || allRounds(data).some((round) => round.status === "进行中");
+  }
+
+  function schedulePoll() {
+    clearTimeout(state.timer);
+    if (state.disposed) return;
+    const data = state.data;
+    if (!data || data.date !== data.today || !isDayRunning(data)) return;
+    state.timer = setTimeout(() => {
+      if (state.disposed) return;
+      if (state.tab !== "today" || state.dayLoadingMore || host.querySelector("details.watch-r[open]")) {
+        schedulePoll();
+        return;
+      }
+      void loadDay(undefined, { fromPoll: true });
+    }, 6000);
+  }
+
+  function shift(days) {
+    const anchor = state.selectedDate || state.data?.date || state.data?.today;
+    if (!anchor) return;
+    const day = new Date(`${anchor}T00:00:00Z`);
+    day.setUTCDate(day.getUTCDate() + days);
+    const target = day.toISOString().slice(0, 10);
+    if (state.data?.today && target > state.data.today) return;
+    state.selectedDate = target;
+    clearTimeout(state.timer);
+    void loadDay(target);
+  }
+
+  async function loadLedger(force = false) {
+    if (state.disposed || state.ledgerLoading) return;
+    if (!force && state.ledgerData && !state.ledgerDirty) return;
+    state.ledgerLoading = true;
+    state.ledgerError = "";
+    draw();
+    try {
+      const result = await context.query("ledger", { patterns_offset: 0 }, { cache: "none" });
+      if (state.disposed) return;
+      state.ledgerData = result;
+      state.ledgerDirty = false;
+      state.patterns.clear();
+    } catch (error) {
+      if (state.disposed) return;
+      state.ledgerError = `账本读取失败：${error instanceof Error ? error.message : error}`;
+    } finally {
+      state.ledgerLoading = false;
+      if (!state.disposed) draw();
+    }
+  }
+
+  async function loadMorePatterns() {
+    const nextOffset = state.ledgerData?.patterns?.next_offset;
+    if (state.disposed || state.patternsLoadingMore || nextOffset == null) return;
+    state.patternsLoadingMore = true;
+    draw();
+    try {
+      const result = await context.query("ledger", { patterns_offset: nextOffset }, { cache: "none" });
+      if (state.disposed || !state.ledgerData) return;
+      const prevItems = state.ledgerData.patterns?.items ?? [];
+      const seen = new Set(prevItems.map((it) => it.id));
+      const added = (result?.patterns?.items ?? []).filter((it) => !seen.has(it.id));
+      state.ledgerData = {
+        ...state.ledgerData,
+        patterns: {
+          ...result.patterns,
+          items: [...prevItems, ...added],
+        },
+      };
+    } catch (error) {
+      if (state.disposed) return;
+      state.ledgerError = `更多规律读取失败：${error instanceof Error ? error.message : error}`;
+    } finally {
+      state.patternsLoadingMore = false;
+      if (!state.disposed) draw();
+    }
+  }
+
+  async function loadFile(name, force = false) {
+    if (state.disposed) return;
+    const prev = state.files.get(name);
+    if (prev?.loading) return;
+    if (!force && prev && !prev.dirty && prev.text != null && !prev.error) return;
+    const entry = { text: prev?.text ?? null, revision: prev?.revision ?? null, loading: true, error: "", dirty: false };
+    state.files.set(name, entry);
+    draw();
+    try {
+      const readChunk = async (offset, revision, acc, retries) => {
+        const res = await context.query(
+          "file",
+          revision ? { name, offset, revision } : { name, offset },
+          { cache: "none" },
+        );
+        if (state.disposed) return null;
+        if (res?.stale) {
+          if (retries >= 2) throw new Error("文件在读取期间持续变动，请重试");
+          return readChunk(0, null, "", retries + 1);
+        }
+        const nextRev = res?.revision ?? revision;
+        const nextText = acc + String(res?.text ?? "");
+        if (res?.next_offset == null) return { text: nextText, revision: nextRev };
+        return readChunk(res.next_offset, nextRev, nextText, retries);
+      };
+      const loaded = await readChunk(0, null, "", 0);
+      if (!loaded || state.disposed) return;
+      state.files.set(name, { text: loaded.text, revision: loaded.revision, loading: false, error: "", dirty: false });
+    } catch (error) {
+      if (state.disposed) return;
+      state.files.set(name, { text: null, revision: null, loading: false, error: `读取失败：${error instanceof Error ? error.message : error}`, dirty: true });
+    }
+    if (!state.disposed) draw();
+  }
+
+  function ensureActiveTabLoaded(force = false) {
+    if (state.tab === "ledger") {
+      void loadLedger(force);
+      if (state.ledgerRaw) void loadFile("questions.md", force);
+    } else if (state.tab === "WATCH.md" || state.tab === "notes.md" || state.tab === "inbox.md") {
+      void loadFile(state.tab, force);
+    }
+  }
+
+  async function loadDay(date, options = {}) {
+    const reqId = ++state.dayRequestId;
+    clearTimeout(state.timer);
+    try {
+      const res = await context.query("day", date ? { date } : {}, { cache: "none" });
+      if (state.disposed || reqId !== state.dayRequestId) return;
+      state.data = res;
+      state.selectedDate = res.date;
+      state.error = "";
+      const sig = JSON.stringify({ c: res.ledger?.counts ?? {}, i: res.inbox_count ?? 0, u: res.upcoming ?? [] });
+      if (state.lastCountsSig && sig !== state.lastCountsSig) {
+        state.ledgerDirty = true;
+        for (const entry of state.files.values()) entry.dirty = true;
+      }
+      state.lastCountsSig = sig;
+    } catch (error) {
+      if (state.disposed || reqId !== state.dayRequestId) return;
+      if (!options.fromPoll || !state.data) {
+        state.error = `读取失败：${error instanceof Error ? error.message : error}`;
+      }
+    }
+    if (state.disposed || reqId !== state.dayRequestId) return;
+    draw();
+    schedulePoll();
+  }
+
+  async function loadMoreDay() {
+    const data = state.data;
+    if (state.disposed || state.dayLoadingMore || !data || data.next_offset == null) return;
+    const targetDate = data.date;
+    const reqId = state.dayRequestId;
+    state.dayLoadingMore = true;
+    draw();
+    try {
+      const res = await context.query("day", { date: targetDate, offset: data.next_offset }, { cache: "none" });
+      if (state.disposed || reqId !== state.dayRequestId || state.data?.date !== targetDate) return;
+      state.data = {
+        ...state.data,
+        ticks: mergeDayTicks(state.data.ticks ?? [], res.ticks ?? []),
+        next_offset: res.next_offset ?? null,
+      };
+    } catch (error) {
+      if (state.disposed || reqId !== state.dayRequestId) return;
+      state.note = `加载更早记录失败：${error instanceof Error ? error.message : error}`;
+    } finally {
+      state.dayLoadingMore = false;
+      if (!state.disposed) draw();
+    }
+  }
+
   function draw() {
-    if (state.error) return host.replaceChildren(h("p", "watch-why", state.error));
+    if (state.disposed) return;
+    if (state.error) {
+      return host.replaceChildren(
+        h("div", "watch-page", null, [
+          h("p", "watch-why", state.error),
+          button("watch-more", "重试", () => void loadDay(state.selectedDate || undefined)),
+        ]),
+      );
+    }
     if (!state.data) return host.replaceChildren(h("p", "watch-why", "正在读取…"));
     const data = state.data;
     if (context.panel.size() === "compact") return host.replaceChildren(compactView(data, context.panel));
+    const displayDate = state.selectedDate || data.date;
     const next = button("watch-nav", "›", () => shift(1), "后一天");
-    next.disabled = data.date >= data.today;
+    next.disabled = displayDate >= data.today;
     const lc = data.ledger?.counts ?? {};
     const ledgerBadge = (lc.total_active ?? 0) + (lc.waiting ?? 0) + (lc.unseen ?? 0);
-    const inboxBadge = parseInbox(data.files?.["inbox.md"]).length;
+    const inboxBadge = inboxCountOf(data);
     const tabCounts = { ledger: ledgerBadge, "inbox.md": inboxBadge };
     const tabs = TABS.map(([key, label]) => {
-      const node = button("watch-tab", label, () => { state.tab = key; draw(); });
+      const node = button("watch-tab", label, () => {
+        state.tab = key;
+        ensureActiveTabLoaded();
+        draw();
+      });
       if (tabCounts[key]) node.append(h("small", null, String(tabCounts[key])));
       node.setAttribute("aria-selected", String(state.tab === key));
       return node;
     });
     state.redraw = draw;
-    const running = Boolean(data.busy) || allRounds(data).some((round) => round.status === "进行中");
+    const running = isDayRunning(data);
     const watchEnabled = data.watch_enabled !== false;
     const hasLoopsField = Array.isArray(data.loops);
     const enabledLoops = (hasLoopsField ? data.loops : []).filter((loop) => loop && loop.enabled && loop.name);
@@ -633,45 +995,60 @@ function mount(host, context) {
       node.disabled = !watchEnabled || running || state.kicking;
       return node;
     }).concat(runNote ? [h("span", "watch-why", runNote)] : [])) : null;
-    const body = state.tab === "today" ? [h("p", "watch-lede", lede(data)), runs, ledgerView(data, context.query), section("用量", "", [usageView(data)])]
-      : state.tab === "ledger" ? ledgerTabView(data, state)
-      : state.tab === "WATCH.md" ? ordersView(data, state)
-      : state.tab === "notes.md" ? notesView(data.files["notes.md"])
-      : state.tab === "inbox.md" ? inboxTabView(data.files["inbox.md"], state)
-      : [h("pre", "watch-file", data.files[state.tab] || "（空）")];
+    const body = state.tab === "today"
+      ? [h("p", "watch-lede", lede(data)), runs, ledgerView(data, context.query, actions.loadMoreDay, state.dayLoadingMore), section("用量", "", [usageView(data)])]
+      : state.tab === "ledger"
+        ? ledgerTabView(data, state, context.query, actions)
+        : state.tab === "WATCH.md"
+          ? renderFileTab("WATCH.md", state, actions, (text) => ordersView(text, data.today, state))
+          : state.tab === "notes.md"
+            ? renderFileTab("notes.md", state, actions, (text) => notesView(text))
+            : state.tab === "inbox.md"
+              ? renderFileTab("inbox.md", state, actions, (text) => inboxTabView(text, state))
+              : [h("p", "watch-why", "不支持的视图")];
     host.replaceChildren(h("div", "watch-page", null, [
-      h("header", "watch-head", null, [button("watch-nav", "‹", () => shift(-1), "前一天"), h("b", null, data.date), next]),
+      h("header", "watch-head", null, [button("watch-nav", "‹", () => shift(-1), "前一天"), h("b", null, displayDate), next]),
       h("div", "watch-tabs", null, tabs), ...body]));
   }
-  async function load(date) {
-    try {
-      state.data = await context.query("day", date ? { date } : {}, { cache: "none" });
-      state.error = "";
-    } catch (error) {
-      state.error = `读取失败：${error instanceof Error ? error.message : error}`;
-    }
-    draw();
-    // 有回合在跑、而且没有哪一行被点开在看时，隔几秒重读一次，让"进行中"自己变成结果
-    clearTimeout(state.timer);
-    if (state.data?.date === state.data?.today && (Boolean(state.data?.busy) || allRounds(state.data ?? { ticks: [] }).some((round) => round.status === "进行中"))) {
-      state.timer = setTimeout(() => { if (!host.querySelector("details.watch-r[open]")) void load(); else state.timer = setTimeout(() => void load(), 15000); }, 6000);
-    }
-  }
+
   async function kick(kind) {
     state.kicking = true; state.note = ""; draw();
     try {
       const result = await context.query("run", { kind }, { cache: "none" });
+      if (state.disposed) return;
       state.note = result.status === "busy" ? "已经有一轮在跑，等它结束再试" : "已开始，下面会出现一行「进行中」";
     } catch (error) {
+      if (state.disposed) return;
       state.note = `没有启动：${error instanceof Error ? error.message : error}`;
     }
     state.kicking = false;
-    await load();
+    if (!state.disposed && (!state.selectedDate || state.selectedDate === state.data?.today)) {
+      await loadDay();
+    } else if (!state.disposed) {
+      draw();
+    }
   }
-  const stops = [context.onInvalidate(draw), context.onShown(() => load(state.data?.date === state.data?.today ? undefined : state.data?.date))];
+
+  const stops = [
+    context.onInvalidate(draw),
+    context.onShown(() => {
+      state.ledgerDirty = true;
+      for (const entry of state.files.values()) entry.dirty = true;
+      const target = state.selectedDate && state.data?.today && state.selectedDate !== state.data.today
+        ? state.selectedDate
+        : undefined;
+      void loadDay(target);
+      ensureActiveTabLoaded();
+    }),
+  ];
   draw();
-  void load();
-  return () => { clearTimeout(state.timer); for (const stop of stops) stop(); host.replaceChildren(); };
+  void loadDay();
+  return () => {
+    state.disposed = true;
+    clearTimeout(state.timer);
+    for (const stop of stops) stop();
+    host.replaceChildren();
+  };
 }
 
 const panel = {

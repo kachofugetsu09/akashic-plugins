@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from datetime import date, datetime
-import importlib
 import json
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -10,7 +9,7 @@ import pytest
 
 from plugins.ledger.contract import ContentPart, Message, MessagePage, Output
 from plugins.ui.contract import PluginUiRpcInvalidRequest
-from plugins.watch import panel
+from plugins.watch import panel, patterns as watch_patterns
 
 
 TZ = ZoneInfo("Asia/Shanghai")
@@ -281,3 +280,280 @@ def test_annotate_said_outcomes_matches_waiting_and_archive(tmp_path: Path) -> N
     assert talk[1]["outcome"] == "等回音"
     assert "outcome" not in talk[2]
     assert ticks[0]["rounds"][0]["left"][0]["outcome"] == "等回音"  # type: ignore[index]
+
+
+def test_read_panel_counts_and_upcoming_orders_skip_patterns(tmp_path: Path) -> None:
+    (tmp_path / "questions.md").write_text(
+        "- [2026-12-25][猜] 猜想一条\n- [2026-12-26][查] 足迹一条：去了 5 轮\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "waiting.md").write_text("- [2026-12-23][说] 叫醒主Agent 12-22 08:00「早安」\n", encoding="utf-8")
+    (tmp_path / "unseen.md").write_text("- 2026-12-22 #e1 [phone] 未看清\n", encoding="utf-8")
+    (tmp_path / "inbox.md").write_text("- [2026-12-22 09:00] #e2 [rss] 标题一\n- [2026-12-22 09:10] #e3 [rss] 标题二\n", encoding="utf-8")
+    # 写入一个极大 patterns.md，确认轻量计数与 upcoming 不会把它带入 day
+    (tmp_path / "patterns.md").write_text("## P001 极大规律\n- 证据：" + ("甲" * 100_000) + "\n", encoding="utf-8")
+    (tmp_path / "WATCH.md").write_text(
+        "\n".join([
+            "# 值班嘱托",
+            "## 叫醒我",
+            "- [2026-12-22 09:30] 到点叫我：已过时的今日提醒",
+            "- [2026-12-22 12:30] 到点查看：独角鲸续费：检查母鸡是否放开",
+            "- [2026-12-22 18:00] 到点提醒：晚上复核，记得顺手看看",
+            "- [2026-12-23 12:30] 到点叫我：明天的不算",
+            "- [每天 22:45] [长期] 周期提醒不算一次性",
+            "## 留意",
+            "- [2026-12-22 20:00] 留意分区的不算",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+
+    counts_info = panel.read_panel_counts(tmp_path, date(2026, 12, 22))
+    assert counts_info["inbox_count"] == 2
+    assert counts_info["counts"] == {
+        "guess": 1,
+        "try": 0,
+        "check": 1,
+        "say": 0,
+        "change": 0,
+        "join": 0,
+        "waiting": 1,
+        "unseen": 1,
+        "total_active": 2,
+    }
+
+    upcoming = panel.read_upcoming_orders(tmp_path, date(2026, 12, 22), "09:48")
+    assert upcoming == [
+        {"at": "2026-12-22 18:00", "title": "晚上复核"},
+        {"at": "2026-12-22 12:30", "title": "独角鲸续费"},
+    ]
+
+
+def test_read_panel_file_chunks_full_utf8_beyond_20k_and_checks_revision(tmp_path: Path) -> None:
+    # 构造 >150 KiB（远超原 watcher.Files.text 20k 截断）且包含多字节中文与大量 JSON 转义字符的文件
+    lines = [f'- [长期] 第 {i:04d} 行："引号" \\ 反斜杠 \\\\ 中文内容测试……\n' for i in range(2600)]
+    original = "".join(lines)
+    assert len(original) > 60_000
+    assert len(original.encode("utf-8")) > 160_000
+    (tmp_path / "WATCH.md").write_text(original, encoding="utf-8")
+
+    assembled: list[str] = []
+    offset = 0
+    revision: str | None = None
+    pages = 0
+    while True:
+        chunk = panel.read_panel_file(tmp_path, "WATCH.md", offset=offset, revision=revision, chunk_bytes=48 * 1024)
+        assert panel.json_bytes(chunk) <= panel.RPC_SOFT_BUDGET
+        assert chunk["stale"] is False
+        revision = str(chunk["revision"])
+        assembled.append(str(chunk["text"]))
+        pages += 1
+        if chunk["next_offset"] is None:
+            break
+        assert isinstance(chunk["next_offset"], int) and chunk["next_offset"] > offset
+        offset = chunk["next_offset"]
+
+    assert pages >= 3
+    assert "".join(assembled) == original
+
+    # 并发改写文件后旧 revision 续读必须返回 stale=True
+    (tmp_path / "WATCH.md").write_text(original + "- 新增一行\n", encoding="utf-8")
+    stale_res = panel.read_panel_file(tmp_path, "WATCH.md", offset=100, revision=revision)
+    assert stale_res["stale"] is True
+    assert stale_res["next_offset"] == 0
+
+    # 非白名单文件与越界符号链接必须拒绝
+    for bad in ("patterns.md", "../secret.md", "journal/2026-12-21.md", ""):
+        with pytest.raises(PluginUiRpcInvalidRequest):
+            panel.read_panel_file(tmp_path, bad)
+    outside = tmp_path.parent / "outside_secret.md"
+    outside.write_text("secret", encoding="utf-8")
+    (tmp_path / "notes.md").symlink_to(outside)
+    with pytest.raises(PluginUiRpcInvalidRequest):
+        panel.read_panel_file(tmp_path, "notes.md")
+
+
+def test_ledger_page_and_pattern_detail_stay_under_budget_with_huge_patterns(tmp_path: Path) -> None:
+    blocks = []
+    for idx in range(1, 36):
+        evidence = ("数据统计与实测记录：" + ("甲乙丙丁" * 15000)) if idx == 1 else ("常规证据" * 200)
+        blocks.append(
+            f"## P{idx:03d} 行为规律标题 {idx}\n"
+            f"- 状态：初步支持\n"
+            f"- 类型：行为关联\n"
+            f"- 更新：2026-12-21\n"
+            f"- 复验：2026-12-28\n"
+            f"- 适用：测试范围 {idx}\n"
+            f"- 证据：{evidence}\n"
+            f"- 可改变的判断：判断影响 {idx}\n"
+        )
+    huge_doc = "\n".join(blocks)
+    assert len(huge_doc.encode("utf-8")) > 250_000
+    (tmp_path / "patterns.md").write_text(huge_doc, encoding="utf-8")
+
+    # 账本摘要分页：全部在软预算内，且不含大段 evidence
+    seen_ids: list[str] = []
+    offset = 0
+    while True:
+        page = panel.read_ledger_page(tmp_path, date(2026, 12, 22), patterns_offset=offset, patterns_limit=15)
+        assert panel.json_bytes(page) <= panel.RPC_SOFT_BUDGET
+        patterns_block = page["patterns"]
+        assert isinstance(patterns_block, dict)
+        assert patterns_block["total"] == 35
+        items = patterns_block["items"]
+        assert isinstance(items, list)
+        for item in items:
+            assert "evidence" not in item
+            seen_ids.append(str(item["id"]))
+        next_off = patterns_block["next_offset"]
+        if next_off is None:
+            break
+        assert isinstance(next_off, int) and next_off > offset
+        offset = next_off
+    assert seen_ids == [f"P{i:03d}" for i in range(1, 36)]
+
+    # 单条超大 pattern（单条 evidence > 150KB）展开也严格 <= 128 KiB 且标 truncated=True
+    big_detail = watch_patterns.read_pattern_detail(huge_doc, "P001", date(2026, 12, 22), max_bytes=panel.RPC_SOFT_BUDGET)
+    assert big_detail is not None
+    assert big_detail["truncated"] is True
+    assert panel.json_bytes(big_detail) <= panel.RPC_SOFT_BUDGET
+
+    normal_detail = watch_patterns.read_pattern_detail(huge_doc, "P002", date(2026, 12, 22), max_bytes=panel.RPC_SOFT_BUDGET)
+    assert normal_detail is not None
+    assert normal_detail["truncated"] is False
+    assert "常规证据" in str(normal_detail["evidence"])
+    assert watch_patterns.read_pattern_detail(huge_doc, "P999", date(2026, 12, 22)) is None
+
+
+def test_build_day_page_handles_normal_and_extreme_days_under_budget() -> None:
+    day = date(2026, 12, 21)
+    today = date(2026, 12, 22)
+    # 1. 复现 12-21 正常规模（55 ticks），不含 files/ledger.patterns 后一次完整返回且远小于 128 KiB
+    normal_ticks = [
+        {
+            "at": f"{i // 3:02d}:{(i % 3) * 15:02d}",
+            "verdicts": [{"to": "log_summary", "count": 4, "sources": {"room-camera": 4}, "from_seq": i * 4, "to_seq": i * 4 + 4}],
+            "rounds": [{"label": "叫醒", "status": "complete", "session": f"s{i}", "said": "处理完啦", "steps": 3, "left": []}] if i % 5 == 0 else [],
+            "failures": [],
+            "memory": [],
+            "notes": [],
+        }
+        for i in range(55)
+    ]
+    normal_res = panel.build_day_page(
+        day=day,
+        today=today,
+        now_hhmm="09:48",
+        interval=10,
+        ticks=normal_ticks,
+        lanes=[{"source": "room-camera", "segments": [{"at": "00:00", "text": "在床", "since": "2026-12-20T23:00:00"}]}],
+        talk=[{"at": "10:27", "kind": "push", "text": "提醒一下"}],
+        usage={"watcher": {"models": [], "total": {}}, "agent": {"models": [], "total": {}}},
+        counts={"guess": 2, "try": 0, "check": 0, "say": 0, "change": 0, "join": 0, "waiting": 0, "unseen": 0, "total_active": 2},
+        inbox_count=1,
+        upcoming=[],
+        loops=[],
+        loop_state={"busy": False},
+        watch_enabled=True,
+    )
+    assert normal_res["next_offset"] is None
+    assert "files" not in normal_res
+    assert panel.json_bytes(normal_res) < 32 * 1024
+    assert normal_res["summary"]["verdicts"] == 220  # type: ignore[index]
+    assert normal_res["summary"]["rounds"] == 11  # type: ignore[index]
+
+    # 2. 极端大天（大量重型 ticks > 200 KiB）：自动按最新优先分页，每页 <= 128 KiB，可完整遍历
+    heavy_ticks = [
+        {
+            "at": f"{i // 6:02d}:{(i % 6) * 10:02d}",
+            "verdicts": [{"id": f"e{i}", "source": "feed", "title": f"事件 {i}", "to": "wake", "why": "理由" * 40}],
+            "rounds": [{"label": "巡检", "status": "complete", "session": f"hs{i}", "said": "详细收尾交代" * 180, "steps": 12, "left": []}],
+            "failures": [],
+            "memory": [],
+            "notes": [],
+        }
+        for i in range(90)
+    ]
+    collected_ats: list[str] = []
+    offset = 0
+    pages = 0
+    while True:
+        page = panel.build_day_page(
+            day=day,
+            today=today,
+            now_hhmm="09:48",
+            interval=10,
+            ticks=heavy_ticks,
+            lanes=[],
+            talk=[],
+            usage={"watcher": {"models": [], "total": {}}, "agent": {"models": [], "total": {}}},
+            counts={"total_active": 0},
+            inbox_count=0,
+            upcoming=[],
+            loops=[],
+            loop_state={"busy": False},
+            watch_enabled=True,
+            offset=offset,
+        )
+        assert panel.json_bytes(page) <= panel.RPC_SOFT_BUDGET
+        assert page["summary"]["rounds"] == 90  # type: ignore[index]
+        page_ticks = page["ticks"]
+        assert isinstance(page_ticks, list) and len(page_ticks) >= 1
+        collected_ats.extend(str(t["at"]) for t in page_ticks)
+        pages += 1
+        next_off = page["next_offset"]
+        if next_off is None:
+            break
+        assert isinstance(next_off, int) and next_off > offset
+        offset = next_off
+
+    assert pages >= 2
+    assert sorted(collected_ats) == sorted(str(t["at"]) for t in heavy_ticks)
+
+
+def test_parse_panel_arg_validation() -> None:
+    assert panel.parse_panel_file_name({"name": "WATCH.md"}) == "WATCH.md"
+    for bad_name in ("patterns.md", "../WATCH.md", 123, None):
+        with pytest.raises(PluginUiRpcInvalidRequest):
+            panel.parse_panel_file_name({"name": bad_name})
+    assert panel.parse_pattern_id({"id": "P001"}) == "P001"
+    for bad_id in ("", "   ", "P" * 70, 123, None):
+        with pytest.raises(PluginUiRpcInvalidRequest):
+            panel.parse_pattern_id({"id": bad_id})
+    assert panel.parse_optional_str({}, "revision") is None
+    with pytest.raises(PluginUiRpcInvalidRequest):
+        panel.parse_optional_str({"revision": 123}, "revision")
+
+
+def test_read_round_detail_page_paginates_under_budget() -> None:
+    now = datetime(2026, 12, 21, 11, 0, tzinfo=TZ)
+    msgs = [
+        Message(
+            message_id=f"m{i}",
+            session_id="s-big",
+            seq=i + 1,
+            recorded_at=now,
+            author="assistant",
+            source="programmatic",
+            body=Output(parts=(ContentPart(kind="text", value=f"步骤 {i}：" + ("长输出" * 400)),), finish="complete"),
+        )
+        for i in range(40)
+    ]
+    reader = _FakeReader(msgs)
+    all_steps: list[dict[str, str]] = []
+    offset = 0
+    pages = 0
+    while True:
+        page = panel.read_round_detail_page(reader, lambda b: b, lambda _c: None, offset=offset, max_bytes=32 * 1024)  # type: ignore[arg-type]
+        assert panel.json_bytes(page) <= 32 * 1024
+        steps = page["steps"]
+        assert isinstance(steps, list) and len(steps) >= 1
+        all_steps.extend(steps)
+        pages += 1
+        next_off = page["next_offset"]
+        if next_off is None:
+            break
+        assert isinstance(next_off, int) and next_off > offset
+        offset = next_off
+
+    assert pages >= 4
+    assert len(all_steps) == 40

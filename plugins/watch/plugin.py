@@ -20,7 +20,7 @@ from plugins.tools.contract import TOOL_DISPLAY, TOOLS
 from plugins.ui.contract import UI_SLOTS, PluginUiDefinition, PluginUiRpcInvalidRequest
 from plugins.userinformation.contract import USER_INFORMATION
 
-from . import panel
+from . import panel, patterns as watch_patterns
 from .contract import WATCH_EVENTS
 from .runtime import Runtime, count_items, count_notes
 from .sessions import SessionExplorer
@@ -42,7 +42,7 @@ POINTER = (
 
 api_version = 3
 name = "watch"
-version = "1.25.0"
+version = "1.26.0"
 desc = "值班（默认关闭）：便宜的模型看着事件流，只在该叫的时候叫醒主 Agent；找不到低价或免费 token 时不建议开启"
 inject = (PLUGIN_CONFIG, CHAT_MODELS, MODEL_CATALOG, MESSAGE_CATALOG, PROGRAMMATIC, PROCESSES)
 workspace_roots = ("watch",)
@@ -133,8 +133,11 @@ async def apply(ctx: Context) -> None:
                 return await run_file_io(lambda: panel.read_status(runtime.root, now.date(), reader, now))
             if method == "round":
                 reader = catalog.reader(panel.parse_session(payload))
-                steps, usage = await run_file_io(lambda: panel.read_round_detail(reader, tool_name, call_stats))
-                return {"steps": steps, "usage": usage}
+                offset = panel.parse_int_arg(payload, "offset", default=0, minimum=0) or 0
+                limit = panel.parse_int_arg(payload, "limit", default=120, minimum=1, maximum=200) or 120
+                return await run_file_io(
+                    lambda: panel.read_round_detail_page(reader, tool_name, call_stats, offset=offset, limit=limit)
+                )
             if method == "log_verdicts":
                 day = panel.parse_day(payload, now.date())
                 start = panel.parse_int_arg(payload, "start", default=None, minimum=0)
@@ -143,6 +146,37 @@ async def apply(ctx: Context) -> None:
                 limit = panel.parse_int_arg(payload, "limit", default=200, minimum=1, maximum=200) or 200
                 return await run_file_io(
                     lambda: panel.read_log_verdicts(runtime.root, day, start=start, end=end, offset=offset, limit=limit)
+                )
+            if method == "ledger":
+                patterns_offset = panel.parse_int_arg(payload, "patterns_offset", default=0, minimum=0) or 0
+                patterns_limit = panel.parse_int_arg(payload, "patterns_limit", default=50, minimum=1, maximum=100) or 50
+                return await run_file_io(
+                    lambda: panel.read_ledger_page(
+                        runtime.root,
+                        now.date(),
+                        patterns_offset=patterns_offset,
+                        patterns_limit=patterns_limit,
+                    )
+                )
+            if method == "pattern":
+                pattern_id = panel.parse_pattern_id(payload)
+                patterns_path = runtime.root / watch_patterns.PATTERNS_FILE
+                detail = await run_file_io(
+                    lambda: watch_patterns.read_pattern_detail(
+                        patterns_path.read_text(encoding="utf-8") if patterns_path.is_file() else "",
+                        pattern_id,
+                        now.date(),
+                    )
+                )
+                if detail is None:
+                    raise PluginUiRpcInvalidRequest(f"未找到规律：{pattern_id}")
+                return detail
+            if method == "file":
+                file_name = panel.parse_panel_file_name(payload)
+                offset = panel.parse_int_arg(payload, "offset", default=0, minimum=0) or 0
+                revision = panel.parse_optional_str(payload, "revision")
+                return await run_file_io(
+                    lambda: panel.read_panel_file(runtime.root, file_name, offset=offset, revision=revision)
                 )
             if method == "loops":
                 return await runtime.loop_status(now)
@@ -164,33 +198,50 @@ async def apply(ctx: Context) -> None:
             if method != "day":
                 raise PluginUiRpcInvalidRequest(f"不支持的查询：{method}")
             day = panel.parse_day(payload, now.date())
+            offset = panel.parse_int_arg(payload, "offset", default=0, minimum=0) or 0
+            now_hhmm = f"{now:%H:%M}"
             talk = await run_file_io(lambda: panel.read_talk(catalog.reader(config.target), day, now)) if config.target else []
             ticks, usage = await run_file_io(lambda: panel.read_day_usage(runtime.root, day, catalog.reader, call_stats))
             await run_file_io(lambda: panel.annotate_said_outcomes(runtime.root, day, talk, ticks))
             ticks = panel.compact_ticks_for_day(ticks)
             lanes = await run_file_io(lambda: panel.read_lanes(runtime.root, day))
-            ledger = await run_file_io(lambda: panel.read_ledger(runtime.root, now.date()))
-            files = {name: runtime.files.text(f"watch/{name}") or "" for name in ("WATCH.md", "notes.md", "inbox.md", "questions.md", "patterns.md")}
+            counts_info = await run_file_io(lambda: panel.read_panel_counts(runtime.root, now.date()))
+            upcoming = (
+                await run_file_io(lambda: panel.read_upcoming_orders(runtime.root, now.date(), now_hhmm))
+                if day == now.date()
+                else []
+            )
             loop_state = await runtime.loop_status(now)
-            return {
-                "date": day.isoformat(),
-                "today": now.date().isoformat(),
-                "now": f"{now:%H:%M}",
-                "interval": config.interval_minutes,
-                "ticks": ticks,
-                "lanes": lanes,
-                "talk": talk,
-                "files": files,
-                "usage": usage,
-                "ledger": ledger,
-                "loops": loop_state["loops"],
-                "busy": loop_state["busy"],
-                "running_kind": loop_state["running_kind"],
-                "running_since": loop_state["running_since"],
-                "running_run_id": loop_state["running_run_id"],
-                "running_session_id": loop_state["running_session_id"],
-                "watch_enabled": active,
-            }
+            raw_loops = loop_state.get("loops")
+            projected_loops = (
+                panel.project_loops_for_panel(item for item in raw_loops if isinstance(item, Mapping))
+                if isinstance(raw_loops, list)
+                else []
+            )
+            raw_counts = counts_info.get("counts")
+            counts_dict = (
+                {str(k): int(v) for k, v in raw_counts.items() if isinstance(v, int)}
+                if isinstance(raw_counts, Mapping)
+                else {}
+            )
+            inbox_count = counts_info.get("inbox_count")
+            return panel.build_day_page(
+                day=day,
+                today=now.date(),
+                now_hhmm=now_hhmm,
+                interval=config.interval_minutes,
+                ticks=ticks,
+                lanes=lanes,
+                talk=talk,
+                usage=usage,
+                counts=counts_dict,
+                inbox_count=inbox_count if isinstance(inbox_count, int) else 0,
+                upcoming=upcoming,
+                loops=projected_loops,
+                loop_state=loop_state,
+                watch_enabled=active,
+                offset=offset,
+            )
 
         return await child.require(UI_SLOTS).register_plugin_ui(
             child, PluginUiDefinition(module="plugin_ui.js", stylesheet="plugin_ui.css", slots=("sidebar.panels",)), query=query)
