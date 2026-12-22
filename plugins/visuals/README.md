@@ -12,11 +12,10 @@
 ## 运行条件
 
 插件依赖 `tools.v1` 和 `ledger.artifact_import.v1`；`ui.slots.v1` 仅用于可选展示。
-插件在产品进程内导入 Playwright，因此版本由产品 `requirements.txt` 与发行依赖锁拥有。
-正式发行镜像随默认组合启用插件，构建时安装匹配版本的 Chromium headless shell、系统库与中英文字体；插件不在运行中下载程序。原生运行由操作者准备浏览器：
+安装时，支持平台清单的 Core 为 Apple Silicon 和 Intel Mac 分别取回匹配的 Chromium headless shell，Linux x86-64 沿用默认资源。插件与 `design` 共用同一平台的浏览器，渲染时不下载程序。
 
-- 默认使用 Playwright 1.59.0 对应的 Chromium，可在产品环境中运行 `python -m playwright install --only-shell chromium`。
-- 已有受管理 Chromium 时，插件配置 `executable_path` 指向它的绝对路径。
+- 「可视化 → 预检浏览器路径」设置的 `executable_path` 优先于环境变量 `AKASHIC_BROWSER_EXECUTABLE`，两者都接受浏览器可执行文件的绝对路径。
+- 两项均为空时优先使用插件资源。macOS 上资源缺失或旧版 Core 只提供了 Linux 版时，依次查找 `/Applications` 中的 Google Chrome、Chromium 和 Playwright 本机缓存。
 - 容器需提供 Chromium 的系统依赖并允许 Chromium sandbox；不通过关闭 sandbox 绕过环境错误。
 
 源码构建运行 `npm run build:web-plugins`，生成 UI 入口、内联图表工具包的 frame 和从主题目录派生的预检 CSS。
