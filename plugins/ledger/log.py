@@ -1465,16 +1465,32 @@ class MessageReader:
 
     @property
     def attributes(self) -> SessionAttributes:
-        with self._log._read(snapshot=False):
-            row = self._log._connection.execute("SELECT attributes FROM sessions WHERE key=?", (self._session_id,)).fetchone()
-        if row is None:
-            raise ValueError("Session 尚未接纳")
-        raw = row["attributes"]
-        cached = self._log._decoded_attributes.get(raw)
-        if cached is None:
-            cached = decode_attributes(raw)
-            self._log._decoded_attributes[raw] = cached
-        return cached
+        """版本只在同一只读连接内有效，写事务和嵌套快照直接读取自身视图。"""
+        log = self._log
+        standalone = log._reads.current is None
+        with log._read(snapshot=False) as connection:
+            read = log._reads.current
+            cache: dict[str, tuple[int, SessionAttributes]] = {}
+            if standalone and read is not None:
+                # 只读连接看到本进程 writer 和外部 writer 的提交都会推进 data_version。
+                version = connection.execute("PRAGMA data_version").fetchone()[0]
+                cache = vars(read).setdefault("session_attributes", {})
+                saved = cache.get(self._session_id)
+                if saved is not None and saved[0] == version:
+                    return saved[1]
+            row = connection.execute("SELECT attributes FROM sessions WHERE key=?", (self._session_id,)).fetchone()
+            if row is None:
+                raise ValueError("Session 尚未接纳")
+            raw = row["attributes"]
+            cached = log._decoded_attributes.get(raw)
+            if cached is None:
+                cached = decode_attributes(raw)
+                log._decoded_attributes[raw] = cached
+            if standalone and read is not None:
+                if len(cache) >= 256:
+                    cache.clear()
+                cache[self._session_id] = (version, cached)
+            return cached
 
     @property
     def deleted(self) -> bool:

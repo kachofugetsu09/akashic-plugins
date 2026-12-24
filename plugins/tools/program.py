@@ -86,7 +86,7 @@ class ToolProgramFactory:
                     ref.name: ref.description for ref in view.refs
                 })
                 fixed_bindings = {
-                    ref.name: await self._catalog.bind_scoped(
+                    ref.name: await self._catalog._bind_in_scope(
                         ref, bindings, configuration=selected.configuration(ref.name),
                     )
                     for ref in view.refs

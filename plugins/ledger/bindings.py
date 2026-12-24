@@ -7,9 +7,9 @@ from contextlib import asynccontextmanager
 from typing import Any, TypeVar, cast
 
 from agent.plugin_composition.context import Context
-from agent.plugin_composition.model import ServiceKey
+from agent.plugin_composition.model import CallerIdentity, ServiceKey
+from core.common.frozen_json import freeze_json
 from .log import MessageLog
-from plugins.ledger.contract import json_value
 
 _T = TypeVar("_T")
 
@@ -20,6 +20,8 @@ class Bindings:
     def __init__(self, log: MessageLog, context: Context):
         self._log = log
         self._context = context
+        # 只有当前账本已确认、且调用方再次给出同一份冻结对象的选择才可命中。
+        self._confirmed: dict[int, tuple[object, str, tuple[CallerIdentity, ...], str]] = {}
 
     def bind(
         self,
@@ -33,21 +35,32 @@ class Bindings:
         origins = self._context.service_origins(service, contributors=contributors)
         if not origins:
             raise ValueError("Core 服务绑定需要实际目标注册 owner")
-        descriptor: dict[str, object] = {
+        # service_origins 每次重新核对许可及动态贡献者，不能只看工具注册代次。
+        frozen = freeze_json(metadata)
+        if frozen is metadata:
+            saved = self._confirmed.get(id(frozen))
+            if saved is not None and saved[0] is frozen and saved[1] == service.name and saved[2] == origins:
+                return saved[3]
+        descriptor = cast(Mapping[str, object], freeze_json({
             "version": 2,
             "origins": {item.plugin_id: item.generation_id for item in origins},
             "service": service.name,
-            "metadata": metadata,
-        }
+            "metadata": frozen,
+        }))
         payload = json.dumps(
-            json_value(descriptor),
+            descriptor,
             sort_keys=True,
             ensure_ascii=False,
             separators=(",", ":"),
             allow_nan=False,
         )
         identity = hashlib.sha256(payload.encode()).hexdigest()
+        # 首次落盘沿用历史空格格式；摘要始终使用紧凑编码。
         log.save_binding(identity, descriptor)
+        if frozen is metadata:
+            if len(self._confirmed) >= 512:
+                self._confirmed.clear()
+            self._confirmed[id(frozen)] = (frozen, service.name, origins, identity)
         return identity
 
     def describe(self, identity: str, service: ServiceKey[Any]) -> Mapping[str, object]:
