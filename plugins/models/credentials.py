@@ -6,7 +6,7 @@ import json
 import os
 import sqlite3
 from collections.abc import Mapping
-from contextlib import asynccontextmanager, closing
+from contextlib import AbstractContextManager, asynccontextmanager, closing
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, AsyncIterator, Callable, cast
@@ -29,12 +29,14 @@ class StoredCredentialHandle:
         auth_identity: str,
         *,
         writable: bool,
+        read_connection: Callable[[], AbstractContextManager[sqlite3.Connection]],
         before_write: Callable[[sqlite3.Connection, str], None],
     ) -> None:
         self._path = path
         self._connection_id = _required(connection_id, "connection_id")
         self._auth_identity = _required(auth_identity, "auth_identity")
         self._writable = writable
+        self._read_connection = read_connection
         self._before_write = before_write
 
     @property
@@ -53,7 +55,7 @@ class StoredCredentialHandle:
 
     def _read(self) -> Mapping[str, str]:
         _check_private_file(self._path)
-        with closing(sqlite3.connect(self._path)) as connection:
+        with self._read_connection() as connection:
             row = connection.execute(
                 """
                 SELECT auth_kind, auth_payload

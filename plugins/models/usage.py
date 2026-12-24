@@ -8,8 +8,8 @@ import sqlite3
 import threading
 import time
 from collections import deque
-from collections.abc import Iterable, Iterator, Mapping
-from contextlib import closing
+from collections.abc import Generator, Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -127,13 +127,65 @@ class _Checkpoint:
 
     def __init__(self, path: Path) -> None:
         self._path = path
+        self._lock = threading.Lock()
+        self._db: sqlite3.Connection | None = None
+        self._identity: tuple[int, int] | None = None
+        self._initialized = False
+
+    def close(self) -> None:
+        with self._lock:
+            self._close()
+
+    def _close(self) -> None:
+        if self._db is not None:
+            self._db.close()
+            self._db = None
+            self._initialized = False
+
+    def _connect(self) -> sqlite3.Connection:
+        """调用方持锁，文件被删除或替换后不得继续写旧文件。"""
+        if self._db is not None:
+            try:
+                stat = self._path.stat()
+            except FileNotFoundError:
+                self._close()
+            else:
+                if self._identity != (stat.st_dev, stat.st_ino):
+                    self._close()
+        if self._db is None:
+            self._db = sqlite3.connect(self._path, check_same_thread=False)
+            stat = self._path.stat()
+            self._identity = stat.st_dev, stat.st_ino
+        return self._db
+
+    @contextmanager
+    def _write(self) -> Generator[sqlite3.Connection]:
+        """只在首次写入时建表，不能在 load 检查旧版本前改写版本号。"""
+        with self._lock:
+            connection = self._connect()
+            if not self._initialized:
+                _ = connection.executescript(f"""
+                    CREATE TABLE IF NOT EXISTS heads (session_id TEXT PRIMARY KEY, head INTEGER NOT NULL);
+                    CREATE TABLE IF NOT EXISTS sources (session_id TEXT, source TEXT, after_seq INTEGER NOT NULL,
+                        totals TEXT NOT NULL, recent TEXT NOT NULL, buckets TEXT NOT NULL,
+                        PRIMARY KEY (session_id, source));
+                    CREATE TABLE IF NOT EXISTS outputs (session_id TEXT, source TEXT, message_id TEXT,
+                        tokens INTEGER NOT NULL, PRIMARY KEY (session_id, message_id));
+                    CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                    PRAGMA user_version = {_CHECKPOINT_SCHEMA};
+                """)
+                self._initialized = True
+            with connection:
+                yield connection
 
     # 版本或主动来源声明不符、文件损坏时丢弃整份检查点，由下一次扫描重建。
     def load(self, proactive: frozenset[str]) -> tuple[dict[str, int], dict[tuple[str, str], _SourceState]]:
-        if not self._path.exists():
-            return {}, {}
-        try:
-            with closing(sqlite3.connect(self._path)) as connection:
+        with self._lock:
+            if not self._path.exists():
+                self._close()
+                return {}, {}
+            try:
+                connection = self._connect()
                 version = connection.execute("PRAGMA user_version").fetchone()[0]
                 if version != _CHECKPOINT_SCHEMA:
                     raise sqlite3.DatabaseError(f"checkpoint schema {version}")
@@ -155,28 +207,19 @@ class _Checkpoint:
                     state = sources.get((session_id, source))
                     if state is not None:
                         state.outputs[message_id] = tokens
-            return heads, sources
-        except (sqlite3.DatabaseError, ValueError, TypeError, KeyError) as error:
-            logger.warning("cache usage checkpoint discarded: %s", error)
-            self._path.unlink(missing_ok=True)
-            return {}, {}
+                return heads, sources
+            except (sqlite3.DatabaseError, ValueError, TypeError, KeyError) as error:
+                logger.warning("cache usage checkpoint discarded: %s", error)
+                self._close()
+                self._path.unlink(missing_ok=True)
+                return {}, {}
 
     # 1. 被移除的 Session 整体删除；2. 变化的来源整行替换，重置过的先删旧输出，输出只追加未写入的；
     # 3. head 最后写，保证不越过已写入的累计量。
     def save(self, heads: Mapping[str, int], sources: Mapping[tuple[str, str], _SourceState],
              removed: Iterable[str], proactive: frozenset[str]) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(self._path)) as connection, connection:
-            _ = connection.executescript(f"""
-                CREATE TABLE IF NOT EXISTS heads (session_id TEXT PRIMARY KEY, head INTEGER NOT NULL);
-                CREATE TABLE IF NOT EXISTS sources (session_id TEXT, source TEXT, after_seq INTEGER NOT NULL,
-                    totals TEXT NOT NULL, recent TEXT NOT NULL, buckets TEXT NOT NULL,
-                    PRIMARY KEY (session_id, source));
-                CREATE TABLE IF NOT EXISTS outputs (session_id TEXT, source TEXT, message_id TEXT,
-                    tokens INTEGER NOT NULL, PRIMARY KEY (session_id, message_id));
-                CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-                PRAGMA user_version = {_CHECKPOINT_SCHEMA};
-            """)
+        with self._write() as connection:
             _ = connection.execute("INSERT OR REPLACE INTO meta VALUES ('proactive', ?)", (json.dumps(sorted(proactive)),))
             for session_id in removed:
                 for table in ("heads", "sources", "outputs"):
@@ -204,6 +247,7 @@ class CacheUsage:
         self._store = store
         self._lock = threading.Lock()
         self._checkpoint = _Checkpoint(checkpoint)
+        store.on_close(self._checkpoint.close)
         self._restored = False
         self._heads: dict[str, int] = {}
         self._sources: dict[tuple[str, str], _SourceState] = {}
