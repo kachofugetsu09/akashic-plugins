@@ -2,7 +2,10 @@
 from contextlib import aclosing, closing
 from dataclasses import replace
 import hashlib
+import importlib
 import json
+import sys
+from unittest.mock import patch
 from typing import Any
 
 import httpx
@@ -13,12 +16,31 @@ from plugins.models.composition import measure
 from plugins.models.contract import ModelContinuation, ModelRequest, RequestSource, tools_chars
 from plugins.models.settings import AddConnection
 from plugins.models.store import ModelsStore, _request_digest
+from plugins import openai_compatible
 from plugins.openai_compatible import driver
 
 
 def compact(value: object, *, sort: bool = False) -> bytes:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=sort,
                       default=dict, allow_nan=False).encode()
+
+
+def test_driver_reload_with_legacy_models_contract(monkeypatch: pytest.MonkeyPatch) -> None:
+    """模型合同等待重启时，单独重载的驱动仍按原字符数估算并共享缓存。"""
+    assert driver.tools_chars is tools_chars
+    monkeypatch.delattr(c, "tools_chars")
+    monkeypatch.delattr(openai_compatible, "driver")
+    monkeypatch.delitem(sys.modules, driver.__name__)
+    reloaded = importlib.import_module(driver.__name__)
+
+    tools = ModelRequest([], tools=[{"name": "查找😀"}, {"name": "读", "args": {"a": None}}]).tools
+    expected = len(compact(tools).decode())
+    assert reloaded.tools_chars(()) == 2
+    with patch.object(json, "dumps", wraps=json.dumps) as dumps:
+        assert reloaded.tools_chars(tools) == expected
+        assert dumps.call_count == len(tools)
+        assert reloaded.tools_chars(tools) == tools_chars(tools) == expected
+        assert dumps.call_count == len(tools)
 
 
 def test_frozen_wire_and_digest_use_distinct_encodings():
