@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent } from "react";
+import { startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent } from "react";
 import { createRoot } from "react-dom/client";
 import "./style.css";
 import { akashicBrandIcon, markup } from "@akashic/plugin-kit/brand";
@@ -7,7 +7,7 @@ import { PluginSources } from "./plugin-sources";
 import { SystemVersion } from "./system-version";
 import { registerAppearance } from "./appearance";
 import { holdWhileInstalling } from "./install-hold";
-import { playSpaceCubeTransition } from "./space-transition";
+import { measureSpace, playSpaceCubeTransition } from "./space-transition";
 import type {
   WebEntry,
   WebHostContextV1,
@@ -218,7 +218,7 @@ function Shell({ pages, railActions, settings, settingsPlugins, http, navigation
   const spaceStatusesRef = useRef(new Map<string, ShellSpaceStatus>());
   const spaceListenersRef = useRef(new Set<() => void>());
   const spacesSnapshotRef = useRef<ShellSpacesSnapshot>({ activeId: "", items: [] });
-  const pendingCubeRef = useRef<{ fromId: string; toId: string; geometry?: ShellSpaceTransitionGeometry } | null>(null);
+  const pendingCubeRef = useRef<{ fromId: string; toId: string; source: ReturnType<typeof measureSpace> } | null>(null);
   const prevActiveIdRef = useRef(activeId);
   const settingsDialog = useRef<HTMLDialogElement>(null);
   const settingsContent = useRef<HTMLDivElement>(null);
@@ -231,37 +231,28 @@ function Shell({ pages, railActions, settings, settingsPlugins, http, navigation
     const track = bandTrack.current;
     if (!track) return;
     const nav = track.parentElement;
-    let lastNavWidth = nav?.clientWidth ?? 0;
-    const ensureActiveVisible = (smooth: boolean) => {
+    let lastNavWidth = 0;
+    const measure = (smooth: boolean) => {
       const current = track.querySelector<HTMLElement>('[aria-current="page"]');
-      if (!current || !nav || nav.scrollWidth <= nav.clientWidth) return;
-      const left = current.offsetLeft;
-      const right = left + current.offsetWidth;
-      const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-      const behavior: ScrollBehavior = smooth && !reduced ? "smooth" : "auto";
-      if (left < nav.scrollLeft) {
-        nav.scrollTo({ left: Math.max(0, left - 12), behavior });
-      } else if (right > nav.scrollLeft + nav.clientWidth) {
-        nav.scrollTo({ left: right - nav.clientWidth + 12, behavior });
+      const left = current?.offsetLeft ?? 0;
+      const width = current?.offsetWidth ?? 0;
+      const navWidth = nav?.clientWidth ?? 0;
+      if (current && nav && (smooth || navWidth !== lastNavWidth) && nav.scrollWidth > navWidth) {
+        const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+        const behavior: ScrollBehavior = smooth && !reduced ? "smooth" : "auto";
+        if (left < nav.scrollLeft) {
+          nav.scrollTo({ left: Math.max(0, left - 12), behavior });
+        } else if (left + width > nav.scrollLeft + navWidth) {
+          nav.scrollTo({ left: left + width - navWidth + 12, behavior });
+        }
       }
-    };
-    const measure = () => {
-      const current = track.querySelector<HTMLElement>('[aria-current="page"]');
-      if (current) {
-        track.style.setProperty("--band-indicator-x", `${current.offsetLeft + 12}px`);
-        track.style.setProperty("--band-indicator-scale", String(Math.max(0, current.offsetWidth - 24) / 100));
-      } else {
-        track.style.setProperty("--band-indicator-scale", "0");
-      }
-      if (nav && nav.clientWidth !== lastNavWidth) {
-        lastNavWidth = nav.clientWidth;
-        ensureActiveVisible(false);
-      }
+      lastNavWidth = navWidth;
+      if (current) track.style.setProperty("--band-indicator-x", `${left + 12}px`);
+      track.style.setProperty("--band-indicator-scale", String(Math.max(0, width - 24) / 100));
       requestAnimationFrame(() => { track.dataset.ready = "true"; });
     };
-    measure();
-    ensureActiveVisible(true);
-    const observer = new ResizeObserver(measure);
+    measure(true);
+    const observer = new ResizeObserver(() => measure(false));
     if (nav) observer.observe(nav);
     observer.observe(track);
     track.querySelectorAll<HTMLElement>("[data-band-item]").forEach((item) => observer.observe(item));
@@ -327,21 +318,30 @@ function Shell({ pages, railActions, settings, settingsPlugins, http, navigation
   const versionKept = useRef(false);
   if (versionVisible) versionKept.current = true;
 
+  // React hides the old page at commit. Capture its geometry while it still has a layout.
+  const selectPage = useCallback((entry: ShellPage, missing: boolean, geometry?: ShellSpaceTransitionGeometry) => {
+    const from = pageHosts.current.get(activeId);
+    const spaces = spacesSnapshotRef.current.items;
+    pendingCubeRef.current = from && spaces.some(item => item.id === activeId) && spaces.some(item => item.id === entry.id)
+      ? { fromId: activeId, toId: entry.id, source: measureSpace(from, entry.id, geometry) }
+      : null;
+    focusAfterNavigation.current = true;
+    startTransition(() => {
+      setActiveId(entry.id);
+      setWithdrawn(missing);
+      setSettingsOpen(false);
+    });
+  }, [activeId]);
+
   const openPage = useCallback((entry: ShellPage, geometry?: ShellSpaceTransitionGeometry): void => {
     if (entry.id === activeId) { setWithdrawn(false); setSettingsOpen(false); return; }
     const go = () => {
-      if (geometry || entry.presentation === "space") {
-        pendingCubeRef.current = { fromId: activeId, toId: entry.id, geometry };
-      } else {
-        pendingCubeRef.current = null;
-      }
-      focusAfterNavigation.current = true;
-      setActiveId(entry.id); setWithdrawn(false); setSettingsOpen(false);
+      selectPage(entry, false, geometry);
       const base = `${window.location.pathname}${window.location.search}`;
       window.history.replaceState(null, "", entry.route ? `${base}#${entry.route}` : base);
     };
     navigation.request("page", go);
-  }, [activeId, navigation]);
+  }, [activeId, navigation, selectPage]);
 
   // 参与顶部 3×5 + 1×1 空间切换的页面：默认主页面（defaultPage）以及显式声明 presentation="space" 的扩展页。
   const spaceEntries = useMemo(() => {
@@ -638,7 +638,7 @@ function Shell({ pages, railActions, settings, settingsPlugins, http, navigation
           fromSpace,
           toSpace,
           direction: toIndex > fromIndex ? 1 : -1,
-          geometry: pending?.toId === activeId ? pending.geometry : undefined,
+          source: pending?.fromId === prevId && pending.toId === activeId ? pending.source : undefined,
         });
       }
     }
@@ -672,8 +672,7 @@ function Shell({ pages, railActions, settings, settingsPlugins, http, navigation
       const restore = () => window.history.replaceState(window.history.state, "", previous?.route ? `${base}#${previous.route}` : base);
       const go = () => {
         window.history.replaceState(window.history.state, "", entry.route ? `${base}#${entry.route}` : base);
-        focusAfterNavigation.current = true;
-        setActiveId(entry.id); setWithdrawn(missing); setSettingsOpen(false);
+        selectPage(entry, missing);
       };
       if (navigation.request("page", go) !== "proceeded") restore();
     };
@@ -682,7 +681,7 @@ function Shell({ pages, railActions, settings, settingsPlugins, http, navigation
     return () => {
       window.removeEventListener("hashchange", syncLocation);
     };
-  }, [activeId, defaultPage, bandEntries, sectionEntries, pluginEntries, openSettings, navigation]);
+  }, [activeId, defaultPage, bandEntries, sectionEntries, pluginEntries, openSettings, navigation, selectPage]);
 
   const onBandKeyDown = (event: KeyboardEvent<HTMLElement>): void => {
     if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;

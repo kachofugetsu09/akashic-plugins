@@ -1131,8 +1131,6 @@ export function useDesktopChatController() {
     adoptRef.current = null;
     // 置顶解析可能早于完整目录；打开已有会话不能沿用先前分组草稿的 scope。
     newChatScopeRef.current = null;
-    setNewChatGroup(null);
-    setSurface("chat");
     clearChatRoute();
     // 空白页只订阅目录，没有旧正文跟随；首次进入会话可以复用已有连接。
     // 连接健康时会话间切换也只换跟随：服务端收到新 session.follow 会先排空上一会话的订阅
@@ -1147,10 +1145,8 @@ export function useDesktopChatController() {
     stopRequestRef.current?.abort();
     messagesRequestRef.current?.abort();
     messagesRequestRef.current = null;
-    setHistoryLoading(false);
     olderMessagesRequestRef.current?.abort();
     olderMessagesRequestRef.current = null;
-    setHistoryLoadingOlder(false);
     const cached = tailCacheRef.current.get(sessionId);
     const knownHead = sessionHeadsMapRef.current.get(sessionId);
     // 本页已读取过的会话缓存（fetchedAt > 0）只要未落后超过一页，切回时直接经 WebSocket 增量 followSession 补齐，
@@ -1165,9 +1161,13 @@ export function useDesktopChatController() {
     const initialActivities = reuseReply ? cachedReply.activities : [];
     const initialAvailable = reuseReply ? cachedReply.available : null;
     replyActivitiesRef.current = initialActivities;
-    setStopPending(false);
-    setPendingSessionId(sessionId);
     const showSession = () => {
+      setNewChatGroup(null);
+      setSurface("chat");
+      setHistoryLoadingOlder(false);
+      if (cachedFollowable) setHistoryLoading(false);
+      setStopPending(false);
+      setPendingSessionId(sessionId);
       // 直达链接和消息树一起提交。提前清掉请求会让输入框短暂回到新会话首页。
       setRequestedSessionId("");
       setActiveSessionId(sessionId);
@@ -1217,10 +1217,10 @@ export function useDesktopChatController() {
     if (cached) cacheSessionTail(sessionId, { ...cached, deleted: true });
     setSessions((current) => current.filter((session) => session.key !== sessionId));
     void loadSessionsSafely();
-    void navigationPins.reload();
+    void reloadPins();
     // 删除当前会话等于离开它：回到新会话草稿；消息仍在服务端只读保留。
     if (activeSessionRef.current === sessionId) startNewChat();
-  }, [cacheSessionTail, loadSessionsSafely, navigationPins, reportError, startNewChat]);
+  }, [cacheSessionTail, loadSessionsSafely, reloadPins, reportError, startNewChat]);
 
   const restoreSession = useCallback(async (sessionId: string) => {
     if (restoringSessionIds.has(sessionId)) return;
@@ -1240,9 +1240,9 @@ export function useDesktopChatController() {
     const cached = tailCacheRef.current.get(sessionId);
     if (cached) cacheSessionTail(sessionId, { ...cached, deleted: false });
     void loadSessionsSafely();
-    void navigationPins.reload();
+    void reloadPins();
     if (activeSessionRef.current === sessionId) setActiveSessionDeleted(false);
-  }, [cacheSessionTail, loadSessionsSafely, navigationPins, reportError, restoringSessionIds]);
+  }, [cacheSessionTail, loadSessionsSafely, reloadPins, reportError, restoringSessionIds]);
 
   /** 标题覆盖：成功后本地行即时更新，再对齐目录与置顶解析；拒绝时向调用者抛出以便行内保留编辑态。 */
   const renameSession = useCallback(async (sessionId: string, title: string) => {
@@ -1255,8 +1255,8 @@ export function useDesktopChatController() {
       throw error;
     }
     void loadSessionsSafely();
-    void navigationPins.reload();
-  }, [loadSessionsSafely, navigationPins, reportError]);
+    void reloadPins();
+  }, [loadSessionsSafely, reloadPins, reportError]);
 
 
   const handleReplyMessage = useCallback((reply: TimelineReply) => {
