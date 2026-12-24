@@ -95,9 +95,7 @@ export function ChatSpaceShell({
         run();
       } else {
         const trigger = rootRef.current?.querySelector<HTMLElement>(".compact-navigation-trigger");
-        if (trigger && trigger.isConnected && trigger.getClientRects().length > 0) {
-          trigger.focus({ preventScroll: true });
-        }
+        trigger?.focus({ preventScroll: true });
       }
     }
   }, [drawer.present, pendingAfterClose]);

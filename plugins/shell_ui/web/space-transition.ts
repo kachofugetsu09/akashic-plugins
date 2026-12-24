@@ -10,7 +10,7 @@ export interface SpaceTransitionRequest {
   fromSpace: ShellSpaceItem;
   toSpace: ShellSpaceItem;
   direction: 1 | -1;
-  geometry?: ShellSpaceTransitionGeometry;
+  source?: ReturnType<typeof measureSpace>;
 }
 
 function reducedMotion(): boolean {
@@ -52,47 +52,23 @@ function createShadeLayer(): HTMLDivElement {
   return shade;
 }
 
-const CLONE_STYLE_PROPS: readonly string[] = [
-  "display", "position", "box-sizing",
-  "flex", "flex-direction", "flex-wrap", "align-items", "justify-content", "align-content", "place-items", "gap", "row-gap", "column-gap",
-  "grid-template-columns", "grid-template-rows",
-  "width", "height", "min-width", "min-height", "max-width", "max-height",
-  "padding", "margin", "border", "border-radius",
-  "background-color", "background-image", "background-size", "background-position", "background-repeat",
-  "color", "opacity",
-  "font-family", "font-size", "font-weight", "font-style", "line-height", "letter-spacing", "text-align",
-  "white-space", "overflow", "text-overflow",
-  "mask-image", "-webkit-mask-image", "mask-size", "-webkit-mask-size",
-  "mask-repeat", "-webkit-mask-repeat", "mask-position", "-webkit-mask-position",
-];
-
-function inlineComputedSubtree(source: Element, clone: Element): void {
-  if (source instanceof HTMLElement && clone instanceof HTMLElement) {
-    const cs = getComputedStyle(source);
-    for (const prop of CLONE_STYLE_PROPS) {
-      const val = cs.getPropertyValue(prop);
-      if (val) clone.style.setProperty(prop, val);
-    }
-    clone.style.pointerEvents = "none";
-    if (
-      clone.classList.contains("herdr-brand-refresh")
-      || clone.classList.contains("navigation-menu-trigger")
-    ) {
-      clone.style.visibility = "hidden";
-    }
-  } else if (source instanceof SVGElement && clone instanceof SVGElement) {
-    const cs = getComputedStyle(source);
-    clone.style.width = cs.width;
-    clone.style.height = cs.height;
-    clone.style.color = cs.color;
-    clone.style.flex = cs.flex;
-  }
-  const srcChildren = source.children;
-  const dstChildren = clone.children;
-  const count = Math.min(srcChildren.length, dstChildren.length);
-  for (let i = 0; i < count; i += 1) {
-    inlineComputedSubtree(srcChildren[i], dstChildren[i]);
-  }
+/** Read one visible page before it leaves or starts turning. */
+export function measureSpace(view: HTMLElement, otherId: string, geometry?: ShellSpaceTransitionGeometry) {
+  const sidebar = view.querySelector<HTMLElement>('[data-space-region="sidebar"]'); // boundary-ok: 公共空间区域
+  const main = view.querySelector<HTMLElement>('[data-space-region="main"]'); // boundary-ok: 公共空间区域
+  if (!sidebar || !main) return;
+  const sidebarRect = sidebar.getBoundingClientRect();
+  const mainRect = main.getBoundingClientRect();
+  if (sidebarRect.width < 140 || mainRect.width < 280) return;
+  const hero = sidebar.querySelector<HTMLElement>("[data-space-hero]"); // boundary-ok: 公共空间顶卡
+  const tile = sidebar.querySelector<HTMLElement>(`[data-space-id="${CSS.escape(otherId)}"]`) // boundary-ok: 公共空间格位
+    ?? sidebar.querySelector<HTMLElement>(".chat-space-dock__tile, .herdr-space-tile"); // boundary-ok: 兼容历史格位
+  const icon = tile?.querySelector<HTMLElement>(".chat-space-dock__icon, .herdr-space-tile-icon") ?? tile; // boundary-ok: 格位内框
+  return {
+    sidebar, main, sidebarRect, mainRect, hero, tile,
+    heroRect: geometry?.heroRect ?? hero?.getBoundingClientRect(),
+    tileRect: geometry?.tileRect ?? icon?.getBoundingClientRect(),
+  };
 }
 
 function cloneHeroNode(source: HTMLElement, width: number, height: number, extraClass = ""): HTMLDivElement {
@@ -100,8 +76,8 @@ function cloneHeroNode(source: HTMLElement, width: number, height: number, extra
   wrapper.className = `shell-space-morph-shell${extraClass ? ` ${extraClass}` : ""}`;
   wrapper.style.width = `${width}px`;
   wrapper.style.height = `${height}px`;
-  // 保留源插件的 [data-akashic-style] 或 .akashic-chat 作用域，并递归固化计算样式，
-  // 确保脱离原侧栏祖先（如 :where(.akashic-chat)）后头像/遮罩/双行排版仍 100% 像素一致、零跳变！
+  // Reuse the plugin's scoped stylesheet outside the original sidebar.
+  wrapper.inert = true;
   const styleHost = source.closest<HTMLElement>("[data-akashic-style]");
   const styleScope = styleHost?.getAttribute("data-akashic-style");
   if (styleScope) wrapper.setAttribute("data-akashic-style", styleScope);
@@ -111,7 +87,6 @@ function cloneHeroNode(source: HTMLElement, width: number, height: number, extra
     clone.classList.remove("is-space-morph-hidden");
     clone.removeAttribute("id");
     for (const el of clone.querySelectorAll("[id]")) el.removeAttribute("id");
-    inlineComputedSubtree(source, clone);
     clone.style.width = "100%";
     clone.style.height = "100%";
     clone.style.margin = "0";
@@ -134,11 +109,13 @@ function createMorphTile(iconSvg: string, width: number, height: number): HTMLDi
  * - 窄屏或侧栏收起时自动降级为单棱柱翻转，减少动态偏好下直接切换。
  */
 export function playSpaceCubeTransition(req: SpaceTransitionRequest): () => void {
-  const { stack, fromView, toView, fromSpace, toSpace, direction, geometry } = req;
+  const { stack, fromView, toView, fromSpace, toSpace, direction, source } = req;
   if (reducedMotion()) return () => {};
 
   const stackRect = stack.getBoundingClientRect();
   if (stackRect.width <= 0 || stackRect.height <= 0) return () => {};
+
+  const target = source && stackRect.width > 760 ? measureSpace(toView, fromSpace.id) : undefined;
 
   const animations: Animation[] = [];
   const hiddenNodes: HTMLElement[] = [];
@@ -158,31 +135,18 @@ export function playSpaceCubeTransition(req: SpaceTransitionRequest): () => void
   fromView.inert = true;
   toView.classList.add("is-cube-entering");
 
-  const fromSidebar = fromView.querySelector<HTMLElement>('[data-space-region="sidebar"]'); // boundary-ok: 空间双棱柱公共协议属性
-  const toSidebar = toView.querySelector<HTMLElement>('[data-space-region="sidebar"]'); // boundary-ok: 空间双棱柱公共协议属性
-  const fromMain = fromView.querySelector<HTMLElement>('[data-space-region="main"]'); // boundary-ok: 空间双棱柱公共协议属性
-  const toMain = toView.querySelector<HTMLElement>('[data-space-region="main"]'); // boundary-ok: 空间双棱柱公共协议属性
-
-  const fromSbRect = fromSidebar?.getBoundingClientRect();
-  const toSbRect = toSidebar?.getBoundingClientRect();
-  const fromMainRect = fromMain?.getBoundingClientRect();
-  const toMainRect = toMain?.getBoundingClientRect();
-
-  const canDualPrism = Boolean(
-    stackRect.width > 760
-    && fromSidebar && toSidebar && fromMain && toMain
-    && fromSbRect && toSbRect && fromMainRect && toMainRect
-    && fromSbRect.width >= 140 && toSbRect.width >= 140
-    && fromMainRect.width >= 280 && toMainRect.width >= 280,
-  );
-
   const timing: KeyframeAnimationOptions = {
     duration: PRISM_DURATION_MS,
     easing: PRISM_EASING,
     fill: "both",
   };
 
-  if (canDualPrism && fromSidebar && toSidebar && fromMain && toMain && fromSbRect && fromMainRect) {
+  if (source && target) {
+    const { sidebar: fromSidebar, main: fromMain, sidebarRect: fromSbRect, mainRect: fromMainRect,
+      hero: fromHeroEl, tile: fromTileEl, heroRect, tileRect } = source;
+    const { sidebar: toSidebar, main: toMain, sidebarRect: toSbRect, hero: toHeroEl, tile: toTileEl } = target;
+    const dstHeroRect = target.heroRect ?? heroRect;
+    const dstTileRect = target.tileRect ?? tileRect;
     stack.classList.add("is-dual-prism-turning");
     const sbW = Math.round(fromSbRect.width);
     const mainW = Math.round(fromMainRect.width);
@@ -196,22 +160,6 @@ export function playSpaceCubeTransition(req: SpaceTransitionRequest): () => void
     const sbInDeg = -sbOutDeg;
     const mainOutDeg = -sbOutDeg;
     const mainInDeg = -mainOutDeg;
-
-    // 必须在启动 3D 旋转动画之前量取两面侧边栏顶卡与 1×1 格位内框（42×28）的真实屏幕坐标，
-    // 否则入场侧栏已处于 ±90° 侧身状态，getBoundingClientRect() 会塌成 0 宽；同时两侧统一量取内框，避免 48×44 ↔ 42×28 图标跳变。
-    const fromHeroEl = fromSidebar.querySelector<HTMLElement>("[data-space-hero]"); // boundary-ok: 空间双棱柱公共协议属性
-    const toHeroEl = toSidebar.querySelector<HTMLElement>("[data-space-hero]"); // boundary-ok: 空间双棱柱公共协议属性
-    const fromTileEl = fromSidebar.querySelector<HTMLElement>(`[data-space-id="${CSS.escape(toSpace.id)}"]`) // boundary-ok: 空间双棱柱公共协议属性
-      ?? fromSidebar.querySelector<HTMLElement>(".chat-space-dock__tile, .herdr-space-tile"); // boundary-ok: 兼容历史空间格位节点
-    const toTileEl = toSidebar.querySelector<HTMLElement>(`[data-space-id="${CSS.escape(fromSpace.id)}"]`) // boundary-ok: 空间双棱柱公共协议属性
-      ?? toSidebar.querySelector<HTMLElement>(".chat-space-dock__tile, .herdr-space-tile"); // boundary-ok: 兼容历史空间格位节点
-    const fromTileBox = fromTileEl?.querySelector<HTMLElement>(".chat-space-dock__icon, .herdr-space-tile-icon") ?? fromTileEl; // boundary-ok: 统一量取 1x1 格位内框防跳变
-    const toTileBox = toTileEl?.querySelector<HTMLElement>(".chat-space-dock__icon, .herdr-space-tile-icon") ?? toTileEl; // boundary-ok: 统一量取 1x1 格位内框防跳变
-
-    const heroRect = geometry?.heroRect ?? fromHeroEl?.getBoundingClientRect();
-    const tileRect = geometry?.tileRect ?? fromTileBox?.getBoundingClientRect();
-    const dstHeroRect = toHeroEl?.getBoundingClientRect() ?? heroRect;
-    const dstTileRect = toTileBox?.getBoundingClientRect() ?? tileRect;
 
     for (const face of [fromSidebar, toSidebar, fromMain, toMain]) {
       face.classList.add("is-prism-face");
@@ -287,7 +235,6 @@ export function playSpaceCubeTransition(req: SpaceTransitionRequest): () => void
       && dstHeroRect.width > 0 && dstHeroRect.height > 0
       && dstTileRect.width > 0 && dstTileRect.height > 0
     ) {
-      // 必须在 hideEl() 隐藏原节点之前克隆，避免 getComputedStyle 读到 visibility:hidden！
       const outShrinkCard = fromHeroEl
         ? cloneHeroNode(fromHeroEl, heroRect.width, heroRect.height, "is-shrinking")
         : createMorphTile(fromSpace.iconSvg, heroRect.width, heroRect.height);
@@ -310,8 +257,8 @@ export function playSpaceCubeTransition(req: SpaceTransitionRequest): () => void
       const tx = tileRect.left - fromSbRect.left;
       const ty = tileRect.top - fromSbRect.top;
 
-      const dstBaseX = toSbRect?.left ?? fromSbRect.left;
-      const dstBaseY = toSbRect?.top ?? fromSbRect.top;
+      const dstBaseX = toSbRect.left;
+      const dstBaseY = toSbRect.top;
       const dhx = dstHeroRect.left - dstBaseX;
       const dhy = dstHeroRect.top - dstBaseY;
       const dtx = dstTileRect.left - dstBaseX;

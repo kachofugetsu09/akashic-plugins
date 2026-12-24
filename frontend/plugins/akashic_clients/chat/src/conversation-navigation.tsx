@@ -423,7 +423,7 @@ export const ConversationSessionRow = memo(function ConversationSessionRow({ ses
     {body}
   </NavigationRowMenu>;
 }, (prev, next) => sameSessionView(prev.session, next.session)
-  && prev.pendingSessionId === next.pendingSessionId
+  && (prev.pendingSessionId === prev.session.id) === (next.pendingSessionId === next.session.id)
   && prev.onActivate === next.onActivate
   && prev.onPrefetch === next.onPrefetch
   && prev.actions === next.actions

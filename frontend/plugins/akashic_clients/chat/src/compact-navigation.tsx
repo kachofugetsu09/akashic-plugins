@@ -1,5 +1,5 @@
 import { Menu } from "lucide-react";
-import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { memo, startTransition, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useAssistantName } from "./assistant-name";
 import { Dialog, DialogContent, DialogTitle } from "./components/ui/dialog";
 import { useExitPresence } from "./presence";
@@ -10,10 +10,6 @@ import type { DestinationForm } from "@akashic/chat-ui-v1";
 import { reportShellOverlay } from "./shell-rail-actions";
 import { chatLayout, subscribeChatLayout } from "./chat-layout";
 import { useSidebarPanelAlert } from "./sidebar-panels";
-
-// 与 styles.css 紧凑外壳媒体块同一条件：不再满足时常驻侧栏回来，抽屉没有存在的理由。
-
-const shown = (element: HTMLElement | null): element is HTMLElement => element !== null && element.isConnected && element.getClientRects().length > 0;
 
 // 窄屏抽屉首帧只同步挂载首屏可见范围及少量余量，其余会话接近尾部再追加（#2239）。
 const COMPACT_INITIAL_SESSION_ROWS = 20;
@@ -77,8 +73,15 @@ export const CompactNavigation = memo(function CompactNavigation(props: DesktopS
     setOpen(false);
   }, []);
   const overlayOpen = open || formRequest !== null || destinationForm !== null;
-  // 关闭后回到打开前的位置：点按钮打开时是按钮。
-  const returnFocus = useRef<HTMLElement | null>(null);
+  // Preload during dismissal. The controller shares the request with activation.
+  const { onPrefetchSession, onSelectSession } = props;
+  const selectSession = useCallback((sessionId: string) => {
+    setOpen(false);
+    onPrefetchSession?.(sessionId);
+    window.requestAnimationFrame(() => {
+      if (triggerRef.current) startTransition(() => onSelectSession(sessionId));
+    });
+  }, [onPrefetchSession, onSelectSession]);
   // 必要 effect：平板旋转、分屏拖宽时视口离开紧凑断点，抽屉藏了但模态遮罩还压着整页，必须跟着关掉。
   useEffect(() => {
     if (!open) return;
@@ -105,19 +108,18 @@ export const CompactNavigation = memo(function CompactNavigation(props: DesktopS
     } : undefined}
     destination={props.destination ? { ...props.destination, open: (sessionId) => closeThen(() => props.destination?.open(sessionId)) } : undefined}
     onOpenDestinationForm={(form) => afterClose(() => setDestinationForm(form))}
-    onSelectSession={(sessionId) => closeThen(() => props.onSelectSession(sessionId))}
+    onSelectSession={selectSession}
     onNewChat={() => closeThen(props.onNewChat)}
     onOpenPanels={afterClose}
     onRailAction={afterClose}
-  />, [props, navigationGroups, closeThen, afterClose]);
+  />, [props, navigationGroups, closeThen, afterClose, selectSession]);
 
   return <>
     <button ref={triggerRef} className="compact-navigation-trigger" type="button" data-alert={panelAlert || undefined}
       aria-expanded={floating ? railOpen : open}
       aria-label={panelAlert ? "打开导航，插件面板有提醒" : "打开导航"} onClick={() => {
       if (floating) { setRailOpen(!railOpen); return; }
-      returnFocus.current = triggerRef.current;
-      setOpen(true);
+      startTransition(() => setOpen(true));
     }}>
       <Menu aria-hidden="true" size={20} />
     </button>
@@ -136,7 +138,7 @@ export const CompactNavigation = memo(function CompactNavigation(props: DesktopS
           // 同步 focus() 会在 Radix 刚改完 DOM/aria-hidden 时强制全页样式与布局重算；
           // 延后到下一帧（布局已自然完成）聚焦，既保留无障碍焦点又不阻塞点击当帧（#2239）。
           window.requestAnimationFrame(() => {
-            if (!dialog?.isConnected) return;
+            if (!dialog?.isConnected || dialog.inert) return;
             (dialog.querySelector<HTMLElement>(".chat-sidebar__new") ?? dialog).focus({ preventScroll: true });
           });
         }}
@@ -150,11 +152,12 @@ export const CompactNavigation = memo(function CompactNavigation(props: DesktopS
             actionAfterClose.current();
             actionAfterClose.current = null;
           } else {
-            // 打开期间拉宽离开紧凑断点时原目标可能已隐藏：依次退到打开按钮、输入框。
-            const composer = document.querySelector<HTMLElement>(".chat-main .composer textarea");
-            [returnFocus.current, triggerRef.current, composer].find(shown)?.focus({ preventScroll: true });
+            const trigger = triggerRef.current;
+            trigger?.focus({ preventScroll: true });
+            if (document.activeElement !== trigger) {
+              document.querySelector<HTMLElement>(".chat-main .composer textarea")?.focus({ preventScroll: true });
+            }
           }
-          returnFocus.current = null;
         }}
       >
         <DialogTitle className="sr-only">{assistantName} 导航</DialogTitle>

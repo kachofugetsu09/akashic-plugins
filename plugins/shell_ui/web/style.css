@@ -112,6 +112,11 @@
     overscroll-behavior: contain;
   }
 
+  /* boundary-ok: Skip the composer blur shadow only during a space tile press, before the prism starts. */
+  .shell-view:has([data-space-id]:active) .composer {
+    transition: none;
+  }
+
   /* 空间页双反旋 3D 棱柱舞台与棱面贴合 3×5⇄1×1 互换（纯合成线程 transform/opacity）。 */
   .shell-view-stack.is-cube-turning {
     background: color-mix(in oklab, var(--ak-ink-primary) 6%, var(--ak-paper-sheet));
@@ -212,6 +217,17 @@
     transform-origin: top left;
     backface-visibility: hidden;
     will-change: transform, opacity;
+  }
+
+  /* boundary-ok: Cloned toolbar controls stay out of the shared card. */
+  .shell-space-morph-shell :is(.herdr-brand-refresh, .navigation-menu-trigger) {
+    visibility: hidden;
+  }
+
+  /* boundary-ok: Restore the public hero border outside the toolbar containing the dock. */
+  .shell-space-morph-shell > [data-space-hero] {
+    border: 1px solid var(--ak-rule-subtle);
+    border-radius: var(--ak-radius-md);
   }
 
   .shell-space-morph-tile {
