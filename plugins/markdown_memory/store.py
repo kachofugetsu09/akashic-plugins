@@ -85,9 +85,10 @@ class MarkdownProfileStore:
         return result
 
     # 一次提炼可见的文件：两份档案、全局主题与当前 scope 文件夹。
-    def workspace(self, scope: str | None) -> Workspace:
+    def workspace(self, scope: str | None, *, topics_only: bool = False) -> Workspace:
         folders = self.folders()
-        names = [MEMORY, SELF, *(f"{TOPICS}/{path.name}" for path in sorted((self.root / TOPICS).glob("*.md")))]
+        names = [] if topics_only else [MEMORY, SELF]
+        names.extend(f"{TOPICS}/{path.name}" for path in sorted((self.root / TOPICS).glob("*.md")))
         folder = next((name for name, key in folders.items() if key == scope), None)
         if folder is not None:
             names += [f"{TOPICS}/{folder}/{path.name}" for path in sorted((self.root / TOPICS / folder).glob("*.md"))]

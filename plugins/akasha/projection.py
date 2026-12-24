@@ -5,17 +5,18 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 import hashlib
 import json
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from plugins.ledger.contract import MessageCatalog
 from plugins.ledger.contract import Input, Message, Output, encode_body
-import numpy as np
 
 from .domain.model import Turn, TurnFeedback
 from .infrastructure.consumption import Applied
 from .infrastructure.lexical import Terms, terms as lexical_terms
 from ._boundaries import Turn as ProjectedTurn, TurnProjection
 
+if TYPE_CHECKING:
+    import numpy as np
 
 type CausalKey = tuple[datetime, str, int, str]
 
@@ -209,6 +210,7 @@ def fixed_vector(message: Message, embeddings: EmbeddingRecords, model: str, dim
     values = embeddings.read(message, model=model, dimension=dimension)
     if values is None:
         raise ValueError(f"学习消息缺少固定 embedding: {message.message_id}")
+    from .domain.numeric import np
     return np.asarray(values, dtype=np.float32)
 
 
@@ -222,6 +224,7 @@ def input_features(
                for message, value in zip(inputs, values, strict=False) if value.strip()]
     dense = None if not vectors else vectors[0]
     if len(inputs) > 1 and vectors:
+        from .domain.numeric import np
         mean = np.mean(np.stack(vectors), axis=0)
         norm = float(np.linalg.norm(mean))
         dense = mean / norm if norm > 0.0 else None

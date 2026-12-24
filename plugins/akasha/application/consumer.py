@@ -21,7 +21,6 @@ from core.common.file_io import shield_until_done
 from plugins.ledger.contract import Bindings
 from plugins.ledger.contract import EmbeddingRecords, MessageCatalog, MessageEmbeddings, Message, Input
 
-from ..domain.features import BurstAwareFeaturePool
 from ..domain.model import (
     ContextState,
     EmbeddingSpaceMismatchError,
@@ -32,10 +31,9 @@ from ..domain.model import (
 from ..infrastructure.consumption import Applied, Consumption, Skipped
 from ..infrastructure.lease import WriterLease
 from ..infrastructure.lexical import TermCache, Terms, terms as lexical_terms
-from ..infrastructure.persistence import load_consumption, load_memory_state, write_memory_database
-from .cycle import MemoryCycle
 
 if TYPE_CHECKING:
+    from .cycle import MemoryCycle
     from ..projection import Sample, SessionCursor
     from ..learning import Learning, LearningConfig
 
@@ -114,6 +112,10 @@ class MessageConsumer:
         self, path: Path, *, turns: list[Turn], state: Consumption, config: MemoryConfig,
         deferred_publish: bool = False,
     ):
+        from ..domain.features import BurstAwareFeaturePool
+        from ..infrastructure.persistence import load_consumption, load_memory_state, write_memory_database
+        from .cycle import MemoryCycle
+
         state.check_turns(turns)
         self.path = path
         self.state = state
@@ -202,6 +204,7 @@ class MessageConsumer:
             heads = catalog.snapshot_heads().items() if cutover else ()
             state = Consumption(cutover_heads=tuple(sorted(heads)))
             return await cls.create(path, turns=[], state=state, config=config)
+        from ..infrastructure.persistence import load_consumption
         state = await run_memory_job(partial(load_consumption, path))
         if state is None:
             raise MemoryRebuildRequiredError("学习图缺少当前消费出处，需要显式重建")
@@ -444,6 +447,7 @@ class MessageConsumer:
         cycle = self.cycle
         if cycle.context is None:
             raise RuntimeError("已学习图缺少 context")
+        from ..infrastructure.persistence import write_memory_database
         digest = write_memory_database(
             self.path, turns=cycle.turns, graph=cycle.graph, events=cycle.events,
             evidence=cycle.evidence, captures=[], context=cycle.context,
@@ -519,6 +523,7 @@ class MessageConsumer:
             raise
         self.state = state
         if cycle.feature_pool is None:
+            from ..domain.features import BurstAwareFeaturePool
             cycle.feature_pool = BurstAwareFeaturePool(cycle.turns, appendable=True)
         return True
 

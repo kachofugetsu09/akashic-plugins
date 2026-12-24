@@ -7,7 +7,7 @@ import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from core.common.file_io import shield_until_done
 from plugins.ledger.contract import Bindings
@@ -17,12 +17,14 @@ from plugins.ledger.contract import is_user_input
 
 from .application.consumer import MessageConsumer, run_memory_job
 from .learning import AKASHA_LEARNING, Learning, LearningConfig
-from .application.cycle import MemoryCycle
 from .infrastructure.consumption import Consumption
 from .projection import input_features
 from .contract import ContextSource, Recall
 from .recalls import RECALL_HEADER_BYTES, RecallRecords, context_identity, query_memory, render_materials
 from .recall_tool import FetchedMessages, RecallReference, tool_references
+
+if TYPE_CHECKING:
+    from .application.cycle import MemoryCycle
 
 MaterialData = Mapping[str, object]
 logger = logging.getLogger(__name__)

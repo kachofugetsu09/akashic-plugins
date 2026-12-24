@@ -1,7 +1,6 @@
 """从消息学习；模型未配置时保持可见的记忆不可用状态。"""
 from __future__ import annotations
 
-from plugins.models.contract import ModelError
 import asyncio
 import json
 import logging
@@ -11,7 +10,7 @@ from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from time import monotonic
-from typing import Literal, Self, cast
+from typing import TYPE_CHECKING, Literal, Self, cast
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -19,62 +18,17 @@ from agent.plugin_composition import RUNTIME_STARTED, HealthHandle, RUNTIME_STOP
 from agent.plugin_composition.host import HOST_INFO
 from core.common.diagnostic_log import log_event
 from plugins.akasha.contract import EMBEDDING_MEMORY_PLUGIN
-from plugins.models.contract import EMBEDDINGS
-from plugins.ui.contract import (
-    UI_SLOTS,
-    Configuration,
-    hidden_part,
-    part_display_key,
-    PluginUiDefinition,
-    PluginUiRpcInvalidRequest,
-)
-from plugins.ledger.contract import BINDINGS
-from plugins.commands.contract import (
-    COMMANDS,
-    CommandDefinition,
-    CommandInvocation,
-    CommandResult,
-)
-from plugins.ledger.contract import (
-    MESSAGE_CATALOG,
-    MESSAGE_EMBEDDINGS,
-    OWNER_STATE,
-)
-from plugins.models.contract import (
-    DriverUnavailableError,
-    ModelUnavailableError,
-    SavedEmbedding,
-)
-from plugins.ui.contract import UI
-from plugins.ledger.contract import Message
-from plugins.ledger.contract import DIALOGUE_SOURCES
-from plugins.context.contract import (
-    MATERIALS_V4 as MATERIALS,
-)
+from plugins.ledger.contract import BINDINGS, DIALOGUE_SOURCES, MESSAGE_CATALOG, MESSAGE_EMBEDDINGS, OWNER_STATE, Message
 
-from ._boundaries import (
-    CONTENT,
-    TOOLS,
-    TURN_PROJECTION,
-    ContentCapability,
-    ToolCatalog,
-)
-from .application.consumer import MessageConsumer
-from .application.rebuild import manifest_json, rebuild_from_catalog
-from .application.snapshot import read_memory
+if TYPE_CHECKING:
+    from plugins.ui.contract import Configuration
+    from .application.cycle import MemoryCycle
+
 from .config import AkashaConfig, resolve_memory_path
 from .domain.model import EmbeddingSpaceMismatchError, MemoryRebuildRequiredError
-from .application.cycle import MemoryCycle
 from .infrastructure.consumption import Consumption, load_message_nodes, load_message_sessions
-from .inspector import RecallInspector
-from .interest import SEMANTIC_INTEREST, Embed, SemanticInterest
-from .operations import register_operations
-from .learning import AKASHA_LEARNING, Learning, LearningConfig
-from .recall_tool import FetchArguments, FetchTool, RecallArguments, RecallTool, check_fetch, check_recall
+from .contract import AKASHA_RECORDS_VIEW, SEMANTIC_INTEREST
 from .recalls import RecallRecords, RecallRecordsRead
-from .contract import AKASHA_RECORDS_VIEW
-from .runtime import MessageMemory, prepare_materials
-from .tools import FeedbackArguments, FeedbackTool, check_feedback
 from .scopes import DEFAULT_GRAPH, LEARN_POLICIES, LearnPolicy, MemoryDisabled, PolicyLocked, ScopePolicies, ensure_graph_directory, graph_path
 
 logger = logging.getLogger(__name__)
@@ -117,10 +71,6 @@ workspace_roots = ("memory",)
 MaterialData = Mapping[str, object]
 
 
-function_inject = (TURN_PROJECTION, CONTENT, MATERIALS, TOOLS, EMBEDDINGS,
-          BINDINGS, MESSAGE_CATALOG, MESSAGE_EMBEDDINGS, OWNER_STATE, COMMANDS, HOST_INFO)
-
-
 class Config(BaseModel):
     """同名旧配置由 Manager 一次读取并归档，再转换为现有 Akasha 配置。"""
 
@@ -157,6 +107,8 @@ class RecallBinding(BaseModel):
 
 
 async def _register_ui(ctx: Context, settings_key: ServiceKey[Configuration]) -> None:
+    from plugins.ui.contract import UI
+
     await ctx.require(UI).register(
         ctx, web="web_module.js",
         configuration_key=settings_key,
@@ -170,6 +122,21 @@ async def _register_ui(ctx: Context, settings_key: ServiceKey[Configuration]) ->
 
 async def run(ctx: Context, interest: Interest) -> None:
     """注册纯学习规则和延迟工具；正式启动事件才取得唯一学习 writer。"""
+    from plugins.commands.contract import COMMANDS, CommandDefinition, CommandInvocation, CommandResult
+    from plugins.context.contract import MATERIALS_V4 as MATERIALS
+    from plugins.models.contract import EMBEDDINGS, DriverUnavailableError, ModelError, ModelUnavailableError, SavedEmbedding
+    from plugins.ui.contract import UI_SLOTS, hidden_part, part_display_key, PluginUiDefinition, PluginUiRpcInvalidRequest
+    from ._boundaries import CONTENT, TOOLS, TURN_PROJECTION, ContentCapability, ToolCatalog
+    from .application.consumer import MessageConsumer
+    from .application.snapshot import read_memory
+    from .inspector import RecallInspector
+    from .interest import Embed, SemanticInterest
+    from .operations import register_operations
+    from .learning import AKASHA_LEARNING, Learning, LearningConfig
+    from .recall_tool import FetchArguments, FetchTool, RecallArguments, RecallTool, check_fetch, check_recall
+    from .runtime import MessageMemory, prepare_materials
+    from .tools import FeedbackArguments, FeedbackTool, check_feedback
+
     config = Config.model_validate(ctx.config)
     if config.enabled is not True:
         return
@@ -678,6 +645,7 @@ async def run(ctx: Context, interest: Interest) -> None:
         nonlocal memory_rule, rebuild_fallback_logged
         # 1. 先确认 embedding 空间可用，避免无谓地停掉在线学习。
         identity, rule, model_id = select_learning()
+        from .application.rebuild import manifest_json, rebuild_from_catalog
         async with rebuild_lock:
             graphs_ready.clear()
             try:
@@ -859,7 +827,16 @@ class Interest:
 
 async def apply(ctx: Context) -> None:
     """关闭运算仍保留配置、兴趣状态及只读历史入口。"""
+    from plugins.commands.contract import COMMANDS
+    from plugins.context.contract import MATERIALS_V4 as MATERIALS
+    from plugins.models.contract import EMBEDDINGS
+    from plugins.ui.contract import UI
+    from ._boundaries import CONTENT, TOOLS, TURN_PROJECTION
     from .settings import mount, SETTINGS
+
+    function_inject = (TURN_PROJECTION, CONTENT, MATERIALS, TOOLS, EMBEDDINGS,
+              BINDINGS, MESSAGE_CATALOG, MESSAGE_EMBEDDINGS, OWNER_STATE, COMMANDS, HOST_INFO)
+
     config = Config.model_validate(ctx.config)
     interest = Interest(config.enabled)
     await ctx.provide(SEMANTIC_INTEREST, interest)
