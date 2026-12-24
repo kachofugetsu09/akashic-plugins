@@ -53,18 +53,15 @@ class Config(BaseModel):
     sources: tuple[str, ...] = Field(default=("conversation",), min_length=1)
 
 
-def origin(
+def _visible_origin(
     reader: MessageReader,
     message: Message,
-    sources: tuple[str, ...],
     *,
     check_origin: OriginCheck | None = None,
 ) -> tuple[str, str] | None:
     """默认回复发往其消息前缀中最后一次同来源输入；后来消息不改变旧目的地。"""
-    if reader.attributes.visibility == "internal":
-        return None
     body = message.body
-    if (message.source not in sources or not isinstance(body, Output) or body.finish != "complete"
+    if (not isinstance(body, Output) or body.finish != "complete"
             or any(isinstance(part, ToolCall) for part in body.parts)):
         return None
     visible = any(isinstance(part, ContentPart) and (
@@ -194,8 +191,11 @@ async def apply(ctx: Context) -> None:
     def select(reader: MessageReader, message: Message) -> tuple[Mapping[str, object], ...] | None:
         if message.author == "delivery" or message.source not in config.sources or reader.attributes.visibility == "internal":
             return None
+        return select_visible(reader, message)
+
+    def select_visible(reader: MessageReader, message: Message) -> tuple[Mapping[str, object], ...]:
         try:
-            route = origin(reader, message, config.sources, check_origin=origin_check)
+            route = _visible_origin(reader, message, check_origin=origin_check)
         except ValueError as error:
             raise RouteError(f"输入渠道无效: {error}") from error
         if route is None:
@@ -208,10 +208,15 @@ async def apply(ctx: Context) -> None:
         return ({"name": name, "binding_id": binding, "address": address},)
 
     class ReplyCompletion:
-        def activity(self, reader: MessageReader, source: str) -> AbstractContextManager[None]:
+        def activity(
+            self, reader: MessageReader, source: str, *, through_seq: int | None = None,
+        ) -> AbstractContextManager[None]:
             try:
-                route = (input_origin(reader, source, through_seq=reader.head(), check_origin=origin_check)
-                         if source in config.sources and reader.attributes.visibility != "internal" else None)
+                if source not in config.sources or reader.attributes.visibility == "internal":
+                    return nullcontext()
+                if through_seq is None:
+                    through_seq = reader.head()
+                route = input_origin(reader, source, through_seq=through_seq, check_origin=origin_check)
             except ValueError:
                 # No target can be held; select records the route failure once a reply exists.
                 return nullcontext()
@@ -228,22 +233,27 @@ async def apply(ctx: Context) -> None:
             """完成后固定选路并独立启动发送，新 Input 不取得旧发送的取消权。"""
             head = reader.head()
             delivery = current_delivery()
-            with self.activity(reader, source):
+            with self.activity(reader, source, through_seq=head):
                 try:
                     yield
                 finally:
-                    for message in reader.snapshot(after_seq=head):
+                    # 短尾段只读一次；满页时重新取得完整快照，避免跨页混用不同读面。
+                    messages = reader.read(after_seq=head, limit=100)
+                    if len(messages) == 100:
+                        messages = reader.snapshot(after_seq=head)
+                    for message in messages:
                         if (message.source != source or source not in config.sources
-                                or reader.attributes.visibility == "internal"
-                                or not isinstance(message.body, Output) or message.body.finish != "complete"):
+                                or not isinstance(message.body, Output) or message.body.finish != "complete"
+                                or reader.attributes.visibility == "internal"):
                             continue
                         try:
                             if delivery.selection(message.message_id) is None:
                                 async with ctx.runtime_scope():
-                                    sinks = select(reader, message)
+                                    if message.author == "delivery":
+                                        continue
+                                    sinks = select_visible(reader, message)
                             else:
                                 sinks = ()
-                            assert sinks is not None
                             selected = await delivery.prepare_async(reader, message, sinks, passive=True)
                             for sink in selected.sinks:
                                 permit = None if child_permit is None else child_permit()

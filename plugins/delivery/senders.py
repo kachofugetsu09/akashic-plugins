@@ -3,10 +3,12 @@ from __future__ import annotations
 from collections.abc import AsyncGenerator, Callable, Mapping
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import asdict, dataclass
+from typing import cast
 
 from pydantic import BaseModel, ConfigDict
 
 from agent.plugin_composition import Context, Effect, FiberState
+from core.common.frozen_json import freeze_json
 from plugins.ledger.contract import Bindings
 from plugins.ledger.contract import Message
 from plugins.delivery.contract import (
@@ -32,6 +34,7 @@ class _Registration:
     context: Context
     descriptor: SenderDefinition
     open: Open
+    metadata: Mapping[str, object]
 
 
 class _SenderView:
@@ -90,7 +93,8 @@ class Senders:
         def setup() -> Callable[[], None]:
             if name in self._registrations:
                 raise ValueError(f"发送 adapter 重复: {name}")
-            self._registrations[name] = _Registration(ctx, descriptor, open)
+            metadata = cast(Mapping[str, object], freeze_json(asdict(descriptor)))
+            self._registrations[name] = _Registration(ctx, descriptor, open, metadata)
 
             def cleanup() -> None:
                 del self._registrations[name]
@@ -137,10 +141,10 @@ class Senders:
         return tuple(rows[name] for name in sorted(rows))
 
     def bind(self, name: str, bindings: Bindings) -> str:
+        """注册只固定描述，动态贡献者和归档身份由账本一次核定。"""
         registration = self._registrations[name]
         return bindings.bind(
-            DELIVERY_SENDERS, asdict(registration.descriptor),
-            contributors=(registration.context,),
+            DELIVERY_SENDERS, registration.metadata, contributors=(registration.context,),
         )
 
     def bind_all(self, bindings: Bindings) -> Mapping[str, str]:

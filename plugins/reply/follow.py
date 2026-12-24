@@ -363,11 +363,12 @@ class _Follower:
             session_ids = changed_sessions
         for session_id in sorted(session_ids):
             reader = self._catalog.reader(session_id)
-            present = reader.source_names()
+            # 只有一个候选时，来源 head 同时回答是否存在，省去全来源枚举。
+            present = reader.source_names() if len(current_sources) > 1 else None
             session_changed = session_id in changed_sessions
             for source in current_sources.values():
                 source_name = source.name
-                if source_name not in present:
+                if present is not None and source_name not in present:
                     continue
                 identity_changed = source_name in current_identity_changes
                 if checked is None:
@@ -379,6 +380,8 @@ class _Follower:
                 if not due:
                     continue
                 source_head = reader.head(source=source_name)
+                if source_head < 0:
+                    continue
                 key = (session_id, source_name)
                 if identity_changed or self._observed_source_heads.get(key) != source_head:
                     self._observed_source_heads[key] = source_head
@@ -546,8 +549,10 @@ class _Follower:
                 # 先清事件再读日志：读之后才提交的消息会再次唤醒，不会漏掉。
                 wake.event.clear()
                 notified = asyncio.create_task(wake.event.wait())
+                # 终态和后续输入至少占两条 seq。更新的提交会再次唤醒此 lane。
                 if (
                     self._still_current(wake, source)
+                    and self._observed_source_heads[session_id, source.name] > admission_boundary + 1
                     and await self._terminal_committed(session_id, source.name, admission_boundary)
                     and self._still_current(wake, source)
                 ):
