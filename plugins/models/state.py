@@ -756,7 +756,7 @@ class _SelectedChat:
     effort: str | None
 
 
-@dataclass(slots=True)
+@dataclass(slots=True, eq=False)
 class _ConnectionHolder:
     registration: _DriverRegistration
     connection: StoredConnection
@@ -766,13 +766,13 @@ class _ConnectionHolder:
 
 
 class _DriverPool:
-    """每个 Root 最多保留 16 个空闲连接；执行期间独占，探测连接不入池。"""
+    """按归还顺序保留空闲连接，每个 ID 最多 4 条，整个 Root 最多 16 条。"""
 
     def __init__(self, registrations: Mapping[str, _DriverRegistration]) -> None:
         self._registrations = registrations
-        self._idle: dict[str, _ConnectionHolder] = {}
+        self._idle: list[_ConnectionHolder] = []
+        self._slots: dict[str, list[_ConnectionHolder]] = {}
         self.revision = -1
-        self._borrowed: set[str] = set()
 
     async def advance(self, revision: int) -> None:
         """旧的冻结快照仍能执行，但不能让池退回旧版本。"""
@@ -782,8 +782,9 @@ class _DriverPool:
 
     async def drain(self, registration: _DriverRegistration | None = None) -> None:
         """先同步移出全部目标，再逐个等待所属 Fiber 的关闭 Effect。"""
-        retired = [self._idle.pop(key) for key, item in tuple(self._idle.items())
-                   if registration is None or item.registration is registration]
+        retired = [item for item in self._idle if registration is None or item.registration is registration]
+        for item in retired:
+            self._idle.remove(item)
         errors: list[BaseException] = []
         for item in retired:
             try:
@@ -799,42 +800,48 @@ class _DriverPool:
         key = connection.connection_id
         if revision is not None:
             await self.advance(revision)
-            # 一个连接只有一个常驻名额。并发借用走独立的短连接，不共享 Cookie。
-            if key in self._borrowed or revision != self.revision:
+            # 1. 同一 ID 的常驻槽包含借出和空闲两种状态，旧代未排空时只开短连接。
+            slots = self._slots.get(key, [])
+            if (revision != self.revision or any(
+                item.revision != revision or item.registration is not registration
+                or item.connection != connection for item in slots
+            )):
                 revision = None
-            elif key in self._idle:
-                cached = self._idle.pop(key)
-                if cached.registration is registration and cached.connection == connection:
-                    self._borrowed.add(key)
-                    return cached
-                await cached.effect.aclose()
-                revision = None
+            else:
+                for item in reversed(self._idle):
+                    if item.connection.connection_id == key:
+                        self._idle.remove(item)
+                        return item
+                # 2. 第五条在借出时已确定为短连接，无论归还顺序都不会占用常驻槽。
+                if len(slots) >= 4:
+                    revision = None
         holder = _ConnectionHolder(registration, connection, revision)
 
         async def close() -> None:
-            if self._idle.get(key) is holder:
-                del self._idle[key]
+            if holder in self._idle:
+                self._idle.remove(holder)
             if holder.driver is not None and holder.driver.close is not None:
                 await holder.driver.close()
+            if holder.revision is not None:
+                self._slots[key].remove(holder)
+                if not self._slots[key]:
+                    del self._slots[key]
 
         holder.effect = await registration.context.effect(lambda: close, label=f"model-connection:{key}")
         if revision is not None:
-            self._borrowed.add(key)
+            self._slots.setdefault(key, []).append(holder)
         return holder
 
     async def release(self, holder: _ConnectionHolder, reusable: bool) -> None:
-        """并发归还只留一条，超出容量淘汰最早归还的连接。"""
-        key = holder.connection.connection_id
-        if holder.revision is not None:
-            self._borrowed.remove(key)
+        """先移出超限的最早归还者，再等待关闭，避免异步清理期间被借出。"""
         if (not reusable or holder.driver is None or holder.revision != self.revision
                 or self._registrations.get(holder.connection.driver_id) is not holder.registration
                 or holder.registration.context.fiber.state is not FiberState.ACTIVE):
             await holder.effect.aclose()
             return
-        self._idle[key] = holder
+        self._idle.append(holder)
         if len(self._idle) > 16:
-            await self._idle.pop(next(iter(self._idle))).effect.aclose()
+            await self._idle.pop(0).effect.aclose()
 
 
 class _DriverScope:
