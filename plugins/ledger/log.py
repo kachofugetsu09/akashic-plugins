@@ -931,7 +931,7 @@ class MessageLog:
         if not isinstance(binding_id, str) or not binding_id:
             raise ValueError("资源身份不能为空")
         payload = json.dumps(
-            json_value(freeze_json(descriptor)),
+            freeze_json(descriptor),
             ensure_ascii=False,
             sort_keys=True,
             allow_nan=False,
@@ -1306,6 +1306,8 @@ class _MessagePrefix:
         self.after = after
         self.messages: list[Message] = []
         self.seqs: list[int] = []
+        # 本地追加对象的字段顺序可能不同于落盘 JSON。普通 scan 只复用 SQL 解码的连续段。
+        self.sql_end = after
 
 
 class MessageReader:
@@ -1348,6 +1350,7 @@ class MessageReader:
                 elif (start := bisect_right(prefix.seqs, after_seq)) > _VIEW_REBASE_MESSAGES:
                     # 旧快照仍持有原前缀；新前缀只引用窗口段的已解码消息。
                     rebased = _MessagePrefix(self._session_id, revision, after_seq)
+                    rebased.sql_end = max(after_seq, prefix.sql_end)
                     rebased.messages.extend(prefix.messages[start:])
                     rebased.seqs.extend(prefix.seqs[start:])
                     prefix = rebased
@@ -1360,6 +1363,8 @@ class MessageReader:
                 # 4. 扫描期间提交方可能已接上一段连续尾部，只补仍缺的部分。
                 end = prefix.seqs[-1] if prefix.seqs else -1
                 missing = [message for message in tail if message.seq > end]
+                if missing and end <= prefix.sql_end:
+                    prefix.sql_end = missing[-1].seq
                 prefix.messages.extend(missing)
                 prefix.seqs.extend(message.seq for message in missing)
                 # 5. 只有真实提交后的读取进入共享读面，不依赖 observer 唤醒。
@@ -1673,17 +1678,48 @@ class MessageReader:
             row = self._log._connection.execute(sql + " ORDER BY seq DESC LIMIT 1", values).fetchone()
             return None if row is None else self._log._decode(row)
 
+    def _scan_prefix(
+        self, connection: sqlite3.Connection, after: int, head: int, *, fixed_head: bool,
+    ) -> MessageSnapshot | None:
+        """只复用本次 SQL 快照内可见、版本未变的已解码区间。"""
+        log = self._log
+        with log._view_lock:
+            prefix = log._message_views.get(self._session_id)
+            if prefix is None or prefix.after > after or prefix.sql_end <= after:
+                return None
+            upper = min(head, prefix.sql_end)
+        revision = connection.execute(
+            "SELECT revision FROM message_prefix_revision WHERE singleton=1"
+        ).fetchone()[0]
+        if revision != prefix.revision:
+            return None
+        # 来自调用方的上界可能超出当前事务的真实 head。
+        if not fixed_head:
+            upper = min(upper, self.head())
+        with log._view_lock:
+            start = bisect_right(prefix.seqs, after)
+            end = bisect_right(prefix.seqs, upper)
+        return MessageSnapshot(prefix, end, upper, after, min(start, end))
+
     def scan(
         self, consume: Callable[[Iterable[Message]], _T], *, after_seq: int = -1,
         through_seq: int | None = None, source: str | None = None,
         _cache: bool = True,
     ) -> _T:
         """在同一读快照内分页消费；回调必须同步完成，不能保留迭代器。"""
-        with self._log._read():
+        log = self._log
+        standalone = log._reads.current is None
+        with log._read() as connection:
             head = self.head() if through_seq is None else through_seq
 
             def messages() -> Generator[Message, None, None]:
                 cursor = after_seq
+                if (standalone and _cache and source is None and after_seq >= -1
+                        and connection is not log._writer_connection and log._has_prefix_revision):
+                    cached = self._scan_prefix(connection, cursor, head, fixed_head=through_seq is None)
+                    if cached:
+                        yield from cached
+                        cursor = cached[-1].seq
                 while cursor < head:
                     page = self.read(after_seq=cursor, through_seq=head, source=source, limit=1024, _cache=_cache)
                     if not page:

@@ -3,7 +3,10 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import threading
+from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
+from copy import copy
 from dataclasses import dataclass
 from itertools import chain
 from typing import Any, cast
@@ -296,6 +299,7 @@ class MessageProjection:
         self._facts: dict[str, tuple[Message, Mapping[str, Any] | None]] = {}
         self._view: _RenderView | None = None
         self._fold: _Fold | None = None
+        self._owner: ProjectionOwner | None = None
 
     @property
     def context_window(self) -> int | None:
@@ -386,25 +390,35 @@ class MessageProjection:
         """按日志重建协议；交错输入保留，工具观察只在请求视图中与调用成组。"""
         keep = set(self._keep_input_ids)
         # 编排折叠：不可变前缀的预扫描（abandon、facts、调用账与 continuation）
-        # 只在追加尾部增量 apply；前缀身份变化或 abandon 进入尾部时整折叠重建，
+        # 只增量处理尾部；前缀身份变化或 abandon 进入尾部时整折叠重建，
         # 重建路径与原逐轮全量扫描逐行等价。参数（after_seq/keep/reminder/summary）
         # 不进折叠——它们只作用于折叠输出之上的每轮后处理。
-        inherited = self._facts
+        # 仅共享账本签发的已提交前缀。普通序列和事务内快照仍由本投影独占。
+        key = None
+        saved = None
         fold = self._fold
-        if fold is not None and not _fold_compatible(fold, messages):
+        if (self._owner is not None and type(messages) is MessageSnapshot
+                and messages.prefix_revision is not None and 0 < len(messages) <= 2048):
+            key = (messages.session_id, messages.prefix_revision, self._source, self._model.descriptor,
+                   self._tool_names, self._dynamic_content_kinds, after_seq, covered_message_ids,
+                   self._keep_input_ids if after_seq >= 0 or covered_message_ids else ())
+            if fold is None:
+                saved = self._owner.take(key)
+                if saved is not None:
+                    fold = saved.fold
+        inherited = self._facts
+        if fold is not None and _fold_compatible(fold, messages):
+            self._fold = None
+            try:
+                self._extend_fold(fold, messages, inherited, check_receipts=saved is not None)
+            except _FoldStale:
+                fold = None
+        else:
             fold = None
         if fold is None:
+            saved = None
             fold = _Fold()
             self._fold_rebuild(fold, messages, inherited)
-        else:
-            try:
-                for message in messages[fold.count:]:
-                    self._fold_apply(fold, message, inherited)
-            except _FoldStale:
-                fold = _Fold()
-                self._fold_rebuild(fold, messages, inherited)
-            else:
-                fold.prefix = messages
         self._fold = fold
         # 当前工作输入由 Turn owner 选定；摘要只替换历史，不吞掉本次要求。
         if len(keep) != len(self._keep_input_ids) or not keep <= fold.inputs:
@@ -438,12 +452,14 @@ class MessageProjection:
                 )
 
         # 2. 渲染读面只重编译变化；失败后丢弃未完成的派生状态，下次仍如实校验。
+        if saved is not None:
+            self._view = saved
         try:
             rows, content_refs, changed_content, sources = self._render_rows(
                 messages, fold, after_seq=after_seq, covered_message_ids=covered_message_ids,
                 current_reminder=current_reminder,
                 current_reminder_identity=current_reminder_identity,
-                current_context=current_context,
+                current_context=current_context, restored=saved is not None,
             )
             request = ModelRequest(
                 messages=rows, continuation=None if changed_content else continuation,
@@ -453,6 +469,8 @@ class MessageProjection:
             self._view = None
             raise
         self._facts = fold.facts
+        if key is not None and self._owner is not None and self._view is not None and not fold.has_summary:
+            self._owner.save(key, self._view)
         return request
 
     def _render_rows(
@@ -460,13 +478,14 @@ class MessageProjection:
         covered_message_ids: frozenset[str],
         current_reminder: str | None,
         current_reminder_identity: tuple[str, str] | None,
-        current_context: str | None,
+        current_context: str | None, restored: bool,
     ) -> tuple[list[Mapping[str, Any]], tuple[tuple[str, int], ...], bool, tuple[RequestSource, ...]]:
         """维护当前窗口的有序分段；日志变化编译正文，实时材料只在装配时插入。"""
         # 1. 窗口或日志前缀改变时重建同一读面，旧工具结果也重新检查可见调用。
         view = self._view
         if (view is None or view.fold is not fold or view.after_seq != after_seq
                 or view.covered_message_ids != covered_message_ids):
+            restored = False
             view = _RenderView(fold, after_seq, covered_message_ids)
             self._view = view
         tail = messages[view.count:]
@@ -481,8 +500,11 @@ class MessageProjection:
                 if caller in view.units:
                     dirty.add(caller)
         # 动态 renderer 仍按消息顺序调用；旧单元先于新增尾部，不能按 set 顺序执行。
-        changed = [view.units[key].message
-                   for key in sorted(dirty, key=lambda key: view.units[key].index)]
+        if restored:
+            changed = [unit.message for unit in view.units.values()]
+        else:
+            changed = [view.units[key].message
+                       for key in sorted(dirty, key=lambda key: view.units[key].index)]
         changed.extend(message for message in tail
                        if isinstance(message.body, (Input, Output))
                        and (message.seq > after_seq and message.message_id not in covered_message_ids
@@ -496,8 +518,16 @@ class MessageProjection:
                 reminder = view.first_reminder(message)
             else:
                 index, reminder = previous.index, previous.reminder
-            unit = self._compile_unit(message, fold, transform, position=index,
-                                      reminder=reminder, cache_ok=cache_ok, previous=previous)
+            # 每轮的 renderer 可以是新闭包。核对实际文本和键顺序，其他内容走本轮编译。
+            first_blocks = None
+            if restored and previous is not None and previous.plain_text is not None and cache_ok:
+                part = previous.plain_text
+                first_blocks = tuple(self._render_content(part))
+                if (len(first_blocks) == 1 and tuple(first_blocks[0]) == ("type", "text")
+                        and first_blocks[0]["type"] == "text" and first_blocks[0]["text"] == part.value):
+                    continue
+            unit = self._compile_unit(message, fold, transform, position=index, first_blocks=first_blocks,
+                                      reminder=reminder, cache_ok=cache_ok, previous=None if restored else previous)
             view.units[message.message_id] = unit
             if unit.dynamic:
                 view.dynamic.add(message.message_id)
@@ -550,6 +580,7 @@ class MessageProjection:
 
     def _compile_unit(
         self, message: Message, fold: _Fold, transform: ContentTransform | None, *,
+        first_blocks: tuple[Mapping[str, Any], ...] | None,
         position: int, reminder: str | None, cache_ok: bool, previous: _RenderedMessage | None,
     ) -> _RenderedMessage:
         """把一条可见消息及其工具观察编译成冻结行；不保存实时上下文。"""
@@ -574,7 +605,7 @@ class MessageProjection:
                 if isinstance(message.body, Output) and part.kind != "artifact_ref":
                     transformed_output = True
             else:
-                blocks = tuple(self._render_content(part))
+                blocks = first_blocks if first_blocks is not None and index == 0 else tuple(self._render_content(part))
                 complete = (
                     part.kind == "text" and len(blocks) == 1
                     and len(blocks[0]) == 2
@@ -601,7 +632,7 @@ class MessageProjection:
             return blocks
 
         def encode_arguments(arguments: Mapping[str, Any]) -> str:
-            return json.dumps(json_value(arguments), ensure_ascii=False, separators=(",", ":"))
+            return json.dumps(arguments, ensure_ascii=False, separators=(",", ":"))
 
         # 2. 现有协议配对与错误保持在唯一编译路径中。
         body = cast(Input | Output, message.body)
@@ -785,11 +816,17 @@ class MessageProjection:
             prior = previous.rows
             msg_rows = [prior[i] if i < len(prior) and _same_json(row, prior[i]) else row
                         for i, row in enumerate(msg_rows)]
+        # 唯一正文为完整原文时，其他字段只取决于已核对的消息、模型及调用账。
+        plain_text = None
+        if (not dynamic and msg_refs and len(body.parts) == (1 if model_facts is None else 2)
+                and isinstance(body.parts[0], ContentPart) and body.parts[0].kind == "text"
+                and type(body.parts[0].value) is str and tuple(blocks[0]) == ("type", "text")):
+            plain_text = body.parts[0]
         return _RenderedMessage(
             message, position, reminder,
             cast(tuple[Mapping[str, Any], ...], freeze_json(msg_rows)),
             # The fixed model and immutable batch keep a limited plain-text view cacheable.
-            tuple(msg_refs), tuple(msg_used), changed_content or limited_content, dynamic,
+            tuple(msg_refs), tuple(msg_used), changed_content or limited_content, dynamic, plain_text,
         )
 
     def _fold_rebuild(
@@ -834,19 +871,30 @@ class MessageProjection:
         fold.count = len(messages)
         fold.prefix = messages
 
-    def _fold_apply(
-        self,
-        fold: _Fold,
-        message: Message,
-        inherited: Mapping[str, tuple[Message, Mapping[str, Any] | None]],
+    def _extend_fold(
+        self, fold: _Fold, messages: Sequence[Message],
+        inherited: Mapping[str, tuple[Message, Mapping[str, Any] | None]], *, check_receipts: bool,
     ) -> None:
-        """把一条追加消息折进编排状态；abandon 影响已折前缀，整体失效重建。"""
-        if isinstance(message.body, Control) and message.body.action == "abandon":
-            raise _FoldStale
-        self._fold_meta(fold, message)
-        self._fold_facts(fold, message, inherited)
-        self._fold_main(fold, message, inherited)
-        fold.count += 1
+        """先收集新增调用，再在同一调用账版本上核对旧回执并读取新回执。"""
+        tail = messages[fold.count:]
+        for message in tail:
+            if isinstance(message.body, Control) and message.body.action == "abandon":
+                raise _FoldStale
+            self._fold_meta(fold, message)
+            self._fold_facts(fold, message, inherited)
+
+        # replay 只保留本次读取的记录。单查尾部会让下轮无法证明历史回执未变。
+        if check_receipts and fold.recorded:
+            if not isinstance(self._read_call, ModelCallReader):
+                raise _FoldStale
+            current = self._read_call.replay(tuple(value["call_record_id"] for value in fold.recorded.values()))
+            if any(current[key] is not value for key, value in fold.receipts.items()):
+                raise _FoldStale
+            fold.receipts.update(current)
+        for message in tail:
+            self._fold_main(fold, message, inherited)
+        fold.count = len(messages)
+        fold.prefix = messages
 
     def _fold_meta(self, fold: _Fold, message: Message) -> None:
         if isinstance(message.body, Input) and message.source == self._source:
@@ -958,6 +1006,7 @@ class MessageProjection:
                 part for part in body.parts
                 if isinstance(part, ContentPart) and part.kind == "context.summary"
             ]
+            fold.has_summary |= bool(summaries)
             if len(summaries) > 1:
                 raise ValueError("同一模型 Output 只能使用一份摘要")
             fold.cont_summary = (
@@ -978,7 +1027,7 @@ def _same_model(binding: Mapping[str, Any], descriptor: BoundModelDescriptor) ->
 
 
 class _FoldStale(Exception):
-    """追加尾部出现 abandon：编排折叠失效，回退全量重建。"""
+    """放弃控制或调用账变化使已折叠的前缀失效。"""
 
 
 _MAX_USAGE_RATIO = 8
@@ -988,7 +1037,7 @@ class _Fold:
     """render 编排层的不可变前缀折叠；字段即原三趟预扫描的终态。"""
 
     __slots__ = (
-        "count", "prefix", "inputs", "latest_input",
+        "count", "prefix", "has_summary", "inputs", "latest_input",
         "abandoned", "abandoned_calls", "rejected", "facts", "recorded", "results",
         "receipts", "response_metadata", "content_refs", "token_calibration",
         "continuation", "cont_summary", "cont_seq", "cont_transformed",
@@ -997,6 +1046,7 @@ class _Fold:
     def __init__(self) -> None:
         self.count = 0
         self.prefix: Sequence[Message] = ()
+        self.has_summary = False
         self.inputs: set[str] = set()
         self.latest_input: str | None = None
         self.abandoned: set[str] = set()
@@ -1040,6 +1090,7 @@ class _RenderedMessage:
     used: tuple[str, ...]
     transformed: bool
     dynamic: bool
+    plain_text: ContentPart | None
 
 
 def _append_ephemeral_context(rows: list[Mapping[str, Any]], injected: set[int], text: str) -> None:
@@ -1164,9 +1215,44 @@ def _same_json(value: Any, saved: Any) -> bool:
 
 
 class ProjectionOwner:
-    """直接签发模型 owner 的投影，不建立第二份请求状态。"""
+    """每代模型服务只保留最近四个窗口，缓存不持有回合的回调或工具许可。"""
 
-    create = staticmethod(MessageProjection)
+    def __init__(self) -> None:
+        self._views: OrderedDict[tuple[object, ...], _RenderView] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def create(self, model: BoundChatModel, **options: Any) -> MessageProjection:
+        projection = MessageProjection(model, **options)
+        projection._owner = self
+        return projection
+
+    def take(self, key: tuple[object, ...]) -> _RenderView | None:
+        with self._lock:
+            return self._views.pop(key, None)
+
+    def save(self, key: tuple[object, ...], view: _RenderView) -> None:
+        """发布独立副本；原投影仍可追加或失败，不能污染另一回合。"""
+        saved = copy(view)
+        saved.fold = copy(view.fold)
+        # 不持有会随账本不断增长的底层前缀。下轮按版本和逐条对象身份核对。
+        saved.fold.prefix = tuple(view.fold.prefix)
+        saved.fold.inputs = view.fold.inputs.copy()
+        saved.fold.facts = view.fold.facts.copy()
+        saved.fold.recorded = view.fold.recorded.copy()
+        saved.fold.results = view.fold.results.copy()
+        saved.fold.receipts = view.fold.receipts.copy()
+        saved.fold.response_metadata = view.fold.response_metadata.copy()
+        saved.fold.content_refs = view.fold.content_refs.copy()
+        # abandoned 和 abandoned_calls 只在全量重建时写入。
+        saved.units = view.units.copy()
+        saved.reminders = view.reminders.copy()
+        saved.open_reminders = view.open_reminders.copy()
+        saved.dynamic = view.dynamic.copy()
+        with self._lock:
+            self._views[key] = saved
+            self._views.move_to_end(key)
+            if len(self._views) > 4:
+                self._views.popitem(last=False)
 
 
 class MessageChecksOwner:

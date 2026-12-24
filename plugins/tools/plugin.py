@@ -205,6 +205,7 @@ class ToolCatalog:
         self._ctx = ctx
         self._task_admission = task_admission
         self._tools: dict[str, _Registration] = {}
+        self._public_view = ToolView(())
         self._groups: dict[str, tuple[bool, str, Mapping[str, object] | None]] = {}
 
     async def declare_group(
@@ -424,9 +425,14 @@ class ToolCatalog:
 
     # 只列出贡献者都已激活的工具：插件 apply 中途就注册工具，加载或重载期间绑定它会让整轮回复失败。
     def _all_view(self) -> ToolView:
-        return ToolView(tuple(self._tools[name].ref for name in sorted(self._tools)
-                              if self._tools[name].ref.description["public"]
-                              and _owners_active(self._tools[name])))
+        refs = tuple(self._tools[name].ref for name in sorted(self._tools)
+                     if self._tools[name].ref.description["public"] and _owners_active(self._tools[name]))
+        # 同名同描述的重新注册也会换引用。每次仍检查贡献者是否活跃。
+        saved = self._public_view
+        if len(refs) == len(saved.refs) and all(a is b for a, b in zip(refs, saved.refs, strict=True)):
+            return saved
+        self._public_view = ToolView(refs)
+        return self._public_view
 
     def group_always_on(self, ref: ToolRef) -> bool:
         registration = self._registration(ref)
@@ -488,6 +494,10 @@ class ToolCatalog:
             registration.context,
             *(() if preparation is None else (preparation.context,)),
         )
+        # 无 capture 和准备贡献时只需固定注册者，仍由当前 Bindings 核对来源与持久身份。
+        if preparation is None and registration.capture is None:
+            async with self._ctx.runtime_scope(), registration.context.runtime_scope():
+                return bindings.bind(TOOLS, {"tool": ref.description, "prepare": None}, contributors=contributors)
         async with self._ctx.runtime_scope(), AsyncExitStack() as stack:
             # capture 可以挂起；实际贡献者在绑定提交前都不能被排空。
             for contributor in dict.fromkeys(contributors):

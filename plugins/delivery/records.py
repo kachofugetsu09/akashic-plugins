@@ -237,6 +237,10 @@ class DeliveryRecords:
         self._state.check_access(reader)
         if reader.session_id != message.session_id or reader.get(message.message_id) != message:
             raise ValueError("发送必须引用本 Session 已提交的原消息")
+        self._check_sinks(sinks)
+
+    @staticmethod
+    def _check_sinks(sinks: tuple[Sink, ...]) -> None:
         if len({sink.name for sink in sinks}) != len(sinks):
             raise ValueError("一次选路不能重复同一目的地")
 
@@ -249,11 +253,9 @@ class DeliveryRecords:
                        items: tuple[tuple[Message, tuple[Sink, ...] | None], ...],
                        *, passive: bool = False) -> tuple[Selection | None, ...]:
         # 1. 不可能选路的消息只推进游标，按 _advance_unroutable 的条件写回，不进本批事务。
+        self._state.check_access(reader)
         if self._advance_unroutable(reader, items):
             return (None,) * len(items)
-        for message, sinks in items:
-            self._check_message(reader, message, () if sinks is None else sinks)
-
         committed_through: list[int] = []
 
         def commit(tx: OwnerTransaction) -> tuple[Selection | None, ...]:
@@ -265,17 +267,24 @@ class DeliveryRecords:
                                  Cursor.model_validate(dict(persisted.value)).through_seq)
             # 进程内游标只会越过不可选路消息，可作为本事务的起点。
             through = max(persisted_through, self._cursor_cache.get(reader.session_id, -1))
+            # 一次有序读同时验证原消息和连续性。重放的旧消息仍按身份单独核对。
+            upper = max((message.seq for message, _ in items), default=through)
+            following = iter(reader.read(after_seq=through, through_seq=upper, limit=len(items))
+                             if upper > through else ())
             selections: list[Selection | None] = []
             for message, sinks in items:
                 if message.seq <= through:
+                    self._check_message(reader, message, () if sinks is None else sinks)
                     existing = self.selection(message.message_id)
                     if existing is None and sinks is not None:
                         raise ValueError("已消费消息没有本次要求的发送选择")
                     selections.append(existing)
                     continue
-                following = reader.read(after_seq=through, limit=1)
-                if not following or following[0] != message:
+                if next(following, None) != message:
+                    self._check_message(reader, message, () if sinks is None else sinks)
                     raise MessageConflict("发送消费不能跳过消息")
+                if sinks is not None:
+                    self._check_sinks(sinks)
                 selection = (self.selection(message.message_id) if sinks is None else
                              self._prepare(tx, message, sinks, passive=passive))
                 through = message.seq
@@ -301,8 +310,8 @@ class DeliveryRecords:
         through = self.cursor(reader.session_id)
         if items[0][0].seq <= through:
             return False
-        following = reader.read(after_seq=through, limit=1)
-        if not following or following[0].message_id != items[0][0].message_id:
+        following = reader.read(after_seq=through, limit=len(items))
+        if following != tuple(message for message, _ in items):
             raise MessageConflict("发送消费不能跳过消息")
         session_id = reader.session_id
         through = items[-1][0].seq
