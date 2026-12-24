@@ -5,7 +5,7 @@ from importlib import import_module
 import asyncio
 from collections.abc import AsyncGenerator, Mapping
 from contextlib import asynccontextmanager
-from typing import cast
+from typing import Protocol, cast, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -15,7 +15,8 @@ from agent.plugin_composition import (
     Context,
     stop_spawned,
 )
-from plugins.ledger.contract import BINDINGS, OwnerTransaction
+from core.common.frozen_json import freeze_json
+from plugins.ledger.contract import BINDINGS, Bindings, OwnerTransaction
 from plugins.ledger.contract import (
     MESSAGE_CATALOG,
     MESSAGE_WRITERS,
@@ -37,7 +38,7 @@ from plugins.models.contract import (
 )
 from plugins.ui.contract import UI, ModelSettings
 
-from plugins.tools.contract import TOOL_LOADING_PRESENTATION, CallSource, ToolPresentation, ToolView
+from plugins.tools.contract import TOOL_LOADING_PRESENTATION, CallSource, ToolPresentation, ToolRef, ToolView
 from .inputs import (
     ALL_TOOLS,
     CHECK_ORIGIN,
@@ -110,6 +111,13 @@ class Config(BaseModel):
     @classmethod
     def _check_model(cls, value: ModelChoice) -> ModelChoice:
         return SUBAGENT_MODEL.check(value)
+
+
+@runtime_checkable
+class _BatchBindings(Protocol):
+    """工具注册表可一次固定多个无额外配置的工具。"""
+
+    async def bind_defaults(self, refs: tuple[ToolRef, ...], bindings: Bindings) -> dict[str, str]: ...
 
 
 async def apply(ctx: Context) -> None:
@@ -193,21 +201,25 @@ async def apply(ctx: Context) -> None:
         yield Spawn(ctx, cast(Mapping[str, str], state["tools"]), cast(Mapping[str, str], state["senders"]), jobs,
                     model=child_model)
 
+    excluded = DELEGATION_TOOLS | EXCLUDED_ALWAYS_TOOLS
+    captured: Mapping[str, object] | None = None
+
     async def capture(configuration: Mapping[str, object]) -> Mapping[str, object]:
+        """注册表可原地变化，按本轮已核对的工具和发送者身份复用选择。"""
+        nonlocal captured
         if configuration:
             raise ValueError("spawn 不接收额外 binding 配置")
-        excluded = DELEGATION_TOOLS | EXCLUDED_ALWAYS_TOOLS
         refs = ctx.require(ALL_TOOLS)()
-        return {
-            "tools": {
-                ref.name: await catalog.bind_scoped(ref, ctx.require(BINDINGS))
-                for ref in refs.refs
-                if ref.name not in excluded
-            },
-            "senders": dict(
-                ctx.require(DELIVERY_SENDERS).bind_all(ctx.require(BINDINGS))
-            ),
-        }
+        bindings = ctx.require(BINDINGS)
+        selected = tuple(ref for ref in refs.refs if ref.name not in excluded)
+        if isinstance(catalog, _BatchBindings):
+            tools = await catalog.bind_defaults(selected, bindings)
+        else:
+            tools = {ref.name: await catalog.bind_scoped(ref, bindings) for ref in selected}
+        senders = ctx.require(DELIVERY_SENDERS).bind_all(bindings)
+        if captured is None or captured["tools"] != tools or captured["senders"] != senders:
+            captured = cast(Mapping[str, object], freeze_json({"tools": tools, "senders": senders}))
+        return captured
 
     @asynccontextmanager
     async def open_manage(_state: Mapping[str, object]) -> AsyncGenerator[Manage]:

@@ -54,6 +54,16 @@ class IndirectCall(BaseModel):
     arguments: dict[str, object]
 
 
+_INDIRECT_SCHEMA = freeze_json({
+    "type": "function",
+    "function": {
+        "name": "tool_call",
+        "description": "调用获授 view 中已经取得 schema 的工具。",
+        "parameters": IndirectCall.model_json_schema(),
+    },
+})
+
+
 def _groups(catalog: ToolCatalog, view: ToolView) -> tuple[dict[str, object], ...]:
     """Build the frozen non-direct plugin directory from one granted view."""
     rows: dict[str, list[Mapping[str, Any]]] = {}
@@ -157,6 +167,7 @@ class ToolLoadingPresentation:
             ref for ref in view.refs if catalog.group_always_on(ref)
         ))
         self._groups = _groups(catalog, view)
+        self._configuration = cast(Mapping[str, object], freeze_json({"groups": self._groups}))
         self._schemas: tuple[Mapping[str, Any], ...] | None = None
 
     @property
@@ -164,14 +175,7 @@ class ToolLoadingPresentation:
         if self._schemas is None:
             self._schemas = cast(tuple[Mapping[str, Any], ...], freeze_json((
                 *(_tool_schema(ref.description) for ref in self._direct.refs),
-                {
-                    "type": "function",
-                    "function": {
-                        "name": "tool_call",
-                        "description": "调用获授 view 中已经取得 schema 的工具。",
-                        "parameters": IndirectCall.model_json_schema(),
-                    },
-                },
+                _INDIRECT_SCHEMA,
             )))
         return self._schemas
 
@@ -201,17 +205,24 @@ class ToolLoadingPresentation:
         return decoded.name, decoded.arguments
 
     def configuration(self, name: str) -> Mapping[str, object] | None:
-        return {"groups": self._groups} if name == self._load_ref.name else None
+        return self._configuration if name == self._load_ref.name else None
 
 
 async def apply(ctx: Context) -> None:
     catalog = ctx.require(TOOLS)
     _ = await catalog.declare_group(ctx, always_on=True, description=desc)
 
+    validated: Mapping[str, object] | None = None
+
     def capture(configuration: Mapping[str, object]) -> Mapping[str, object]:
+        nonlocal validated
+        if configuration is validated:
+            return configuration
         if set(configuration) != {"groups"}:
             raise ValueError("工具加载 binding 缺少固定目录")
-        return {"groups": _validate_groups(configuration["groups"])}
+        _ = _validate_groups(configuration["groups"])
+        validated = cast(Mapping[str, object], freeze_json(configuration))
+        return validated
 
     @asynccontextmanager
     async def open_tool(state: Mapping[str, object]) -> AsyncIterator[BoundTool]:
@@ -232,8 +243,19 @@ async def apply(ctx: Context) -> None:
         label="加载工具",
     )
 
+    previous: tuple[ToolView, tuple[tuple[bool, str], ...], ToolLoadingPresentation] | None = None
+
     def present(awarded: ToolView) -> tuple[ToolView, ToolPresentation]:
+        """每次核对注册身份和分组声明，只复用相同授权下的展示。"""
+        nonlocal previous
         view = catalog.view(*awarded.refs, load_ref)
-        return view, ToolLoadingPresentation(catalog, view, load_ref)
+        groups = tuple((catalog.group_always_on(ref), catalog.group_description(ref)) for ref in view.refs)
+        if previous is not None and groups == previous[1] and all(
+            a is b for a, b in zip(view.refs, previous[0].refs, strict=True)
+        ):
+            return view, previous[2]
+        presentation = ToolLoadingPresentation(catalog, view, load_ref)
+        previous = (view, groups, presentation)
+        return view, presentation
 
     _ = await ctx.provide(TOOL_LOADING_PRESENTATION, present)

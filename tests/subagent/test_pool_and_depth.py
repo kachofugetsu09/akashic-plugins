@@ -328,7 +328,7 @@ async def test_concurrent_spawn_and_external_race_at_capacity_boundary(tmp_path:
 
             # 保持 pre 任务不释放期间全部竞争；注意只有第 1 个赢家占槽，若赢家立刻结束可能释放，
             # 所以让 race spawn 也等待 release 直到统计完！
-            for kind, k, d in race_preps:
+            for kind, _k, d in race_preps:
                 if kind == "spawn":
                     releases[Request.model_validate(d["request"]).job_id].clear()
 
