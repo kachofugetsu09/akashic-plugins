@@ -375,12 +375,16 @@ async function chat(page, prefix, narrow) {
   await measure(page, `${prefix}-chat-model-last`);
   await page.keyboard.press("Escape");
   await picker.waitFor({ state: "detached" });
-  if (narrow)
-    await frame.getByRole("button", { name: "打开导航", exact: true }).click();
-  await measure(page, `${prefix}-chat-navigation`);
   const navigation = narrow
-    ? frame.locator(".compact-navigation-dialog")
+    ? frame.locator('.compact-navigation-dialog[data-state="open"]')
     : frame.locator(".chat-sidebar").first();
+  const openNavigation = async () => {
+    await frame.getByRole("button", { name: "打开导航", exact: true }).click();
+    // 抽屉异步挂载。等它可见，截图才能结束滑入动画，后续检查也不会跳过尚未挂载的控件。
+    await navigation.waitFor();
+  };
+  if (narrow) await openNavigation();
+  await measure(page, `${prefix}-chat-navigation`);
   const create = navigation
     .getByRole("button", { name: "新建项目", exact: true })
     .first();
@@ -398,10 +402,7 @@ async function chat(page, prefix, narrow) {
       await page.getByRole("menu").waitFor({ state: "detached" });
     }
     await page.keyboard.press("Escape");
-    if (narrow)
-      await frame
-        .getByRole("button", { name: "打开导航", exact: true })
-        .click();
+    if (narrow) await openNavigation();
   }
   const recent = navigation.locator(".conversation-session").first();
   if (await recent.count()) {
