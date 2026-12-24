@@ -14,12 +14,13 @@ import json
 import zlib
 import math
 import re
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, cast
 from urllib.parse import urlsplit
 
 import httpx
+from httpx._decoders import LineDecoder
 
 from core.net.http import HttpClient, StreamProgress, finish_response
 
@@ -849,9 +850,52 @@ async def _consume_stream(
     legacy_candidate: str | None = None
     progress = StreamProgress(progress_timeout)
     body = NonStreamBody()
+    texts = response.aiter_text()
+    parts: list[str] = []
+    phase = ""
+    needs_flush = False
+
+    async def flush(*, final: bool = False) -> None:
+        """在下一次网络等待前交付已解析片段，保留实际增量数。"""
+        nonlocal needs_flush
+        if parts:
+            value = {phase: "".join(parts)}
+            if len(parts) > 1:
+                value["output_deltas"] = str(len(parts))
+            parts.clear()
+            needs_flush = not final
+            if final:
+                value["flush"] = "1"
+            await _emit_delta(on_delta, value)
+        elif final and needs_flush:
+            needs_flush = False
+            await _emit_delta(on_delta, {"flush": "1"})
+
+    async def emit(key: str, piece: str) -> None:
+        """首字立即计时，后续仅合并同一读缓冲区内的同类片段。"""
+        nonlocal phase, needs_flush
+        if phase != key:
+            if parts:
+                await flush()
+            phase = key
+            needs_flush = False
+            await _emit_delta(on_delta, {key: piece})
+        else:
+            parts.append(piece)
+
+    async def lines() -> AsyncIterator[str]:
+        """沿用 httpx 的跨包分行规则，只让上游读取占用进展预算。"""
+        decoder = LineDecoder()
+        async for text in progress.read(texts):
+            for line in decoder.decode(text):
+                yield line
+            if parts:
+                await flush()
+        for line in decoder.flush():
+            yield line
+
     try:
-        lines = response.aiter_lines()
-        async for line in progress.read(lines):
+        async for line in lines():
             if not line.startswith("data:"):
                 if body.feed(line):
                     break
@@ -862,7 +906,8 @@ async def _consume_stream(
                 continue
             if data == "[DONE]":
                 completed = True
-                await finish_response(lines)
+                await flush(final=True)
+                await finish_response(texts)
                 break
             try:
                 chunk = json.loads(data)
@@ -889,7 +934,9 @@ async def _consume_stream(
             raw_calls = delta.get("tool_calls")
             if isinstance(raw_calls, list) and raw_calls:
                 response_delta_seen = True
-                tool_seen = True
+                if not tool_seen:
+                    await flush(final=True)
+                    tool_seen = True
                 if _merge_tool_deltas(calls, raw_calls):
                     progress.advance()
             reasoning = delta.get("reasoning_content")
@@ -901,32 +948,31 @@ async def _consume_stream(
                 if not native_reasoning_seen:
                     native_reasoning_seen = True
                     held_content = legacy_candidate or pending_content
-                    if held_content and not tool_seen:
-                        await _emit_delta(
-                            on_delta,
-                            {"content_delta": held_content},
-                        )
+                    if held_content and not tool_seen and on_delta is not None:
+                        await emit("content_delta", held_content)
                     pending_content = ""
                     legacy_candidate = None
                 thinking.append(reasoning)
-                if not tool_seen:
-                    await _emit_delta(on_delta, {"thinking_delta": reasoning})
+                if not tool_seen and on_delta is not None:
+                    await emit("thinking_delta", reasoning)
             piece = delta.get("content")
             if isinstance(piece, str) and piece:
                 progress.advance()
                 response_delta_seen = True
                 content.append(piece)
-                if native_reasoning_seen:
-                    if not tool_seen:
-                        await _emit_delta(on_delta, {"content_delta": piece})
+                if tool_seen or on_delta is None:
+                    continue
+                if native_reasoning_seen or (not pending_content and legacy_candidate is None and "<" not in piece):
+                    await emit("content_delta", piece)
                 elif legacy_candidate is not None:
                     legacy_candidate += piece
                 else:
                     ready, pending_content, legacy_candidate = (
                         _hold_legacy_thinking_candidate(pending_content + piece)
                     )
-                    if ready and not tool_seen:
-                        await _emit_delta(on_delta, {"content_delta": ready})
+                    if ready:
+                        await emit("content_delta", ready)
+        await flush(final=True)
     except asyncio.CancelledError as error:
         if response_delta_seen:
             setattr(error, "response_delta_seen", True)
@@ -937,6 +983,13 @@ async def _consume_stream(
         failure = ModelTimeoutError(f"模型流超过 {progress_timeout:g} 秒没有有效进展").exception()
         raise _StreamReadError(failure, response_delta_seen=response_delta_seen) from error
     except Exception as error:
+        try:
+            if parts:
+                await flush(final=True)
+        except asyncio.CancelledError as cancelled:
+            if response_delta_seen:
+                setattr(cancelled, "response_delta_seen", True)
+            raise
         raise _StreamReadError(
             error, response_delta_seen=response_delta_seen
         ) from error
@@ -961,11 +1014,13 @@ async def _consume_stream(
                 finish_reason,
             )
             if candidate_thinking:
-                await _emit_delta(on_delta, {"thinking_delta": candidate_thinking})
-            if candidate_content:
-                await _emit_delta(on_delta, {"content_delta": candidate_content})
-        elif pending_content:
-            await _emit_delta(on_delta, {"content_delta": pending_content})
+                await emit("thinking_delta", candidate_thinking)
+        else:
+            candidate_content = pending_content
+        if candidate_content:
+            # 旧标签可能在流结束后才确定是正文，同阶段的尾段也要同步发布。
+            await emit("content_delta", candidate_content)
+            await flush(final=True)
     return LLMResponse(
         # 半截工具调用的文本不算截断正文，交给 ReAct 按拒绝提示处理。
         content=None if finish_reason == "length" and calls else parsed_content,

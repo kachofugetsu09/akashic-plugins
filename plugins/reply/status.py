@@ -95,7 +95,16 @@ class ReplyState:
             raise RuntimeError("回复 scope 已登记")
         self._items[task.handle] = ReplyActivity(session_id, source, task.handle, True)
 
+        timer: asyncio.TimerHandle | None = None
+
+        def stop_timer() -> None:
+            nonlocal timer
+            if timer is not None:
+                timer.cancel()
+                timer = None
+
         def revoked() -> None:
+            stop_timer()
             item = self._items.get(task.handle)
             if item is not None:
                 self._items[task.handle] = replace(item, active=False, preview=None)
@@ -116,21 +125,62 @@ class ReplyState:
 
             # 本次物理尝试首段增量的单调时钟；重试清空草稿时一起作废。
             decode_started: float | None = None
+            phase = ""
+            pending: list[str] = []
+            pending_count = 0
+            last_arrival = 0.0
+
+            def flush() -> None:
+                """只在发布时拼接同一阶段的片段，耗时按实际到达时间计算。"""
+                nonlocal pending_count
+                stop_timer()
+                if not pending:
+                    return
+                current = self._items[task.handle]
+                draft = current.preview
+                assert draft is not None and decode_started is not None
+                piece = "".join(pending)
+                self._items[task.handle] = replace(current, preview=replace(
+                    draft,
+                    text=draft.text + piece if phase == "content_delta" else draft.text,
+                    thinking=draft.thinking + piece if phase == "thinking_delta" else draft.thinking,
+                    output_deltas=draft.output_deltas + pending_count,
+                    decode_ms=(last_arrival - decode_started) * 1000,
+                ))
+                pending.clear()
+                pending_count = 0
+                self._notify()
 
             async def delta(value: dict[str, str]) -> None:
-                nonlocal decode_started
+                """首字、阶段切换与控制信息立即发布，其余碎片最多等待一帧。"""
+                nonlocal decode_started, phase, timer, last_arrival, pending_count
                 if not task.active:
                     raise asyncio.CancelledError
                 current = self._items[task.handle]
                 draft = current.preview
                 if draft is None or draft.message_id != message_id:
                     raise RuntimeError("预览回调已离开原消息 scope")
+                if phase and value.get(phase) and len(value) == 1 + ("output_deltas" in value):
+                    pending_count += int(value.get("output_deltas", "1"))
+                    pending.append(value[phase])
+                    last_arrival = monotonic()
+                    if timer is None:
+                        timer = asyncio.get_running_loop().call_later(0.02, flush)
+                    return
+                if pending:
+                    flush()
+                    current = self._items[task.handle]
+                    draft = current.preview
+                    assert draft is not None
+                if "flush" in value and len(value) == 1:
+                    return
                 call_id = value.get("call_record_id", draft.call_record_id)
                 # 新物理尝试撤下旧的瞬态草稿，不能把两次生成拼成一条回复。
                 if (value.get("retry_status")
                         or (draft.call_record_id is not None and call_id != draft.call_record_id)):
                     draft = replace(draft, text="", thinking="", first_token_ms=None, output_deltas=0, decode_ms=None)
                     decode_started = None
+                    phase = ""
                 attempt = draft.attempt
                 if "attempt_status" in value:
                     attempt = ModelAttemptStatus.decode(value["attempt_status"])
@@ -141,7 +191,10 @@ class ReplyState:
                 streamed = bool(value.get("content_delta") or value.get("thinking_delta"))
                 if streamed and decode_started is None:
                     decode_started = monotonic()
-                output_deltas = draft.output_deltas + (1 if streamed else 0)
+                output_deltas = draft.output_deltas
+                if streamed:
+                    phase = "content_delta" if value.get("content_delta") else "thinking_delta"
+                    output_deltas += int(value.get("output_deltas", "1"))
                 decode_ms = None if decode_started is None else (monotonic() - decode_started) * 1000
                 self._items[task.handle] = replace(current, preview=replace(
                     draft, text=draft.text + value.get("content_delta", ""),
@@ -159,6 +212,8 @@ class ReplyState:
             try:
                 yield delta
             finally:
+                if task.active:
+                    flush()
                 # cancel 已同步撤掉草稿；排空中的 provider 不能重新发布它。
                 self._items[task.handle] = replace(self._items[task.handle], preview=None)
                 self._notify()
