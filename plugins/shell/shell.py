@@ -14,6 +14,7 @@ from typing import Literal, cast
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from plugins.host_execution.contract import PROCESSES
+from core.common.frozen_json import freeze_json
 from agent.plugin_composition import CompositionError, Context
 from plugins.host_execution.contract import (
     DEFAULT_HARD_TIMEOUT_S, DEFAULT_INITIAL_YIELD_TIME_MS, DEFAULT_MAX_OUTPUT_TOKENS, ExecutionCleanupReport, ExecutionResult, ExecutionState, UnknownExecutionError, clamp_initial_yield_time, clamp_write_stdin_yield_time
@@ -464,8 +465,18 @@ async def _register(
     owners: ShellOwners,
     config: Config,
 ) -> ToolRef:
+    # Only registration defaults are stable. Session cwd is resolved during prepare.
+    default_state: Mapping[str, object] | None = None
+
     def capture(configuration: Mapping[str, object]) -> Mapping[str, object]:
-        return _shell_settings(configuration).model_dump()
+        nonlocal default_state
+        if not configuration and default_state is not None:
+            return default_state
+        settings = _shell_settings(configuration).model_dump()
+        if configuration:
+            return settings
+        default_state = cast(Mapping[str, object], freeze_json(settings))
+        return default_state
 
     @asynccontextmanager
     async def open_tool(state: Mapping[str, object]) -> AsyncGenerator[ShellTool]:

@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Mapping
 import re
 from contextlib import AbstractAsyncContextManager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal, cast
 
 from plugins.ledger.contract import MessageReader, MessageWriter, OwnerStore
@@ -59,6 +59,9 @@ class MessageReply:
     reader: MessageReader
     writer: MessageWriter
     check_start: StartCheck
+    # Only the committed call and its fixed prefix are stable. Stop and abandon stay live.
+    _request: ToolCall | None = field(default=None, init=False, compare=False, repr=False)
+    _source: CallSource | None = field(default=None, init=False, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.message_id, str) or not self.message_id:
@@ -70,6 +73,8 @@ class MessageReply:
         """直接读取已提交请求，调用者不能另外指定 binding、参数或执行 key。"""
         if self.reader.session_id != self.writer.session_id:
             raise ValueError("结果 reader 与 writer 的 Session 不一致")
+        if self._request is not None:
+            return self._request
         message = self.reader.get(self.call_ref.message_id)
         if message is None or not isinstance(message.body, Output):
             raise ValueError("工具调用消息缺失")
@@ -78,10 +83,13 @@ class MessageReply:
         call = message.body.parts[self.call_ref.part_index]
         if not isinstance(call, ToolCall):
             raise ValueError("调用引用不指向 ToolCall")
+        object.__setattr__(self, "_request", call)
         return call
 
     def source(self) -> CallSource:
         """只取调用所在 open Turn 的日志尾部，后来接纳的输入不能改变参数准备。"""
+        if self._source is not None:
+            return self._source
         message = self.reader.get(self.call_ref.message_id)
         if message is None:
             raise ValueError("工具调用消息缺失")
@@ -89,7 +97,9 @@ class MessageReply:
         # 尾部从同来源最近闭合边界开始，与完整前缀投影出的 open Turn 相同。
         after = open_turn_start(self.reader, message.source, message.seq)
         tail = self.reader.committed_snapshot(through_seq=message.seq, after_seq=after)
-        return CallSource(self.call_ref, tuple(tail), _CallHistory(self.reader, message.seq), after)
+        source = CallSource(self.call_ref, tuple(tail), _CallHistory(self.reader, message.seq), after)
+        object.__setattr__(self, "_source", source)
+        return source
 
     def check(self, state: OwnerStore) -> None:
         state.check_access(self.reader, self.writer)

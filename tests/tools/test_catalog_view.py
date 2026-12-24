@@ -54,3 +54,30 @@ async def test_same_description_after_reload_requires_current_registration(tmp_p
         finally:
             await tasks.close()
             await root.dispose()
+
+
+def test_reply_keeps_call_prefix_but_observes_later_controls(tmp_path):
+    from plugins.ledger.contract import CallRef, Control, Input, Output, ToolCall, ToolResult
+    from plugins.tools.api import MessageReply
+
+    with closing(MessageLog(tmp_path / "sessions.db")) as log:
+        log.save_binding("tool", {"target": "example"})
+        user = log.writer("s", author="user", source="chat", body_types=(Input,), content={})
+        user.append("start", Input(()))
+        model = log.writer("s", author="model", source="chat", body_types=(Output,),
+                           content={}, check_call=lambda call: None)
+        call = ToolCall("tool", {"path": "a"})
+        message = model.append("call", Output((call,), "continue"))
+        ref = CallRef("call", 0)
+        writer = log.writer("s", author="tool", source="chat", body_types=(ToolResult,),
+                            call_ref=ref, content={})
+        reply = MessageReply("result", ref, log.reader("s"), writer, lambda tx: None)
+        assert reply.request() == call
+        prefix = reply.source().messages
+        assert prefix[-1] == message and not reply.stopped() and not reply.abandoned()
+        user.append("later", Input(()))
+        controls = log.writer("s", author="user", source="chat", body_types=(Control,), content={})
+        controls.append("pause", Control("pause", message.seq))
+        controls.append("abandon", Control("abandon", message.seq))
+        assert reply.request() == call and reply.source().messages == prefix
+        assert reply.stopped() and reply.abandoned()

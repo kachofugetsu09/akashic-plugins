@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import json
 import hashlib
+from collections import OrderedDict
 from collections.abc import AsyncGenerator, Callable, Mapping
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from threading import Lock
 from typing import Annotated, Literal, Protocol, Self, cast, runtime_checkable
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
@@ -102,6 +104,8 @@ class DeliveryRecords:
         self._state = state
         self.recovery_owner = recovery_owner
         self._notice_writer = notice_writer
+        self._selections: OrderedDict[str, Selection] = OrderedDict()
+        self._selection_lock = Lock()
         # cursor 只由本 owner 的消费事务单调推进；缓存只可能滞后，滞后由消费路径的
         # 已消费分支兼容（读回既有选择，不重复发送）。
         self._cursor_cache: dict[str, int] = {}
@@ -111,6 +115,25 @@ class DeliveryRecords:
         self._unroutable_seen: set[str] = set()
 
     def selection(self, message_id: str) -> Selection | None:
+        """Cache only positive, committed first choices. Never hold the lock across SQL."""
+        with self._selection_lock:
+            cached = self._selections.get(message_id)
+            if cached is not None:
+                self._selections.move_to_end(message_id)
+                return cached
+        selected = self._read_selection(message_id)
+        if selected is not None:
+            self._remember(message_id, selected)
+        return selected
+
+    def _remember(self, message_id: str, selected: Selection) -> None:
+        with self._selection_lock:
+            self._selections[message_id] = selected
+            self._selections.move_to_end(message_id)
+            if len(self._selections) > 512:
+                self._selections.popitem(last=False)
+
+    def _read_selection(self, message_id: str) -> Selection | None:
         row = self._state.read("selection:" + message_id)
         if row is None:
             return None
@@ -164,7 +187,9 @@ class DeliveryRecords:
             if existing is not None:
                 return self.check_owner(message.message_id)
             return self._prepare(tx, message, sinks, passive=passive)
-        return self._state.transact(commit)
+        selected = self._state.transact(commit)
+        self._remember(message.message_id, selected)
+        return selected
 
 
     async def prepare_async(self, reader: MessageReader, message: Message,
@@ -185,7 +210,9 @@ class DeliveryRecords:
                 if notice is not None:
                     _ = tx.append_prepared(notice)
                 return selected
-            return await self._state.transact_async(commit)
+            selected = await self._state.transact_async(commit)
+            self._remember(message.message_id, selected)
+            return selected
 
     # The notice shares the failure transaction and uses ordinary chat text on its own source.
     @asynccontextmanager
@@ -215,7 +242,9 @@ class DeliveryRecords:
             existing = self.selection(message_id)
             selected = self.check_owner(message_id) if existing is not None else self._prepare(tx, message, fixed, passive=passive)
             return message, selected
-        return await self._state.transact_async(commit)
+        message, selected = await self._state.transact_async(commit)
+        self._remember(message_id, selected)
+        return message, selected
 
     async def consume_async(self, reader: MessageReader, message: Message,
                             sinks: tuple[Sink | Mapping[str, object], ...] | None, *, passive: bool = False) -> Selection | None:
@@ -275,7 +304,7 @@ class DeliveryRecords:
             for message, sinks in items:
                 if message.seq <= through:
                     self._check_message(reader, message, () if sinks is None else sinks)
-                    existing = self.selection(message.message_id)
+                    existing = self._read_selection(message.message_id)
                     if existing is None and sinks is not None:
                         raise ValueError("已消费消息没有本次要求的发送选择")
                     selections.append(existing)
@@ -285,8 +314,12 @@ class DeliveryRecords:
                     raise MessageConflict("发送消费不能跳过消息")
                 if sinks is not None:
                     self._check_sinks(sinks)
-                selection = (self.selection(message.message_id) if sinks is None else
-                             self._prepare(tx, message, sinks, passive=passive))
+                selection = self._read_selection(message.message_id)
+                if sinks is not None:
+                    if selection is None:
+                        selection = self._prepare(tx, message, sinks, passive=passive)
+                    elif selection.session_id != message.session_id:
+                        raise ValueError("发送选择属于另一个 Session")
                 through = message.seq
                 selections.append(selection)
             # 所属目的地已 prepared 后才推进 cursor；其他来源保留自己的选路权。
@@ -296,6 +329,10 @@ class DeliveryRecords:
             return tuple(selections)
 
         selections = self._state.transact(commit)
+        # A repeated ID in a batch can see an earlier uncommitted insert.
+        for (message, _), selected in zip(items, selections, strict=True):
+            if selected is not None:
+                self._remember(message.message_id, selected)
         if committed_through:
             self._cursor_cache[reader.session_id] = committed_through[-1]
             self._note_durable(reader.session_id, committed_through[-1])
@@ -342,12 +379,7 @@ class DeliveryRecords:
         self._durable_cursor[session_id] = max(through, self._durable_cursor.get(session_id, -1))
 
     def _prepare(self, tx: OwnerTransaction, message: Message, sinks: tuple[Sink, ...], *, passive: bool = False) -> Selection:
-        """同一消息的首次选路不可变；重复策略计算只采用原集合。"""
-        existing = self.selection(message.message_id)
-        if existing is not None:
-            if existing.session_id != message.session_id:
-                raise ValueError("发送选择属于另一个 Session")
-            return existing
+        """Insert a missing first choice and its destinations in one transaction."""
         selection = Selection(session_id=message.session_id, recovery_owner=self.recovery_owner, passive=passive, sinks=tuple(sink.name for sink in sinks))
         _ = tx.save("selection:" + message.message_id, selection.model_dump(mode="json"), expected_version=None)
         for sink in sinks:
@@ -365,7 +397,10 @@ class DeliveryRecords:
         key = delivery_key(message_id, sink.name)
         previous = tx.read(key)
         if previous is not None:
-            _, existing = self.read(message_id, sink.name)
+            # The caller owns the selection, which may still be uncommitted here.
+            existing = read_delivery(previous.value)
+            if existing.sink.name != sink.name:
+                raise ValueError("发送目的地与记录身份不一致")
             if existing.sink != sink:
                 raise MessageConflict("原发送不能更换目的地或 binding")
             return

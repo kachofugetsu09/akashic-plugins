@@ -21,7 +21,7 @@ async def test_spawn_rechecks_current_bindings(tmp_path):
     root = CompositionRoot("spawn-bindings")
     tasks = PluginTasks()
     extra: list[Context] = []
-    state = {"choice": "a"}
+    state: dict[str, object] = {"choice": "a"}
 
     @asynccontextmanager
     async def unopened(*args):
@@ -79,6 +79,13 @@ async def test_spawn_rechecks_current_bindings(tmp_path):
             changed = await selection()
             assert changed["tools"]["stateful"] != first["tools"]["stateful"]
             assert changed["tools"]["plain"] == first["tools"]["plain"]
+            # Python equality alone would merge these distinct JSON descriptors.
+            variants = []
+            for value in (True, 1, 1.0, -0.0, 0.0, {"v": True}, {"v": 1}):
+                state["choice"] = value
+                variants.append((await selection())["tools"]["stateful"])
+            assert len(set(variants)) == len(variants)
+            state["choice"] = "b"
             await old_sender.dispose()
             await mount(sender, "sender", (DELIVERY_SENDERS,), generation="2")
             replaced = await selection()
