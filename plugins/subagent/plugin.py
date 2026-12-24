@@ -202,16 +202,21 @@ async def apply(ctx: Context) -> None:
                     model=child_model)
 
     excluded = DELEGATION_TOOLS | EXCLUDED_ALWAYS_TOOLS
+    previous_view: ToolView | None = None
+    selected: tuple[ToolRef, ...] = ()
     captured: Mapping[str, object] | None = None
 
     async def capture(configuration: Mapping[str, object]) -> Mapping[str, object]:
         """注册表可原地变化，按本轮已核对的工具和发送者身份复用选择。"""
-        nonlocal captured
+        nonlocal captured, previous_view, selected
         if configuration:
             raise ValueError("spawn 不接收额外 binding 配置")
-        refs = ctx.require(ALL_TOOLS)()
+        view = ctx.require(ALL_TOOLS)()
+        # 同一不可变目录只过滤一次。配置、贡献者和发送者可独立变化，仍逐次绑定。
+        if view is not previous_view:
+            selected = tuple(ref for ref in view.refs if ref.name not in excluded)
+            previous_view = view
         bindings = ctx.require(BINDINGS)
-        selected = tuple(ref for ref in refs.refs if ref.name not in excluded)
         if isinstance(catalog, _BatchBindings):
             tools = await catalog.bind_defaults(selected, bindings)
         else:

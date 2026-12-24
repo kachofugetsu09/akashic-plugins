@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from inspect import signature
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any, Literal, cast
 from contextlib import AbstractAsyncContextManager, AbstractContextManager
@@ -124,8 +125,12 @@ async def run_reply(
         covered = await history_start(reader.session_id)
         if covered is not None:
             window = await run_file_io(lambda: _clamp_window(reader, source, covered, through_seq))
-    history_view = await reader.committed_window_async(window, through_seq=through_seq)
-    opened, keep_input_ids = await run_file_io(lambda: read_open(history_view))
+
+    def read_history() -> tuple[MessageSnapshot, tuple[Message, ...], tuple[str, ...]]:
+        view = reader.committed_window(window, through_seq=through_seq)
+        return view, *read_open(view)
+
+    history_view, opened, keep_input_ids = await run_file_io(read_history)
     chosen = selection.read(opened)
     if chosen is None:
         chosen = selection.read_saved(saved_selection or {})
@@ -204,16 +209,8 @@ async def run_reply(
             if render_content is None:
                 coverage = _coverage(result)
                 covered = set() if coverage is None else {message.message_id for message in messages if coverage.covers(message)}
-                # 附件关系逐条查库，留在 worker 内，不占事件循环。
-                # 已从模型视图隐藏的内容不会渲染，它的附件不占本次视图预算。
-                rejected = rejected_segments(messages)
-                identities = tuple(
-                    message.message_id for message in messages
-                    if (message.message_id not in covered or message.message_id in keep_input_ids)
-                    and message.message_id not in rejected
-                    and not (isinstance(message.body, ToolResult) and message.body.call_ref.message_id in rejected)
-                )
-                refs = await run_file_io(lambda: reader.attachments_for(identities))
+                identities = _attachment_candidates(messages, covered, keep_input_ids)
+                refs = await run_file_io(lambda: reader.attachments_for(identities)) if identities else ()
                 if refs:
                     current = await run_file_io(lambda: reader.attachments_for(keep_input_ids))
                     artifacts = await model_content.load_artifacts(
@@ -247,6 +244,8 @@ async def run_reply(
             return result
 
         try:
+            # 旧版 v2 服务也接收 **kwargs，但转交的引擎不认识首步快照。
+            options = {"initial_snapshot": history_view} if "initial_snapshot" in signature(react).parameters else {}
             return await react(
                 reader, output, model=model, context=context, projection=projection,
                 materials=build_materials, content=view, tools=menu,
@@ -258,11 +257,30 @@ async def run_reply(
                 before_step=before_step,
                 retry_wake=retry_wake,
                 aborted=aborted,
-                window=window,
+                window=window, **options,
             )
         finally:
             output.expire()
             controls.expire()
+
+
+def _attachment_candidates(
+    messages: Sequence[Message], covered: set[str], keep_input_ids: tuple[str, ...],
+) -> tuple[str, ...]:
+    """没有可见附件时省去账本读取，否则保留原有的候选顺序和引用预算。"""
+    rejected = rejected_segments(messages)
+    identities: list[str] = []
+    has_artifact = False
+    for message in messages:
+        identity, body = message.message_id, message.body
+        if identity in covered and identity not in keep_input_ids:
+            continue
+        if identity in rejected or isinstance(body, ToolResult) and body.call_ref.message_id in rejected:
+            continue
+        identities.append(identity)
+        if not has_artifact and not isinstance(body, Control):
+            has_artifact = any(isinstance(part, ContentPart) and part.kind == "artifact_ref" for part in body.parts)
+    return tuple(identities) if has_artifact else ()
 
 
 # 摘要覆盖的前缀之外，窗口还要容下本来源进行中的一轮和最近一条输入（恢复、reminder 与召回都从这里读）。
