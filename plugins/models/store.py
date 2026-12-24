@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import fcntl
 import json
 import hashlib
@@ -12,7 +11,7 @@ import stat
 import time
 import threading
 import uuid
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, closing, contextmanager
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
@@ -148,44 +147,6 @@ class StoredSnapshot:
         )
 
 
-HISTORY_BATCH = 128
-_HISTORY_SLICE = 0.0004
-
-
-def _in_worker() -> bool:
-    """同步调用和在其他线程运行的事件循环不能被分片等待挡住。"""
-    if threading.current_thread() is threading.main_thread():
-        return False
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return True
-    return False
-
-
-def yield_history(size: int) -> None:
-    """短暂释放 GIL，让事件循环有机会运行。sleep(0) 在部分平台立即返回。"""
-    if size >= HISTORY_BATCH and _in_worker():
-        time.sleep(0.00011)
-
-
-def history_rows[T](rows: Sequence[T]) -> Sequence[T] | Iterator[T]:
-    """只有大批量历史才按实际计算时间分片。"""
-    size = len(rows)
-    if size < HISTORY_BATCH or not _in_worker():
-        return rows
-
-    def sliced() -> Iterator[T]:
-        deadline = time.perf_counter() + _HISTORY_SLICE
-        for row in rows:
-            if time.perf_counter() >= deadline:
-                yield_history(size)
-                deadline = time.perf_counter() + _HISTORY_SLICE
-            yield row
-
-    return sliced()
-
-
 class ModelCallReader:
     """只读调用账；同一账本版本内复用已经成功的协议事实。"""
 
@@ -245,7 +206,7 @@ class ModelCallReader:
                 "FROM model_calls WHERE id IN (SELECT value FROM json_each(?))",
                 (json.dumps(missing),),
             ).fetchall() if missing else ()
-        for row in history_rows(rows):
+        for row in rows:
             records[row["id"]] = _freeze_json({
                 "state": row["state"],
                 "binding": {

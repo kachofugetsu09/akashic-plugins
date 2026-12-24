@@ -16,7 +16,6 @@ from core.common.frozen_json import freeze_json
 from plugins.ledger.contract import MessageSnapshot
 from plugins.models.contract import (
     LLMResponse,
-    message_size,
     ModelContinuation,
     ContextCategory,
     ModelRequest,
@@ -52,7 +51,7 @@ from plugins.models.contract import (
 )
 from plugins.ui.contract import PartDisplayProvider, ThinkingDisplay
 
-from .store import HISTORY_BATCH, ModelCallReader, history_rows, yield_history
+from .store import ModelCallReader
 
 ContentRenderer = Callable[[ContentPart], Sequence[Mapping[str, Any]]]
 CallReader = Callable[[str], Mapping[str, Any]]
@@ -316,7 +315,6 @@ class MessageProjection:
         saved = self._last_estimate
         if saved is not None and saved[0] is request and saved[2] == calibration:
             return saved[1]
-        yield_history(len(request.messages))
         value = self._model.estimate_context_tokens(request.messages, request.tools)
         if calibration is not None:
             estimated, actual = calibration
@@ -513,9 +511,7 @@ class MessageProjection:
                             or message.message_id in self._keep_input_ids))
 
         # 2. 冷构建和追加共用编译操作；一份有序单元表拥有冻结行与首个提醒载体。
-        if restored:
-            yield_history(len(changed))
-        for message in history_rows(changed):
+        for message in changed:
             previous = view.units.get(message.message_id)
             if previous is None:
                 index = len(view.units)
@@ -530,10 +526,6 @@ class MessageProjection:
                     continue
             unit = self._compile_unit(message, fold, transform, position=index, prepared=prepared,
                                       reminder=reminder, cache_ok=cache_ok, previous=previous)
-            # 冻结行复用同一计量结果，避免稍后估算时集中编码整段冷历史。
-            if len(changed) >= HISTORY_BATCH:
-                for row in unit.rows:
-                    _ = message_size(row)
             view.units[message.message_id] = unit
             if unit.dynamic:
                 view.dynamic.add(message.message_id)
@@ -582,7 +574,6 @@ class MessageProjection:
         if current_context is not None:
             _append_ephemeral_context(rows, injected, current_context)
         view.count = len(messages)
-        yield_history(len(rows))
         return rows, tuple(refs), changed_content, _history_sources(rows, injected, replayed)
 
     def _compile_unit(
@@ -856,7 +847,7 @@ class MessageProjection:
         # 放弃结算与 meta/facts 互不依赖，同一趟完成；调用账仍需在 main 之前取齐。
         fold.rejected = rejected_segments(messages)
         pending: dict[str, list[Message]] = {}
-        for message in history_rows(messages):
+        for message in messages:
             body = message.body
             if isinstance(body, Output):
                 if body.finish == "continue":
@@ -883,7 +874,7 @@ class MessageProjection:
             fold.receipts.update(read_call.replay(
                 tuple(value["call_record_id"] for value in fold.recorded.values())
             ))
-        for message in history_rows(messages):
+        for message in messages:
             self._fold_main(fold, message, inherited)
         fold.count = len(messages)
         fold.prefix = messages
