@@ -34,13 +34,15 @@ def registry(path: Path, endpoint: str) -> ModelsStore:
 
 
 @asynccontextmanager
-async def runtime(path: Path):
+async def runtime(path: Path, *, barrier: asyncio.Barrier | None = None):
     """用回环服务记录传输身份、凭据和 Cookie。"""
     requests: list[tuple[asyncio.Transport | None, str, str | None]] = []
 
     async def receive(request: web.Request):
         await request.read()
         requests.append((request.transport, request.headers["Authorization"], request.headers.get("Cookie")))
+        if barrier is not None:
+            await barrier.wait()
         return web.Response(content_type="text/event-stream", headers={"Set-Cookie": "session=old; Path=/"},
                             text='data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
 
@@ -83,8 +85,8 @@ async def runtime(path: Path):
         await runner.cleanup()
 
 
-async def turn(state: ModelsState):
-    async with state.execution("m", None) as execution:
+async def turn(state: ModelsState, model_id: str = "m"):
+    async with state.execution(model_id, None) as execution:
         result = await execution.chat().complete(ModelRequest([{"role": "user", "content": "hi"}]))
         assert result.content == "ok"
 
@@ -213,19 +215,93 @@ def test_checkpoint_rebuild_and_rollback(tmp_path):
 
 @pytest.mark.asyncio
 async def test_concurrent_execution_gets_its_own_client(tmp_path, clients):
-    async with runtime(tmp_path) as (state, requests, *_):
-        async def independent():
-            async with state.independent_execution("m", None) as other:
-                await other.chat().complete(ModelRequest([{"role": "user", "content": "other"}]))
-
-        async with state.execution("m", None) as execution:
-            await execution.chat().complete(ModelRequest([{"role": "user", "content": "first"}]))
-            await asyncio.create_task(independent())
-            assert requests[0][0] is not requests[1][0]
-            assert clients[1].is_closed and not clients[0].is_closed
-        await turn(state)
-        assert requests[2][0] is requests[0][0]
+    async with runtime(tmp_path, barrier=asyncio.Barrier(2)) as (state, requests, driver, *_):
+        async with asyncio.timeout(10):
+            for _ in range(2):
+                await asyncio.gather(turn(state), turn(state))
+        first = {transport for transport, _, _ in requests[:2]}
+        assert len(first) == 2
+        assert {transport for transport, _, _ in requests[2:]} == first
         assert all(cookie is None for _, _, cookie in requests)
+        assert len(clients) == 2 and all(not client.is_closed for client in clients)
+        await driver.dispose()
+        assert all(client.is_closed for client in clients)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("last", [True, False])
+async def test_fifth_checkout_never_displaces_four_regular_clients(tmp_path, clients, last):
+    """固定第五条的借出次序，让它分别最后和最先归还。"""
+    async with runtime(tmp_path) as (state, requests, _, owner, _reload):
+        ready = asyncio.Barrier(5)
+        release = asyncio.Event()
+
+        async def hold():
+            async with state.execution("m", None) as execution:
+                await execution.chat().complete(ModelRequest([{"role": "user", "content": "hold"}]))
+                await ready.wait()
+                await release.wait()
+
+        async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
+            regular = [tasks.create_task(hold()) for _ in range(4)]
+            await ready.wait()
+            original = {transport for transport, _, _ in requests}
+            assert len(original) == 4
+            async with state.execution("m", None) as fifth:
+                await fifth.chat().complete(ModelRequest([{"role": "user", "content": "extra"}]))
+                assert requests[-1][0] not in original
+                if last:
+                    release.set()
+                    await asyncio.gather(*regular)
+            assert clients[4].is_closed
+            assert all(not client.is_closed for client in clients[:4])
+            release.set()
+
+        release.clear()
+        async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
+            for _ in range(4):
+                tasks.create_task(hold())
+            await ready.wait()
+            assert {transport for transport, _, _ in requests[-4:]} == original
+            release.set()
+        assert len(clients) == 5 and all(cookie is None for _, _, cookie in requests)
+        await owner.dispose()
+        assert all(client.is_closed for client in clients)
+
+
+@pytest.mark.asyncio
+async def test_root_evicts_oldest_idle_connections_across_ids(tmp_path, clients):
+    """五个 ID 各借四条，全局仅保留最近归还的四组。"""
+    async with runtime(tmp_path, barrier=asyncio.Barrier(4)) as (state, _, driver, *_):
+        snapshot = state.store.read_snapshot()
+        endpoint = snapshot.connections["c"].endpoint
+        revision = snapshot.revision
+        for key in ("a1", "a2", "a3", "a4"):
+            revision = state.store.add_connection(AddConnection(
+                revision, key, key, "openai-compatible", endpoint, key, {"api_key": key},
+            ))
+            revision = state.store.add_model(AddModel(
+                revision, key, key, "chat", key, ModelCapabilities(), CapabilitySources(),
+            ))
+        async with asyncio.timeout(15):
+            for model_id in ("m", "a1", "a2", "a3", "a4"):
+                await asyncio.gather(*(turn(state, model_id) for _ in range(4)))
+        assert len(clients) == 20
+        assert all(client.is_closed for client in clients[:4])
+        assert all(not client.is_closed for client in clients[4:])
+        await driver.dispose()
+        assert all(client.is_closed for client in clients)
+
+
+@pytest.mark.asyncio
+async def test_revision_retires_idle_and_checked_out_clients(tmp_path, clients):
+    async with runtime(tmp_path) as (state, _, *_rest):
+        await asyncio.gather(turn(state), turn(state))
+        async with state.execution("m", None) as active:
+            descriptor = active.chat().descriptor
+            await state.apply_change(UpdateConnection(descriptor.model_revision, "c", "renamed", "a"))
+            assert sum(not client.is_closed for client in clients) == 1
+        assert all(client.is_closed for client in clients)
 
 
 @pytest.mark.asyncio

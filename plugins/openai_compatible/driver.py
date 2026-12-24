@@ -13,7 +13,10 @@ import asyncio
 import json
 import zlib
 import math
+import os
 import re
+import ssl
+from functools import lru_cache
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, cast
@@ -1053,6 +1056,14 @@ async def _emit_delta(
         raise _CallbackError(error) from error
 
 
+@lru_cache(maxsize=1)
+def _default_ssl_context(
+    cert_file: str | None, cert_dir: str | None, keylog: str | None, file_version: tuple[int, ...] | None,
+) -> ssl.SSLContext:
+    """环境变化时重建，沿用 HTTPX 的 CA 优先级和默认 certifi 信任库。"""
+    return httpx.create_ssl_context()
+
+
 def _client(connection: _ConnectionConfig, token: str | None = None) -> httpx.AsyncClient:
     headers = {} if token is None else {"Authorization": f"Bearer {token}"}
     timeout = httpx.Timeout(
@@ -1061,8 +1072,18 @@ def _client(connection: _ConnectionConfig, token: str | None = None) -> httpx.As
         write=connection.connect_timeout,
         pool=connection.connect_timeout,
     )
+    cert_file = os.environ.get("SSL_CERT_FILE")
+    version = None
+    if cert_file:
+        # 读取 CA 会改变 atime，只有文件替换或内容、权限变化需要重新加载。
+        info = os.stat(cert_file)
+        version = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    context = _default_ssl_context(
+        cert_file, os.environ.get("SSL_CERT_DIR"), os.environ.get("SSLKEYLOGFILE"), version,
+    )
     return httpx.AsyncClient(
         base_url=connection.base_url,
+        verify=context,
         headers=headers,
         timeout=timeout,
         follow_redirects=False,
