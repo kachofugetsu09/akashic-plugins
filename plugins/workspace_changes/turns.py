@@ -18,6 +18,7 @@ from plugins.jobs.contract import JOB_NOTICES
 from plugins.ledger.contract import MESSAGE_CATALOG, OWNER_STATE, Input, Message, OwnerTransaction, Output, ToolCall
 from plugins.sources.contract import SourceChangedV3
 from plugins.turn_projection.contract import TURN_PROJECTION, Turn, TurnProjection
+from plugins.working_directory.contract import WORKING_DIRECTORY
 
 from .git import Git, GitUnavailable, Repo
 
@@ -116,15 +117,23 @@ class TurnWindows:
             started_at = _now()
             catalog = self._ctx.require(MESSAGE_CATALOG)
             projection = self._ctx.require(TURN_PROJECTION)
-            reader = catalog.reader(session)
+            directories = self._ctx.require(WORKING_DIRECTORY)
 
             # 进行中的一轮在本来源最后一次结束之后：从这个闭合边界投影（索引查询定位），只读这一轮的几条消息。
-            def project() -> tuple[tuple[Turn, ...], dict[str, Message]]:
+            def read_window() -> tuple[tuple[Turn, ...], dict[str, Message]] | None:
+                # 目录与投影共用一次文件线程调用。拍快照前 repo 仍重读目录，避免投影期间切换。
+                if directories.snapshot(session).path is None:
+                    return None
+                reader = catalog.reader(session)
                 boundary = reader.latest_finished_output_seq(source, after_seq=-1, through_seq=head)
                 after = -1 if boundary is None else boundary
                 return _project(projection, reader.snapshot(after_seq=after, through_seq=head), source, after)
 
-            turns, messages = await run_file_io(project)
+            window = await run_file_io(read_window)
+            if window is None:
+                self._note_no_directory(session)
+                return None
+            turns, messages = window
             turn = turns[-1] if turns and turns[-1].status == "open" else None
             turn_id = None if turn is None else _first_input(turn, messages)
             if turn is None or turn_id is None or any(
@@ -137,6 +146,11 @@ class TurnWindows:
             key = await self._save_new(session, record)
             self._active[key] = _Window(session, source, turn_id, turn.after_seq, None)
             return key
+
+    def _note_no_directory(self, session: str) -> None:
+        if session not in self._no_directory_noted:
+            self._no_directory_noted.add(session)
+            logger.info("[skipped] 工作区改动记录: 会话没有工作目录，不记录改动")
 
     async def _baseline(self, session: str, source: str, turn_id: str, after_seq: int, started_at: datetime) -> dict[str, object] | None:
         record: dict[str, object] = {
@@ -151,9 +165,7 @@ class TurnWindows:
         except GitUnavailable as error:
             # 没设工作目录的会话（如聊天渠道）不留记录。
             if error.reason == "no_directory":
-                if session not in self._no_directory_noted:
-                    self._no_directory_noted.add(session)
-                    logger.info("[skipped] 工作区改动记录: 会话没有工作目录，不记录改动")
+                self._note_no_directory(session)
                 return None
             record["error"] = error.view()
             return record

@@ -215,8 +215,14 @@ class SessionOperations:
 
         await self._store.transact_async(save)
 
-    def handoff(self, session_id: str) -> Mapping[str, object] | None:
-        current = self._store.read(_HANDOFF_PREFIX + session_id)
+    async def handoff(self, session_id: str) -> Mapping[str, object] | None:
+        key = _HANDOFF_PREFIX + session_id
+        # 插件可独立升级，旧 ledger 仍需在线程中读取。
+        read = getattr(self._store, "read_committed_async", None)
+        if read is None:
+            current = await run_file_io(lambda: self._store.read(key))
+        else:
+            current = await read(key)
         return None if current is None else current.value
 
     async def _accept(
@@ -387,7 +393,7 @@ async def provide_session_operations(ctx: Context, ports: SessionPorts) -> None:
 
     async def materials(child: Context) -> None:
         async def prepare(snapshot: tuple[Message, ...], _source: str) -> dict[str, object]:
-            record = await run_file_io(lambda: ops.handoff(snapshot[-1].session_id)) if snapshot else None
+            record = await ops.handoff(snapshot[-1].session_id) if snapshot else None
             if record is None:
                 return {}
             text = "本会话由另一个会话交接而来，用户可能只说「继续」。交接内容：\n" + json.dumps(record, ensure_ascii=False)
