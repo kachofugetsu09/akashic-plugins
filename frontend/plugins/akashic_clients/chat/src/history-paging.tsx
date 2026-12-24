@@ -6,11 +6,47 @@ import { holdTurnRoom, readingPosition } from "./desktop-auto-scroll";
 
 type PinProps = { edgeId?: string; scrollRef: RefObject<HTMLElement | null> };
 
-/** 补页可能跨多帧渲染。只在 React 真正改动 DOM 的前后各量一次，保留期间用户滚过的距离。 */
+/** Only new rows and their next siblings change spacing on prepend or commit.
+ * CSS sibling selectors make Chromium restyle the entire list on insertBefore. */
+export function watchRowSpacing(content: Element) {
+  const update = (row: Node | null) => {
+    if (!(row instanceof HTMLElement)) return;
+    const previous = row.previousElementSibling;
+    const kind = previous?.getAttribute("data-message-kind") ?? (previous?.classList.contains("reply-activity") ? "reply" : null);
+    if (kind) row.dataset.after = kind;
+    else delete row.dataset.after;
+  };
+  const apply = (records: MutationRecord[]) => {
+    for (const record of records) {
+      record.addedNodes.forEach(update);
+      update(record.nextSibling);
+    }
+  };
+  for (const row of content.children) update(row);
+  const observer = new MutationObserver(apply);
+  observer.observe(content, { childList: true });
+  return { flush: () => apply(observer.takeRecords()), disconnect: () => observer.disconnect() };
+}
+
+/** Keep the same row in place while the new page and its rich text settle. */
 class HistoryPin extends PureComponent<PinProps> {
+  private resize?: ResizeObserver;
+  private rows?: ReturnType<typeof watchRowSpacing>;
+
+  componentDidMount() {
+    const content = this.props.scrollRef.current?.querySelector(".conversation-content");
+    if (content) this.rows = watchRowSpacing(content);
+  }
+
+  componentWillUnmount() {
+    this.rows?.disconnect();
+    this.resize?.disconnect();
+  }
+
   getSnapshotBeforeUpdate(previous: PinProps) {
     const scroller = this.props.scrollRef.current;
     if (!scroller || previous.edgeId === this.props.edgeId) return null;
+    this.resize?.disconnect();
     const position = readingPosition(scroller);
     if (position) return position;
     // 停在最上方时，阅读线可能落在加载按钮或日期分隔上。
@@ -20,6 +56,7 @@ class HistoryPin extends PureComponent<PinProps> {
 
   componentDidUpdate(_: PinProps, _state: unknown, position: ReturnType<typeof readingPosition>) {
     const scroller = this.props.scrollRef.current;
+    this.rows?.flush();
     if (!scroller || !position) return;
     const anchor = scroller.querySelector<HTMLElement>(`.web-message-anchor[data-message-id="${CSS.escape(position.id)}"]`);
     if (!anchor) return;
@@ -28,6 +65,22 @@ class HistoryPin extends PureComponent<PinProps> {
     if (content?.style.minHeight) holdTurnRoom(scroller, content);
     const delta = anchor.getBoundingClientRect().top - scroller.getBoundingClientRect().top - position.offset;
     if (Math.abs(delta) > 1) scroller.scrollTop += delta;
+    if (!content) return;
+    // Only correct later reflow until the reader scrolls independently.
+    const top = () => anchor.getBoundingClientRect().top - content.getBoundingClientRect().top;
+    let before = top();
+    let scroll = scroller.scrollTop;
+    this.resize = new ResizeObserver(() => {
+      if (!anchor.isConnected || Math.abs(scroller.scrollTop - scroll) > 2) {
+        this.resize?.disconnect();
+        return;
+      }
+      const after = top();
+      if (Math.abs(after - before) > 0.5) scroller.scrollTop += after - before;
+      before = after;
+      scroll = scroller.scrollTop;
+    });
+    this.resize.observe(content);
   }
 
   render() { return null; }

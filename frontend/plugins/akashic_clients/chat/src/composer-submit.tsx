@@ -2,7 +2,7 @@ import { isGeneratingChatStatus, type ChatStatus } from "./web-chat-status";
 import { usePromptInputAttachments } from "@/components/ai-elements/prompt-input";
 import { ComposerActionButton } from "./composer-action";
 
-// 生成中输入框有文字时按钮是插话，空着才是停止（Esc 始终停止）。
+// 生成中输入框有文字时按钮是插话，空着才是停止。
 export function ComposerSubmit({ input, status, stopPending, steerable, hasReferences, onStop, disabled }: {
   input: string; status: ChatStatus; stopPending: boolean; steerable: boolean; hasReferences: boolean;
   onStop: () => void; disabled: boolean;

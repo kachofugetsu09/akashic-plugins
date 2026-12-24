@@ -166,14 +166,14 @@ export function ReadingTable({ node, ctx, renderNode, indexKey }: NodeComponentP
 }
 
 /** 复制原始代码，反馈与失败都落到按钮本身。 */
-function PlainCodeCopy({ code }: { code: string }) {
+function PlainCodeCopy({ code, header = false }: { code: string; header?: boolean }) {
   const [status, setStatus] = useState<"idle" | "copied" | "error">("idle");
   const [lines, setLines] = useState("");
   const buttonRef = useRef<HTMLButtonElement>(null);
   const timer = useRef<number>(0);
   useEffect(() => () => window.clearTimeout(timer.current), []);
   const label = status === "copied" ? "已复制" : status === "error" ? "复制失败，点击重试" : "复制代码";
-  return <button ref={buttonRef} type="button" className="reading-code-copy" aria-label={label} title={label}
+  return <button ref={buttonRef} type="button" className={header ? "code-action-btn" : "reading-code-copy"} aria-label={label} title={label}
     data-copied={status === "copied" ? "true" : undefined}
     data-copy-lines={status === "copied" && lines ? lines : undefined}
     onClick={() => {
@@ -205,8 +205,8 @@ function adoptFocusRing(root: ShadowRoot): void {
 }
 
 // 代码的横滚发生在高亮组件的 shadow DOM 里（生成中则是普通 pre），触屏滚动条是浮层，看不出右边还有字。
-function useCodeOverflowEdges(ref: RefObject<HTMLDivElement | null>): void {
-  useEffect(() => {
+function useCodeOverflowEdges(ref: RefObject<HTMLDivElement | null>, key?: string, record = false): void {
+  useLayoutEffect(() => {
     const wrapper = ref.current;
     if (!wrapper) return;
     let root: ShadowRoot | null = null;
@@ -228,7 +228,11 @@ function useCodeOverflowEdges(ref: RefObject<HTMLDivElement | null>): void {
     };
     const schedule = () => scheduleOverflowJob(job);
     const resize = new ResizeObserver(() => schedule());
-    const contents = new MutationObserver(() => schedule());
+    const handoff = key && (record || codeSnapshots.has(key)) ? highlightHandoff(wrapper, key, record) : null;
+    const contents = key ? new MutationObserver(() => {
+      schedule();
+      handoff?.changed();
+    }) : null;
     const onScroll = () => schedule();
     // 2. 高亮组件可能晚于本组件挂载，等宿主出现再接上滚动与尺寸监听。
     const attach = () => {
@@ -239,7 +243,8 @@ function useCodeOverflowEdges(ref: RefObject<HTMLDivElement | null>): void {
       adoptFocusRing(root);
       root.addEventListener("scroll", onScroll, { capture: true, passive: true });
       resize.observe(host);
-      contents.observe(root, { childList: true, subtree: true });
+      contents?.observe(root, { childList: true, subtree: true, characterData: true, attributes: !!handoff });
+      handoff?.changed();
       schedule();
     };
     // 3. markstream 的 pre（生成中、高亮完成前）一律 tabIndex=0、读屏名写死英文"Code block: json"：
@@ -260,13 +265,14 @@ function useCodeOverflowEdges(ref: RefObject<HTMLDivElement | null>): void {
     schedule();
     return () => {
       cancelOverflowJob(job);
+      handoff?.close();
       mounts.disconnect();
       wrapper.removeEventListener("scroll", onScroll, true);
-      contents.disconnect();
+      contents?.disconnect();
       resize.disconnect();
       root?.removeEventListener("scroll", onScroll, true);
     };
-  }, [ref]);
+  }, [ref, key, record]);
 }
 
 interface CodeSnapshot {
@@ -288,105 +294,136 @@ const HANDOFF_TIMEOUT_MS = 3000;
 // 每块代码第一次高亮完成时记下 shadow 里的结果（HTML 与样式表），同一段代码再挂载时先盖上这份快照，
 // 新的高亮画稳后撤掉。快照只作视觉占位：inert 且去掉复制来的 tabindex（横滚代码加的焦点入口），不进 Tab 序、不可点。
 // 只有生成中的回复（record）才记快照：打开历史会话时没有"同一段代码再挂载"，逐块等稳定、读样式全是白费的布局读取。
-function useHighlightHandoff(ref: RefObject<HTMLDivElement | null>, key: string, record: boolean): void {
-  useLayoutEffect(() => {
-    const wrapper = ref.current;
-    const snapshot = codeSnapshots.get(key);
-    if (!wrapper || (!record && !snapshot)) return;
-    let overlay: HTMLDivElement | null = null;
-    let frame = 0;
-    const started = performance.now();
-    // 高亮器会分几轮重绘（先无色的行、再上色、再按可见区补全）：shadow 里连续 150ms 没有变化才算画好。
-    let watched: ShadowRoot | null = null;
-    let changedAt = 0;
-    const shadowChanges = new MutationObserver(() => { changedAt = performance.now(); });
-    const highlighted = () => {
-      const host = wrapper.querySelector<HTMLElement>("diffs-container");
-      const root = host?.shadowRoot;
-      // boundary-ok: data-line 是代码高亮库 diffs-container 影子树里的行属性，不属于任何插件
-      if (!host || !root?.querySelector("[data-line]") || host.offsetHeight === 0) return null;
-      if (watched !== root) {
-        watched = root;
-        changedAt = performance.now();
-        shadowChanges.observe(root, { childList: true, subtree: true, characterData: true, attributes: true });
-      }
-      return performance.now() - changedAt > 150 ? host : null;
-    };
-    // 1. 还没高亮、又有同一段代码的快照：在代码区盖上快照
-    const body = wrapper.querySelector<HTMLElement>(".code-block-body");
-    if (!highlighted() && snapshot && body) {
-      overlay = document.createElement("div");
-      for (const [name, value] of snapshot.attributes) overlay.setAttribute(name, value);
-      overlay.classList.add("reading-code-handoff");
-      overlay.setAttribute("aria-hidden", "true");
-      overlay.removeAttribute("tabindex");
-      overlay.inert = true;
-      for (const [name, value] of snapshot.variables) overlay.style.setProperty(name, value);
-      overlay.style.setProperty("--handoff-top", `${snapshot.top}px`);
-      overlay.style.setProperty("--handoff-left", `${snapshot.left}px`);
-      const shadow = overlay.attachShadow({ mode: "open" });
-      shadow.adoptedStyleSheets = snapshot.sheets;
-      shadow.innerHTML = snapshot.html;
-      for (const element of shadow.querySelectorAll("[tabindex]")) element.removeAttribute("tabindex");
-      body.append(overlay);
-    }
-    // 2. 逐帧等高亮完成：记快照、撤掉占位
-    const poll = () => {
-      const host = highlighted();
-      if (!host && performance.now() - started < HANDOFF_TIMEOUT_MS) {
-        frame = requestAnimationFrame(poll);
-        return;
-      }
-      if (record && host?.shadowRoot && body) {
-        const hostRect = host.getBoundingClientRect();
-        const bodyRect = body.getBoundingClientRect();
-        codeSnapshots.delete(key);
-        codeSnapshots.set(key, {
-          html: host.shadowRoot.innerHTML,
-          sheets: [...host.shadowRoot.adoptedStyleSheets],
-          attributes: [...host.attributes].filter((attribute) => attribute.name !== "id" && attribute.name !== "style").map((attribute) => [attribute.name, attribute.value]),
-          variables: localVariables(host, body),
-          top: hostRect.top - bodyRect.top,
-          left: hostRect.left - bodyRect.left,
-        });
-        if (codeSnapshots.size > SNAPSHOT_LIMIT) codeSnapshots.delete(codeSnapshots.keys().next().value!);
-      }
-      shadowChanges.disconnect();
-      overlay?.remove();
-      overlay = null;
-    };
-    frame = requestAnimationFrame(poll);
-    return () => {
-      cancelAnimationFrame(frame);
-      shadowChanges.disconnect();
-      overlay?.remove();
-    };
-  }, [ref, key, record]);
-}
-
-// 高亮样式读的 CSS 变量（字号、配色）定义在宿主与代码区之间的几层元素上，快照挂在代码区上继承不到：
-// 取宿主上与代码区取值不同的自定义属性，写到快照宿主上。
-function localVariables(host: HTMLElement, body: HTMLElement): [string, string][] {
-  const own = getComputedStyle(host);
-  const outer = getComputedStyle(body);
-  const result: [string, string][] = [];
-  for (let index = 0; index < own.length; index += 1) {
-    const name = own[index];
-    if (!name.startsWith("--")) continue;
-    const value = own.getPropertyValue(name);
-    if (value !== outer.getPropertyValue(name)) result.push([name, value]);
+function highlightHandoff(wrapper: HTMLElement, key: string, record: boolean) {
+  const snapshot = codeSnapshots.get(key);
+  let overlay: HTMLDivElement | null = null;
+  const body = wrapper.querySelector<HTMLElement>(".code-block-body");
+  if (snapshot && body && !record) {
+    overlay = document.createElement("div");
+    for (const [name, value] of snapshot.attributes) overlay.setAttribute(name, value);
+    overlay.classList.add("reading-code-handoff");
+    overlay.setAttribute("aria-hidden", "true");
+    overlay.removeAttribute("tabindex");
+    overlay.inert = true;
+    for (const [name, value] of snapshot.variables) overlay.style.setProperty(name, value);
+    overlay.style.setProperty("--handoff-top", `${snapshot.top}px`);
+    overlay.style.setProperty("--handoff-left", `${snapshot.left}px`);
+    const shadow = overlay.attachShadow({ mode: "open" });
+    shadow.adoptedStyleSheets = snapshot.sheets;
+    shadow.innerHTML = snapshot.html;
+    for (const element of shadow.querySelectorAll("[tabindex]")) element.removeAttribute("tabindex");
+    body.append(overlay);
   }
-  for (const name of ["color", "font-family", "font-size", "line-height", "background-color"]) result.push([name, own.getPropertyValue(name)]);
-  return result;
+  // Share the overflow observer. Only read geometry after the shadow tree settles.
+  let quiet = 0;
+  let done = false;
+  let ready = false;
+  const job: OverflowJob = {
+    read() {
+      const host = wrapper.querySelector<HTMLElement>("diffs-container");
+      // boundary-ok: data-line belongs to the highlighter's shadow tree.
+      if (!host?.shadowRoot?.querySelector("[data-line]")) return;
+      const hostRect = host.getBoundingClientRect();
+      if (!hostRect.height) return;
+      ready = true;
+      if (!record || !body || hostRect.bottom < 0 || hostRect.top > window.innerHeight) return;
+      const bodyRect = body.getBoundingClientRect();
+      codeSnapshots.delete(key);
+      codeSnapshots.set(key, {
+        html: host.shadowRoot.innerHTML,
+        sheets: [...host.shadowRoot.adoptedStyleSheets],
+        attributes: [...host.attributes].filter((attribute) => attribute.name !== "id" && attribute.name !== "style").map((attribute) => [attribute.name, attribute.value]),
+        variables: localVariables(host),
+        top: hostRect.top - bodyRect.top,
+        left: hostRect.left - bodyRect.left,
+      });
+      if (codeSnapshots.size > SNAPSHOT_LIMIT) codeSnapshots.delete(codeSnapshots.keys().next().value!);
+    },
+    write() { if (ready) close(); },
+  };
+  const timeout = window.setTimeout(close, HANDOFF_TIMEOUT_MS);
+  function close() {
+    done = true;
+    window.clearTimeout(timeout);
+    window.clearTimeout(quiet);
+    cancelOverflowJob(job);
+    overlay?.remove();
+    overlay = null;
+  }
+  return {
+    close,
+    changed() {
+      if (done) return;
+      cancelOverflowJob(job);
+      window.clearTimeout(quiet);
+      quiet = window.setTimeout(() => scheduleOverflowJob(job), 150);
+    },
+  };
 }
 
-function HighlightedCode(props: NodeComponentProps<CodeData>) {
+// The overlay is a sibling of the highlighter and needs its local typography.
+function localVariables(host: HTMLElement): [string, string][] {
+  const style = getComputedStyle(host);
+  return ["color", "font-family", "font-size", "line-height", "background-color",
+    "--diffs-font-family", "--diffs-font-size", "--diffs-line-height", "--diffs-tab-size", "--diffs-gap-block"]
+    .map(name => [name, style.getPropertyValue(name)]);
+}
+
+// Paint the complete source immediately. Prioritize nearby blocks and spread the
+// remaining editor mounts across frames so a long reply never starts them all at once.
+const nearbyHighlights = new WeakMap<Element, () => void>();
+let highlightObserver: IntersectionObserver | undefined;
+const pendingHighlights = new Set<() => void>();
+let highlightFrame = 0;
+
+function flushHighlights() {
+  highlightFrame = 0;
+  pendingHighlights.values().next().value?.();
+  if (pendingHighlights.size) highlightFrame = requestAnimationFrame(flushHighlights);
+}
+
+function ClosedCode(props: NodeComponentProps<CodeData>) {
+  const { node, ctx, isDark } = props;
+  const streaming = Boolean(ctx?.renderCodeBlocksAsPre);
+  const key = `${isDark ? "dark" : "light"}\u0000${node.language}\u0000${node.code.replace(/\n+$/, "")}`;
+  const [ready, setReady] = useState(() => codeSnapshots.has(key));
+  const ref = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (ready) return;
+    const host = ref.current!;
+    const observer = highlightObserver ??= new IntersectionObserver(entries => {
+      for (const entry of entries) {
+        if (entry.isIntersecting) nearbyHighlights.get(entry.target)?.();
+      }
+    }, { rootMargin: "400px" });
+    const cancel = () => {
+      observer.unobserve(host);
+      nearbyHighlights.delete(host);
+      pendingHighlights.delete(show);
+    };
+    const show = () => {
+      cancel();
+      setReady(true);
+    };
+    nearbyHighlights.set(host, show);
+    observer.observe(host);
+    // Offscreen draft blocks may be replaced by the committed message before use.
+    if (!streaming) {
+      pendingHighlights.add(show);
+      if (!highlightFrame) highlightFrame = requestAnimationFrame(flushHighlights);
+    }
+    return cancel;
+  }, [ready, streaming]);
+  return ready ? <HighlightedCode {...props} snapshotKey={key} />
+    : <StreamingCode node={node} hostRef={ref} />;
+}
+
+function HighlightedCode(props: NodeComponentProps<CodeData> & { snapshotKey: string }) {
   const { node, ctx, isDark } = props;
   const ref = useRef<HTMLDivElement>(null);
-  useCodeOverflowEdges(ref);
   // 围栏正文自带结尾换行，高亮层会把它渲染成一整行空白。
   const settled = node.code.endsWith("\n") ? { ...node, code: node.code.replace(/\n+$/, "") } : node;
-  useHighlightHandoff(ref, `${isDark ? "dark" : "light"}\u0000${node.language}\u0000${settled.code}`, Boolean(ctx?.renderCodeBlocksAsPre));
+  useCodeOverflowEdges(ref, props.snapshotKey, Boolean(ctx?.renderCodeBlocksAsPre));
   return <div ref={ref} className="reading-code-scroll">
     <CodeBlockNode node={settled} isDark={isDark} loading={Boolean(node.loading)}
       codeBlockOptions={ctx?.codeBlockOptions}
@@ -407,13 +444,24 @@ function HighlightedCode(props: NodeComponentProps<CodeData>) {
 }
 
 // 生成中的代码不高亮，但横滚提示与落定后一致；预留的块头位先写上与落定块头同名的语言，换手时只多出复制钮。
-function StreamingCode({ node }: { node: CodeData }) {
-  const ref = useRef<HTMLDivElement>(null);
+function StreamingCode({ node, hostRef }: { node: CodeData; hostRef?: RefObject<HTMLDivElement | null> }) {
+  const ownRef = useRef<HTMLDivElement>(null);
+  const ref = hostRef ?? ownRef;
   useCodeOverflowEdges(ref);
   // 块头名按归一后的语言取（bash/sh/zsh → shell → "Shell"），与落定块头同一张表；resolveLanguageId 是给高亮器的
   // 语法 id（shell → zsh），拿它取名生成中会显示 "Zsh"。映射外的语言只把首字母大写（myLang → MyLang）。
   const id = resolveLanguageId(node.language);
   const label = languageMap[normalizeLanguageIdentifier(node.language)] ?? languageMap[id] ?? (id ? `${id.charAt(0).toUpperCase()}${id.slice(1)}` : "");
+  // Match the real header, including its narrower pointer-device controls.
+  if (hostRef) return <div ref={ref} className="reading-code-scroll">
+    <div className="code-block-container">
+      <div className="code-block-header">
+        <span className="code-header-title">{label}</span>
+        <div className="code-header-actions"><PlainCodeCopy code={node.code} header /></div>
+      </div>
+      <pre data-markstream-pre="1"><code>{node.code.replace(/\n+$/, "")}</code></pre>
+    </div>
+  </div>;
   return <div ref={ref} className="reading-code-scroll is-streaming">
     {label ? <span className="reading-code-stream-label code-header-title" aria-hidden="true">{label}</span> : null}
     <PreCodeNode node={node} showLineNumbers={false} />
@@ -440,7 +488,7 @@ export function ReadingCode({ node, ctx, isDark }: NodeComponentProps<CodeData>)
   }
   // 生成中只有末尾还在写的那一块保持纯文本；已闭合的块内容不会再变，直接高亮，落定时不再整批换手。
   if (ctx?.renderCodeBlocksAsPre && node.loading) return <StreamingCode node={node} />;
-  return <HighlightedCode node={node} ctx={ctx} isDark={isDark} />;
+  return <ClosedCode node={node} ctx={ctx} isDark={isDark} />;
 }
 
 type FootnoteLookup = (label: string) => string | null;

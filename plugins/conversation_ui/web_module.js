@@ -459,8 +459,28 @@ function renderLaunch(panel, tools, onTool) {
   panel.replaceChildren(page);
 }
 
+/** Write the latest drag value once per frame, including a final move before release. */
+function frameDrag(write) {
+  let frame = 0, latest;
+  const flush = () => {
+    if (!frame) return;
+    cancelAnimationFrame(frame);
+    frame = 0;
+    write(latest);
+  };
+  return {
+    queue(value) {
+      latest = value;
+      if (!frame) frame = requestAnimationFrame(flush);
+    },
+    flush,
+  };
+}
+
 // 分隔条：拖动与方向键调整宽度并记住，支持 KDE 偏好磁吸与 320ms 悬停微调解锁，双击恢复默认比例。
 function connectSplitter(root, splitter, sizing) {
+  let rtl, maximum, snapTarget;
+  const drag = frameDrag((width) => sizing.set(width, false, maximum));
   let dragStartX = 0;
   let dragStartWidth = 0;
   let holding = false;
@@ -475,6 +495,7 @@ function connectSplitter(root, splitter, sizing) {
   };
   const stop = (event) => {
     if (!root.classList.contains("is-resizing")) return;
+    drag.flush();
     root.classList.remove("is-resizing");
     clearSnap();
     if (splitter.hasPointerCapture(event.pointerId)) splitter.releasePointerCapture(event.pointerId);
@@ -486,6 +507,9 @@ function connectSplitter(root, splitter, sizing) {
     if (event.button !== 0) return;
     event.preventDefault();
     clearSnap();
+    rtl = getComputedStyle(root).direction === "rtl";
+    maximum = sizing.maximum();
+    snapTarget = sizing.snapPoint(maximum);
     dragStartX = event.clientX;
     dragStartWidth = sizing.width();
     stillWidth = dragStartWidth;
@@ -494,13 +518,11 @@ function connectSplitter(root, splitter, sizing) {
   });
   splitter.addEventListener("pointermove", (event) => {
     if (!root.classList.contains("is-resizing")) return;
-    const rtl = getComputedStyle(root).direction === "rtl";
     const unclamped = dragStartWidth + (dragStartX - event.clientX) * (rtl ? -1 : 1);
-    const raw = Math.min(sizing.maximum(), Math.max(MIN_PANEL_WIDTH, unclamped));
-    const snapTarget = sizing.snapPoint();
+    const raw = Math.min(maximum, Math.max(MIN_PANEL_WIDTH, unclamped));
     // 解锁后从磁吸点按手的位移 1:1 跟随；位移取未钳制值，两端仍拖得到边界。
     if (freeFrom !== null && snapTarget !== null) {
-      sizing.set(snapTarget + (unclamped - freeFrom));
+      drag.queue(snapTarget + (unclamped - freeFrom));
       return;
     }
     const wasHolding = holding;
@@ -508,11 +530,11 @@ function connectSplitter(root, splitter, sizing) {
     if (!holding) {
       if (dwellTimer) { window.clearTimeout(dwellTimer); dwellTimer = 0; }
       splitter.removeAttribute("data-snapped");
-      sizing.set(raw);
+      drag.queue(raw);
       return;
     }
     if (!wasHolding) splitter.setAttribute("data-snapped", "");
-    sizing.set(snapTarget);
+    drag.queue(snapTarget);
     if (!wasHolding || Math.abs(raw - stillWidth) > SNAP_TUNING.snap / 6) {
       stillWidth = raw;
       if (dwellTimer) window.clearTimeout(dwellTimer);
@@ -549,11 +571,11 @@ function connectDivider(panel, divider) {
     divider.setAttribute("aria-valuenow", String(Math.round(value)));
   };
   const current = () => Number(divider.getAttribute("aria-valuenow") ?? 50);
-  const move = (event) => {
-    const box = panel.getBoundingClientRect();
-    set(((event.clientY - box.top) / box.height) * 100);
-  };
+  let box;
+  const drag = frameDrag(set);
+  const move = (event) => drag.queue(((event.clientY - box.top) / box.height) * 100);
   const stop = (event) => {
+    drag.flush();
     panel.classList.remove("is-dividing");
     divider.removeEventListener("pointermove", move);
     if (divider.hasPointerCapture(event.pointerId)) divider.releasePointerCapture(event.pointerId);
@@ -561,6 +583,7 @@ function connectDivider(panel, divider) {
   divider.addEventListener("pointerdown", (event) => {
     if (event.button !== 0) return;
     event.preventDefault();
+    box = panel.getBoundingClientRect();
     panel.classList.add("is-dividing");
     divider.setPointerCapture(event.pointerId);
     divider.addEventListener("pointermove", move);
@@ -585,11 +608,11 @@ function createSizing(root, splitter) {
   let favourite = favouriteWidth(samples);
   const state = { width: saved ?? 0, preferred: saved ?? 0, useDefault: saved === null };
   const maximum = () => Math.max(MIN_PANEL_WIDTH, root.clientWidth - MIN_CHAT_WIDTH);
-  const set = (value, persist = false) => {
-    state.width = Math.min(maximum(), Math.max(MIN_PANEL_WIDTH, value));
+  const set = (value, persist = false, limit = maximum()) => {
+    state.width = Math.min(limit, Math.max(MIN_PANEL_WIDTH, value));
     root.style.setProperty("--conversation-tools-width", `${state.width}px`);
     splitter.setAttribute("aria-valuemin", String(MIN_PANEL_WIDTH));
-    splitter.setAttribute("aria-valuemax", String(Math.round(maximum())));
+    splitter.setAttribute("aria-valuemax", String(Math.round(limit)));
     splitter.setAttribute("aria-valuenow", String(Math.round(state.width)));
     if (!persist) return;
     state.useDefault = false;
@@ -601,7 +624,7 @@ function createSizing(root, splitter) {
     favourite = favouriteWidth(samples);
     saveSamples(samples);
   };
-  const snapPoint = () => (favourite ? Math.min(maximum(), Math.max(MIN_PANEL_WIDTH, favourite.width)) : null);
+  const snapPoint = (limit) => (favourite ? Math.min(limit, Math.max(MIN_PANEL_WIDTH, favourite.width)) : null);
   const fit = () => set(state.useDefault ? root.clientWidth * DEFAULT_WIDTH_RATIO : state.preferred);
   const reset = () => {
     state.useDefault = true;
