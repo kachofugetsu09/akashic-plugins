@@ -1,3 +1,4 @@
+import type { Extension, HtmlExtension } from "micromark-util-types";
 import { micromark } from "micromark";
 import { gfm, gfmHtml } from "micromark-extension-gfm";
 import "./markdown-prose.css";
@@ -7,6 +8,8 @@ export type MarkdownImageHandler = (image: HTMLImageElement, src: string) => boo
 
 export interface MarkdownProseOptions {
   className?: string;
+  extensions?: Extension[];
+  htmlExtensions?: HtmlExtension[];
   // 同页多段渲染（如消息流）时关掉标题锚点，避免重复 id。
   headingIds?: boolean;
   onImage?: MarkdownImageHandler;
@@ -15,7 +18,10 @@ export interface MarkdownProseOptions {
 // 文件预览与插件面板共用的 Markdown 阅读渲染：GFM、原始 HTML 一律转义，链接外开、表格可横滚、任务框只读。
 export function renderMarkdownProse(text: string, options: MarkdownProseOptions = {}): HTMLDivElement {
   const template = document.createElement("template");
-  template.innerHTML = micromark(text, { extensions: [gfm()], htmlExtensions: [gfmHtml()] });
+  template.innerHTML = micromark(text, {
+    extensions: [gfm(), ...options.extensions ?? []],
+    htmlExtensions: [gfmHtml(), ...options.htmlExtensions ?? []],
+  });
   template.content.querySelectorAll("img").forEach((image) => {
     const src = (image.getAttribute("src") || "").trim();
     image.removeAttribute("src");
