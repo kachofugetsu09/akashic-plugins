@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from agent.plugin_composition import Context
 from plugins.models.contract import ToolCall as ModelToolCall
 from plugins.ledger.contract import ContentPart, json_value
-from core.common.frozen_json import freeze_json
+from core.common.frozen_json import freeze_json, frozen_memo
 from plugins.tools.contract import TOOL_LOADING_PRESENTATION as TOOL_LOADING_PRESENTATION
 
 from plugins.tools.contract import (
@@ -29,18 +29,19 @@ name = "tool_search"
 version = "3.0.0"
 desc = "按插件 ID 展示获授工具的完整 schema，并解码间接调用"
 inject = (TOOLS,)
+_MAX_INLINE_SCHEMAS = 16
 
 
 def _tool_schema(description: Mapping[str, object]) -> Mapping[str, Any]:
     """Convert an owner description into the model-facing function schema."""
-    return {
+    return frozen_memo(description, "tool_search.function_schema", lambda: cast(Mapping[str, Any], freeze_json({
         "type": "function",
         "function": {
             "name": description["name"],
             "description": description["description"],
             "parameters": description["parameters"],
         },
-    }
+    })))
 
 
 class LoadToolsInput(BaseModel):
@@ -178,6 +179,17 @@ class ToolLoadingPresentation:
                 _INDIRECT_SCHEMA,
             )))
         return self._schemas
+
+    def _try_schemas(self) -> tuple[Mapping[str, Any], ...] | None:
+        """Wrap only small direct sets. Frozen parameter trees are reused by identity."""
+        if self._schemas is not None:
+            return self._schemas
+        refs = self._direct.refs
+        if len(refs) + 1 > _MAX_INLINE_SCHEMAS:
+            return None
+        if any(type(ref.description) is not type(_INDIRECT_SCHEMA) for ref in refs):
+            return None
+        return self.schemas
 
     @property
     def system_prompt(self) -> str:

@@ -10,7 +10,7 @@ from typing import Any, cast
 from plugins.ledger.contract import Bindings, ContentPart
 from plugins.models.contract import ToolCall as ModelToolCall
 from plugins.ledger.contract import CallRef, ToolCall
-from core.common.frozen_json import freeze_json
+from core.common.frozen_json import freeze_json, frozen_memo
 from plugins.tools.contract import (
     CommitAfter as CommitAfter,
     NestedToolRef,
@@ -26,6 +26,8 @@ from .plugin import TOOLS
 
 logger = logging.getLogger(__name__)
 _SERIAL_NOTED: set[str] = set()
+_FROZEN_OBJECT = type(freeze_json({}))
+_MAX_INLINE_SCHEMAS = 16
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,6 +73,16 @@ class NativePresentation:
             ))
         return self._schemas
 
+    def _try_schemas(self) -> tuple[Mapping[str, Any], ...] | None:
+        """Only wrap a bounded number of already frozen descriptions on the event loop."""
+        if self._schemas is not None:
+            return self._schemas
+        if len(self._descriptions) > _MAX_INLINE_SCHEMAS:
+            return None
+        if any(type(item) is not _FROZEN_OBJECT for item in self._descriptions.values()):
+            return None
+        return self.schemas
+
     @property
     def system_prompt(self) -> str:
         return ""
@@ -85,14 +97,14 @@ class NativePresentation:
 
 
 def tool_schema(description: Mapping[str, object]) -> Mapping[str, Any]:
-    return {
+    return frozen_memo(description, "tools.function_schema", lambda: cast(Mapping[str, Any], freeze_json({
         "type": "function",
         "function": {
             "name": description["name"],
             "description": description["description"],
             "parameters": description["parameters"],
         },
-    }
+    })))
 
 
 class ToolMenu:
@@ -146,6 +158,13 @@ class ToolMenu:
     @property
     def schemas(self) -> tuple[Mapping[str, Any], ...]:
         return self._presentation.schemas
+
+    def try_schemas(self) -> tuple[Mapping[str, Any], ...] | None:
+        """Return ready or cheap frozen schemas, or None to defer work to a worker."""
+        # Only the concrete class can opt in. A subclass may override schemas with lazy I/O.
+        presentation = self._presentation
+        probe = vars(type(presentation)).get("_try_schemas")
+        return probe(presentation) if probe is not None else None
 
     @property
     def names(self) -> frozenset[str]:

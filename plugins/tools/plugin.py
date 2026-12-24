@@ -44,6 +44,7 @@ from plugins.tools.contract import (
     TOOLS as TOOLS,
     ToolRef as ToolRef,
     ToolRelease,
+    ToolPresentation,
     ToolView as ToolView,
     normalize_tool_icon,
     tool_key,
@@ -511,24 +512,37 @@ class ToolCatalog:
 
     async def bind_defaults(self, refs: tuple[ToolRef, ...], bindings: Bindings) -> dict[str, str]:
         """连续静态注册共用同一贡献者许可；挂起前释放，恢复后重新取注册。"""
-        result: dict[str, str] = {}
         async with self._ctx.runtime_scope():
-            with ExitStack() as scope:
-                owner = None
-                for ref in refs:
-                    item = self._registration(ref)
-                    if item.capture is not None or item.preparation is not None:
-                        scope.close()
-                        owner = None
-                        result[ref.name] = await self._bind_in_scope(ref, bindings, configuration=None)
-                        continue
-                    if item.context is not owner:
-                        scope.close()
-                        owner = item.context
-                        _ = scope.enter_context(owner.call_scope())
-                    result[ref.name] = bindings.bind(
-                        TOOLS, item.binding_metadata(None, None), contributors=(item.context,),
+            return await self._bind_menu_in_scope(refs, bindings)
+
+    async def _bind_menu_in_scope(
+        self, refs: tuple[ToolRef, ...], bindings: Bindings, presentation: ToolPresentation | None = None,
+    ) -> dict[str, str]:
+        """Share the current tools scope for a menu or a nested capture."""
+        result: dict[str, str] = {}
+        with ExitStack() as scope:
+            owner = None
+            for ref in refs:
+                # Custom callbacks may change the registry. Run before lookup, outside any contributor scope.
+                if presentation is not None:
+                    options = presentation.configuration(ref.name)
+                    result[ref.name] = await self._bind_registration(
+                        self._registration(ref), bindings, configuration=options,
                     )
+                    continue
+                item = self._registration(ref)
+                if item.capture is not None or item.preparation is not None:
+                    scope.close()
+                    owner = None
+                    result[ref.name] = await self._bind_registration(item, bindings, configuration=None)
+                    continue
+                if item.context is not owner:
+                    scope.close()
+                    owner = item.context
+                    _ = scope.enter_context(owner.call_scope())
+                result[ref.name] = bindings.bind(
+                    TOOLS, item.binding_metadata(None, None), contributors=(item.context,),
+                )
         return result
 
     async def bind(
@@ -537,13 +551,12 @@ class ToolCatalog:
     ) -> str:
         """从真实注册 Context 固定闭包，不让调用者省略准备贡献或重选目标。"""
         async with self._ctx.runtime_scope():
-            return await self._bind_in_scope(ref, bindings, configuration=configuration)
+            return await self._bind_registration(self._registration(ref), bindings, configuration=configuration)
 
-    async def _bind_in_scope(
-        self, ref: ToolRef, bindings: Bindings, *, configuration: Mapping[str, object] | None,
+    async def _bind_registration(
+        self, registration: _Registration, bindings: Bindings, *, configuration: Mapping[str, object] | None,
     ) -> str:
-        """调用者已固定 tools owner；同步分支使用 runtime_scope 的同步入口。"""
-        registration = self._registration(ref)
+        """Pin contributors while capturing the selected registration."""
         preparation = registration.preparation
         if configuration is not None and registration.capture is None:
             raise ValueError("该工具未声明 binding 配置入口")
