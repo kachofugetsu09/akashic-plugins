@@ -1,7 +1,7 @@
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from functools import partial
-from typing import cast
+from typing import Protocol, cast, runtime_checkable
 from core.common.file_io import run_file_io
 from core.common.diagnostic_log import log_timing
 
@@ -64,6 +64,11 @@ inject = (
     MESSAGE_WRITERS, SESSION_ADMISSION, SOURCES, SOURCE_SESSION, RESTART_GATE,
     MESSAGE_CATALOG, TOOLS,
 )
+
+
+@runtime_checkable
+class _AdmissionCache(Protocol):
+    def already_admitted(self, ctx: Context, session_id: str) -> bool: ...
 
 
 async def apply(ctx: Context) -> None:
@@ -158,8 +163,10 @@ async def apply(ctx: Context) -> None:
             with reader.read_snapshot():
                 return reader.attributes if catalog.exists(session_id) else SessionAttributes()
 
-        attributes = SessionAttributes.scoped(dimensions) if dimensions else await run_file_io(initial_attributes)
-        _ = await ctx.require(SESSION_ADMISSION).ensure_async(ctx, session_id, attributes)
+        admission = ctx.require(SESSION_ADMISSION)
+        if dimensions or not isinstance(admission, _AdmissionCache) or not admission.already_admitted(ctx, session_id):
+            attributes = SessionAttributes.scoped(dimensions) if dimensions else await run_file_io(initial_attributes)
+            _ = await admission.ensure_async(ctx, session_id, attributes)
         # 2. 来源只核验已发布附件，不接管传输 lease 或派生另一份元数据。
         if message.attachments:
             artifacts = ctx.require(ARTIFACT_READ)

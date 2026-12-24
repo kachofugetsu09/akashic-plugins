@@ -339,9 +339,16 @@ class SessionAdmission:
             return cleanup
         return await ctx.effect(setup, label="session-dimension:" + name)
 
+    def already_admitted(self, ctx: Context, session_id: str) -> bool:
+        _ = ctx.require_runtime_identity(SESSION_ADMISSION, self)
+        return self._log.cached_session(session_id) is not None
+
     def ensure(self, ctx: Context, session_id: str, attributes: SessionAttributes) -> SessionAttributes:
         _ = ctx.require_runtime_identity(SESSION_ADMISSION, self)
         # 1. 维度值只在首次接纳时由其 owner 校验；已有 Session 只比较固定事实。
+        cached = self._log.cached_session(session_id, attributes)
+        if cached is not None:
+            return cached
         if attributes.scope and not self._admitted(session_id):
             self._check_dimensions(attributes)
         # 2. 固定事实写入与冲突检查仍由同一个 create-once 事务完成。
@@ -357,6 +364,9 @@ class SessionAdmission:
         """原 scope 校验维度；完整 create-once 事务进入文件线程并排空取消。"""
         log = self._log
         _ = ctx.require_runtime_identity(SESSION_ADMISSION, self)
+        cached = log.cached_session(session_id, attributes)
+        if cached is not None:
+            return cached
         if attributes.scope and not await run_file_io(lambda: self._admitted(session_id)):
             self._check_dimensions(attributes)
         async with AsyncExitStack() as scopes:
