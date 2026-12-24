@@ -8,6 +8,7 @@ from typing import Any, Protocol, cast
 
 from pydantic import BaseModel, ConfigDict, field_validator
 
+from core.common.frozen_json import freeze_json
 from agent.plugin_composition import Context
 from plugins.host_execution.contract import FILES, FileAudio, FileError, FileImage
 from plugins.ledger.contract import ARTIFACT_IMPORT
@@ -170,11 +171,21 @@ async def register_file(
     """注册 schema 和配置；实际文件/Bridge 只在已打开工具中访问。"""
     prototype = backend_type(ctx.require(FILES))
 
+    # Only registration defaults are stable. Session cwd is resolved during prepare.
+    default_state: Mapping[str, object] | None = None
+
     def capture(configuration: Mapping[str, object]) -> Mapping[str, object]:
-        return FileSettings.model_validate({
+        nonlocal default_state
+        if not configuration and default_state is not None:
+            return default_state
+        settings = FileSettings.model_validate({
             "allowed_dir": None if allowed_dir is None else str(allowed_dir), **configuration,
             "session_base": allowed_dir is not None and "allowed_dir" not in configuration,
         }).model_dump()
+        if configuration:
+            return settings
+        default_state = cast(Mapping[str, object], freeze_json(settings))
+        return default_state
 
     @asynccontextmanager
     async def open_tool(state: Mapping[str, object]) -> AsyncGenerator[FileTool]:

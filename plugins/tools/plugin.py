@@ -4,7 +4,7 @@ import asyncio
 import inspect
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from contextlib import AbstractAsyncContextManager, AsyncExitStack, ExitStack, asynccontextmanager
+from contextlib import AbstractAsyncContextManager, ExitStack, asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from typing import cast
 
@@ -128,16 +128,30 @@ class _Registration:
 
     def binding_metadata(self, preparation: _Preparation | None,
                          state: Mapping[str, object] | None) -> Mapping[str, object]:
-        """复用已冻结的注册描述；动态状态必须先重新捕获并核对对象身份。"""
+        """Keep only the last descriptor, after capturing the current state."""
         name = None if preparation is None else preparation.name
         saved = self.metadata
-        if saved is None or saved["prepare"] != name or saved.get("state") is not state:
+        if saved is None or saved["prepare"] != name or not _same_state(saved.get("state"), state):
             saved = cast(Mapping[str, object], freeze_json({
                 "tool": self.ref.description, "prepare": name,
                 **({"state": state} if state is not None else {}),
             }))
             self.metadata = saved
         return saved
+
+
+def _same_state(previous: object, current: Mapping[str, object] | None) -> bool:
+    """Compare flat settings without conflating JSON true, 1, 1.0 or signed zeros."""
+    if previous is current:
+        return True
+    if current is None or not isinstance(previous, Mapping) or len(previous) != len(current):
+        return False
+    old = cast(Mapping[str, object], previous)
+    return all(
+        type(value) in (str, bool, int, type(None))
+        and key in old and type(old[key]) is type(value) and old[key] == value
+        for key, value in current.items()
+    )
 
 
 # 旧 binding 可能带已退役的 "authorize" 字段；限制改为执行时读取当前注册，这里只忽略它。
@@ -540,10 +554,13 @@ class ToolCatalog:
         if preparation is None and registration.capture is None:
             with registration.context.call_scope():
                 return bindings.bind(TOOLS, registration.binding_metadata(None, None), contributors=contributors)
-        async with AsyncExitStack() as stack:
-            # capture 可以挂起；实际贡献者在绑定提交前都不能被排空。
-            for contributor in dict.fromkeys(contributors):
-                await stack.enter_async_context(contributor.runtime_scope())
+        # Keep both contributors pinned across an async capture, in caller order.
+        prepare_scope = (
+            preparation.context.call_scope()
+            if preparation is not None and preparation.context is not registration.context
+            else nullcontext()
+        )
+        with registration.context.call_scope(), prepare_scope:
             state: Mapping[str, object] | None = None
             if registration.capture is not None:
                 _ = self._ctx.require_runtime_identity(TOOLS, self)
