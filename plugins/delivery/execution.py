@@ -100,7 +100,7 @@ class Deliveries:
                 _ = hold.__enter__()
 
             async def run(task: Task) -> Receipt:
-                return await self._send(task, message_id, sink, start_guard)
+                return await self._send(task, message_id, sink, selected, start_guard)
 
             try:
                 task = slot.start(run)
@@ -175,15 +175,13 @@ class Deliveries:
                 raise asyncio.CancelledError
         return cancelled
 
-    async def _send(self, task: Task, message_id: str, sink: str, start_guard: StartGuard | None) -> Receipt:
+    async def _send(self, task: Task, message_id: str, sink: str, selection: Selection, start_guard: StartGuard | None) -> Receipt:
         """先读耐久事实，再恢复未知效果；确认即将发送后才提交 started。"""
         record, delivery = self._records.read(message_id, sink)
         if delivery.phase in {"delivered", "rejected", "failed"}:
             assert delivery.receipt is not None
             return delivery.receipt
-        selection = self._records.selection(message_id)
-        if selection is None:
-            raise ValueError("发送缺少已提交的消息选择")
+        # 首次选择不可改写；上面的 read 仍核对当前恢复 owner 与发送阶段。
         message = self._catalog.reader(selection.session_id).get(message_id)
         if message is None:
             raise ValueError("发送引用的原消息缺失")
