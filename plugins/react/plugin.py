@@ -1013,16 +1013,33 @@ async def react(
             if not parts:
                 raise EmptyResponseError("模型没有产生内容或工具调用；空响应不是 quiet").exception()
             reminder = context.reminder_content(prepared)
-            parts.append(projection.facts(
+            # 实时材料撤回后也不能复用曾接收它的 opaque 会话。保留原始续接事实供审计。
+            transformed = request.content_transformed or (
+                response.continuation is not None and any(
+                    item.get("replay") is False and item["text"].strip()
+                    for item in cast(Sequence[Mapping[str, Any]], prepared.get("reminders", ()))
+                )
+            )
+            facts = projection.facts(
                 response,
                 indices,
                 reminder=reminder,
                 reminder_input_id=reminder_input_id if reminder is not None else None,
                 actual_calls=actual_calls,
                 **({"content_refs": request.content_refs,
-                    "content_transformed": request.content_transformed}
-                   if request.content_refs or request.content_transformed else {}),
-            ))
+                    "content_transformed": transformed}
+                   if request.content_refs or transformed else {}),
+            )
+            # 只保留协议改写前的模型正文，拒绝提示和截断说明仍按现有历史回放。
+            if rejection is None and response.content and not (
+                len(decoded) == 1 and decoded[0].kind == "text" and decoded[0].value == response.content
+            ):
+                visible = "".join(cast(str, part.value) for part in decoded if part.kind == "text")
+                if visible != response.content:
+                    facts = ContentPart("model.facts", {
+                        **cast(Mapping[str, object], facts.value), "wire_content": response.content,
+                    })
+            parts.append(facts)
             summary = cast(Mapping[str, object] | None, prepared.get("summary"))
             if summary is not None:
                 parts.append(ContentPart("context.summary", {"reference": summary["reference"]}))

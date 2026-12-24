@@ -239,7 +239,7 @@ class ContextBuilder:
             rendered,
             messages=rows,
             sources=_sources(decoded_materials, summary_rows, rendered.sources, tools),
-            # Opaque provider sessions can retain rules omitted from replay facts.
+            # 尾部追加只保留显式消息前缀，无法清除 opaque 会话中可能残留的旧规则。
             continuation=None if current_context is not None else rendered.continuation,
             tools=tools,
             system_prompt="",
