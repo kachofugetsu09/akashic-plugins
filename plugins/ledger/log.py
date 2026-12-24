@@ -75,6 +75,7 @@ _DECODE_STRONG_BODY = 8192
 _ATTACHMENT_MEMO_SIZE = 32768
 # 已确认绑定的进程内核对：每个 payload 约 0.2–1KB，256 条覆盖每轮工具菜单与近期摘要。
 _SAVED_BINDINGS_LIMIT = 256
+_SESSION_CACHE_SIZE = 1024
 # 共享读面的短暂保留：同一轮先后到达的全史读者（改动记录、回复选择）共用一次解码；
 # 只留最近一个会话，到期即释放，峰值不变，常驻只在活跃的几秒内增加。
 _VIEW_GRACE_SECONDS = 10.0
@@ -440,6 +441,8 @@ class MessageLog:
         self._decoded: WeakValueDictionary[tuple[object, ...], Message] = WeakValueDictionary()
         self._decoded_strong: dict[tuple[object, ...], Message] = {}
         self._decoded_owners: dict[tuple[object, ...], OwnerRecord] = {}
+        self._admitted: OrderedDict[str, SessionAttributes] = OrderedDict()
+        self._admission_version: int | None = None
         self._decoded_attributes: dict[str, SessionAttributes] = {}
         # 已提交消息的附件绑定只随消息同事务写入、本层不再变更；按 (Session, message_id)
         # 备忘查询结果，每轮材料准备只读取新增消息，由 _decode_lock 保护。键含 Session：
@@ -461,6 +464,7 @@ class MessageLog:
         self._heads_epoch = 0
         self._pending_heads: dict[str, int] = {}
         self._pending_messages: list[Message] = []
+        self._pending_empty: list[tuple[str, str]] = []
         self._defer_notify = threading.local()
         self._notify_in_flight: set[asyncio.Event] = set()
         self._listeners: dict[asyncio.Event, tuple[asyncio.AbstractEventLoop, tuple[type[Body], ...] | None]] = {}
@@ -605,15 +609,38 @@ class MessageLog:
 
         return self._write(move)
 
+    def cached_session(
+        self, session_id: str, attributes: SessionAttributes | None = None,
+    ) -> SessionAttributes | None:
+        """只复用本 writer 已确认的会话；其他连接提交后重新确认。"""
+        if not isinstance(session_id, str) or not session_id:
+            raise ValueError("Session ID 不能为空")
+        if self._reads.current is not None or not self._writer_lock.acquire(blocking=False):
+            return None
+        try:
+            if self._writer_connection.in_transaction:
+                return None
+            # 同一连接自己的追加不改变 data_version，外部更新、删除则使缓存失效。
+            version = self._writer_connection.execute("PRAGMA data_version").fetchone()[0]
+            if version != self._admission_version:
+                self._admitted.clear()
+                self._admission_version = version
+            current = self._admitted.get(session_id)
+            if current is not None:
+                self._admitted.move_to_end(session_id)
+                if attributes is not None and current != attributes:
+                    raise MessageConflict("同一 Session 的固定属性不能改变")
+            return current
+        finally:
+            self._writer_lock.release()
+
     def ensure_session(
         self, session_id: str, attributes: SessionAttributes, *,
         initializers: tuple[tuple[Store, Callable[[str, SessionAttributes, Transaction], None]], ...] = (),
     ) -> SessionAttributes:
         """原子接纳固定属性；同 ID 重试不能修改已有会话的事实。"""
-        if not isinstance(session_id, str) or not session_id:
-            raise ValueError("Session ID 不能为空")
-        payload = encode_attributes(attributes)
         def create() -> SessionAttributes:
+            payload = encode_attributes(attributes)
             stamp = datetime.now(UTC).isoformat()
             inserted = self._connection.execute(
                 "INSERT OR IGNORE INTO sessions (key,created_at,updated_at,attributes) VALUES (?,?,?,?)",
@@ -639,7 +666,16 @@ class MessageLog:
                     finally:
                         transaction._active = False
             return current
-        return self._write(create)
+        # 嵌套快照使用自己的锁，由 _write 拒绝嵌套写，不能反向等待 writer。
+        with self._lock:
+            cached = self.cached_session(session_id, attributes)
+            if cached is not None:
+                return cached
+            confirmed = self._write(create)
+            self._admitted[session_id] = confirmed
+            if len(self._admitted) > _SESSION_CACHE_SIZE:
+                _ = self._admitted.popitem(last=False)
+            return confirmed
 
     async def ensure_session_async(
         self, session_id: str, attributes: SessionAttributes, *,
@@ -647,6 +683,9 @@ class MessageLog:
     ) -> SessionAttributes:
         """完整 create-once 事务离开 loop；取消仍排空已开始的写入。"""
         self._check_async_operation()
+        cached = self.cached_session(session_id, attributes)
+        if cached is not None:
+            return cached
         return await _run_commit(self, lambda: self.ensure_session(
             session_id, attributes, initializers=initializers,
         ), None)
@@ -759,6 +798,7 @@ class MessageLog:
                 self._notify_pending = set()
                 self._pending_heads = {}
                 self._pending_messages = []
+                self._pending_empty = []
                 result = callback()
                 if inspect.isawaitable(result):
                     if inspect.iscoroutine(result):
@@ -815,6 +855,15 @@ class MessageLog:
                     prefix.messages.append(message)
                     prefix.seqs.append(message.seq)
         self._pending_messages = []
+        with self._decode_lock:
+            for key in self._pending_empty:
+                self._memo_attachments(key, ())
+        self._pending_empty = []
+
+    def _memo_attachments(self, key: tuple[str, str], refs: tuple[AttachmentRef, ...]) -> None:
+        self._attachment_memo[key] = refs
+        if len(self._attachment_memo) > _ATTACHMENT_MEMO_SIZE:
+            _ = self._attachment_memo.pop(next(iter(self._attachment_memo)))
 
     def committed_heads(self, load: Callable[[], Mapping[str, int]]) -> Mapping[str, int]:
         """返回进程内已提交 heads；缓存缺失时用 load 查询，期间无新提交才采用结果。"""
@@ -1895,16 +1944,19 @@ class MessageReader:
         # 本次调用的结果由局部映射持有：共享 memo 只作优化，其他 Session 的大批量
         # 写入可以在锁外淘汰任何条目，所以返回路径不能再依赖它。
         resolved: dict[str, tuple[AttachmentRef, ...]] = {}
-        with log._decode_lock:
-            for identity in identities:
-                cached = memo.get((self._session_id, identity))
-                if cached is not None:
-                    resolved[identity] = cached
+        # 固定快照可能早于最近一次提交，不能从共享备忘看到未来的消息。
+        if log._reads.current is None:
+            with log._decode_lock:
+                for identity in identities:
+                    cached = memo.get((self._session_id, identity))
+                    if cached is not None:
+                        resolved[identity] = cached
         missing = tuple(identity for identity in identities if identity not in resolved)
         if missing:
-            with log._read():
+            with log._read() as connection:
+                committed = connection is not log._writer_connection
                 # CROSS JOIN 固定从缺失 ID 出发走主键；按 session_key 驱动会逐行读遍整个 Session。
-                rows = log._connection.execute(
+                rows = connection.execute(
                     "SELECT m.id,ma.ordinal,a.* FROM json_each(?) j "
                     "CROSS JOIN messages m ON m.id=j.value "
                     "LEFT JOIN message_attachments ma ON ma.message_id=m.id "
@@ -1924,11 +1976,10 @@ class MessageReader:
             for identity in missing:
                 resolved[identity] = tuple(refs[identity])
             # 回填与容量维护仍在锁内，但淘汰不再影响本次返回结果。
-            with log._decode_lock:
-                for identity in missing:
-                    memo[(self._session_id, identity)] = resolved[identity]
-                while len(memo) > _ATTACHMENT_MEMO_SIZE:
-                    _ = memo.pop(next(iter(memo)))
+            if committed:
+                with log._decode_lock:
+                    for identity in missing:
+                        log._memo_attachments((self._session_id, identity), resolved[identity])
         return tuple(ref for identity in message_ids for ref in resolved[identity])
 
     def head(self, *, source: str | None = None) -> int:
@@ -2278,7 +2329,14 @@ class MessageWriter:
         """在原 scope 验证新内容，返回可用于纯 SQL owner 事务的固定追加。"""
         self._log._check_async_operation()
         message_metadata = self._metadata(body, metadata)
-        # 重放先于当前 owner 校验，已提交内容不依赖仍安装原插件。
+        # 原 scope 的短快照只探测主键，避免对重放调用当前 owner。
+        # owner 事务可直接返回旧消息，不一定调用 append_prepared，冲突必须在此报告。
+        if self._active and not (isinstance(body, ToolResult) and body._legacy_unknown):
+            with self._log._read() as connection:
+                if connection.execute("SELECT 1 FROM messages WHERE id=?", (message_id,)).fetchone() is None:
+                    prepared = self._prepare(body, message_metadata)
+                    return PreparedAppend(self, message_id, body, message_metadata, prepared, None)
+
         def replay() -> Message | None:
             with self._log._read():
                 return self._replay(message_id, body, message_metadata)
@@ -2412,6 +2470,8 @@ class MessageWriter:
                 mark_process_call_output(message_id, call_indexes)
         elif isinstance(body, ToolResult):
             resolve_process_call_output(body.call_ref.message_id, body.call_ref.part_index)
+        if not artifacts:
+            self._log._pending_empty.append((self._session_id, message_id))
         self._log._changed(type(body), message)
         return message
 
