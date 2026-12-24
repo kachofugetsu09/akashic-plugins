@@ -21,7 +21,7 @@ class RouteError(ValueError):
 
 @dataclass(slots=True)
 class _Wake:
-    changed: bool = True
+    head: int
 
 
 @dataclass(slots=True)
@@ -74,13 +74,14 @@ async def follow(
         destination.recovery.clear()
         while True:
             await destination.changed.wait()
-            destination.changed.clear()
             while True:
+                destination.changed.clear()
                 async with ctx.runtime_scope():
                     delivery = execution()
                     through = delivery.cursor(session_id)
-                    messages = tuple(message for message in reader.read(after_seq=destination.position, limit=100)
-                                     if message.seq <= through)
+                    if destination.position >= through:
+                        break
+                    messages = reader.read(after_seq=destination.position, through_seq=through, limit=100)
                 if not messages:
                     break
                 for message in messages:
@@ -89,6 +90,8 @@ async def follow(
                     if selected is not None and selected.recovery_owner == destination.owner and sink in selected.sinks:
                         await send(message.message_id, sink)
                     destination.position = message.seq
+                if destination.position >= through:
+                    break
                 await asyncio.sleep(0)
 
     def wake_destination(session_id: str, sink: str, owner: str, position: int) -> _Destination:
@@ -107,32 +110,36 @@ async def follow(
         try:
             reader = catalog.reader(session_id)
             # 2. 新选择与全部 prepared、cursor 同事务，I/O 才可以开始。
-            while wake.changed:
-                wake.changed = False
-                while True:
-                    async with ctx.runtime_scope():
-                        delivery = execution()
-                        messages = reader.read(after_seq=delivery.cursor(session_id), limit=100)
-                    if not messages:
-                        break
-                    async with ctx.runtime_scope():
-                        delivery = execution()
-                        # 整批选择一次事务提交；选路事实仍按消息逐条固定。
-                        batch: list[tuple[Message, tuple[Mapping[str, object], ...] | None]] = []
-                        for message in messages:
-                            try:
-                                sinks = select(reader, message) if delivery.selection(message.message_id) is None else ()
-                            except RouteError as error:
-                                logger.warning("[paused] 选路失败，登记 rejected 回执，该消息不会送出：message=%s 原因=%s", message.message_id, error)
-                                _ = await delivery.reject_async(reader, message, str(error))
-                                sinks = ()
-                            batch.append((message, sinks))
-                        selected_batch = await delivery.consume_batch_async(reader, tuple(batch), passive=True)
-                    for message, selected in zip(messages, selected_batch, strict=False):
-                        if selected is not None:
-                            for sink in selected.sinks:
-                                wake_destination(session_id, sink, selected.recovery_owner, message.seq - 1)
-                    await asyncio.sleep(0)
+            while True:
+                async with ctx.runtime_scope():
+                    delivery = execution()
+                    cursor = delivery.cursor(session_id)
+                    if cursor >= wake.head:
+                        return
+                    messages = reader.read(after_seq=cursor, limit=100)
+                if not messages:
+                    break
+                async with ctx.runtime_scope():
+                    delivery = execution()
+                    # 整批选择一次事务提交；选路事实仍按消息逐条固定。
+                    batch: list[tuple[Message, tuple[Mapping[str, object], ...] | None]] = []
+                    for message in messages:
+                        try:
+                            sinks = select(reader, message) if delivery.selection(message.message_id) is None else ()
+                        except RouteError as error:
+                            logger.warning("[paused] 选路失败，登记 rejected 回执，该消息不会送出：message=%s 原因=%s", message.message_id, error)
+                            _ = await delivery.reject_async(reader, message, str(error))
+                            sinks = ()
+                        batch.append((message, sinks))
+                    selected_batch = await delivery.consume_batch_async(reader, tuple(batch), passive=True)
+                for message, selected in zip(messages, selected_batch, strict=False):
+                    if selected is not None:
+                        for sink in selected.sinks:
+                            wake_destination(session_id, sink, selected.recovery_owner, message.seq - 1)
+                # 事务期间的新 Output 会更新 head；到达已通知水位后无需再空读。
+                if messages[-1].seq >= wake.head:
+                    return
+                await asyncio.sleep(0)
         except Exception:
             # 选路失败不推进该 Session cursor；其他 Session 仍可独立接纳和发送。
             logger.exception("发送消费停止，保留原消息等待修复 session=%s", session_id)
@@ -165,8 +172,8 @@ async def follow(
             for session_id in sorted(changed):
                 wake = active.get(session_id)
                 if wake is None:
-                    wake = _Wake()
+                    wake = _Wake(heads[session_id])
                     active[session_id] = wake
                     _ = group.create_task(drive(session_id, wake))
                 else:
-                    wake.changed = True
+                    wake.head = heads[session_id]
