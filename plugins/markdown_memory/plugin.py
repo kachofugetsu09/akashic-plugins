@@ -51,7 +51,7 @@ from plugins.compaction.contract import (
     StoredSummary, SummaryLookup,
 )
 from plugins.content.contract import CONTENT, Content
-from plugins.context.contract import CONTEXT, MATERIALS_V4, ContextBuilder
+from plugins.context.contract import CONTEXT, MATERIALS_V4, ContextBuilder, SummaryCoverage
 from plugins.turn_projection.contract import TURN_PROJECTION, TurnProjection
 from agent.plugin_composition.plugin_config import PLUGIN_CONFIG
 from plugins.ui.contract import Configuration, ModelSettings, mount_settings
@@ -628,7 +628,7 @@ def _surfaced_reminders(text: str) -> tuple[Mapping[str, object], ...]:
 
 def _committed_input_ids(
     snapshot: tuple[Message, ...],
-    covered_ids: frozenset[str],
+    coverage: SummaryCoverage | None,
     current_input_id: str,
 ) -> set[str]:
     """收集本代未进入压缩摘要、且已产生 Output 的历史用户 Input 身份。"""
@@ -638,7 +638,7 @@ def _committed_input_ids(
         if is_user_input(message):
             latest_user_by_source[message.source] = message.message_id
             continue
-        if not isinstance(message.body, Output) or message.message_id in covered_ids:
+        if not isinstance(message.body, Output) or (coverage is not None and coverage.covers(message)):
             continue
         facts = next((cast(Mapping[str, object], raw) for part in message.body.parts
                       if isinstance(part, ContentPart) and part.kind == "model.facts"
@@ -940,9 +940,7 @@ async def apply(ctx: Context) -> None:
                 del frozen[next(iter(frozen))]
         # 3. 相关主题随当前用户 Input 浮现为可回放 reminder，不改变 system 前缀。
         coverage = None if record is None else record.coverage
-        covered: frozenset[str] = frozenset(
-            () if coverage is None else (message.message_id for message in snapshot if coverage.covers(message)))
-        reminders = await surface(snapshot, source, covered, scope, current)
+        reminders = await surface(snapshot, source, coverage, scope, current)
         return {**material, "reminders": reminders} if reminders else material
 
     def remember_surfaced(input_id: str, reminders: tuple[Mapping[str, object], ...]) -> tuple[Mapping[str, object], ...]:
@@ -951,7 +949,7 @@ async def apply(ctx: Context) -> None:
             del surfaced[next(iter(surfaced))]
         return reminders
 
-    async def surface(snapshot: tuple[Message, ...], source: str, covered: frozenset[str], scope: str | None,
+    async def surface(snapshot: tuple[Message, ...], source: str, coverage: SummaryCoverage | None, scope: str | None,
                       current: MarkdownProfileStore) -> tuple[Mapping[str, object], ...]:
         user = next((item for item in reversed(snapshot)
                      if item.source == source and is_user_input(item)), None)
@@ -963,22 +961,29 @@ async def apply(ctx: Context) -> None:
         persisted = await run_file_io(lambda: current.read_surfaced(user.message_id))
         if persisted is not None:
             return remember_surfaced(user.message_id, _surfaced_reminders(persisted))
-        committed_ids = _committed_input_ids(snapshot, covered, user.message_id)
         assert isinstance(user.body, Input)
         query = " ".join(str(part.value) for part in user.body.parts
                          if isinstance(part, ContentPart) and part.kind == "text")
+        def load_topics() -> tuple[Workspace, dict[str, str]]:
+            """只在有可浮现主题时扫描历史并读取已提交的去重记录。"""
+            workspace = current.workspace(scope, topics_only=True)
+            candidates = surfaceable(workspace.texts, workspace.folder())
+            if candidates:
+                committed = _committed_input_ids(snapshot, coverage, user.message_id)
+                for doc in current.read_surfaced_docs(committed):
+                    candidates.pop(doc, None)
+            return workspace, candidates
+
         async with profile_lock(lock_path, create=False):
-            workspace, seen = await run_file_io(
-                lambda: (current.workspace(scope), current.read_surfaced_docs(committed_ids)),
-            )
-        candidates = {doc: text for doc, text in surfaceable(workspace.texts, workspace.folder()).items()
-                      if doc not in seen}
+            workspace, candidates = await run_file_io(load_topics)
         docs = [doc for doc, score in rank(query, candidates) if score >= config.surface_min_score]
         docs = expand_linked_topics(
             docs[:config.surface_limit], candidates, workspace.texts, workspace.folder(), limit=config.surface_limit,
         )
-        ages, dates = await run_file_io(lambda: (current.ages_days(docs), current.entry_dates(docs)))
-        text = _surfaced_text(docs, workspace.texts, ages, config.surface_chars, dates) if docs else ""
+        text = ""
+        if docs:
+            ages, dates = await run_file_io(lambda: (current.ages_days(docs), current.entry_dates(docs)))
+            text = _surfaced_text(docs, workspace.texts, ages, config.surface_chars, dates)
         await run_file_io(lambda: current.save_surfaced(user.message_id, docs, text))
         return remember_surfaced(user.message_id, _surfaced_reminders(text))
 

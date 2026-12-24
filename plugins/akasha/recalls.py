@@ -4,13 +4,11 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import datetime
-import numpy as np
 from typing import TYPE_CHECKING, Literal, cast
 from collections.abc import Mapping
 
 from .contract import ContextSource, ToolSource, ProgramSource, Hit, Recall
 
-from .application.cycle import MemoryCycle, RetrievalTicket
 from .domain.model import Turn
 from .infrastructure.consumption import Consumption
 from .infrastructure.lexical import tokenize
@@ -20,6 +18,8 @@ from plugins.ledger.contract import json_value
 MaterialData = Mapping[str, object]
 
 if TYPE_CHECKING:
+    import numpy as np
+    from .application.cycle import MemoryCycle, RetrievalTicket
     from .learning import Learning
 
 def context_identity(session_id: str, source: str, input_message_id: str) -> str:
@@ -142,6 +142,7 @@ def select_hits(
     # 1. 向量分数选出最多五项；显式遗忘的节点不重新进入精确通道。
     dense: list[tuple[float, int]] = []
     if cue.user_dense is not None:
+        from .domain.numeric import np
         for turn in turns:
             if turn.node_id in inhibited or not matches(turn, ("direct_dense",)):
                 continue

@@ -1,6 +1,8 @@
 """归档调用读取已发布学习图，不借用或争抢正式 writer。"""
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, closing
 from pathlib import Path
@@ -13,8 +15,9 @@ from plugins.ledger.contract import MessageCatalog, MessageEmbeddings
 from ..domain.model import MemoryConfig
 from ..infrastructure.consumption import Consumption
 from .consumer import MessageConsumer, RestoreEmbeddings, run_memory_job
-from .cycle import MemoryCycle
 
+if TYPE_CHECKING:
+    from .cycle import MemoryCycle
 
 def _copy_published(source: Path, target: Path) -> None:
     """SQLite 原生备份固定同一版本，复制期间发布新图不会混合消费出处。"""

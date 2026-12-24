@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from dataclasses import asdict, dataclass
 
-import numpy as np
-
+if TYPE_CHECKING:
+    import numpy as np
 
 class EmbeddingSpaceMismatchError(RuntimeError):
     """已有学习图属于另一个向量空间，必须显式重建。"""

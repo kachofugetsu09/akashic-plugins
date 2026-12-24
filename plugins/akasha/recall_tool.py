@@ -6,9 +6,8 @@ from contextlib import AbstractAsyncContextManager
 from datetime import UTC, datetime
 import json
 from pathlib import Path
-from typing import Annotated, cast
+from typing import TYPE_CHECKING, Annotated, cast
 
-import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from plugins.ledger.contract import Bindings
@@ -19,7 +18,6 @@ from plugins.ledger.contract import json_value
 from ._boundaries import CallSource, Result, TOOLS
 
 from .application.consumer import run_memory_job
-from .application.cycle import MemoryCycle
 from .application.snapshot import read_memory
 from .infrastructure.consumption import Consumption
 from .domain.model import MemoryConfig
@@ -28,6 +26,9 @@ from .scopes import MemoryDisabled
 from .contract import ProgramSource, Recall, ToolSource
 from .recalls import RecallRecords, query_memory, render_materials
 
+if TYPE_CHECKING:
+    import numpy as np
+    from .application.cycle import MemoryCycle
 
 class RecallArguments(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
@@ -186,6 +187,7 @@ class RecallTool:
             values = (await model.embed([request.query])).vectors
         if len(values) != 1 or len(values[0]) != rule.dimension:
             raise ValueError("召回 embedding 数量或维度不匹配")
+        from .domain.numeric import np
         dense = np.asarray(values[0], dtype=np.float32)
         if not np.isfinite(dense).all():
             raise ValueError("召回 embedding 必须是有限向量")

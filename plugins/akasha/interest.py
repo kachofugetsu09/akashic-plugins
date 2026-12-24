@@ -5,9 +5,8 @@ from dataclasses import dataclass
 from datetime import datetime
 import heapq
 import threading
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
-import numpy as np
 
 from plugins.ledger.contract import EmbeddingRecords, MessageCatalog, MessageEmbeddings
 from plugins.ledger.contract import Input, Output
@@ -16,6 +15,9 @@ from plugins.akasha.contract import SEMANTIC_INTEREST as SEMANTIC_INTEREST
 from .application.consumer import run_memory_job
 from .learning import Learning, LearningConfig
 from .projection import CausalKey, Sample, SessionCursor, input_features
+
+if TYPE_CHECKING:
+    import numpy as np
 
 type Embed = Callable[[list[str]], Awaitable[list[list[float]]]]
 
@@ -67,6 +69,7 @@ class SemanticInterest:
         vectors = await embed([text for _, text in indexed])
         if len(vectors) != len(indexed):
             raise ValueError("兴趣候选 embedding 数量不一致")
+        from .domain.numeric import np
         for (index, _), vector in zip(indexed, vectors, strict=True):
             candidate = np.asarray(vector, dtype=np.float32)
             if candidate.shape != (rule.dimension,) or not np.all(np.isfinite(candidate)):
@@ -156,6 +159,7 @@ class SemanticInterest:
                                  embedding_model=rule.embedding_model, dimension=rule.dimension)
         if user is None:
             return "skip"
+        from .domain.numeric import np
         combined = 0.9 * user + 0.1 * np.asarray(vectors[-1], dtype=np.float32)
         norm = float(np.linalg.norm(combined))
         return combined / norm if norm > 0 else "skip"

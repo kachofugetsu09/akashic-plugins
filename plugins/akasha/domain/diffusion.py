@@ -4,18 +4,24 @@ from __future__ import annotations
 
 import logging
 import math
+from functools import cache
 from heapq import heappop, heappush
 from typing import Protocol
 
-import numpy as np
+from .numeric import np
 
 from .model import DiffusionResult
 
-try:
-    from . import _push_kernel as kernel
-except ImportError:  # numba 不可用时退回解释器循环，结果相同。
-    kernel = None
-    logging.getLogger(__name__).warning("[fallback] numba 扩散内核不可用，改用解释器循环，扩散会明显变慢")
+
+@cache
+def _kernel():
+    """首次非空、无需路径的扩散才加载 JIT，缺少 numba 时沿用解释器。"""
+    try:
+        from . import _push_kernel
+    except ImportError:
+        logging.getLogger(__name__).warning("[fallback] numba 扩散内核不可用，改用解释器循环，扩散会明显变慢")
+        return None
+    return _push_kernel
 
 
 Transitions = tuple[tuple[tuple[int, float, int], ...], float]
@@ -92,7 +98,7 @@ def residual_push(
         empty = np.zeros(graph.max_nodes, dtype=np.float64)
         return DiffusionResult(empty, np.empty(0, dtype=np.int32), 0, 0.0, None, None)
 
-    if kernel is not None and not capture_paths:
+    if not capture_paths and _kernel() is not None:
         return _compiled_push(graph, seed, event, restart=restart, tolerance=tolerance)
 
     # 1. 残差只存正值节点；出堆次序由 (残差降序, 节点升序) 唯一确定，惰性堆与原索引堆逐次相同。
@@ -188,6 +194,7 @@ def _compiled_push(
     restart: float,
     tolerance: float,
 ) -> DiffusionResult:
+    kernel = _kernel()
     assert kernel is not None
     # 1. 初始残差与堆；seed 内节点唯一，按 (残差降序, 节点升序) 入堆。
     table = graph.transition_cache.push_table(graph.max_nodes)
