@@ -8,7 +8,6 @@ import math
 import random
 import re
 import secrets
-import sqlite3
 from urllib.parse import urlsplit
 import threading
 import time
@@ -223,7 +222,7 @@ class _BoundChat:
         digest = _request_digest(request, self._request_encodings)
         if request.request_key is None:
             # 无 key 调用是独立效果身份：单次尝试记账，不共享回执也不占用重试预算。
-            return await self._composed(request, await self._attempts(
+            return self._composed(request, await self._attempts(
                 request, f"anonymous:{secrets.token_hex(8)}", digest, budget=1
             ))
         request_key = request.request_key
@@ -261,19 +260,16 @@ class _BoundChat:
         else:
             if not shared.done():
                 shared.set_result(result)
-            return await self._composed(request, result)
+            return self._composed(request, result)
         finally:
             live_runs.pop(run_key, None)
 
     # 成功调用记下各部分份额：估算与写入都在文件线程，写入走常驻 WAL 连接不等 fsync；失败只记日志，不影响回答。
-    async def _composed(self, request: ModelRequest, response: LLMResponse) -> LLMResponse:
+    def _composed(self, request: ModelRequest, response: LLMResponse) -> LLMResponse:
         log, call_id = self._store.composition, response.call_record_id
         if log is None or call_id is None:
             return response
-        try:
-            await run_file_io(lambda: log.put(call_id, measure(request)))
-        except (sqlite3.Error, OSError, ValueError, TypeError):
-            logger.warning("context composition record failed call=%s", call_id, exc_info=True)
+        log.enqueue(call_id, lambda: measure(request))
         return response
 
     def key_recovery(self, request_key: str) -> str:
@@ -313,9 +309,11 @@ class _BoundChat:
 
     async def _scan(
         self, request_key: str, digest: str, *, budget: int | None,
+        records: tuple[Mapping[str, Any], ...] | None = None,
     ) -> tuple[LLMResponse | None, tuple[Mapping[str, Any], ...]]:
         """同 key 账目核对：成功重放；孤儿结算；存活或身份不明的 attempt 阻断。"""
-        records = await run_file_io(partial(self._store.calls_for_key, request_key))
+        if records is None:
+            records = await run_file_io(partial(self._store.calls_for_key, request_key))
         settled = False
         for record in records:
             if record["request_digest"] != digest:
@@ -397,6 +395,49 @@ class _BoundChat:
         if cancelled is not None:
             raise cancelled
 
+    async def _admit(
+        self, request_key: str, digest: str, budget: int | None, *, scan: bool,
+    ) -> tuple[str | None, LLMResponse | None, tuple[Mapping[str, Any], ...]]:
+        """提交后在线程内保存 ID，取消时仍能结算未发送的调用。"""
+        call_id: str | None = None
+        store = self._store
+        owner_id = (
+            f"{store.host_epoch or 0}:{_PROCESS_INSTANCE}"
+            f":{self._root_instance}:{secrets.token_hex(8)}"
+        )
+
+        def start_call() -> tuple[Mapping[str, Any], ...]:
+            nonlocal call_id
+            start = store.try_start_keyed_call if scan else store.resume_call
+            result = start(self._descriptor, digest, request_key=request_key,
+                           owner_id=owner_id, max_attempts=budget)
+            if isinstance(result, str):
+                call_id = result
+                return ()
+            return result
+
+        try:
+            records = await run_file_io(start_call)
+        except asyncio.CancelledError as cancelled:
+            if call_id is not None:
+                await self._finish_call(partial(
+                    store.finish_call, call_id, usage=None,
+                    failure="CancelledError", send_evidence="unsent",
+                ), cancelled)
+            raise
+        except (RuntimeError, TimeoutError) as error:
+            # 退避结束到再次登记之间，另一 owner 可能已成功结算。
+            if not ModelError.matches(error, ModelUnavailableError):
+                raise
+            replayed, records = await self._scan(request_key, digest, budget=budget)
+            if replayed is None:
+                raise
+            return None, replayed, records
+        if call_id is not None:
+            return call_id, None, ()
+        replayed, records = await self._scan(request_key, digest, budget=budget, records=records)
+        return None, replayed, records
+
     async def _attempts(
         self, request: ModelRequest, request_key: str, digest: str, *,
         budget: int | None = None,
@@ -407,8 +448,8 @@ class _BoundChat:
         if request.max_attempts is not None:
             budget = request.max_attempts if budget is None else min(budget, request.max_attempts)
         while True:
-            # 1. 读取原请求回执和退避；成功只回放，终态不重新领取额度。
-            replayed, records = await self._scan(request_key, digest, budget=budget)
+            # 1. 新 key 在同一事务内检查并登记，旧 key 保留原恢复流程。
+            call_id, replayed, records = await self._admit(request_key, digest, budget, scan=True)
             if replayed is not None:
                 return replayed
             # 预算是耐久事实：连续 complete、关闭重开、进程重启都不刷新；
@@ -449,38 +490,11 @@ class _BoundChat:
                     # 等待可取消；已结算的失败与允许时间保留，恢复按剩余额度继续。
                     log_timing("model.retry.wait", request_id=request_key, counts={"attempt": len(records) + 1})
                     await _wait_retry(delay, request.retry_wake, None if budget is None else budget - len(records))
-            # 2. 先原子登记新的物理尝试，再调用单次 driver。
-            owner_id = (
-                f"{self._store.host_epoch or 0}:{_PROCESS_INSTANCE}"
-                f":{self._root_instance}:{secrets.token_hex(8)}"
-            )
-            store, descriptor = self._store, self._descriptor
-            call_id: str | None = None
-
-            def start_call() -> None:
-                nonlocal call_id
-                call_id = store.resume_call(
-                    descriptor, digest, request_key=request_key,
-                    owner_id=owner_id, max_attempts=budget,
-                )
-
-            try:
-                await run_file_io(start_call)
-            except asyncio.CancelledError as cancelled:
-                # 线程已排空；已提交的 ID 必须结算，provider 此时尚未调用。
-                if call_id is not None:
-                    await self._finish_call(partial(
-                        self._store.finish_call, call_id, usage=None,
-                        failure="CancelledError", send_evidence="unsent",
-                    ), cancelled)
-                raise
-            except (RuntimeError, TimeoutError) as _model_error:
-                if not (ModelError.matches(_model_error, ModelUnavailableError)):
-                    raise
-                replayed, _ = await self._scan(request_key, digest, budget=budget)
+            # 2. 旧 key 经恢复裁决后仍须在写事务内重新核对。
+            if call_id is None:
+                call_id, replayed, _ = await self._admit(request_key, digest, budget, scan=False)
                 if replayed is not None:
                     return replayed
-                raise
             assert call_id is not None
             log_timing("model.attempt.recorded", operation_id=call_id, request_id=request_key, counts={"attempt": len(records) + 1})
             started_call_id = call_id
@@ -622,9 +636,9 @@ class _BoundChat:
                         # 预算用完时先说结论和下一步，最后一次失败原因放在后面。
                         failure = ModelError.change(failure, response_delta_seen=partial_response, message=(
                             f"上游连续失败 {len(records) + 1} 次，已停止重试；已完成的工具结果仍保留，"
-                            f"可以发「继续」重试。\n最后一次失败：模型 {descriptor.model} 调用失败：{failure}"
+                            f"可以发「继续」重试。\n最后一次失败：模型 {self._descriptor.model} 调用失败：{failure}"
                         ) if exhausted else (
-                            f"模型 {descriptor.model} 调用失败：{failure}\n"
+                            f"模型 {self._descriptor.model} 调用失败：{failure}\n"
                             f"已尝试 {len(records) + 1}{limit} 次{attempts_note}。{stop_reason}"
                         ))
                     try:

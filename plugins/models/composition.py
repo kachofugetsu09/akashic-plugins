@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import os
 import sqlite3
 import threading
 import time
-from collections.abc import Generator, Iterable, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -15,6 +18,8 @@ from typing import Any, cast
 
 from .contract import ModelRequest, estimate_tokens
 
+logger = logging.getLogger(__name__)
+_MAX_PENDING = 64
 _KEEP_DAYS = 31
 _PRUNE_SECONDS = 3600.0
 # 一轮明细的回包预算：每类最多列这么多来源，其余并成一项；来源名截断。
@@ -117,6 +122,17 @@ class SQLiteReader:
         finally:
             self._lock.release()
 
+    @contextmanager
+    def warm(self, info: os.stat_result) -> Generator[sqlite3.Connection | None]:
+        """只借已打开且空闲的同文件连接，不在事件循环中开库或等锁。"""
+        if not self._lock.acquire(blocking=False):
+            yield None
+            return
+        try:
+            yield self._connection if self._identity == (info.st_dev, info.st_ino) else None
+        finally:
+            self._lock.release()
+
     def close(self) -> None:
         with self._lock:
             if self._connection is not None:
@@ -133,6 +149,39 @@ class CompositionLog:
         self._reader = SQLiteReader(path)
         self._pruned: float | None = None
         self._writer: sqlite3.Connection | None = None
+        self._queue_lock = threading.Lock()
+        self._slots = threading.BoundedSemaphore(_MAX_PENDING)
+        self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="model-composition")
+        self._tail: Future[None] | None = None
+        self._closed = False
+
+    def enqueue(self, call_id: str, compute: Callable[[], Parts]) -> None:
+        """只接纳有空位的统计任务，回答不等磁盘或队列。"""
+        with self._queue_lock:
+            if self._closed or not self._slots.acquire(blocking=False):
+                logger.warning("composition skipped: log closed or queue full")
+                return
+            try:
+                self._tail = self._worker.submit(self._record, call_id, compute)
+            except RuntimeError:
+                self._slots.release()
+                logger.warning("composition worker unavailable")
+
+    def _record(self, call_id: str, compute: Callable[[], Parts]) -> None:
+        """隔离单项统计失败，异常消息可能含请求内容。"""
+        try:
+            self.put(call_id, compute())
+        except (Exception, asyncio.CancelledError) as error:
+            logger.warning("composition write failed (%s)", type(error).__name__)
+        finally:
+            self._slots.release()
+
+    def flush(self) -> None:
+        """单线程按提交顺序执行，只等读取开始前已接纳的任务。"""
+        with self._queue_lock:
+            tail = self._tail
+        if tail is not None:
+            tail.result()
 
     def _write_connection(self) -> sqlite3.Connection:
         """持锁复用 WAL 写连接，文件删除后在下一次写入时重建。"""
@@ -169,6 +218,9 @@ class CompositionLog:
 
     # 随模型 store 退役关闭常驻写连接。
     def close(self) -> None:
+        with self._queue_lock:
+            self._closed = True
+        self._worker.shutdown(wait=True)
         self._reader.close()
         with self._lock:
             if self._writer is not None:
@@ -177,6 +229,7 @@ class CompositionLog:
 
     # 整个文件里最早一条的时间：界面据此说明从何时开始有构成。
     def first(self) -> str | None:
+        self.flush()
         if not self._path.exists():
             return None
         with self._reader.read() as connection:
@@ -184,6 +237,7 @@ class CompositionLog:
 
     # 某时刻之后最近的至多 limit 条构成；只读不持写锁，面板查询不拖住调用结算时的 put()。
     def since(self, moment: str, limit: int) -> list[tuple[str, Parts]]:
+        self.flush()
         if not self._path.exists():
             return []
         with self._reader.read() as connection:
@@ -193,6 +247,7 @@ class CompositionLog:
             return [(call_id, cast(Parts, json.loads(parts))) for call_id, parts in rows]
 
     def get(self, call_ids: Iterable[str]) -> dict[str, Parts]:
+        self.flush()
         ids = list(dict.fromkeys(call_ids))
         if not ids or not self._path.exists():
             return {}

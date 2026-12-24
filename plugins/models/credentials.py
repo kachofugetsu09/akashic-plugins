@@ -5,6 +5,7 @@ import fcntl
 import json
 import os
 import sqlite3
+import stat
 from collections.abc import Mapping
 from contextlib import AbstractContextManager, asynccontextmanager, closing
 from pathlib import Path
@@ -19,6 +20,29 @@ class CredentialError(AuthenticationError):
     """Report a missing, malformed, or out-of-scope credential."""
 
 
+class CredentialConnection(sqlite3.Connection):
+    """仅保留最近一个身份的只读凭据，版本只在本连接上比较。"""
+
+    credential: tuple[str, str, int, Mapping[str, str]] | None = None
+
+    def try_data_version(self) -> int | None:
+        """独占借用期间只探测一次，锁争用留给文件线程按原超时处理。"""
+        timeout = self.execute("PRAGMA busy_timeout").fetchone()[0]
+        self.execute("PRAGMA busy_timeout=0")
+        try:
+            return self.execute("PRAGMA data_version").fetchone()[0]
+        except sqlite3.OperationalError as error:
+            if error.sqlite_errorcode & 0xFF not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise
+            return None
+        finally:
+            self.execute(f"PRAGMA busy_timeout={timeout}")
+
+    def close(self) -> None:
+        self.credential = None
+        super().close()
+
+
 class StoredCredentialHandle:
     """Expose one credential identity without granting registry-wide access."""
 
@@ -30,6 +54,7 @@ class StoredCredentialHandle:
         *,
         writable: bool,
         read_connection: Callable[[], AbstractContextManager[sqlite3.Connection]],
+        warm_connection: Callable[[os.stat_result], AbstractContextManager[CredentialConnection | None]],
         before_write: Callable[[sqlite3.Connection, str], None],
     ) -> None:
         self._path = path
@@ -37,6 +62,7 @@ class StoredCredentialHandle:
         self._auth_identity = _required(auth_identity, "auth_identity")
         self._writable = writable
         self._read_connection = read_connection
+        self._warm_connection = warm_connection
         self._before_write = before_write
 
     @property
@@ -50,25 +76,43 @@ class StoredCredentialHandle:
     async def read(self) -> Mapping[str, str]:
         """Read only the credential bound to this exact scoped identity."""
 
-        # 每次模型请求和重试都会读凭据；SQLite 打开与查询放到文件线程，不占事件循环。
+        # 1. 文件权限不能随凭据缓存。空闲连接只检查版本，冷读仍在文件线程。
+        info = _check_private_file(self._path)
+        with self._warm_connection(info) as connection:
+            if connection is not None and connection.credential is not None:
+                cid, identity, version, value = connection.credential
+                if (cid, identity) == (self._connection_id, self._auth_identity):
+                    if connection.try_data_version() == version:
+                        return value
+                    connection.credential = None
         return await run_file_io(self._read)
 
     def _read(self) -> Mapping[str, str]:
-        _check_private_file(self._path)
-        with self._read_connection() as connection:
-            row = connection.execute(
-                """
-                SELECT auth_kind, auth_payload
-                FROM model_connections
-                WHERE id = ? AND auth_id = ?
-                """,
-                (self._connection_id, self._auth_identity),
-            ).fetchone()
+        """先取版本再查凭据，避免把旧值发布到并发提交后的新版本。"""
+        info = _check_private_file(self._path)
+        with self._warm_connection(info) as connection:
+            if connection is not None:
+                return self._load(connection)
+        with self._read_connection() as reader:
+            return self._load(cast(CredentialConnection, reader))
+
+    def _load(self, connection: CredentialConnection) -> Mapping[str, str]:
+        version = connection.execute("PRAGMA data_version").fetchone()[0]
+        row = connection.execute(
+            """
+            SELECT auth_kind, auth_payload
+            FROM model_connections
+            WHERE id = ? AND auth_id = ?
+            """,
+            (self._connection_id, self._auth_identity),
+        ).fetchone()
         if row is None or not str(row[1]):
             raise CredentialError(
                 f"credential is unavailable for connection {self._connection_id}"
             ).exception()
-        return MappingProxyType(_decode_payload(str(row[0]), str(row[1])))
+        value = MappingProxyType(_decode_payload(str(row[0]), str(row[1])))
+        connection.credential = self._connection_id, self._auth_identity, version, value
+        return value
 
     async def refresh(self, payload: Mapping[str, str]) -> None:
         """Replace this identity's token payload without changing model revision."""
@@ -116,6 +160,9 @@ class StoredCredentialHandle:
                 ).exception()
             connection.commit()
         _secure_database_files(self._path)
+        with self._warm_connection(self._path.stat()) as cached:
+            if cached is not None:
+                cached.credential = None
 
     @asynccontextmanager
     async def exclusive(self) -> AsyncIterator[None]:
@@ -194,11 +241,23 @@ def _required(value: str, name: str) -> str:
     return normalized
 
 
-def _check_private_file(path: Path) -> None:
-    if not path.is_file():
+def _check_private_file(path: Path) -> os.stat_result:
+    try:
+        info = path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        raise CredentialError(f"model registry does not exist: {path}").exception() from None
+    if not stat.S_ISREG(info.st_mode):
         raise CredentialError(f"model registry does not exist: {path}").exception()
-    if path.stat().st_mode & 0o077:
+    if info.st_mode & 0o077:
         raise CredentialError("model registry permissions must be 0600").exception()
+    for suffix in ("-wal", "-shm"):
+        try:
+            mode = os.stat(f"{path}{suffix}").st_mode
+        except FileNotFoundError:
+            continue
+        if mode & 0o077:
+            raise CredentialError("model registry permissions must be 0600").exception()
+    return info
 
 
 def _secure_database_files(path: Path) -> None:
