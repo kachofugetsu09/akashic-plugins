@@ -31,7 +31,7 @@ from plugins.models.contract import (
     RevisionConflictError,
 )
 
-from .credentials import StoredCredentialHandle, encode_credential
+from .credentials import CredentialConnection, StoredCredentialHandle, encode_credential
 from .settings import (
     AddConnection,
     AddModel,
@@ -245,9 +245,11 @@ class CallUsage:
     context_window: int
 
 
-class _RegistryConnection(sqlite3.Connection):
+class _RegistryConnection(CredentialConnection):
     """校验结果随实际连接释放，重开或换文件后不继承。"""
 
+    base_schema: int | None = None
+    snapshot: tuple[int, StoredSnapshot] | None = None
     calls_schema: tuple[int, frozenset[str]] | None = None
 
 
@@ -265,15 +267,14 @@ class ModelsStore:
         self.read_call = ModelCallReader(self._reader.read, self._replay_connection)
         self._on_close: list[Callable[[], None]] = []
         self._host_epoch: int | None = None
-        self._write_connection: sqlite3.Connection | None = None
+        self._write_connection: _RegistryConnection | None = None
+        self._write_identity: tuple[int, int] | None = None
         self._write_lock = threading.Lock()
         # 同进程活 attempt 登记属于账本身份：同一 store 的同 key 调用才合并。
         self.live_runs: dict[object, object] = {}
         self._host_lock_file: object | None = None
         # descriptor 冻结且整个绑定周期不变；binding JSON 只随 descriptor 变化。
         self._binding_cache: dict[BoundModelDescriptor, str] = {}
-        # 快照只随 meta 行变化：领域写入递增 revision，宿主接管的升级递增 host_epoch。
-        self._snapshot_cache: tuple[tuple[object, ...], StoredSnapshot] | None = None
 
     @property
     def host_epoch(self) -> int | None:
@@ -333,8 +334,6 @@ class ModelsStore:
                             "WHERE singleton = 1"
                         )
                     connection.commit()
-                    # 同进程收养租约的升级不递增 epoch，旧快照不能再按 meta 行复用。
-                    self._snapshot_cache = None
                 self._host_epoch = int(
                     connection.execute(
                         "SELECT host_epoch FROM model_registry_meta WHERE singleton = 1"
@@ -355,19 +354,19 @@ class ModelsStore:
             return None
         if not stat.S_ISREG(info.st_mode):
             return None
-        with self._reader.read(info) as connection:
+        with self._reader.read(info) as reader:
+            # 1. WAL 可原位复用。只比较同一只读连接的版本，包含本 store 写连接的提交。
+            connection = cast(_RegistryConnection, reader)
+            version = connection.execute("PRAGMA data_version").fetchone()[0]
+            cached = connection.snapshot
+            if cached is not None and cached[0] == version:
+                return cached[1]
+            # 2. 先取版本再读，期间若有提交，至多在下次多读一次。
             connection.execute("BEGIN")
             _require_base_schema(connection)
-            # 每次绑定都读完整注册表；meta 行未变时复用同一份不可变快照，只付一次单行查询。
-            meta_row = (info.st_dev, info.st_ino) + tuple(connection.execute(
-                "SELECT * FROM model_registry_meta WHERE singleton = 1"
-            ).fetchone() or ())
-            cached = self._snapshot_cache
-            if cached is not None and cached[0] == meta_row:
-                return cached[1]
             snapshot = self._read_snapshot(connection)
-        self._snapshot_cache = (meta_row, snapshot)
-        return snapshot
+            connection.snapshot = (version, snapshot)
+            return snapshot
 
     # 在调用方的读事务内解码完整注册表。
     def _read_snapshot(self, connection: sqlite3.Connection) -> StoredSnapshot:
@@ -473,6 +472,28 @@ class ModelsStore:
         max_attempts: int | None,
     ) -> str:
         """在同一事务内核对 keyed 准入并记账，过时的读取不能再次发送。"""
+        result = self._start_call(descriptor, digest, request_key=request_key, owner_id=owner_id,
+                                  max_attempts=max_attempts, scan=False)
+        assert isinstance(result, str)
+        return result
+
+    def try_start_keyed_call(
+        self, descriptor: BoundModelDescriptor, digest: str, *, request_key: str,
+        owner_id: str, max_attempts: int | None,
+    ) -> str | tuple[Mapping[str, Any], ...]:
+        """新 key 直接登记，旧 key 交由调用方恢复或重放。"""
+        if not isinstance(request_key, str) or not request_key:
+            raise ValueError("模型请求 key 不能为空")
+        if not self.writable or max_attempts == 0:
+            return self.calls_for_key(request_key)
+        return self._start_call(descriptor, digest, request_key=request_key, owner_id=owner_id,
+                                max_attempts=max_attempts, scan=True)
+
+    def _start_call(
+        self, descriptor: BoundModelDescriptor, digest: str, *, request_key: str | None,
+        owner_id: str | None, max_attempts: int | None, scan: bool,
+    ) -> str | tuple[Mapping[str, Any], ...]:
+        """首次准入与退避后的复核共用一次事务。"""
         if not self.writable:
             raise RuntimeError("只读 Model store 不能开始外部调用")
         binding = self._binding_cache.get(descriptor)
@@ -492,11 +513,11 @@ class ModelsStore:
                 return call_id
             require_attempt_schema(connection)
             rows = connection.execute(
-                "SELECT request_digest, attempt, binding_json, state, next_attempt_at "
-                "FROM model_calls WHERE request_key=? "
-                "ORDER BY attempt, id",
+                "SELECT * FROM model_calls WHERE request_key=? ORDER BY attempt, id",
                 (request_key,),
             ).fetchall()
+            if scan and rows:
+                return tuple(_decode_call(row) for row in rows)
             if rows and any(row["request_digest"] != digest for row in rows):
                 raise ValueError("同一模型请求 key 的请求内容不一致")
             if any(json.loads(row["binding_json"])["binding_id"] != descriptor.binding_id for row in rows):
@@ -1147,6 +1168,19 @@ class ModelsStore:
 
         return self._domain_write(expected_revision, "sync-models", write)
 
+    @contextmanager
+    def _warm_credential_connection(self, info: os.stat_result) -> Iterator[CredentialConnection | None]:
+        """优先借空闲写连接，本连接的调用记账不改变其 data_version。"""
+        if self._write_lock.acquire(blocking=False):
+            try:
+                if self._write_connection is not None and self._write_identity == (info.st_dev, info.st_ino):
+                    yield self._write_connection
+                    return
+            finally:
+                self._write_lock.release()
+        with self._reader.warm(info) as reader:
+            yield cast(CredentialConnection | None, reader)
+
     def credential_handle(
         self, connection_id: str, auth_identity: str
     ) -> StoredCredentialHandle:
@@ -1159,6 +1193,7 @@ class ModelsStore:
             writable=self.writable,
             before_write=self._backup_locked,
             read_connection=self._reader.read,
+            warm_connection=self._warm_credential_connection,
         )
 
     def integrity_check(self) -> None:
@@ -1203,6 +1238,7 @@ class ModelsStore:
                 "WHERE singleton = 1"
             )
             connection.commit()
+            connection.credential = None
         return current + 1
 
     def _backup_locked(self, connection: sqlite3.Connection, operation: str) -> None:
@@ -1260,11 +1296,15 @@ class ModelsStore:
                 connection.rollback()
 
     @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
+    def _connect(self) -> Iterator[_RegistryConnection]:
         """同一账本复用一条串行写连接。"""
         with self._write_lock:
             if self._write_connection is None:
-                connection = sqlite3.connect(self.path, check_same_thread=False, factory=_RegistryConnection)
+                info = self.path.stat()
+                connection = cast(_RegistryConnection, sqlite3.connect(
+                    self.path, check_same_thread=False, factory=_RegistryConnection,
+                ))
+                self._write_identity = info.st_dev, info.st_ino
                 connection.execute("PRAGMA foreign_keys = ON")
                 # 与 MessageLog 使用相同的进程崩溃保证；宿主故障边界见 ADR-0099。
                 connection.execute("PRAGMA synchronous = NORMAL")
@@ -1468,6 +1508,9 @@ def _columns(connection: sqlite3.Connection, table: str) -> set[str]:
 
 
 def _require_base_schema(connection: sqlite3.Connection) -> None:
+    version = connection.execute("PRAGMA schema_version").fetchone()[0]
+    if isinstance(connection, _RegistryConnection) and connection.base_schema == version:
+        return
     required = {
         "model_registry_meta",
         "model_connections",
@@ -1484,6 +1527,8 @@ def _require_base_schema(connection: sqlite3.Connection) -> None:
     missing = sorted(required - found)
     if missing:
         raise RuntimeError(f"model registry schema is incomplete: {', '.join(missing)}")
+    if isinstance(connection, _RegistryConnection):
+        connection.base_schema = version
 
 
 def _missing_schema_additions(connection: sqlite3.Connection) -> tuple[str, ...]:
