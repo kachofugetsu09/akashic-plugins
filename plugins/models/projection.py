@@ -518,16 +518,14 @@ class MessageProjection:
                 reminder = view.first_reminder(message)
             else:
                 index, reminder = previous.index, previous.reminder
-            # 每轮的 renderer 可以是新闭包。核对实际文本和键顺序，其他内容走本轮编译。
-            first_blocks = None
-            if restored and previous is not None and previous.plain_text is not None and cache_ok:
-                part = previous.plain_text
-                first_blocks = tuple(self._render_content(part))
-                if (len(first_blocks) == 1 and tuple(first_blocks[0]) == ("type", "text")
-                        and first_blocks[0]["type"] == "text" and first_blocks[0]["text"] == part.value):
+            # Check each part separately: even identical flattened blocks can claim different refs.
+            prepared = None
+            if restored and previous is not None and previous.static_parts is not None and cache_ok:
+                prepared = {i: tuple(self._render_content(part)) for i, part, _ in previous.static_parts}
+                if all(_same_json(prepared[i], saved) for i, _, saved in previous.static_parts):
                     continue
-            unit = self._compile_unit(message, fold, transform, position=index, first_blocks=first_blocks,
-                                      reminder=reminder, cache_ok=cache_ok, previous=None if restored else previous)
+            unit = self._compile_unit(message, fold, transform, position=index, prepared=prepared,
+                                      reminder=reminder, cache_ok=cache_ok, previous=previous)
             view.units[message.message_id] = unit
             if unit.dynamic:
                 view.dynamic.add(message.message_id)
@@ -580,7 +578,7 @@ class MessageProjection:
 
     def _compile_unit(
         self, message: Message, fold: _Fold, transform: ContentTransform | None, *,
-        first_blocks: tuple[Mapping[str, Any], ...] | None,
+        prepared: dict[int, tuple[Mapping[str, Any], ...]] | None,
         position: int, reminder: str | None, cache_ok: bool, previous: _RenderedMessage | None,
     ) -> _RenderedMessage:
         """把一条可见消息及其工具观察编译成冻结行；不保存实时上下文。"""
@@ -605,7 +603,7 @@ class MessageProjection:
                 if isinstance(message.body, Output) and part.kind != "artifact_ref":
                     transformed_output = True
             else:
-                blocks = first_blocks if first_blocks is not None and index == 0 else tuple(self._render_content(part))
+                blocks = prepared[index] if prepared is not None else tuple(self._render_content(part))
                 complete = (
                     part.kind == "text" and len(blocks) == 1
                     and len(blocks[0]) == 2
@@ -648,6 +646,7 @@ class MessageProjection:
         observations: list[Mapping[str, Any]] = []
         attached: list[Mapping[str, Any]] = []
         unsent: list[Mapping[str, Any]] = []
+        spans: list[tuple[int, ContentPart, int]] = []
         if reminder is not None:
             msg_rows.append({"role": "user", "content": reminder})
         # An abandon after a confirmed rejection hides this content; the ledger keeps it.
@@ -692,6 +691,7 @@ class MessageProjection:
                     attached.extend(render(message, index, msg_refs))
                 elif part.kind != "model.facts":
                     blocks.extend(render(message, index, msg_refs))
+                    spans.append((index, part, len(blocks)))
                 continue
             ref = CallRef(message.message_id, index)
             if ref in abandoned_calls:
@@ -801,7 +801,8 @@ class MessageProjection:
                 *attached,
             ]})
         # 提示只从本行派生，不进账本；历史重放逐字相同，所以缓存前缀稳定。放弃之后不再有断点可接。
-        if has_partial_text(body) and not hidden and message.message_id not in fold.abandoned:
+        partial = has_partial_text(body)
+        if partial and not hidden and message.message_id not in fold.abandoned:
             msg_rows.append({"role": "user", "content": [{"type": "text", "text": _PARTIAL_TEXT_HINT}]})
 
         # 3. 行在此冻结；动态 kind、外部引用与实际转换命中均保留逐轮重算。
@@ -816,17 +817,24 @@ class MessageProjection:
             prior = previous.rows
             msg_rows = [prior[i] if i < len(prior) and _same_json(row, prior[i]) else row
                         for i, row in enumerate(msg_rows)]
-        # 唯一正文为完整原文时，其他字段只取决于已核对的消息、模型及调用账。
-        plain_text = None
-        if (not dynamic and msg_refs and len(body.parts) == (1 if model_facts is None else 2)
-                and isinstance(body.parts[0], ContentPart) and body.parts[0].kind == "text"
-                and type(body.parts[0].value) is str and tuple(blocks[0]) == ("type", "text")):
-            plain_text = body.parts[0]
+        rows = cast(tuple[Mapping[str, Any], ...], freeze_json(msg_rows))
+        # Save slices of the frozen row, never mutable renderer output. Wire replay can
+        # replace the rendered blocks, so its row cannot prove what each part produced.
+        static_parts = None
+        if (not dynamic and not hidden and not partial and not call_count
+                and (model_facts is None or "wire_content" not in model_facts)
+                and not any(isinstance(part, ContentPart) and part.kind == "model.tool_rejection"
+                            for part in body.parts)):
+            content = rows[-1]["content"] if blocks else ()
+            start = 0
+            parts: list[tuple[int, ContentPart, tuple[Mapping[str, Any], ...]]] = []
+            for index, part, end in spans:
+                parts.append((index, part, content[start:end]))
+                start = end
+            static_parts = tuple(parts)
         return _RenderedMessage(
-            message, position, reminder,
-            cast(tuple[Mapping[str, Any], ...], freeze_json(msg_rows)),
-            # The fixed model and immutable batch keep a limited plain-text view cacheable.
-            tuple(msg_refs), tuple(msg_used), changed_content or limited_content, dynamic, plain_text,
+            message, position, reminder, rows,
+            tuple(msg_refs), tuple(msg_used), changed_content or limited_content, dynamic, static_parts,
         )
 
     def _fold_rebuild(
@@ -1090,7 +1098,7 @@ class _RenderedMessage:
     used: tuple[str, ...]
     transformed: bool
     dynamic: bool
-    plain_text: ContentPart | None
+    static_parts: tuple[tuple[int, ContentPart, tuple[Mapping[str, Any], ...]], ...] | None
 
 
 def _append_ephemeral_context(rows: list[Mapping[str, Any]], injected: set[int], text: str) -> None:
@@ -1192,15 +1200,17 @@ def _same_json(value: Any, saved: Any) -> bool:
         return True
     # 冻结行只含 JSON 值；常见标量不需要执行容器的 ABC 查询。
     saved_type = type(saved)
-    if saved_type in (str, int, float, bool, type(None)):
+    if saved_type is float:
+        return type(value) is float and value.hex() == saved.hex()
+    if saved_type in (str, int, bool, type(None)):
         return type(value) is saved_type and value == saved
     if isinstance(saved, dict):
         if not isinstance(value, dict) and not isinstance(value, Mapping):
             return False
         if len(value) != len(saved):
             return False
-        for key, item in value.items():
-            if not isinstance(key, str) or key not in saved or not _same_json(item, saved[key]):
+        for (key, item), (old_key, old_item) in zip(value.items(), saved.items(), strict=True):
+            if not isinstance(key, str) or key != old_key or not _same_json(item, old_item):
                 return False
         return True
     if isinstance(saved, tuple):

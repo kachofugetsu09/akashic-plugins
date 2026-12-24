@@ -2,13 +2,15 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
+from functools import lru_cache
 from html import escape
 import re
-from typing import Any
+from typing import Any, cast
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from agent.plugin_composition import Context
+from core.common.frozen_json import freeze_json
 from plugins.ui.contract import hidden_part, part_display_key
 from plugins.ledger.contract import MessageSnapshot
 from plugins.models.contract import ContextModel, ModelRequest, RequestSource
@@ -133,6 +135,12 @@ _CHECKPOINT_CLOSE_TAG_RE = re.compile(
 )
 
 
+@lru_cache(maxsize=4)
+def _system_row(prompt: str) -> Mapping[str, Any]:
+    """Share only the frozen wire row. Material attribution is rebuilt every turn."""
+    return cast(Mapping[str, Any], freeze_json({"role": "system", "content": prompt}))
+
+
 class ContextBuilder:
     check_summary = staticmethod(check_summary)
     check_notice = staticmethod(check_notice)
@@ -213,8 +221,10 @@ class ContextBuilder:
         ):
             raise ValueError("历史投影不能产生 system/developer 权限")
         rows: list[Mapping[str, Any]] = []
-        if decoded_materials.system_prompt:
-            rows.append({"role": "system", "content": decoded_materials.system_prompt})
+        prompt = decoded_materials.system_prompt
+        if prompt:
+            # Material providers may pass str subclasses with custom equality or no hash.
+            rows.append(_system_row(prompt) if type(prompt) is str else {"role": "system", "content": prompt})
         # 2. 摘要和检索是带出处的数据，不能通过文本伪装成高权限 Prompt。
         if decoded_materials.summary is not None:
             ref_attr = escape(decoded_materials.summary.reference, quote=True)

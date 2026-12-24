@@ -32,7 +32,7 @@ from plugins.ledger.contract import (
     ToolCall,
     json_value,
 )
-from core.common.frozen_json import freeze_json
+from core.common.frozen_json import freeze_json, frozen_memo
 from plugins.ledger.contract import ArtifactRead
 from plugins.models.contract import MODEL_CONTENT as MODEL_CONTENT
 
@@ -350,15 +350,13 @@ def render_content(
         )},)
     if part.kind == "model.facts":
         raise ValueError("model.facts 必须由 Model replay owner 单独处理")
-    return (
-        {
-            "type": "text",
-            "text": json.dumps(
-                {"kind": part.kind, "value": json_value(part.value)},
-                ensure_ascii=False,
-            ),
-        },
-    )
+
+    def render_static() -> tuple[Mapping[str, Any], ...]:
+        text = json.dumps({"kind": part.kind, "value": json_value(part.value)}, ensure_ascii=False)
+        return (cast(Mapping[str, Any], freeze_json({"type": "text", "text": text})),)
+
+    # The same frozen payload can appear under different declared kinds.
+    return frozen_memo(part.value, f"models.render_content:{part.kind}", render_static)
 
 
 class ContentOwner:
