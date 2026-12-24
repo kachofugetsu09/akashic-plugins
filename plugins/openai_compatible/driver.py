@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import plugins.models.contract as _models_contract
 from plugins.models.contract import stream_text
 
 from core.common.diagnostic_log import log_timing
@@ -73,10 +74,24 @@ from plugins.models.contract import (
     raise_http_status as _raise_status,
     response_json_object as _json_object,
     message_size,
-    tools_chars,
 )
 
 from .plan_quota import read_plan_quota
+
+
+def _legacy_tool_chars(tool: Mapping[str, Any]) -> int:
+    return frozen_memo(tool, "models.tool_chars", lambda: len(
+        json.dumps(tool, ensure_ascii=False, separators=(",", ":"), default=dict)
+    ))
+
+
+def _legacy_tools_chars(tools: Sequence[Mapping[str, Any]]) -> int:
+    return 2 + max(0, len(tools) - 1) + sum(_legacy_tool_chars(tool) for tool in tools)
+
+
+# 原地升级时，驱动可先重载，模型合同要等进程重启才更新。
+tools_chars = getattr(_models_contract, "tools_chars", _legacy_tools_chars)
+
 
 _THINK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)
 
