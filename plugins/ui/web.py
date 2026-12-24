@@ -1,24 +1,23 @@
 from __future__ import annotations
 
 import hashlib
-import logging
 import json
+import logging
 import os
 import re
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import cast
 from functools import lru_cache
 from importlib import metadata as importlib_metadata
 from pathlib import Path
 from types import MappingProxyType
+from typing import cast
 
 import tree_sitter_javascript
 from tree_sitter import Language, Node, Parser, Query, QueryCursor
 
 from plugins.ui.contract import WebModuleAsset, WebModuleDescriptor, WebUiCatalog
-
 
 HOST_PROTOCOL_VERSION = 4
 WEB_MODULE_MAX_BYTES = 4 * 1024 * 1024
@@ -105,12 +104,12 @@ def _validate_bundle_styles(files: Mapping[str, bytes]) -> None:
                 raise RuntimeError(f"分块样式引用越界或缺失: {name} -> {url[:100]}")
 
 
-def _read_bundle(root: Path, module: str) -> WebBundle:
+def _read_bundle(root: Path, module: bytes) -> WebBundle:
     """冻结同包分块。路由只查这份字节表，不拼接请求路径或重读磁盘。"""
     folder = root / "static/web"
     if folder.is_symlink() or folder.parent.is_symlink() or not folder.is_dir():
         raise RuntimeError("插件 web 分块目录无效")
-    files = {"web_module.js": module.encode()}
+    files = {"web_module.js": module}
     remaining = _MAX_BUNDLE_BYTES
     for path in sorted(folder.iterdir()):
         if (not _FILE_NAME.fullmatch(path.name) or path.suffix not in MEDIA_TYPES
@@ -138,6 +137,10 @@ def _read_bundle(root: Path, module: str) -> WebBundle:
     return WebBundle(digest.hexdigest(), style_digest, MappingProxyType(files))
 
 
+_MODULE_STATEMENTS = Query(_JAVASCRIPT, """
+    [(import) (import_statement) (export_statement)] @statement
+""")
+
 _IMPORTS = Query(_JAVASCRIPT, """
     (import_statement source: (string) @source)
     (export_statement source: (string) @source)
@@ -151,13 +154,16 @@ def _validate_chunks(bundle: WebBundle, fact_root: Path | None) -> None:
     if _validation_fact_verified(key, fact_root):
         return
     parser = Parser(_JAVASCRIPT)
+    cursor = QueryCursor(_IMPORTS)
     for name, body in bundle.files.items():
         if not name.startswith("static/web/") or not name.endswith((".js", ".mjs")):
             continue
         tree = parser.parse(body)
         if tree.root_node.has_error:
             raise RuntimeError(f"无效的 Web 分块: {name}")
-        refs = QueryCursor(_IMPORTS).captures(tree.root_node)
+        if b"import" not in body and b"export" not in body:
+            continue
+        refs = cursor.captures(tree.root_node)
         sources = refs.get("source", [])
         for args in refs.get("dynamic", []):
             if args.named_child_count != 1 or args.named_children[0].type != "string":
@@ -205,10 +211,11 @@ def resolve_web_module(
         logging.getLogger(__name__).warning("deprecated_web_sdk sdk=chat-app-v1 plugin=%s", plugin_id)
     kind = _module_kind(raw_module)
     theme_only = kind == "theme"
-    bundle = _read_bundle(root, module) if kind == "bundle" else None
+    source_bytes = module.encode("utf-8")
+    bundle = _read_bundle(root, source_bytes) if kind == "bundle" else None
     if bundle and declared != "web_module.js":
         raise RuntimeError("分块只能属于普通 web_module.js")
-    _validate_javascript_module(module, fact_root=fact_root, bundle=bundle)
+    _validate_javascript_module(source_bytes, fact_root=fact_root, bundle=bundle)
     if bundle:
         _validate_chunks(bundle, fact_root)
 
@@ -238,7 +245,6 @@ def resolve_web_module(
         stylesheet_bytes = len(stylesheet.encode("utf-8"))
         stylesheet_sha256 = _sha256_text(stylesheet)
 
-    module_bytes = len(module.encode("utf-8"))
     contract = json.dumps(
         {
             **({"bundleSha256": bundle.digest} if bundle else {}),
@@ -252,8 +258,8 @@ def resolve_web_module(
     )
     return BrowserAsset(
         module=module,
-        module_sha256=_sha256_text(module),
-        module_bytes=module_bytes,
+        module_sha256=hashlib.sha256(source_bytes).hexdigest(),
+        module_bytes=len(source_bytes),
         stylesheet=stylesheet,
         stylesheet_sha256=stylesheet_sha256,
         stylesheet_bytes=stylesheet_bytes,
@@ -443,32 +449,32 @@ def _record_validation_fact(source: bytes, fact_root: Path | None) -> None:
             pass
 
 
-def _validate_javascript_module(source: str, *, fact_root: Path | None = None, bundle: WebBundle | None = None) -> None:
+def _validate_javascript_module(source_bytes: bytes, *, fact_root: Path | None = None, bundle: WebBundle | None = None) -> None:
     """Require one synchronous activate export and only Host SDK imports."""
 
-    source_bytes = source.encode("utf-8")
-    if bundle is not None:
-        fact_root = None  # 分块存在性取决于整包，不得复用仅按入口字节索引的结论。
-    if _validation_fact_verified(source_bytes, fact_root):
+    # 1. A bundle entry can import chunks, so its fact also depends on their names and bytes.
+    key = b"bundle-entry:" + bundle.digest.encode() if bundle else source_bytes
+    if _validation_fact_verified(key, fact_root):
         return
     tree = Parser(_JAVASCRIPT).parse(source_bytes)
     if tree.root_node.has_error:
         raise RuntimeError("插件 web module 不是有效的 JavaScript ESM")
 
+    # 2. Export clauses can refer to later top-level declarations.
     local_sync_functions = frozenset(
         name
         for node in tree.root_node.named_children
-        for name in _sync_function_names(node, source)
+        for name in _sync_function_names(node, source_bytes)
     )
     activate_exports = 0
-    pending = [tree.root_node]
-    while pending:
-        node = pending.pop()
+    # 3. Check nested statements too, keeping the old right-to-left error order.
+    refs = QueryCursor(_MODULE_STATEMENTS).captures(tree.root_node)
+    for node in sorted(refs.get("statement", []), key=lambda n: (-n.end_byte, n.start_byte)):
         if node.type == "import":
             raise RuntimeError("插件 web module 不得动态 import")
         if node.type == "import_statement":
             module = node.child_by_field_name("source")
-            raw_module = _node_text(module, source) if module is not None else ""
+            raw_module = _node_text(module, source_bytes) if module is not None else ""
             if (
                 len(raw_module) < 2
                 or raw_module[0] not in "\"'"
@@ -483,24 +489,23 @@ def _validate_javascript_module(source: str, *, fact_root: Path | None = None, b
         if node.type == "export_statement":
             if node.child_by_field_name("source") is not None:
                 raise RuntimeError("插件 web module 不得从其他 module 导出")
-            activate_exports += _is_sync_activate_export(node, source)
-            if _exports_sync_activate(node, local_sync_functions, source):
+            activate_exports += _is_sync_activate_export(node, source_bytes)
+            if _exports_sync_activate(node, local_sync_functions, source_bytes):
                 activate_exports += 1
-        pending.extend(node.named_children)
 
     if activate_exports != 1:
         raise RuntimeError("插件 web module 必须导出一个同步 activate(ctx)")
-    _record_validation_fact(source_bytes, fact_root)
+    _record_validation_fact(key, fact_root)
 
 
-def _is_sync_activate_export(node: Node, source: str) -> int:
+def _is_sync_activate_export(node: Node, source: bytes) -> int:
     declaration = node.child_by_field_name("declaration")
     if declaration is None or any(child.type == "default" for child in node.children):
         return 0
     return int("activate" in _sync_function_names(declaration, source))
 
 
-def _sync_function_names(node: Node, source: str) -> tuple[str, ...]:
+def _sync_function_names(node: Node, source: bytes) -> tuple[str, ...]:
     if node.type == "function_declaration":
         name = node.child_by_field_name("name")
         if name is not None and not any(child.type == "async" for child in node.children):
@@ -525,7 +530,7 @@ def _sync_function_names(node: Node, source: str) -> tuple[str, ...]:
 def _exports_sync_activate(
     node: Node,
     local_sync_functions: frozenset[str],
-    source: str,
+    source: bytes,
 ) -> bool:
     clause = next(
         (child for child in node.named_children if child.type == "export_clause"),
@@ -547,5 +552,5 @@ def _exports_sync_activate(
     return False
 
 
-def _node_text(node: Node, source: str) -> str:
-    return source.encode("utf-8")[node.start_byte : node.end_byte].decode("utf-8")
+def _node_text(node: Node, source: bytes) -> str:
+    return source[node.start_byte : node.end_byte].decode("utf-8")
