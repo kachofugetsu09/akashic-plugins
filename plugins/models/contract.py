@@ -1195,13 +1195,24 @@ def _measure_message(message: Mapping[str, Any]) -> tuple[int, int]:
     return text_chars, media_tokens
 
 
+def _tool_chars(tool: Mapping[str, Any]) -> int:
+    return frozen_memo(tool, "models.tool_chars", lambda: len(
+        json.dumps(tool, ensure_ascii=False, separators=(",", ":"), default=dict)
+    ))
+
+
+def tools_chars(tools: Sequence[Mapping[str, Any]]) -> int:
+    """紧凑 JSON 的字符数。数组本身没有 memo，逐工具复用，再加括号和逗号。"""
+    return 2 + max(0, len(tools) - 1) + sum(_tool_chars(tool) for tool in tools)
+
+
 def estimate_tokens(
     messages: Sequence[Mapping[str, Any]],
     tools: Sequence[Mapping[str, Any]] = (),
     *,
     chars_per_token: int,
 ) -> int:
-    text_chars = len(json.dumps(tools, ensure_ascii=False, separators=(",", ":"), default=dict)) if tools else 0
+    text_chars = tools_chars(tools) if tools else 0
     image_tokens = 0
     for message in messages:
         chars, images = message_size(message)
@@ -1637,7 +1648,7 @@ def check_chat_response_error(payload: Mapping[str, Any], *, secret: str = "") -
         raise provider_stream_error(payload["error"], secret=secret)
     # MiniMax 把失败放在 base_resp，成功时 status_code 为 0。
     base = payload.get("base_resp")
-    if isinstance(base, Mapping):
+    if base is not None and isinstance(base, Mapping):
         base = cast(Mapping[str, object], base)
         if base.get("status_code") not in (None, 0, "0", ""):
             raise provider_stream_error({"code": str(base.get("status_code")), "message": base.get("status_msg")}, secret=secret)
