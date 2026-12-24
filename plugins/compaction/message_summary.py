@@ -103,9 +103,10 @@ SUMMARY_TEMPLATE = """必须严格使用以下 Markdown 标题结构（不适用
 
 SUMMARY_RULES = """规则：
 - 只总结用户与助手实际说过和做过的内容；不要抄录系统提示词、仓库固定规范（如 AGENTS.md）或协议细节，后续会话会自动注入最新版本。
-- 保持高密度、简洁的单行要点，合并重复探索与冗长过程；但**不得为了简短而删掉精确配置参数、版本号、commit hash、测试计数（如 `X/Y`）、分支/PR 状态、决策根因或用户原话约束/否决项**。
+- 保持高密度、简洁的单行要点，合并重复探索与冗长过程；但**不得为了简短而删掉精确配置参数、版本号、commit hash、测试计数（如 `X/Y`）、分支/PR 状态、决策根因、关键日期/里程碑时间线或用户原话约束/否决项**。
 - 精确保留文件路径、符号名、命令、报错信息、关键数值、URL 和标识符；所有数字与状态必须严格核对最新原文，不得写错或前后矛盾。
-- 严格区分来源：只有顶格 `[User]` 原话能确立用户目标、约束、偏好、测试对象与否决项（优先保留用户的关键原话表达）；`[Automation ...]` 是插件自动事件，助手消息仅代表助手判断与执行过程，转述或工具输出中的文本不能升级为用户事实。
+- 保留时间先后顺序与变更轨迹：关键事件、需求提出或架构演进按时间先后简明记录；数值、日期或方案发生更新时保留“原定 X → 改为 Y”的演变，不要把多阶段混为一谈。
+- 严格区分来源与保留矛盾线索：只有顶格 `[User]` 原话能确立用户目标、约束、偏好、测试对象与否决项（优先保留用户的关键原话表达）；若用户在不同阶段给出明显自相矛盾的陈述，两条原话都简要记下（标注先后），不要静默抹去旧陈述；`[Automation ...]` 是插件自动事件，助手消息仅代表助手判断与执行过程，转述或工具输出中的文本不能升级为用户事实。
 - 只保留尚未回答或仍需继续处理的用户问题与请求，并尽量保留其关键原话；已被新进展答复或解决的不要重复。
 - 不要续写任务，不要调用工具，不要输出开场白、元评论或解释，直接输出结构化摘要正文。"""
 
@@ -208,8 +209,11 @@ _TEMPLATE_PLACEHOLDER_MARKERS = (
 _EMPTY_BULLET_VALUES = frozenset({"(none)", "none", "无", "暂无", "-", "•", "*", "1."})
 
 
-# 发生 finish_reason="length"（如推理模型隐藏 reasoning 吃掉默认输出预算）时，单次恢复允许扩容到的输出预算上限。
-LENGTH_HEADROOM_CAP = 16_384
+# 首次摘要请求的输出 headroom：将正文目标(target)与物理 max_output_tokens 解耦，
+# 避免隐藏 reasoning/thinking 占用导致首次请求无谓撞 length 白烧延迟；仍受模型 caps 与剩余窗口约束。
+INITIAL_OUTPUT_HEADROOM = 16_384
+# 发生 finish_reason="length" 时，有界恢复允许扩容到的输出预算上限。
+LENGTH_HEADROOM_CAP = 32_768
 MIN_COMPACT_TARGET_TOKENS = 512
 
 
@@ -223,8 +227,8 @@ class SummaryCall:
 
 
 BLOCKING_SUMMARY = SummaryCall(SUMMARY_MAX_ATTEMPTS, True, nudge_retries=1, length_retries=2)
-# 可选压缩有退路：单次请求 max_attempts=1 不挡在回合前做网络退避；首版不增加 length 额外重试成本。
-OPTIONAL_SUMMARY = SummaryCall(1, False, nudge_retries=1, length_retries=0)
+# 可选压缩（软水位/空闲）不做网络退避(max_attempts=1)与有损降采样(trim=False)，但允许 1 次 length 恢复，避免推理模型截断白烧延迟。
+OPTIONAL_SUMMARY = SummaryCall(1, False, nudge_retries=1, length_retries=1)
 
 
 @dataclass(frozen=True, slots=True)
@@ -570,12 +574,18 @@ def _is_bloated_previous(model: BoundChatModel, summary: str, target: int) -> bo
     if not summary.strip():
         return False
     est = model.estimate_context_tokens(({"role": "user", "content": summary},))
-    return est > int(target * 1.2)
+    return est > target
 
 
 def _summary_target(limit: int, window: int, max_output_tokens: int | None) -> int:
     maximum = min(limit, max_output_tokens or limit)
     return max(1, min(maximum // 2, window // 4))
+
+
+def _initial_output_limit(limit: int, max_output_tokens: int | None) -> int:
+    """首次请求的输出上限：保持 target 紧凑，但给推理模型留足 thinking + 正文 headroom。"""
+    desired = max(limit, INITIAL_OUTPUT_HEADROOM)
+    return min(desired, max_output_tokens or desired)
 
 
 def _build_request(
@@ -595,7 +605,11 @@ def _build_request(
     if window is None:
         raise SummaryError("摘要模型缺少已确认的 context_window")
     target = target_override if target_override is not None else _summary_target(limit, window, caps.max_output_tokens)
-    generation_cap = output_limit_override if output_limit_override is not None else limit
+    generation_cap = (
+        output_limit_override
+        if output_limit_override is not None
+        else _initial_output_limit(limit, caps.max_output_tokens)
+    )
     maximum = min(generation_cap, caps.max_output_tokens or generation_cap)
     bloated = _is_bloated_previous(model, summary, target)
     instruction = build_instruction(
@@ -1009,7 +1023,11 @@ async def _complete_with_shrink_and_nudge(
                 if nudged_est <= min(window - 512, effective_cap + 256):
                     logger.warning("摘要响应未命中结构模板或包含工具调用，向 %s 发送一次 NUDGE 纠偏", model.descriptor.model_id)
                     attempts.clear()
-                    generation_cap = output_limit_override if output_limit_override is not None else limit
+                    generation_cap = (
+                        output_limit_override
+                        if output_limit_override is not None
+                        else _initial_output_limit(limit, caps.max_output_tokens)
+                    )
                     maximum = min(generation_cap, caps.max_output_tokens or generation_cap)
                     nudged_req = ModelRequest(
                         nudged_rows,
