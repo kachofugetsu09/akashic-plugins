@@ -33,7 +33,8 @@ async def test_output_during_commit_and_page_boundary(tmp_path, monkeypatch):
     read = MessageReader.read
 
     def observe_read(self, **kwargs):
-        if kwargs.get("limit") == 100:
+        # drive 追赶无序号上界，事务内的顺序校验也可能刚好读满 100 条。
+        if kwargs.get("limit") == 100 and kwargs.get("through_seq") is None:
             reads.append(kwargs["after_seq"])
         return read(self, **kwargs)
 
