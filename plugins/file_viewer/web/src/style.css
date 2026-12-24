@@ -1342,3 +1342,30 @@
 .md-rich-overlay.is-error {
   color: var(--ak-color-status-error);
 }
+
+.md-reader .md-prose details {
+  margin-block: 1em;
+  border-block-start: 1px solid var(--ak-rule-default);
+}
+
+.md-reader .md-prose summary {
+  display: list-item;
+  padding-block: .6em;
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.md-reader .md-prose .math {
+  max-inline-size: 100%;
+  overflow-x: auto;
+}
+
+.md-reader .md-prose .math-inline {
+  display: inline-block;
+  vertical-align: middle;
+}
+
+.md-reader .md-prose .math-display {
+  margin-block: 1em;
+  text-align: center;
+}

@@ -51,6 +51,7 @@ import type {
   ConversationTabView,
 } from "@akashic/conversation-tools-v2";
 import type { WebHostContextV1, WebUiDisposer } from "@akashic/web-ui-v1";
+import { fileMarkdown, revealHeading } from "./file-markdown";
 import { renderMarkdownProse } from "@akashic/plugin-kit/markdown-prose";
 import { detectDocumentFormat, type DocumentAnchor } from "../viewer/contract";
 import { ReaderLiveLink, RichDocumentFrame, type LiveOpenEvent } from "./rich-viewer";
@@ -1252,7 +1253,7 @@ function FileManagerApp({
     }
     const nodes = [...article.querySelectorAll<HTMLElement>("[id]")];
     const heading = nodes.find((node) => node.id === `md-${id}`) ?? nodes.find((node) => node.id === id);
-    heading?.scrollIntoView({ block: "start" });
+    if (heading) revealHeading(heading);
   }, []);
 
   const revealLine = useCallback((lineNo: number) => {
@@ -1322,6 +1323,7 @@ function FileManagerApp({
       const dir = dirnameOf(path);
       const pendingImages: Array<{ img: HTMLImageElement; target: string }> = [];
       const prose = renderMarkdownProse(text, {
+        ...fileMarkdown,
         onImage: (image, src) => {
           if (
             !src ||
@@ -2347,7 +2349,7 @@ function FileManagerApp({
                                   type="button"
                                   style={{ paddingInlineStart: `${8 + (h.level - 1) * 12}px` }}
                                   onClick={() => {
-                                    h.el.scrollIntoView({ block: "start" });
+                                    revealHeading(h.el);
                                     setOutlineOpen(false);
                                     h.el.tabIndex = -1;
                                     h.el.focus({ preventScroll: true });
