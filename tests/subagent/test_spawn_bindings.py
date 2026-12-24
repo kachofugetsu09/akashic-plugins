@@ -60,7 +60,7 @@ async def test_spawn_rechecks_current_bindings(tmp_path):
             await root.context.provide(OWNER_STATE, OwnerState(log))
             await mount(tools, "tools", (TASKS,))
             await mount(provide_senders, "delivery")
-            await mount(register, "examples", (TOOLS,))
+            old_tools = await mount(register, "examples", (TOOLS,))
             old_sender = await mount(sender, "sender", (DELIVERY_SENDERS,))
             await mount(plugin.apply, "subagent", (TOOLS, ALL_TOOLS, BINDINGS, DELIVERY_SENDERS, OWNER_STATE))
             catalog = root.context.require(TOOLS)
@@ -91,8 +91,14 @@ async def test_spawn_rechecks_current_bindings(tmp_path):
             replaced = await selection()
             assert replaced["senders"]["out"] != changed["senders"]["out"]
             assert replaced["tools"] == changed["tools"]
+            await old_tools.dispose()
+            assert (await selection())["tools"] == {}
+            await mount(register, "examples", (TOOLS,), generation="2")
+            registered = await selection()
+            assert registered["tools"]["plain"] != replaced["tools"]["plain"]
+            assert registered["senders"] == replaced["senders"]
             await mount(contribute, "extra")
-            assert (await selection())["tools"]["plain"] != replaced["tools"]["plain"]
+            assert (await selection())["tools"]["plain"] != registered["tools"]["plain"]
             with pytest.raises(ValueError, match="不接收"):
                 await catalog.bind_scoped(ref, bindings, configuration={"unexpected": True})
         finally:

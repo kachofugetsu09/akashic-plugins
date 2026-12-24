@@ -18,6 +18,7 @@ from agent.plugin_composition import Context, RuntimeScope
 from agent.plugin_composition.tasks import interrupt_requested
 from plugins.ledger.contract import LENGTH_CUT_NOTICE, has_partial_text, length_rejection_hint
 from plugins.ledger.contract import (
+    MESSAGE_CATALOG,
     HistoryWindow,
     MessageConflict,
     MessageReader,
@@ -826,9 +827,11 @@ async def react(
     retry_wake: asyncio.Event | None = None,
     aborted: Callable[[str], Awaitable[Message]] | None = None,
     window: HistoryWindow | None = None,
+    initial_snapshot: MessageSnapshot | None = None,
 ) -> Message:
     """先结算已提交调用，再读日志推理并逐条提交；没有 Turn、Attempt 或历史副本。
 
+    initial_snapshot 只能来自同一 reader 和 window 的已提交首步读面。
     给出 window 时只读摘要覆盖之后的窗口；窗口失效（前缀版本变化、迟到回执）时账本改给完整历史，
     组装按快照自身的起点理解。
     """
@@ -845,7 +848,18 @@ async def react(
         mark = partial(log_timing, session_id=reader.session_id, source=writer.source, operation_id=operation_id)
         mark("react.begin")
         # 1. 放弃与停止区保持串行结算；未闭段里连续的 parallel 调用才重叠。
-        initial = await reader.committed_window_async(window)
+        if (
+            initial_snapshot is not None
+            and initial_snapshot.session_id == reader.session_id
+            and initial_snapshot.prefix_revision is not None
+            and initial_snapshot.after_seq == (-1 if window is None else window.after_seq)
+            and (window is None or initial_snapshot.prefix_revision == window.revision)
+            and reader.head() == initial_snapshot.through_seq
+        ):
+            initial = initial_snapshot
+        else:
+            initial = await reader.committed_window_async(window)
+        initial_snapshot = None
         head_before = initial.through_seq
         history.update(initial)
         pending, abandoned = history.open_calls()
@@ -1069,12 +1083,18 @@ async def react(
 
 async def apply(ctx: Context) -> None:
     async def owned_react(
-        *args: Any, check_start: StartCheck, state: OwnerStore, **kwargs: Any,
+        *args: Any, check_start: StartCheck, state: OwnerStore,
+        initial_snapshot: MessageSnapshot | None = None, **kwargs: Any,
     ) -> Message:
         """在来源 scope 中运行；消息提交核对前提，模型请求使用新 key。"""
         async with ctx.runtime_scope():
+            # 菜单绑定期间旧消息可能被改写而 head 不变。只在入口短暂借用版本读取权。
+            if initial_snapshot is not None:
+                with ctx.borrow(MESSAGE_CATALOG) as catalog:
+                    if catalog is None or catalog.prefix_revision() != initial_snapshot.prefix_revision:
+                        initial_snapshot = None
             return await react(
-                *args, check_start=check_start, state=state,
+                *args, initial_snapshot=initial_snapshot, check_start=check_start, state=state,
                 capture_scope=ctx.capture_runtime_scope, **kwargs,
             )
 
