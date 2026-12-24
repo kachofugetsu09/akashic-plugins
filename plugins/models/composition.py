@@ -6,8 +6,8 @@ import json
 import sqlite3
 import threading
 import time
-from collections.abc import Iterable, Mapping, Sequence
-from contextlib import closing
+from collections.abc import Generator, Iterable, Mapping, Sequence
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
@@ -82,33 +82,78 @@ def bounded(parts: Mapping[str, Mapping[str, int]]) -> Parts:
     return result
 
 
+class SQLiteReader:
+    """每个文件保留一条只读连接；并发或嵌套读取不等待其他读者。"""
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+        self._lock = threading.Lock()
+        self._connection: sqlite3.Connection | None = None
+        self._identity: tuple[int, int] | None = None
+
+    def _open(self) -> sqlite3.Connection:
+        connection = sqlite3.connect(self._path.absolute().as_uri() + "?mode=ro", uri=True,
+                                     check_same_thread=False)
+        connection.row_factory = sqlite3.Row
+        return connection
+
+    @contextmanager
+    def read(self) -> Generator[sqlite3.Connection]:
+        """文件替换后重开，退出时结束快照，避免阻塞 WAL 回收。"""
+        if not self._lock.acquire(blocking=False):
+            with closing(self._open()) as connection:
+                yield connection
+            return
+        try:
+            stat = self._path.stat()
+            identity = stat.st_dev, stat.st_ino
+            if self._connection is not None and self._identity != identity:
+                self._connection.close()
+                self._connection = None
+            if self._connection is None:
+                self._connection = self._open()
+                self._identity = identity
+            try:
+                yield self._connection
+            finally:
+                self._connection.rollback()
+        finally:
+            self._lock.release()
+
+    def close(self) -> None:
+        with self._lock:
+            if self._connection is not None:
+                self._connection.close()
+                self._connection = None
+
+
 class CompositionLog:
     """调用 ID 到构成份额；独立文件，旧版本不读它，删掉只是丢失历史构成。"""
 
     def __init__(self, path: Path) -> None:
         self._path = path
         self._lock = threading.Lock()
+        self._reader = SQLiteReader(path)
         self._pruned: float | None = None
         self._writer: sqlite3.Connection | None = None
 
-    # 每次连接都确认表在：文件被删掉后下次写入原地重建，不靠进程内的「已建表」标记。
-    def _connect(self, *, check_same_thread: bool = True) -> sqlite3.Connection:
-        connection = sqlite3.connect(self._path, check_same_thread=check_same_thread)
-        _ = connection.execute(
-            "CREATE TABLE IF NOT EXISTS composition (call_id TEXT PRIMARY KEY, recorded_at TEXT NOT NULL, parts TEXT NOT NULL)")
-        _ = connection.execute("CREATE INDEX IF NOT EXISTS composition_recorded ON composition (recorded_at)")
-        return connection
-
-    # 每次模型调用都写一行：常驻 WAL 连接、NORMAL 同步，提交不等 fsync；丢最后几行构成只少几轮统计。
-    # 文件被删掉时重开连接，原地重建。调用方持有 _lock。
     def _write_connection(self) -> sqlite3.Connection:
+        """持锁复用 WAL 写连接，文件删除后在下一次写入时重建。"""
         if self._writer is not None and not self._path.exists():
             self._writer.close()
             self._writer = None
         if self._writer is None:
-            connection = self._connect(check_same_thread=False)
-            _ = connection.execute("PRAGMA journal_mode=WAL")
-            _ = connection.execute("PRAGMA synchronous=NORMAL")
+            connection = sqlite3.connect(self._path, check_same_thread=False)
+            try:
+                _ = connection.execute(
+                    "CREATE TABLE IF NOT EXISTS composition (call_id TEXT PRIMARY KEY, recorded_at TEXT NOT NULL, parts TEXT NOT NULL)")
+                _ = connection.execute("CREATE INDEX IF NOT EXISTS composition_recorded ON composition (recorded_at)")
+                # 丢最后几行构成只少几轮统计，NORMAL 提交不等 fsync。
+                _ = connection.execute("PRAGMA journal_mode=WAL")
+                _ = connection.execute("PRAGMA synchronous=NORMAL")
+            except sqlite3.Error:
+                connection.close()
+                raise
             self._writer = connection
         return self._writer
 
@@ -127,6 +172,7 @@ class CompositionLog:
 
     # 随模型 store 退役关闭常驻写连接。
     def close(self) -> None:
+        self._reader.close()
         with self._lock:
             if self._writer is not None:
                 self._writer.close()
@@ -136,14 +182,14 @@ class CompositionLog:
     def first(self) -> str | None:
         if not self._path.exists():
             return None
-        with closing(sqlite3.connect(f"file:{self._path}?mode=ro", uri=True)) as connection:
+        with self._reader.read() as connection:
             return cast(str | None, connection.execute("SELECT min(recorded_at) FROM composition").fetchone()[0])
 
     # 某时刻之后最近的至多 limit 条构成；只读不持写锁，面板查询不拖住调用结算时的 put()。
     def since(self, moment: str, limit: int) -> list[tuple[str, Parts]]:
         if not self._path.exists():
             return []
-        with closing(sqlite3.connect(f"file:{self._path}?mode=ro", uri=True)) as connection:
+        with self._reader.read() as connection:
             rows = connection.execute(
                 "SELECT call_id, parts FROM composition WHERE recorded_at >= ? ORDER BY recorded_at DESC LIMIT ?",
                 (moment, limit))
@@ -154,7 +200,8 @@ class CompositionLog:
         if not ids or not self._path.exists():
             return {}
         found: dict[str, Parts] = {}
-        with self._lock, closing(self._connect()) as connection:
+        with self._lock:
+            connection = self._write_connection()
             for start in range(0, len(ids), 500):
                 chunk = ids[start:start + 500]
                 rows = connection.execute(

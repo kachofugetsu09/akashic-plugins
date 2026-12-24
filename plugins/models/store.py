@@ -16,7 +16,6 @@ from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal, cast
-from urllib.parse import quote
 
 from plugins.models.contract import (
     CapabilitySources,
@@ -50,7 +49,7 @@ from plugins.models.contract import (
 )
 from plugins.models.contract import BoundModelDescriptor
 from plugins.models.contract import ModelCallStats
-from .composition import CompositionLog
+from .composition import CompositionLog, SQLiteReader
 
 # 只剩全局默认；旧库里的 fast/agent/vision 行不再读取，保留原样便于回滚。
 MODEL_ROLES = ("default",)
@@ -164,7 +163,7 @@ class ModelCallReader:
 
     @contextmanager
     def open(self) -> Iterator[Callable[[str], Mapping[str, Any]]]:
-        """在同步组装内复用连接；不开启跨查询事务，退出时关闭。"""
+        """在同步组装内复用连接；不开启跨查询事务，退出时归还。"""
         with self._connect() as connection:
             def read(call_id: str) -> Mapping[str, Any]:
                 """逐条读取并解码，结算变化在下一次查询可见。"""
@@ -253,7 +252,9 @@ class ModelsStore:
         self.writable = writable
         # 上下文构成另存一个文件，归 models 插件数据目录；没有时不统计构成。
         self.composition = composition
-        self.read_call = ModelCallReader(lambda: self._connect(read_only=True), self._replay_connection)
+        self._reader = SQLiteReader(path)
+        self.read_call = ModelCallReader(self._reader.read, self._replay_connection)
+        self._on_close: list[Callable[[], None]] = []
         self._host_epoch: int | None = None
         self._write_connection: sqlite3.Connection | None = None
         self._write_lock = threading.Lock()
@@ -269,7 +270,7 @@ class ModelsStore:
     def host_epoch(self) -> int | None:
         """当前宿主的账本纪元；只读或未初始化的 store 按需要读取，旧库记为 0。"""
         if self._host_epoch is None and self.path.is_file():
-            with self._connect(read_only=True) as connection:
+            with self._reader.read() as connection:
                 if "host_epoch" not in _columns(connection, "model_registry_meta"):
                     self._host_epoch = 0
                 else:
@@ -341,7 +342,7 @@ class ModelsStore:
 
         if not self.path.is_file():
             return None
-        with self._connect(read_only=True) as connection:
+        with self._reader.read() as connection:
             connection.execute("BEGIN")
             _require_base_schema(connection)
             # 每次绑定都读完整注册表；meta 行未变时复用同一份不可变快照，只付一次单行查询。
@@ -441,7 +442,7 @@ class ModelsStore:
         """按稳定请求身份读取全部真实 attempt；started 记录仍需结算证据。"""
         if not isinstance(request_key, str) or not request_key:
             raise ValueError("模型请求 key 不能为空")
-        with self._connect(read_only=True) as connection:
+        with self._reader.read() as connection:
             require_attempt_schema(connection)
             rows = connection.execute(
                 "SELECT * FROM model_calls WHERE request_key=? ORDER BY attempt, id",
@@ -595,14 +596,14 @@ class ModelsStore:
                     return set(require_model_calls_schema(self._write_connection))
             finally:
                 self._write_lock.release()
-        with self._connect(read_only=True) as connection:
+        with self._reader.read() as connection:
             return set(require_model_calls_schema(connection))
 
     def read_call_usages(self, call_ids: list[str]) -> dict[str, CallUsage]:
         """批量读取调用用量与绑定的模型；未成功结算的调用 usage 为 None，未知身份不出现在结果中。"""
         result: dict[str, CallUsage] = {}
         unique = list(dict.fromkeys(call_ids))
-        with self._connect(read_only=True) as connection:
+        with self._reader.read() as connection:
             _ = require_model_calls_schema(connection)
             for start in range(0, len(unique), 500):
                 chunk = unique[start:start + 500]
@@ -1144,12 +1145,13 @@ class ModelsStore:
             auth_identity,
             writable=self.writable,
             before_write=self._backup_locked,
+            read_connection=self._reader.read,
         )
 
     def integrity_check(self) -> None:
         """Fail loudly unless SQLite and every foreign key are valid."""
 
-        with self._connect(read_only=True) as connection:
+        with self._reader.read() as connection:
             result = connection.execute("PRAGMA integrity_check").fetchone()
             if result is None or str(result[0]) != "ok":
                 raise RuntimeError(f"model registry integrity check failed: {result}")
@@ -1237,7 +1239,7 @@ class ModelsStore:
             finally:
                 self._write_lock.release()
         # 2. 只读 store 或繁忙 writer 使用原独立读路径，不复用其他快照的结果。
-        with self._connect(read_only=True) as connection:
+        with self._reader.read() as connection:
             connection.execute("BEGIN")
             try:
                 yield connection, object()
@@ -1245,14 +1247,8 @@ class ModelsStore:
                 connection.rollback()
 
     @contextmanager
-    def _connect(self, *, read_only: bool = False) -> Iterator[sqlite3.Connection]:
-        """读范围独占短连接；同一账本复用一条串行写连接。"""
-        if read_only:
-            encoded = quote(self.path.as_posix(), safe="/:")
-            with closing(sqlite3.connect(f"file:{encoded}?mode=ro", uri=True)) as connection:
-                connection.row_factory = sqlite3.Row
-                yield connection
-            return
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        """同一账本复用一条串行写连接。"""
         with self._write_lock:
             if self._write_connection is None:
                 connection = sqlite3.connect(self.path, check_same_thread=False)
@@ -1306,8 +1302,15 @@ class ModelsStore:
         """本 store 是否持有账本宿主的独占证据。"""
         return self._host_lock_file is not None
 
+    def on_close(self, close: Callable[[], None]) -> None:
+        self._on_close.append(close)
+
     def close(self) -> None:
-        """关闭写连接并释放宿主锁；在途事务先完成。"""
+        """先关闭派生数据和账本连接，最后释放宿主锁。"""
+        for close in self._on_close:
+            close()
+        self._on_close.clear()
+        self._reader.close()
         if self.composition is not None:
             self.composition.close()
         with self._write_lock:
