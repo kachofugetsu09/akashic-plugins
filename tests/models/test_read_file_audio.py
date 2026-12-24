@@ -222,8 +222,9 @@ def test_codex_responses_splits_and_forwards_tool_input_audio() -> None:
     assert lite[-1]["content"][1] == {"type": "input_audio", "audio_url": audio_url}
 
 
-def test_models_store_update_audio_modality_and_catalog(tmp_path: Path) -> None:
+def test_models_store_update_audio_modality_and_catalog(tmp_path: Path, request: pytest.FixtureRequest) -> None:
     store = ModelsStore(tmp_path / "models.sqlite3", tmp_path / "backup")
+    request.addfinalizer(store.close)
     store.initialize()
     rev = store.add_connection(
         AddConnection(
