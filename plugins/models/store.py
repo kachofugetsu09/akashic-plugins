@@ -7,6 +7,7 @@ import logging
 import math
 import os
 import sqlite3
+import stat
 import time
 import threading
 import uuid
@@ -17,6 +18,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal, cast
 
+from core.common.frozen_json import frozen_memo
 from plugins.models.contract import (
     CapabilitySources,
     CatalogMode,
@@ -242,6 +244,13 @@ class CallUsage:
     model: str
     context_window: int
 
+
+class _RegistryConnection(sqlite3.Connection):
+    """校验结果随实际连接释放，重开或换文件后不继承。"""
+
+    calls_schema: tuple[int, frozenset[str]] | None = None
+
+
 class ModelsStore:
     """Own the ordinary models plugin's durable registry and write protocol."""
 
@@ -252,7 +261,7 @@ class ModelsStore:
         self.writable = writable
         # 上下文构成另存一个文件，归 models 插件数据目录；没有时不统计构成。
         self.composition = composition
-        self._reader = SQLiteReader(path)
+        self._reader = SQLiteReader(path, factory=_RegistryConnection)
         self.read_call = ModelCallReader(self._reader.read, self._replay_connection)
         self._on_close: list[Callable[[], None]] = []
         self._host_epoch: int | None = None
@@ -340,13 +349,17 @@ class ModelsStore:
     def read_snapshot(self) -> StoredSnapshot | None:
         """Read connections, models, bindings, and revision from one transaction."""
 
-        if not self.path.is_file():
+        try:
+            info = self.path.stat()
+        except (FileNotFoundError, NotADirectoryError):
             return None
-        with self._reader.read() as connection:
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        with self._reader.read(info) as connection:
             connection.execute("BEGIN")
             _require_base_schema(connection)
             # 每次绑定都读完整注册表；meta 行未变时复用同一份不可变快照，只付一次单行查询。
-            meta_row = tuple(connection.execute(
+            meta_row = (info.st_dev, info.st_ino) + tuple(connection.execute(
                 "SELECT * FROM model_registry_meta WHERE singleton = 1"
             ).fetchone() or ())
             cached = self._snapshot_cache
@@ -1251,7 +1264,7 @@ class ModelsStore:
         """同一账本复用一条串行写连接。"""
         with self._write_lock:
             if self._write_connection is None:
-                connection = sqlite3.connect(self.path, check_same_thread=False)
+                connection = sqlite3.connect(self.path, check_same_thread=False, factory=_RegistryConnection)
                 connection.execute("PRAGMA foreign_keys = ON")
                 # 与 MessageLog 使用相同的进程崩溃保证；宿主故障边界见 ADR-0099。
                 connection.execute("PRAGMA synchronous = NORMAL")
@@ -1931,10 +1944,18 @@ def _freeze_json(value: Any) -> Any:
     return value
 
 
+def _digest_json(value: object) -> bytes:
+    """摘要的键按字典序排列，不能与保留字段顺序的上游 JSON 共用。"""
+    return frozen_memo(value, "models.digest.sorted_json", lambda: json.dumps(
+        value, ensure_ascii=False, separators=(",", ":"),
+        sort_keys=True, allow_nan=False, default=dict,
+    ).encode())
+
+
 def _request_digest(
     request: ModelRequest, encodings: dict[int, tuple[object, bytes]] | None = None,
 ) -> str:
-    """保持原 JSON 摘要；绑定模型只复用当前请求中深冻结值的编码。"""
+    """按原排序和分隔符计算摘要，冻结行的字节可跨绑定复用。"""
     payload: dict[str, Any] = {
         "messages": request.messages,
         "tools": request.tools,
@@ -1958,34 +1979,22 @@ def _request_digest(
         payload["max_attempts"] = request.max_attempts
     if request.reduce_on_empty:
         payload["reduce_on_empty"] = True
-    if encodings is None:
-        return hashlib.sha256(
-            json.dumps(payload, ensure_ascii=False, separators=(",", ":"),
-                       sort_keys=True, allow_nan=False, default=dict).encode()
-        ).hexdigest()
-
-    # 1. 请求边界已深冻结；必须同时持有原对象，不能只靠可复用的 id。
+    # 1. 冻结行各自拥有编码。绑定级缓存只需保留其余字段（例如长系统提示）。
     current: dict[int, tuple[object, bytes]] = {}
-
-    def encode(value: object) -> bytes:
-        previous = encodings.get(id(value))
-        encoded = previous[1] if previous is not None and previous[0] is value else json.dumps(
-            value, ensure_ascii=False, separators=(",", ":"),
-            sort_keys=True, allow_nan=False, default=dict,
-        ).encode()
-        current[id(value)] = (value, encoded)
-        return encoded
-
-    # 2. 与原 sorted JSON 的字段、数组次序和分隔符完全相同。
     fields: list[bytes] = []
     for name, value in sorted(payload.items()):
-        encoded = (b"[" + b",".join(encode(row) for row in value) + b"]"
-                   if name in {"messages", "tools"} else encode(value))
+        if name in {"messages", "tools"}:
+            encoded = b"[" + b",".join(map(_digest_json, value)) + b"]"
+        else:
+            previous = encodings.get(id(value)) if encodings is not None else None
+            encoded = previous[1] if previous is not None and previous[0] is value else _digest_json(value)
+            current[id(value)] = (value, encoded)
         fields.append(('"' + name + '":').encode() + encoded)
+    # 2. 与原 sorted JSON 的字段、数组次序和分隔符完全相同。
     digest = hashlib.sha256(b"{" + b",".join(fields) + b"}").hexdigest()
-    # 缩短或替换请求后，不保留已经离开本次输入的消息。
-    encodings.clear()
-    encodings.update(current)
+    if encodings is not None:
+        encodings.clear()
+        encodings.update(current)
     return digest
 
 
@@ -2178,30 +2187,13 @@ MODEL_CALLS_SCHEMA = """CREATE TABLE model_calls (
 )"""
 
 
-_schema_check_cache: dict[tuple[int, int, int], frozenset[str]] = {}
-
-
 def require_model_calls_schema(connection: sqlite3.Connection) -> frozenset[str]:
-    """缺列、类型不符、主键异构或多出未知列都必须在 provider I/O 前明确失败。
-
-    校验结果按实际数据库实例缓存：文件身份取 (st_dev, st_ino) 而非路径——
-    同路径换成另一个同 schema_version 的数据库会命中新 inode 重新校验；
-    schema_version 在任何连接修改 schema 时递增。内存库不跨连接缓存。
-    """
-    database_list = connection.execute("PRAGMA database_list").fetchall()
-    file = next((str(item[2]) for item in database_list if item[1] == "main"), "")
+    """在 provider I/O 前检查账本。常驻连接只复用当前 schema_version 的结果。"""
     version = int(connection.execute("PRAGMA schema_version").fetchone()[0])
-    key: tuple[int, int, int] | None = None
-    if file:
-        try:
-            identity = os.stat(file)
-            key = (identity.st_dev, identity.st_ino, version)
-        except OSError:
-            key = None
-    if key is not None:
-        cached = _schema_check_cache.get(key)
-        if cached is not None:
-            return cached
+    if isinstance(connection, _RegistryConnection):
+        cached = connection.calls_schema
+        if cached is not None and cached[0] == version:
+            return cached[1]
     info = {
         str(item[1]): item
         for item in connection.execute("PRAGMA table_info(model_calls)")
@@ -2225,10 +2217,8 @@ def require_model_calls_schema(connection: sqlite3.Connection) -> frozenset[str]
     if unknown:
         raise RuntimeError(f"model_calls 存在未知列 {sorted(unknown)}，schema 不被本实现接受")
     columns = frozenset(info)
-    if key is not None:
-        if len(_schema_check_cache) >= 64:
-            _schema_check_cache.pop(next(iter(_schema_check_cache)))
-        _schema_check_cache[key] = columns
+    if isinstance(connection, _RegistryConnection):
+        connection.calls_schema = (version, columns)
     return columns
 
 

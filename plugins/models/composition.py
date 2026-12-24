@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -12,7 +13,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 
-from .contract import ModelRequest, message_size
+from .contract import ModelRequest, estimate_tokens
 
 _KEEP_DAYS = 31
 _PRUNE_SECONDS = 3600.0
@@ -26,13 +27,7 @@ Parts = dict[str, dict[str, int]]
 
 # 只求份额，用无状态的粗估；不借 driver 的估算器，免得覆盖它为在线预算留的增量缓存。
 def _estimate(rows: Sequence[Mapping[str, Any]], tools: Sequence[Mapping[str, Any]]) -> int:
-    chars = images = 0
-    for row in rows:
-        size = message_size(row)
-        chars, images = chars + size[0], images + size[1]
-    if tools:
-        chars += len(json.dumps(tools, ensure_ascii=False, separators=(",", ":"), default=dict))
-    return chars // 3 + images
+    return estimate_tokens(rows, tools, chars_per_token=3)
 
 
 # 装配方给了逐来源拆分就按它算；没有时（标题、看图等旁路调用）按消息角色粗分。
@@ -85,27 +80,29 @@ def bounded(parts: Mapping[str, Mapping[str, int]]) -> Parts:
 class SQLiteReader:
     """每个文件保留一条只读连接；并发或嵌套读取不等待其他读者。"""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, factory: type[sqlite3.Connection] = sqlite3.Connection) -> None:
         self._path = path
+        self._factory = factory
         self._lock = threading.Lock()
         self._connection: sqlite3.Connection | None = None
         self._identity: tuple[int, int] | None = None
 
     def _open(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self._path.absolute().as_uri() + "?mode=ro", uri=True,
-                                     check_same_thread=False)
+                                     check_same_thread=False, factory=self._factory)
         connection.row_factory = sqlite3.Row
         return connection
 
     @contextmanager
-    def read(self) -> Generator[sqlite3.Connection]:
+    def read(self, stat: os.stat_result | None = None) -> Generator[sqlite3.Connection]:
         """文件替换后重开，退出时结束快照，避免阻塞 WAL 回收。"""
         if not self._lock.acquire(blocking=False):
             with closing(self._open()) as connection:
                 yield connection
             return
         try:
-            stat = self._path.stat()
+            if stat is None:
+                stat = self._path.stat()
             identity = stat.st_dev, stat.st_ino
             if self._connection is not None and self._identity != identity:
                 self._connection.close()
