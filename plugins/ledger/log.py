@@ -429,6 +429,7 @@ class MessageLog:
         self._check_lock = threading.RLock()
         self._append_checks: list[Callable[[Message, Reader], None]] = []
         self._read_admission = threading.Lock()
+        self._probe_lock = threading.Lock()
         self._idle_reads: list[_ReadConnection] = []
         self._listener_lock = threading.Lock()
         self._decode_lock = threading.RLock()
@@ -517,9 +518,16 @@ class MessageLog:
             self._has_title = "title" in {
                 row["name"] for row in self._connection.execute("PRAGMA table_info(sessions)")
             }
-            self._has_source_index = self._connection.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='index' AND name='message_source_seq'"
-            ).fetchone() is not None
+            source_indexes = {row[0] for row in self._connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND name IN ('message_source_seq','message_source_kind_seq')"
+            )}
+            self._has_source_index = "message_source_seq" in source_indexes
+            self._has_input_head_indexes = len(source_indexes) == 2
+            # 独立的单行查询不继承线程上的旧快照，也不改变普通读连接的等待策略。
+            self._probe_connection = sqlite3.connect(
+                self._path.as_uri() + "?mode=ro", uri=True, timeout=0, check_same_thread=False,
+            )
+            self._probe_connection.row_factory = sqlite3.Row
         except BaseException:
             self._connection.close()
             raise
@@ -928,6 +936,22 @@ class MessageLog:
             self._notify_in_flight.discard(event)
         event.set()
 
+    def _try_read_one(self, sql: str, args: tuple[object, ...]) -> list[sqlite3.Row] | None:
+        """单行点查。空列表表示没有记录，None 表示调用者需走普通读取。"""
+        if not self._probe_lock.acquire(blocking=False):
+            return None
+        try:
+            if self._closed:
+                raise RuntimeError("MessageLog is closed")
+            return self._probe_connection.execute(sql, args).fetchall()
+        except sqlite3.OperationalError as error:
+            # 扩展错误码的低八位是 SQLite 主错误码。
+            if error.sqlite_errorcode & 0xff in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                return None
+            raise
+        finally:
+            self._probe_lock.release()
+
     def _read(self, *, snapshot: bool = True) -> _BorrowedRead:
         """借用只读连接；组合读取固定快照，单条查询使用 SQLite 自身的快照。"""
         return _BorrowedRead(self, snapshot)
@@ -1067,6 +1091,8 @@ class MessageLog:
                 retained[1].cancel()
             for read in idle_reads:
                 read.connection.close()
+            with self._probe_lock:
+                self._probe_connection.close()
             self._writer_connection.close()
             with self._listener_lock:
                 listeners = tuple(self._listeners.items())
@@ -1982,6 +2008,29 @@ class MessageReader:
                         log._memo_attachments((self._session_id, identity), resolved[identity])
         return tuple(ref for identity in message_ids for ref in resolved[identity])
 
+    def try_input_head(self, source: str) -> int | None:
+        """只确认来源末条是 Input 的提交序号；无法直接确认时交回完整读取。"""
+        log = self._log
+        if not log._has_input_head_indexes or log._reads.current is not None:
+            return None
+        # 当前线程事务不能改看另一连接的提交视图，其他 writer 忙时也不等待。
+        if not log._writer_lock.acquire(blocking=False):
+            return None
+        try:
+            if log._closed or log._writer_connection.in_transaction:
+                return None
+        finally:
+            log._writer_lock.release()
+        # 两个覆盖索引在同一条语句中确认来源 head 和类型，不读取消息正文。
+        rows = log._try_read_one(
+            "SELECT seq FROM messages INDEXED BY message_source_kind_seq "
+            "WHERE session_key=?1 AND source=?2 AND json_extract(body,'$.kind')='input' "
+            "AND seq=(SELECT MAX(seq) FROM messages INDEXED BY message_source_seq "
+            "WHERE session_key=?1 AND source=?2)",
+            (self._session_id, source),
+        )
+        return rows[0][0] if rows else None
+
     def head(self, *, source: str | None = None) -> int:
         sql = "SELECT COALESCE(MAX(seq), -1) FROM messages WHERE session_key=?"
         values = [self._session_id]
@@ -2576,6 +2625,24 @@ class OwnerStore:
                 (self._owner, key),
             ).fetchone()
         return None if row is None else self._decode(row)
+
+    async def read_committed_async(self, key: str) -> OwnerRecord | None:
+        """每次点查已提交行；竞争时释放探测锁，再由文件线程等待。"""
+        # value 是 NOT NULL，超限用 NULL 标记，不把大正文带回事件循环。
+        if sqlite3.sqlite_version_info < (3, 43, 0):
+            return await run_file_io(lambda: self.read(key))
+        rows = self._log._try_read_one(
+            "SELECT version, CASE WHEN octet_length(value) <= ? THEN value END AS value "
+            "FROM owner_records WHERE owner=? AND key=?",
+            (_DECODE_STRONG_BODY, self._owner, key),
+        )
+        if rows is not None:
+            if not rows:
+                return None
+            if rows[0]["value"] is not None:
+                # 小行直接解码，不等待共享解码锁。
+                return _owner_record(rows[0])
+        return await run_file_io(lambda: self.read(key))
 
     def _decode(self, row: sqlite3.Row) -> OwnerRecord:
         """复用当前 SQL 行相同的不可变记录；有界强缓存不受调用者引用周期影响。"""
