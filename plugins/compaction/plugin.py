@@ -33,7 +33,7 @@ from plugins.tools.contract import TOOL_DISPLAY
 from plugins.context.contract import (
     CONTEXT, IDLE_COMPACT_MINUTES, IDLE_COMPACT_TOKENS, MATERIALS_V4, OUTPUT_RESERVE_TOKENS,
     MaterialData, ReductionStatus, SUMMARY_SOFT_LIMIT, background_idle_anchor, background_idle_due,
-    SummaryCoverage, extend_coverage, hidden_indexes, output_reserve, summary_due,
+    SummaryCoverage, extend_coverage, hidden_indexes, output_reserve,
 )
 from plugins.ledger.contract import ARTIFACT_READ, BINDINGS
 from plugins.ledger.contract import MESSAGE_CATALOG, MESSAGE_WRITERS, OWNER_STATE
@@ -68,6 +68,7 @@ SETTINGS = ServiceKey[Configuration]("compaction.settings.v1")
 SETTING_FIELDS = (
     "model",
     "keep_recent_tokens",
+    "soft_limit_tokens",
     "max_summary_tokens",
     "idle_scope",
     "idle_sessions",
@@ -91,12 +92,18 @@ SOFT_HYSTERESIS_RATIO = 0.10
 KEEP_RECENT_WINDOW_RATIO = 0.25
 
 
+def _soft_limit(window: int, cap: int | None) -> int:
+    limit = int(window * SUMMARY_SOFT_LIMIT)
+    return limit if cap is None else min(limit, cap)
+
+
 def _plan_cutpoint_budget(
     *,
     window: int,
     max_summary_tokens: int,
     keep_recent_tokens: int,
     parent_summary_tokens: int,
+    soft_limit_cap: int | None = None,
 ) -> tuple[int, int, int, int]:
     """计算切点规划的预期摘要占用、软水位、滞回目标水位与自适应原文保留目标。"""
     target_summary_tokens = max(1, min(max_summary_tokens // 2, window // 4))
@@ -104,7 +111,7 @@ def _plan_cutpoint_budget(
         max_summary_tokens,
         max(target_summary_tokens, parent_summary_tokens),
     )
-    soft_limit_tokens = int(window * SUMMARY_SOFT_LIMIT)
+    soft_limit_tokens = _soft_limit(window, soft_limit_cap)
     hysteresis = max(2048, int(window * SOFT_HYSTERESIS_RATIO))
     soft_target_tokens = max(1, soft_limit_tokens - hysteresis)
     effective_keep_recent = min(
@@ -222,6 +229,7 @@ class Config(BaseModel):
     model_config = ConfigDict(extra="forbid")
     keep_recent_tokens: int = Field(default=20_000, gt=0, strict=True)
     max_summary_tokens: int = Field(default=8192, gt=0, le=OUTPUT_RESERVE_TOKENS, strict=True)
+    soft_limit_tokens: int | None = Field(default=None, gt=0, strict=True)
     idle_scope: Literal["selected", "all", "off"] = Field(default="selected")
     idle_sessions: tuple[str, ...] = Field(default=())
     idle_trigger_minutes: int = Field(default=IDLE_COMPACT_MINUTES, ge=0, strict=True)
@@ -683,7 +691,7 @@ async def apply(ctx: Context) -> None:
                 return None
             soft_due = False
         else:
-            if not summary_due(before, window, force=force):
+            if not force and before < _soft_limit(window, config.soft_limit_tokens):
                 return None
             soft_due = True
         state = records()
@@ -710,10 +718,10 @@ async def apply(ctx: Context) -> None:
                     if (
                         not force
                         and before + output_reserve(request.max_output_tokens, window) <= window
-                        and before < int(window * SUMMARY_SOFT_LIMIT)
+                        and before < _soft_limit(window, config.soft_limit_tokens)
                     ):
                         return material(parent), parent
-                    soft_due = force or before >= int(window * SUMMARY_SOFT_LIMIT)
+                    soft_due = force or before >= _soft_limit(window, config.soft_limit_tokens)
             else:
                 raise ValueError("本次已取得摘要与当前 Session head 不一致")
         turns = ctx.require(TURN_PROJECTION)
@@ -758,6 +766,7 @@ async def apply(ctx: Context) -> None:
             max_summary_tokens=config.max_summary_tokens,
             keep_recent_tokens=config.keep_recent_tokens,
             parent_summary_tokens=parent_summary_tokens,
+            soft_limit_cap=config.soft_limit_tokens,
         )
         # 估算放得下却被 provider 拒绝时估算不可信：按它保留原文会把超窗内容一直留在尾部，只能选最深切点。
         rejected = hard_limit and before + output_reserve(request.max_output_tokens, window) <= window
@@ -1048,11 +1057,11 @@ async def apply(ctx: Context) -> None:
         await _wait_background_for_turn(session_id, on_status)
         async with hold_session_lock(session_id):
             # 前台只在软水位、硬容量或强制时压缩；空闲预压缩只由后台巡检在静默期完成，不挡用户的回合。
-            if not summary_due(before, window, force=force):
+            if not force and before < _soft_limit(window, config.soft_limit_tokens):
                 return None
             hard_limit = (force and required) or before + output_reserve(request.max_output_tokens, window) > window
             # An optional shrink must not rewrite a request already within the raw-history target.
-            if (force or before < int(window * SUMMARY_SOFT_LIMIT)) and not hard_limit and before <= config.keep_recent_tokens:
+            if force and not hard_limit and before <= config.keep_recent_tokens:
                 return None
             state = failure_state(snapshot, source, model)
             budget = (f"模型 {model.descriptor.model_id}；窗口 {window:,}；输入估算 {before:,}；"

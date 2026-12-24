@@ -182,8 +182,11 @@ def check_facts(part: ContentPart) -> ContentReferences:
     old_fields = {"call_record_id", "tool_ids", "thinking", "continuation"}
     new_fields = old_fields | {"wire_tool_calls", "reminder"}
     reminder_identity_fields = {"reminder_input_id", "reminder_sha256"}
-    if set(value) - {"content_refs", "content_transformed", "generation_rejection"} not in (old_fields, new_fields, new_fields | reminder_identity_fields):
+    optional = {"content_refs", "content_transformed", "generation_rejection", "wire_content"}
+    if set(value) - optional not in (old_fields, new_fields, new_fields | reminder_identity_fields):
         raise ValueError("model.facts 字段无效")
+    if "wire_content" in value and (not isinstance(value["wire_content"], str) or not value["wire_content"]):
+        raise ValueError("wire_content 必须是非空文本")
     if "generation_rejection" in value and value["generation_rejection"] not in ("length", "malformed_function_call"):
         raise ValueError("模型生成拒绝类型无效")
     if not isinstance(value["call_record_id"], str) or not value["call_record_id"]:
@@ -552,6 +555,7 @@ class MessageProjection:
         """把一条可见消息及其工具观察编译成冻结行；不保存实时上下文。"""
         # 1. 转换器每轮由完整历史准备；首显候选在装配时与持久 seen 求差。
         changed_content = False
+        transformed_output = False
         limited_content = False
         # A whole batch shares one text budget, including parallel and multi-part results.
         batch_limit = min(50_000, self.context_window // 4) if self.context_window is not None else 50_000
@@ -560,13 +564,15 @@ class MessageProjection:
 
         def render(message: Message, index: int,
                    out_refs: list[tuple[str, int]]) -> tuple[Mapping[str, Any], ...]:
-            nonlocal changed_content
+            nonlocal changed_content, transformed_output
             assert not isinstance(message.body, Control)
             part = message.body.parts[index]
             assert isinstance(part, ContentPart)
             rendered = None if transform is None else transform(message, index)
             if rendered is not None:
                 changed_content = True
+                if isinstance(message.body, Output) and part.kind != "artifact_ref":
+                    transformed_output = True
             else:
                 blocks = tuple(self._render_content(part))
                 complete = (
@@ -732,6 +738,10 @@ class MessageProjection:
                 {"role": "tool", "tool_call_id": identity, "content": result_blocks}
             )
             msg_used.append(observation.message_id)
+        # 只恢复可见助手正文，不能覆盖拒绝占位、工具状态或内容转换。
+        if (model_facts is not None and "wire_content" in model_facts and not hidden
+                and message.message_id not in fold.abandoned and not transformed_output):
+            blocks = [{"type": "text", "text": model_facts["wire_content"]}]
         if blocks or calls:
             row: dict[str, Any] = {
                 "role": "user" if isinstance(body, Input) else "assistant",
