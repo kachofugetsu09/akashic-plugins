@@ -473,6 +473,13 @@ class SourceSession:
         async def admit(slot: TaskSlot) -> Task | None:
             while True:
                 residual = slot.current
+                if residual is None:
+                    # 热更新时旧账本可能仍在服务。只有末行已确认为 Input 才能直接接纳。
+                    probe = getattr(self._reader, "try_input_head", None)
+                    if probe is not None:
+                        head = probe(self._source)
+                        if head is not None:
+                            break
                 hint = None if residual is None else residual.boundary_hint
                 state, committed = await self._reader.read_async(lambda reader: (
                     _read_state(reader, self._source), _read_boundary(reader, self._source, hint),
@@ -485,6 +492,7 @@ class SourceSession:
                     residual.supersede()
                 if not state.pending:
                     return None
+                head = state.head
                 break
 
             if self._restart_gate is not None and not self._restart_gate.accepting:
@@ -525,7 +533,7 @@ class SourceSession:
                     permit.release()
                 raise
             # 记录接纳时的来源边界；只有本任务之后的持久终态才允许 lane 让位。
-            task.boundary_hint = state.head
+            task.boundary_hint = head
             if permit is not None:
                 task.on_done(permit.release)
             return task

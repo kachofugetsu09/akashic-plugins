@@ -620,6 +620,61 @@ class _StepAttempts:
         return True
 
 
+def _small_input(snapshot: Sequence[Message], materials: Materials) -> bool:
+    """首步只接受短文本及渠道身份。历史输出要查调用账，引用要读消息。"""
+    if len(snapshot) != 1 or len(materials) > 7:
+        return False
+    body = snapshot[0].body
+    if not isinstance(body, Input) or len(body.parts) > 4:
+        return False
+    prompt = materials.get("system_prompt", "")
+    if not isinstance(prompt, str) or any(value for key, value in materials.items() if key != "system_prompt"):
+        return False
+    chars = len(prompt)
+    for part in body.parts:
+        if part.kind == "text" and isinstance(part.value, str):
+            chars += len(part.value)
+        elif part.kind == "channel.origin" and isinstance(part.value, dict) and len(part.value) <= 3:
+            for key, value in part.value.items():
+                if not isinstance(value, str):
+                    return False
+                chars += len(key) + len(value)
+        else:
+            return False
+    return chars <= 4096
+
+
+def _small_schemas(schemas: tuple[Mapping[str, Any], ...]) -> bool:
+    """冻结菜单仍可能首次编码大参数树。按数量、节点和总字符限制探测成本。"""
+    if len(schemas) > 16:
+        return False
+    pending: list[object] = list(schemas)
+    chars = 4096
+    nodes = 512
+    while pending:
+        item = pending.pop()
+        nodes -= 1
+        if isinstance(item, str):
+            chars -= len(item)
+            if chars < 0:
+                return False
+        elif isinstance(item, dict):
+            if len(pending) + 2 * len(item) > nodes:
+                return False
+            pending.extend(item)
+            pending.extend(item.values())
+        elif isinstance(item, tuple):
+            if len(pending) + len(item) > nodes:
+                return False
+            pending.extend(item)
+        elif isinstance(item, int):
+            if item.bit_length() > 64:
+                return False
+        elif item is not None and not isinstance(item, float):
+            return False
+    return True
+
+
 @asynccontextmanager
 async def _complete(
     snapshot: Sequence[Message], prepared: Materials, *, source: str,
@@ -632,16 +687,19 @@ async def _complete(
     retry_wake: asyncio.Event | None = None,
     max_attempts: int | None = None,
     kept_text: bool = False,
+    preloaded: bool = False,
 ) -> AsyncGenerator[tuple[LLMResponse, Materials, str, ModelRequest]]:
     """缩减只更新已取得材料中的摘要；provider 容量拒绝最多重试一次。"""
     mark = partial(log_timing, session_id=snapshot[-1].session_id if snapshot else "",
                    source=source, operation_id=operation_id)
     # 1. 本地容量与软水位先交给同一摘要 owner，其他材料不重新获取。
     # 组装要折叠全史并核对调用账，冷读可达数秒，放进 worker 不占事件循环。
-    def build(mats: Materials) -> tuple[ModelRequest, str | None]:
+    def build(
+        mats: Materials, schemas: tuple[Mapping[str, Any], ...] | None = None,
+    ) -> tuple[ModelRequest, str | None]:
         mark("context.build.begin")
         result = context.build_attempt(snapshot, materials=mats, model=projection,
-                                     tools=tools.schemas, max_output_tokens=max_output_tokens,
+                                     tools=tools.schemas if schemas is None else schemas, max_output_tokens=max_output_tokens,
                                      current_reminder_input_id=reminder_input_id)
         mark("context.build.end")
         return result
@@ -672,7 +730,13 @@ async def _complete(
             mark("context.reduce.end")
         return ({**mats, "notices": tuple(notices)} if notices else mats), summary
 
-    request, rejection = await run_file_io(lambda: build(prepared))
+    # 只有已加载的首步能走短路。压缩重建、历史回放和大菜单仍在线程内执行。
+    probe = getattr(tools, "try_schemas", None) if preloaded and _small_input(snapshot, prepared) else None
+    schemas = None if probe is None else probe()
+    if schemas is not None and _small_schemas(schemas):
+        request, rejection = build(prepared, schemas)
+    else:
+        request, rejection = await run_file_io(lambda: build(prepared, schemas))
     if rejection is not None and reduce is None:
         raise ContextLengthError(rejection).exception()
     if reduce is not None:
@@ -859,6 +923,7 @@ async def react(
             initial = initial_snapshot
         else:
             initial = await reader.committed_window_async(window)
+        preloaded = initial is initial_snapshot
         initial_snapshot = None
         head_before = initial.through_seq
         history.update(initial)
@@ -962,6 +1027,7 @@ async def react(
         # 退避被叫醒时跳过下面的提交，回到循环顶部写入插话再发新请求。
         async with attempts, _complete(
             snapshot, prepared, source=writer.source, context=context, model=model,
+            preloaded=preloaded and snapshot is initial,
             projection=projection, tools=tools, max_output_tokens=max_output_tokens, reduce=reduce, preview=preview,
             reminder_input_id=reminder_input_id,
             operation_id=operation_id, max_retry_wait=max_retry_wait,
