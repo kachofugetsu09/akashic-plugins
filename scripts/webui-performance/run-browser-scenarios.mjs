@@ -167,8 +167,10 @@ async function measureShellSettings(browserInstance, origin) {
   await page.locator(".onboarding-overview").waitFor({ state: "visible" });
   metric.settingsSectionSwitchMs = await page.evaluate((start) => performance.now() - start, sectionStartedAt);
   metric.modelCatalogAfterSection = modelCatalogRequests;
+  const modelsStartedAt = await page.evaluate(() => performance.now());
   await page.getByRole("button", { name: "模型", exact: true }).click();
   await page.locator(".settings-provider-card").nth(47).waitFor({ state: "visible" });
+  metric.settingsModelsBackMs = await page.evaluate(start => performance.now() - start, modelsStartedAt);
   metric.modelCatalogAfterBack = modelCatalogRequests;
   const returnStartedAt = await page.evaluate(() => performance.now());
   await page.getByRole("button", { name: "关闭设置", exact: true }).click();
@@ -198,6 +200,14 @@ async function measureDesktopHistory(browserInstance, origin) {
   const context = await browserInstance.newContext({ viewport: { width: 1440, height: 1000 } });
   const page = await context.newPage();
   await installPerformanceProbe(page);
+  // The idle prefetch may win the race with Playwright's wheel event. Let the
+  // request run, but deliver the older page only after recording the old edge.
+  const edgeReady = Promise.withResolvers();
+  await page.route(url => url.pathname.endsWith("/messages") && url.searchParams.has("before_seq"), async route => {
+    const response = await route.fetch();
+    await edgeReady.promise;
+    await route.fulfill({ response });
+  }, { times: 1 });
   await page.goto(`${origin}/chat?akashic_perf=1`, { waitUntil: "networkidle" });
   await page.evaluate(() => window.__resetAkashicPerf());
   const startedAt = await page.evaluate(() => performance.now());
@@ -219,6 +229,8 @@ async function measureDesktopHistory(browserInstance, origin) {
     return position;
   });
   await page.mouse.wheel(0, -await scroller.evaluate((node) => node.scrollHeight));
+  await page.waitForFunction(position => position.row !== undefined, edge);
+  edgeReady.resolve();
   await page.locator(".web-message-anchor").nth(99).waitFor();
   await page.locator(".web-message-anchor .message-row").nth(99).waitFor();
   const metric = await readPerformanceProbe(page, startedAt, ".web-message-anchor");
@@ -458,8 +470,8 @@ async function measureDesktopComposer(browserInstance, origin) {
   metric.optimisticMessageVisible = await page.locator(".web-message-anchor.user", { hasText: text }).count();
   await page.locator('textarea[name="message"]').fill("");
   await page.getByRole("button", { name: "中止回答" }).waitFor();
-  await page.locator('textarea[name="message"]').press("Escape");
-  await page.locator('textarea[name="message"]').press("Escape");
+  // Esc closes overlays. Exercise both clicks even when the first sets aria-disabled.
+  await page.getByRole("button", { name: "中止回答" }).dblclick();
   let received;
   for (let attempt = 0; attempt < 20; attempt += 1) {
     received = await fetch(`${origin}/__fixture/received`).then((response) => response.json());
@@ -667,7 +679,7 @@ async function measureDesktopStream(browserInstance, origin, intervalMs, delta =
   const fixturePromise = fetch(`${origin}/__fixture/stream?count=${count}&interval_ms=${intervalMs}&terminal=1&delta=${encodeURIComponent(delta)}`, { method: "POST" })
     .then(async (response) => {
       if (!response.ok) throw new Error(`桌面 WebSocket 夹具失败: ${response.status}`);
-      return response.json();
+      return { result: await response.json(), broadcastEnd: performance.now() };
     });
   // v2 协议下流式正文先出现在 reply.status 草稿行，messages.appended 提交后才进入历史锚点。
   let firstTextAt = null;
@@ -681,7 +693,7 @@ async function measureDesktopStream(browserInstance, origin, intervalMs, delta =
   firstTextAt = await page.evaluate(() => performance.now());
   if (markdown && !code) await page.locator(".reply-activity strong").first().waitFor();
   firstDraftAt = await page.evaluate(() => performance.now());
-  const fixtureResult = await fixturePromise;
+  const { result: fixtureResult, broadcastEnd } = await fixturePromise;
   if (!fixtureResult?.draftId) throw new Error("桌面流式夹具未返回草稿标识");
   await page.waitForFunction(({ text, expected }) => {
     const root = [...document.querySelectorAll(".web-message-anchor")].at(-1);
@@ -700,8 +712,20 @@ async function measureDesktopStream(browserInstance, origin, intervalMs, delta =
   if (firstTextAt !== null && firstDraftAt !== null) {
     metric.streamFirstTextMs = firstTextAt - startedAt;
     metric.streamFirstDraftMs = firstDraftAt - startedAt;
+    metric.streamAfterBroadcastMs = performance.now() - broadcastEnd;
     metric.streamCommitTailMs = metric.durationMs - metric.streamFirstDraftMs;
     metric.streamDraftVisible = 1;
+  }
+  if (code) {
+    // A complete source preview may precede editor startup. Also verify every final block.
+    await page.waitForFunction(({ count, text }) => {
+      const row = [...document.querySelectorAll(".web-message-anchor")].at(-1);
+      const blocks = [...row.querySelectorAll("diffs-container")];
+      return blocks.length === count && blocks.every(host => host.shadowRoot?.textContent.includes(text));
+    }, { count, text: contentUnit }, { timeout: 20_000 });
+    const settled = await readPerformanceProbe(page, startedAt, ".web-message-anchor");
+    metric.streamAllCodeMs = settled.durationMs;
+    metric.settledLongTaskMaxMs = settled.longTaskMaxMs;
   }
   metric.streamResources = await page.evaluate(() => performance.getEntriesByType("resource")
     .filter((entry) => entry.name.endsWith(".js"))

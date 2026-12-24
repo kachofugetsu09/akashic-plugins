@@ -1,3 +1,4 @@
+import { watchRowSpacing } from "./history-paging";
 import { focusMessagePart } from "./message-actions";
 import { HistoryRow, showHistoryMessage, useHistoryRows } from "./history-row";
 import { registerFindNavigation } from "./thread-find";
@@ -357,12 +358,18 @@ interface TimelineProps {
 /** 贴底状态随滚动变化。消息列表只依赖稳定的滚动容器和停止跟随动作。 */
 export function DesktopTimelineMessages(props: TimelineProps) {
   const { stopScroll, scrollRef } = useStickToBottomContext();
+  // Standalone surfaces have no HistoryBoundary to track row spacing.
+  useEffect(() => {
+    if (!props.standalone) return;
+    const content = scrollRef.current?.querySelector(".conversation-content");
+    return content ? watchRowSpacing(content).disconnect : undefined;
+  }, [props.standalone, scrollRef]);
   return <TimelineRows {...props} stopScroll={stopScroll} scrollRef={scrollRef} />;
 }
 
 /** 展示完整日志，引用只定位原消息，不给工具结果补造助手身份。 */
 const TimelineRows = React.memo(function TimelineRows({
-  messages, hasMore, findMessageId, activities, replySynced, refresh = 0, actionsEnabled, messageElementsRef, copiedMessageId,
+  messages, findMessageId, activities, replySynced, refresh = 0, actionsEnabled, messageElementsRef, copiedMessageId,
   onReply, onEditInput, onRetry, onAbandon, onCopied, onError, standalone = false, renderAttachment, stopScroll, scrollRef,
 }: TimelineProps & Pick<StickToBottomContext, "stopScroll" | "scrollRef">) {
   const byId = useMemo(() => new Map(messages.map((message) => [message.id, message])), [messages]);
@@ -439,18 +446,19 @@ const TimelineRows = React.memo(function TimelineRows({
     registerFindNavigation(onNavigate);
     return () => registerFindNavigation(null);
   }, [onNavigate, standalone]);
-  // 短对话可以全部挂载。补到第一页时保留已读行的布局隔离，避免整屏重新排版。
+  // 补到第一页也保留分帧挂载和布局隔离，排版时由 HistoryPin 保持阅读位置。
   const watch = useHistoryRows();
-  const mountAll = standalone || (!hasMore && visibleMessages.length <= EAGER_MESSAGES);
   const settledFrom = visibleMessages.length - (standalone ? EAGER_MESSAGES : LIVE_TAIL_MESSAGES);
   const findIndex = findMessageId ? anchorIndexes.get(findMessageId) : undefined;
   return <>{visibleMessages.map((message, index) => {
     const partOnly = isPartOnlyMessage(message);
     // 给查找命中的上下文先排好版，避免居中后占位高度改变，命中跑出屏幕。
-    const isolated = index < settledFrom && (findIndex === undefined || Math.abs(index - findIndex) > FIND_CONTEXT_MESSAGES);
+    const nearFind = findIndex !== undefined && Math.abs(index - findIndex) <= FIND_CONTEXT_MESSAGES;
+    const isolated = index < settledFrom && !nearFind;
+    const eager = standalone || !isolated;
     return <React.Fragment key={message.id}>
       {dayBreaks.has(message.id) ? <DaySeparator label={dayBreaks.get(message.id)!} /> : null}
-      <HistoryRow watch={watch} message={message} partOnly={partOnly} isolated={isolated} eager={mountAll || !isolated}
+      <HistoryRow watch={watch} message={message} partOnly={partOnly} isolated={isolated} eager={eager}
         copied={copiedMessageId === message.id} messageElementsRef={messageElementsRef}>
         {() => <>
           <TimelineMessageView message={message} turnStartedAt={turnStarts.get(message.id)} hideBody={groups.hiddenBodies.has(message.id) || groups.moved.has(message.id)} processMessages={groups.completed.get(message.id)} turnOpen={groups.unsettled.has(message.id)}
@@ -485,7 +493,6 @@ const TimelineRows = React.memo(function TimelineRows({
 }, (previous, next) => {
   // 草稿正文只更新活动行；身份/活动阶段变化才让稳定输入槽位重新读取事实。
   return previous.messages === next.messages
-    && previous.hasMore === next.hasMore
     && previous.findMessageId === next.findMessageId
     && previous.stopScroll === next.stopScroll
     && previous.scrollRef === next.scrollRef

@@ -79,16 +79,18 @@ export function ReplyActivityView({ activity, committed, onError, onStop, proces
   if (activity.preview && activity.preview !== lastPreview) setLastPreview(activity.preview);
   const preview = activity.preview ?? (activity.active ? lastPreview : null);
   const draft = preview && !committed.has(preview.message_id) ? preview : null;
-  if (preview && !draft && !processMessages.length) return null;
-  const flow = timelineFlow(processMessages, undefined, toolResults, activity.active);
+  // A draft delta changes the preview, not the already committed steps.
+  const flow = useMemo(() => timelineFlow(processMessages, undefined, toolResults, activity.active),
+    [processMessages, toolResults, activity.active]);
   const text = draft?.text ?? "";
   // 重试中的整次尝试都显示一行进度；退避等待仍由状态卡负责。
   const statusText = draft?.compaction_status || draft?.retry_status;
   const attemptLine = activity.active && draft?.attempt && !statusText
     ? <AttemptStatus attempt={draft.attempt} onStop={onStop} /> : null;
-  const beforeReasoning = (message: TimelineMessage) => !standalone && needsBeforeReasoningFallback(message, inputStarts)
+  const beforeReasoning = useCallback((message: TimelineMessage) => !standalone && needsBeforeReasoningFallback(message, inputStarts)
     ? <PluginUiSlot name="turn.before_reasoning" sessionId={message.session_id} messageId={message.id}
-      block={{ source: message.source }} refreshToken={refreshToken} /> : null;
+      block={{ source: message.source }} refreshToken={refreshToken} /> : null, [standalone, inputStarts, refreshToken]);
+  if (preview && !draft && !processMessages.length) return null;
   return <div className="message-row agent-row reply-activity" data-reply-handle={activity.handle}
     data-preview-message-id={draft?.message_id} aria-busy={activity.active}>
     <div className="agent-content" data-akashic-private="container">
@@ -102,7 +104,7 @@ export function ReplyActivityView({ activity, committed, onError, onStop, proces
   </div>;
 }
 
-export function ChatMessageView({
+export const ChatMessageView = memo(function ChatMessageView({
   message,
   leadingContent,
   attachmentContent,
@@ -186,7 +188,7 @@ export function ChatMessageView({
       </MessageContent>
     </Message>
   );
-}
+});
 
 // owner 部件交给认领该 kind 的 message.part 插槽；插件还在加载时先留空，确实没人认领才写“无法展示”。
 function OwnerPartView({ part, origin, standalone = false, silent = false }: {
@@ -196,6 +198,7 @@ function OwnerPartView({ part, origin, standalone = false, silent = false }: {
   /** 发送中消息随附的部件多数只给模型看（模型选择等），没人认领时不占行。 */
   silent?: boolean;
 }) {
+  usePluginUiCatalogVersion();
   const block = useMemo(() => ({ kind: part.kind, value: part.value, standalone }), [part, standalone]);
   return <PluginUiSlot name="message.part" quiet sessionId={origin?.session_id ?? ""} messageId={origin?.id ?? ""} block={block}
     fallback={silent || slotFallbackDeferred("message.part") ? null : <p className="timeline-state">无法展示此内容</p>} />;
@@ -233,17 +236,20 @@ interface FlowPartViewProps {
   canLoadReferences: boolean;
 }
 
-function FlowItemView({ item, onCopyToolDetail, partView }: {
+function FlowTool({ block, onCopyDetail }: { block: ToolBlock; onCopyDetail?: (text: string) => void }) {
+  const { version } = usePluginUiCatalogVersion();
+  const task = toolTaskSummary(block, version);
+  return task ? <TaskCard block={block} task={task} onCopyDetail={onCopyDetail} />
+    : <ToolStep block={block} active={block.status === "input-available"} onCopyDetail={onCopyDetail} />;
+}
+
+const FlowItemView = memo(function FlowItemView({ item, onCopyToolDetail, partView }: {
   item: FlowItem;
   onCopyToolDetail?: (text: string) => void;
   partView?: FlowPartViewProps;
 }) {
-  const { version } = usePluginUiCatalogVersion();
-  const task = item.kind === "tool" ? toolTaskSummary(item.block, version) : null;
   const content = item.kind === "thinking" ? <ThinkingRow content={item.content} streaming={false} />
-    : item.kind === "tool" ? (task
-      ? <TaskCard block={item.block} task={task} onCopyDetail={onCopyToolDetail} />
-      : <ToolStep block={item.block} active={item.block.status === "input-available"} onCopyDetail={onCopyToolDetail} />)
+    : item.kind === "tool" ? <FlowTool block={item.block} onCopyDetail={onCopyToolDetail} />
     : item.kind === "notice" ? <ContextNoticeRow text={item.text} />
     : item.kind === "owner-part" ? <OwnerPartView part={item.part} origin={item.origin} />
     : item.kind === "narration" ? <div className="timeline-narration">
@@ -257,7 +263,15 @@ function FlowItemView({ item, onCopyToolDetail, partView }: {
       {content}
     </div>
   );
-}
+}, (previous, next) => {
+  // timelineFlow builds new wrappers. Only tools have a separate live result.
+  const { item, partView } = next;
+  const old = previous.item;
+  if (item.kind !== old.kind || item.origin !== old.origin || item.part !== old.part || item.key !== old.key) return false;
+  if (item.kind === "tool") return item === old && previous.onCopyToolDetail === next.onCopyToolDetail;
+  if (item.kind === "part" && item.part.kind !== "text") return previous.partView === partView;
+  return Boolean(previous.partView) === Boolean(partView) && previous.partView?.onError === partView?.onError;
+});
 
 /** 过程按「步骤」折叠，思考也算一步：思考/shell/思考/read/思考/write 只留最后三步，
     前三个（含思考）收进一行可展开的计数。运行中的工具不参与折叠，保持逐行可见——
@@ -365,7 +379,7 @@ function CollapsedToolGroup({ count, durationMs, findText, children }: {
 }
 
 /** 历史与实时回复共用一条流，过程项继续引用原消息和 part。 */
-function TimelineProcess({ flow, draftThinking = "", draftThinkingActive = false, draftLead, groupTools = true, beforeReasoning, onCopyToolDetail, partView }: {
+interface ProcessProps {
   flow: FlowItem[];
   draftThinking?: string;
   /** 紧贴在草稿思考之前的一行（重试进度），属于当前草稿而不是已提交的过程。 */
@@ -377,12 +391,23 @@ function TimelineProcess({ flow, draftThinking = "", draftThinkingActive = false
   beforeReasoning?: (message: TimelineMessage) => ReactNode;
   onCopyToolDetail?: (text: string) => void;
   partView?: FlowPartViewProps;
-}) {
+}
+
+const TimelineProcess = memo(function TimelineProcess(props: ProcessProps) {
+  return props.flow.some(item => item.kind === "tool")
+    ? <ToolProcess {...props} /> : <ProcessSteps {...props} version={0} />;
+});
+
+function ToolProcess(props: ProcessProps) {
+  const { version } = usePluginUiCatalogVersion();
+  return <ProcessSteps {...props} version={version} />;
+}
+
+function ProcessSteps({ version, flow, draftThinking = "", draftThinkingActive = false, draftLead, groupTools = true, beforeReasoning, onCopyToolDetail, partView }: ProcessProps & { version: number }) {
   // 槽位锚在首个过程项之前；纯文本输出没有过程项时退到流开头，仍由提交消息提供上下文。
   const slotIndex = flow.findIndex((item) => item.kind === "thinking" || item.kind === "tool");
   const slotKey = (slotIndex >= 0 ? flow[slotIndex] : flow[0])?.key ?? null;
-  const { version } = usePluginUiCatalogVersion();
-  const batched = groupTaskBatches(flow, version);
+  const batched = useMemo(() => groupTaskBatches(flow, version), [flow, version]);
   const grouped = groupTools ? groupProcessSteps(batched, (item) => {
     // 思考也能收：它和工具一样是过程里的一步，展开后照样逐行恢复。
     if (item.kind === "thinking") return { foldable: true };
@@ -423,7 +448,7 @@ function TimelineProcess({ flow, draftThinking = "", draftThinkingActive = false
 }
 
 /** 结束后只收起连续的过程项，正文切断摘要区间，保持原来的阅读顺序。 */
-function SettledTurnFlow({ flow, startedAt, endedAt, beforeReasoning, partView }: {
+const SettledTurnFlow = memo(function SettledTurnFlow({ flow, startedAt, endedAt, beforeReasoning, partView }: {
   flow: FlowItem[];
   startedAt?: string;
   endedAt: string;
@@ -470,7 +495,7 @@ function SettledTurnFlow({ flow, startedAt, endedAt, beforeReasoning, partView }
           <TimelineProcess flow={group.items} groupTools={false} />
         </TurnProcessSummary>)}
   </>;
-}
+});
 
 // 末条回复（finalId 的正文 part）在流尾连续出现；返回它的起点，没有则返回 -1。
 function trailingAnswerStart(flow: FlowItem[]): number {
@@ -496,6 +521,12 @@ function toolKindsLabel(tools: ToolBlock[]): string {
   return tools.length === 1 ? head : `${head} ${tools.length} 步`;
 }
 
+function ToolSummaryLabel({ tools }: { tools: ToolBlock[] }) {
+  const { version } = usePluginUiCatalogVersion();
+  return tools.every(block => toolTaskSummary(block, version) !== null)
+    ? `委派 ${tools.length} 个任务` : toolKindsLabel(tools);
+}
+
 function TurnProcessSummary({ items, durationMs, lead, children }: {
   items: FlowItem[];
   durationMs?: number;
@@ -514,10 +545,8 @@ function TurnProcessSummary({ items, durationMs, lead, children }: {
   const thinking = items.filter((item) => item.kind === "thinking").length;
   const tools = items.filter((item) => item.kind === "tool");
   const failed = tools.filter((item) => item.kind === "tool" && item.block.status === "output-error").length;
-  const { version } = usePluginUiCatalogVersion();
-  const allTasks = tools.length > 0 && tools.every((item) => item.kind === "tool" && toolTaskSummary(item.block, version) !== null);
   const label = tools.length
-    ? (allTasks ? `委派 ${tools.length} 个任务` : toolKindsLabel(tools.flatMap((item) => item.kind === "tool" ? [item.block] : [])))
+    ? <ToolSummaryLabel tools={tools.map(item => item.block)} />
     : thinking ? `思考 ${thinking} 次` : "过程记录";
   const Icon = tools.length ? Wrench : Brain;
   return (
@@ -579,7 +608,7 @@ function InlineReplyProcess({ messages, toolResults, beforeReasoning }: {
 }
 
 /** 保留消息引用与 part 位置，复用原聊天的过程和正文组件。 */
-export function TimelineMessageView({ message, lookupMessage, toolResults, onNavigate, onError, beforeReasoning, afterBody, renderAttachment, hideBody = false, processMessages = [message], hideProcess = false, inlineReply = false, leadingProcess, canLoadReferences = false, turnStartedAt, turnOpen = false }: {
+interface TimelineMessageProps {
   message: TimelineMessage;
   /** 本轮用户输入的时间；摘要行据此给出整轮用时。 */
   turnStartedAt?: string;
@@ -598,8 +627,19 @@ export function TimelineMessageView({ message, lookupMessage, toolResults, onNav
   lookupMessage: (id: string) => TimelineMessage | undefined;
   onNavigate: (id: string, partIndex?: number) => void;
   onError?: (error: unknown) => void;
-}) {
+}
+
+export const TimelineMessageView = memo(function TimelineMessageView(props: TimelineMessageProps) {
+  return !props.renderAttachment && props.message.attachments.some(ref => ref.kind === "file")
+    ? <MessageWithFileSlots {...props} /> : <TimelineRow {...props} />;
+});
+
+function MessageWithFileSlots(props: TimelineMessageProps) {
   usePluginUiCatalogVersion();
+  return <TimelineRow {...props} />;
+}
+
+function TimelineRow({ message, lookupMessage, toolResults, onNavigate, onError, beforeReasoning, afterBody, renderAttachment, hideBody = false, processMessages = [message], hideProcess = false, inlineReply = false, leadingProcess, canLoadReferences = false, turnStartedAt, turnOpen = false }: TimelineMessageProps) {
   const body = message.body;
   if (isPartOnlyMessage(message)) {
     return <div className="message-row part-row">

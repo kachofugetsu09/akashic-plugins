@@ -107,9 +107,6 @@ const STREAM_PACE = {
   maxCharsPerCommit: 200,
 };
 
-// 外层放字后输入已经连续，渲染器只需紧跟：延迟压到一帧量级，避免两层平滑叠出 0.3 秒滞后。
-const PACED_STREAM = { ...STREAM_PACE, targetLatencyMs: 50, catchUpLatencyMs: 50, startDelayMs: 0 };
-
 /** Render complete or append-only Markdown with Markstream's incremental parser. */
 export const MessageResponse = memo(function MessageResponse({
   children,
@@ -135,9 +132,13 @@ export const MessageResponse = memo(function MessageResponse({
         final={!isAnimating}
         fade={isAnimating && !reducedMotion}
         typewriter={false}
-        smoothStreaming={isAnimating && !reducedMotion}
-        smoothStreamingOptions={paced ? PACED_STREAM : STREAM_PACE}
-        batchRendering={false}
+        smoothStreaming={isAnimating && !reducedMotion && !paced}
+        smoothStreamingOptions={STREAM_PACE}
+        batchRendering={!isAnimating && (children.includes("```") || children.includes("~~~"))}
+        initialRenderBatchSize={4}
+        renderBatchSize={8}
+        renderBatchIdleTimeoutMs={8}
+        renderBatchDelay={0}
         maxLiveNodes={0}
         viewportPriority
         codeBlockStream={isAnimating}
