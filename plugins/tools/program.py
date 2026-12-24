@@ -82,17 +82,10 @@ class ToolProgramFactory:
             bindings = self._ctx.require(BINDINGS)
             execution = self._catalog.execution(authorize, child_permit=child_permit)
             if view is not None:
-                selected = presentation or NativePresentation({
-                    ref.name: ref.description for ref in view.refs
-                })
-                fixed_bindings = {
-                    ref.name: await self._catalog._bind_in_scope(
-                        ref, bindings, configuration=selected.configuration(ref.name),
-                    )
-                    for ref in view.refs
-                }
-                presentation = selected
-                view = None
+                custom = presentation or None
+                if custom is None:
+                    presentation = NativePresentation({ref.name: ref.description for ref in view.refs})
+                fixed_bindings = await self._catalog._bind_menu_in_scope(view.refs, bindings, custom)
             if fixed_bindings is None:
                 raise ValueError("工具菜单缺少 current view 或固定 binding")
             return ToolMenu(
