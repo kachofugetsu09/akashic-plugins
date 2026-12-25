@@ -26,6 +26,7 @@ from .protocol import (
     is_topology_resubscribe_candidate,
     resolve_local_socket,
 )
+from .transcript_io import read_records
 from .workspace_ops import (
     browse_workspace_local,
     git_diff_local,
@@ -71,10 +72,12 @@ def _safe_filename(raw: str) -> str:
     return base[:160]
 
 
-def _read_window(target: Path, offset: int, size: int, *, line: bool = False) -> bytes:
-    with target.open("rb") as fh:
-        fh.seek(offset)
-        return fh.readline(size) if line else fh.read(size)
+async def _read_records(path: str, limit: int, **position: int) -> dict[str, Any]:
+    """磁盘读取和大行定位放在线程中，避免阻塞订阅。"""
+    try:
+        return await asyncio.to_thread(read_records, path, limit, **position)
+    except OverflowError as exc:
+        raise HerdrError("too_large", str(exc)) from exc
 
 
 class LocalHerdrClient:
@@ -276,65 +279,10 @@ class LocalHerdrClient:
         return info.st_mtime_ns // 1_000_000
 
     async def read_file_slice(self, path: str, offset: int = 0, limit: int = 512 * 1024) -> dict[str, Any]:
-        target = Path(path)
-        if not target.is_file():
-            return {"exists": False, "size": 0, "offset": 0, "data": b""}
-        stat = target.stat()
-        size = stat.st_size
-        start = min(max(0, offset), size)
-        read_len = max(0, min(limit, size - start))
-        chunk = _read_window(target, start, read_len)
-        # 仅提交完整 NDJSON 行，防止切在半行或 UTF-8 多字节字符中间导致丢消息。
-        last_nl = chunk.rfind(b"\n")
-        if last_nl >= 0:
-            chunk = chunk[: last_nl + 1]
-        elif start + len(chunk) < size and len(chunk) >= limit:
-            # 单行本身超过分页上限时跳至下一换行符，避免游标永久卡死。
-            extra = _read_window(target, start + len(chunk), 4 * 1024 * 1024, line=True)
-            chunk = chunk + extra
-        else:
-            chunk = b""
-        return {"exists": True, "size": size, "offset": start + len(chunk), "data": chunk}
+        return await _read_records(path, limit, offset=offset)
 
     async def read_file_tail(self, path: str, before_offset: int = -1, max_bytes: int = 512 * 1024) -> dict[str, Any]:
-        """参考 Alma ET.readBefore：从 EOF 或 before_offset 向前按行边界反向读取尾窗。"""
-        target = Path(path)
-        if not target.is_file():
-            return {"exists": False, "size": 0, "start_offset": 0, "end_offset": 0, "has_older": False, "data": b""}
-        size = target.stat().st_size
-        if size == 0:
-            return {"exists": True, "size": 0, "start_offset": 0, "end_offset": 0, "has_older": False, "data": b""}
-        end = size if before_offset < 0 or before_offset > size else before_offset
-        if end == 0:
-            return {"exists": True, "size": size, "start_offset": 0, "end_offset": 0, "has_older": False, "data": b""}
-        read_start = max(0, end - max(16 * 1024, max_bytes))
-        raw = _read_window(target, read_start, end - read_start)
-        # 尾部对齐到最后一个完整换行符（避免写入中的半行 JSONL）
-        if before_offset < 0:
-            last_nl = raw.rfind(b"\n")
-            if last_nl >= 0:
-                end = read_start + last_nl + 1
-                raw = raw[: last_nl + 1]
-            else:
-                return {"exists": True, "size": size, "start_offset": 0, "end_offset": 0, "has_older": False, "data": b""}
-        # 头部若不在字节 0，跳过首个截断残行
-        start = read_start
-        if start > 0:
-            first_nl = raw.find(b"\n")
-            if first_nl >= 0:
-                start = read_start + first_nl + 1
-                raw = raw[first_nl + 1 :]
-            else:
-                # 单行超出当前窗口：回退让调用方倍增 max_bytes
-                return {"exists": True, "size": size, "start_offset": end, "end_offset": end, "has_older": True, "data": b""}
-        return {
-            "exists": True,
-            "size": size,
-            "start_offset": start,
-            "end_offset": end,
-            "has_older": start > 0,
-            "data": raw,
-        }
+        return await _read_records(path, max_bytes, before=before_offset)
 
     async def list_dirs(self, base_path: str = "") -> dict[str, Any]:
         root = Path(base_path or "~").expanduser().resolve()
