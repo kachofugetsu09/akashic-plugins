@@ -91,6 +91,9 @@ class AgentWatch:
         if status == "blocked":
             question_id = pane.get("question_id")
             changed = self.answered_question_id and question_id and question_id != self.answered_question_id
+            # Agy 打开 Write-in 输入框也会推进序号。仍在原题时，不能把编辑过程当成下一道题。
+            if self.answering and self.agent == "agy" and question_id and question_id == self.answered_question_id:
+                return None
             if not self.answering or self.seen_seq_advance or changed:
                 detail = (
                     f"waiting_for_input: {blocker_question} — 用 herdr_read 查看当前问题和指纹，再用 herdr_answer 回答"
