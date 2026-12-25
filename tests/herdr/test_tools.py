@@ -84,6 +84,30 @@ async def test_list(fleet: Fleet) -> None:
 
 
 @pytest.mark.asyncio
+async def test_roster_finds_task_behind_long_tool_output(fleet: Fleet, tmp_path: Path) -> None:
+    await fleet.register()
+    log = tmp_path / "rollout.jsonl"
+    rows = [
+        {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [
+            {"type": "input_text", "text": "定位回归"}, {"type": "input_image", "image_url": "data:image/png;base64," + "A" * 400000},
+        ]}},
+        {"type": "response_item", "payload": {"type": "function_call_output", "output": "x" * 360000}},
+        {"type": "response_item", "payload": {"type": "message", "role": "assistant",
+            "content": [{"type": "output_text", "text": "正在验证"}]}},
+    ]
+    log.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    pane = fleet.client.snapshot.return_value["panes"][0]
+    pane["agent_session"] = {"kind": "path", "value": str(log)}
+    client = LocalHerdrClient(fleet.client.machine)
+    fleet.client.read_file_tail = client.read_file_tail
+    fleet.client.task_inputs = client.task_inputs
+    row = (await fleet.call("list", preview=True))["panes"][0]
+    assert row["task"] == "定位回归" and row["latest"]["text"] == "正在验证"
+    assert not fleet.svc._pending_tools
+    assert "base64" not in str(row)
+
+
+@pytest.mark.asyncio
 async def test_roster_filters_before_opt_in_preview_and_keeps_current_turn_only(
     fleet: Fleet, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -1662,7 +1662,13 @@ class HerdrService:
                 has_older = bool(chosen_sl.get("has_older"))
                 items = chosen_items
                 if mode == "preview":
-                    # 仅取一个尾窗。预览不改变实时流的工具配对、审批状态或排队操作。
+                    # 工具输出可能盖住本轮问题。只补用户输入，不改实时工具、会话设置或排队操作。
+                    if has_older and agent in ("codex", "agy", "claude") and not any(i["kind"] == "user" for i in items):
+                        raw = await client.task_inputs(transcript_path, agent, next_offset)
+                        inputs = parse_transcript_chunk(agent, raw, {}, full_map_override={})
+                        task = next((i for i in reversed(inputs) if i["kind"] == "user"), None)
+                        if task:
+                            items.insert(0, task)
                     return {"items": items, "settings": settings}
                 if watch:
                     if before > from_offset and self._chat_stamp(chosen_sl["data"]) != watch.chat_stamp:
