@@ -70,7 +70,7 @@ class Follow(Action):
 
 class Read(Args):
     pane_id: str
-    watch_id: str = Field("", description="只读本会话这次监听期间的消息。用回调给出的 watch_id，不能同时指定 offset 或 screen。")
+    watch_id: str = Field("", description="收到回调后，按该通知的 watch_id 领取本次结果。多人分别回调，不提前取其他人的结果。与 offset、screen 互斥。")
     mode: Literal["chat", "screen"] = "chat"
     offset: int = Field(0, ge=0, description="0 读最新消息，正数从上次 next_offset 增量读取。")
     limit: int = Field(40, ge=1, le=200)
@@ -370,10 +370,21 @@ class HerdrTool:
             watch = self.service.watches.records.get(a.watch_id)
             if not watch or not session or (watch.session_id, watch.machine_id, watch.pane_id) != (session, a.machine_id, a.pane_id):
                 raise HerdrError("watch_not_found", "当前会话在此窗格找不到这次监听")
-            if watch.state in ("watching", "cancelled"):
-                raise HerdrError("watch_not_settled", "监听尚未完成或已取消")
+            if watch.state == "cancelled":
+                raise HerdrError("watch_cancelled", "这次监听已取消，不会再收到它的通知。需要重新旁听时用 herdr_follow")
+            if watch.state == "watching":
+                raise HerdrError("watch_not_settled", "仍在等这位成员。结束本轮等它自己的回调，无需重发或轮询")
             chat = await self.service.get_chat(a.machine_id, a.pane_id, limit=a.limit, watch=watch)
-            return {"watch_id": a.watch_id, "agent": watch.agent, "outcome": watch.outcome_status, **_chat(chat, a)}
+            receipt: dict[str, Any] = {"watch_id": a.watch_id, "agent": watch.agent, "outcome": watch.outcome_status, **_chat(chat, a)}
+            # 本次回执的内容已固定。另列当前会话仍在等谁，不带出其他任务的文本和领取凭据。
+            waiting = [
+                {"machine_id": w.machine_id, "pane_id": w.pane_id, "agent": w.agent}
+                for w in self.service.watches.records.values()
+                if w.session_id == session and w.state == "watching"
+            ]
+            if waiting:
+                receipt.update(still_watching=waiting, note="这是本次委托的结果。其余监听会分别回调，先结束本轮等待。")
+            return receipt
         result.update(_profile(p))
         if a.mode == "screen":
             screen = await self.service.read_screen(a.machine_id, a.pane_id, lines=a.lines, fmt="text")
@@ -439,7 +450,7 @@ class HerdrTool:
                     note=(
                         "启动等待审批，请先用 herdr_answer 处理；已挂载监听，通过后会继续等待任务完成。"
                         if answering and isinstance(a, Spawn)
-                        else "完成、等待输入或异常退出时会唤醒本会话，无需轮询。"
+                        else "完成、需要输入或异常退出时分别唤醒。派发完就结束本轮，收到通知后只取对应成员的回执，无需轮询。"
                     ),
                 )
             else:
