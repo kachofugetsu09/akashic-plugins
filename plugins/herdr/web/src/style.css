@@ -571,6 +571,24 @@
   transition: background-color 120ms ease, color 120ms ease;
 }
 .herdr-composer-pill.is-static { cursor: default; }
+.herdr-composer-pill.herdr-speed { flex: none; min-height: 40px; }
+.herdr-speeds .herdr-pop-row { min-height: 40px; }
+.herdr-speeds .herdr-pop-row:focus-visible {
+  outline: 2px solid var(--ak-ink-secondary);
+  outline-offset: -2px;
+}
+@media (pointer: coarse) {
+  .herdr-composer-pill.herdr-speed, .herdr-speeds .herdr-pop-row { min-height: 44px; }
+}
+@media (max-width: 360px) {
+  .herdr-chin-trail:has(.herdr-speed) .herdr-runner-pill {
+    flex: none;
+    min-width: 44px;
+    min-height: 44px;
+    justify-content: center;
+  }
+  .herdr-chin-trail:has(.herdr-speed) .herdr-runner-pill .herdr-pill-text { display: none; }
+}
 .herdr-composer-pill:disabled { opacity: 0.55; cursor: not-allowed; }
 .herdr-composer-pill.is-open {
   background: color-mix(in oklab, var(--ak-ink-primary) 7%, transparent);

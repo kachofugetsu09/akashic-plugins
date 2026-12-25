@@ -11,6 +11,7 @@ import { ApprovalCard, ChangedFilesBar, HerdrImage, HerdrVisualCard, PendingMode
 import { extractChangedFiles, extractTurnAnchors, toTimeline } from "./timeline";
 import {
   catalogProblem,
+  selectMachine,
   HerdrPaneModel,
   HerdrTools,
   permissionLabel,
@@ -251,6 +252,7 @@ function HerdrSpaceApp({
     agentKind: "codex",
     model: "",
     effort: "",
+    speed: "",
     permission: "on_request",
   });
 
@@ -368,8 +370,7 @@ function HerdrSpaceApp({
             return prev;
           }
           return {
-            ...prev,
-            machineId: m.id,
+            ...selectMachine(prev, m.id),
             workspaceId: nextWorkspaceId,
             cwd: nextCwd,
           };
@@ -928,8 +929,7 @@ function HerdrSpaceApp({
     setFindOpen(false);
     if (machineId) {
       setSelection((prev) => ({
-        ...prev,
-        machineId,
+        ...selectMachine(prev, machineId),
         workspaceId: project?.workspace_id ?? (prev.machineId === machineId ? prev.workspaceId : ""),
         cwd: project?.cwd ?? (prev.machineId === machineId ? prev.cwd : ""),
       }));
@@ -1074,6 +1074,9 @@ function HerdrSpaceApp({
     });
     try {
       const machineId = active?.machineId ?? selection.machineId;
+      if (!active && selection.model && !chosenModel) {
+        throw new Error("目标机器的可用模型已变化，请重新选择模型。");
+      }
       const imagePaths: string[] = [];
       for (const file of files) {
         if (!file.mediaType?.startsWith("image/") || !file.url) throw new Error("Herdr 仅支持图片附件。");
@@ -1092,6 +1095,7 @@ function HerdrSpaceApp({
           agent_kind: selection.agentKind,
           model: chosenModel,
           effort: effectiveEffort,
+          speed: selection.agentKind === "codex" && selection.speed ? selection.speed : undefined,
           permission: resolvePermissionForRunner(selection.agentKind, selection.permission, activeHarness),
           prompt: text,
           image_paths: imagePaths,
@@ -1769,8 +1773,7 @@ function HerdrSpaceApp({
               onCreated={(picked) => {
                 if (picked) {
                   setSelection((prev) => ({
-                    ...prev,
-                    machineId: picked.machineId,
+                    ...selectMachine(prev, picked.machineId),
                     cwd: picked.cwd,
                     worktreeBranch: picked.worktreeBranch,
                   }));

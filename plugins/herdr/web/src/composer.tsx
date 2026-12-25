@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { useSpaceFactories } from "./factories";
 import type { ChatModelRuntime } from "@akashic/models-ui-v1";
 import type {
+  CodexSpeed,
   FleetSnapshot,
   HarnessDescriptor,
   HerdrMachineMeta,
@@ -20,7 +21,14 @@ export interface NewSessionSelection {
   agentKind: string;
   model: string;
   effort: string;
+  speed: CodexSpeed | "";
   permission: string;
+}
+
+/** 模型、强度与加速能力都来自目标机器的目录。 */
+export function selectMachine(selection: NewSessionSelection, machineId: string): NewSessionSelection {
+  if (selection.machineId === machineId) return selection;
+  return { ...selection, machineId, model: "", effort: "", speed: "" };
 }
 
 const RUNNER_LABELS: Record<string, string> = {
@@ -448,7 +456,75 @@ function PermissionModePill({
   );
 }
 
-/** 新建会话工具行：[📁 机器 · 项目 ⌄]  [运行器 ⌄]  [共享 Akashic ModelCapsulePicker]  [审批模式 ⌄] */
+const SPEED_LABELS = { "": "跟随配置", default: "标准", fast: "Fast", ultrafast: "UltraFast" };
+
+function availableSpeeds(catalog: ModelCatalog | null, model: string) {
+  if (catalog?.state !== "ready" || !model) return [];
+  return catalog.models.find((item) => item.id === model)?.speeds ?? [];
+}
+
+/** 显式关闭加速与沿用 Codex 配置是两个不同的选项。 */
+function SpeedPicker({
+  catalog, model, value, onSelect,
+}: {
+  catalog: ModelCatalog | null;
+  model: string;
+  value: CodexSpeed | "";
+  onSelect(speed: CodexSpeed | ""): void;
+}) {
+  const [open, setOpen] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const speeds = availableSpeeds(catalog, model);
+  const options: (CodexSpeed | "")[] = ["", "default", ...speeds];
+  const hint = !model ? "选择模型后查看加速档" : speeds.length ? "加速会额外消耗额度" : "当前模型未提供加速档";
+  const label = `Codex 速度：${SPEED_LABELS[value]}`;
+  return (
+    <>
+      <button
+        ref={trigger}
+        type="button"
+        className={`herdr-composer-pill herdr-speed${open ? " is-open" : ""}`}
+        aria-label={label}
+        title={label}
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.75" aria-hidden="true">
+          <path d="M13.5 2 4 14h7l-1 8 10-13h-7z" />
+        </svg>
+        <span>{value ? SPEED_LABELS[value] : "速度"}</span>
+      </button>
+      <AnchoredPopover open={open} anchorRef={trigger} onClose={() => setOpen(false)} label="Codex 速度" width={256}>
+        <div className="herdr-pop-section-head herdr-pop-perm-head">
+          <span>Codex 速度</span>
+          <span className="herdr-pop-perm-hint">{hint}</span>
+        </div>
+        <div className="herdr-pop-list herdr-speeds">
+          {options.map((speed) => (
+            <button
+              key={speed}
+              type="button"
+              className={`herdr-pop-row${speed === value ? " is-selected" : ""}`}
+              aria-pressed={speed === value}
+              autoFocus={speed === value}
+              onClick={() => {
+                onSelect(speed);
+                setOpen(false);
+                trigger.current?.focus({ preventScroll: true });
+              }}
+            >
+              {SPEED_LABELS[speed]}
+              {speed === value ? <CheckMark /> : null}
+            </button>
+          ))}
+        </div>
+      </AnchoredPopover>
+    </>
+  );
+}
+
+/** 新建会话的项目、审批、运行器与模型选择。 */
 export function HerdrTools({
   fleet,
   catalog,
@@ -539,8 +615,7 @@ export function HerdrTools({
                   onClick={() => {
                     const firstProj = m.projects[0];
                     change({
-                      ...selection,
-                      machineId: m.id,
+                      ...selectMachine(selection, m.id),
                       workspaceId: firstProj?.workspace_id ?? "",
                       cwd: firstProj?.cwd ?? "",
                       worktreeBranch: "",
@@ -648,6 +723,7 @@ export function HerdrTools({
           className={`herdr-composer-pill herdr-runner-pill${runnerOpen ? " is-open" : ""}`}
           aria-haspopup="listbox"
           aria-expanded={runnerOpen}
+          aria-label={`切换运行器，当前 ${harness?.label || runnerDisplayName(selection.agentKind)}`}
           title="切换运行器"
           onClick={() => {
             setScopeOpen(false);
@@ -675,7 +751,7 @@ export function HerdrTools({
                     const nextPermission = remembered
                       ? resolvePermissionForRunner(h.id, remembered, h)
                       : h.default_permission || permissionOptionsForRunner(h.id, h)[0]?.id || "default";
-                    change({ ...selection, agentKind: h.id, model: "", effort: "", permission: nextPermission });
+                    change({ ...selection, agentKind: h.id, model: "", effort: "", speed: "", permission: nextPermission });
                     setRunnerOpen(false);
                   }}
                 >
@@ -704,12 +780,24 @@ export function HerdrTools({
               detail: `不传 --model，由 ${harness?.label || runnerDisplayName(selection.agentKind)} 自行决定`,
             }}
             footerAction={{ label: "刷新可用模型目录", onClick: refresh }}
-            onChange={(runtimeId, effort) => change({ ...selection, model: runtimeId, effort })}
+            onChange={(model, effort) => {
+              const supported = availableSpeeds(catalog, model);
+              const speed = selection.speed;
+              change({ ...selection, model, effort, speed: !speed || speed === "default" || supported.includes(speed) ? speed : "" });
+            }}
           />
         ) : (
           <span className="herdr-composer-pill is-static" title={catalogProblem(catalog)}>
             <span className="herdr-pill-text">{catalog ? (catalog.state === "unsupported" ? "默认模型" : "模型未就绪") : "读取模型…"}</span>
           </span>
+        )}
+        {selection.agentKind === "codex" && (
+          <SpeedPicker
+            catalog={catalog}
+            model={selection.model}
+            value={selection.speed}
+            onSelect={(speed) => change({ ...selection, speed })}
+          />
         )}
       </div>
     </div>
