@@ -351,6 +351,8 @@ def detect_missed_blocker(visible_text: str, *, allow_generic: bool = False) -> 
     collapsed = " ".join(tail.split())
     if _STRONG_DIALOG_RE.search(collapsed):
         return prompt
+    if _AGY_QUESTION.match(prompt["question"]) and _NAV_HINT_RE.search(prompt["hints"]):
+        return prompt
     if not allow_generic:
         return None
     non_empty = [ln.strip() for ln in clean.splitlines() if ln.strip()]

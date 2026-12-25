@@ -549,8 +549,7 @@ class HerdrService:
                     self._background_sync_mcp_assets(machine_id),
                     name=f"herdr-mcp-sync-{machine_id}",
                 )
-            if targets:
-                blockers = await self._probe_watch_screens(client, machine_id, snap, targets)
+            blockers = await self._probe_watch_screens(client, machine_id, snap, targets)
             for proj in snap.get("projects") or []:
                 for sess in proj.get("sessions") or []:
                     pid = str(sess.get("pane_id") or "")
@@ -595,22 +594,24 @@ class HerdrService:
     async def _probe_watch_screens(
         self, client: Any, machine_id: str, snap: dict[str, Any], targets: dict[str, str]
     ) -> dict[str, str]:
-        """Complement herdr status detection when watched panes sit idle on a wrapped trust/startup dialog."""
+        """复核已监听的停顿和 Agy 主动提示，避免把交互问题当成最终答复。"""
         watched_panes: dict[str, AgentWatch] = {}
         for wid in targets:
             w = self.watches.records.get(wid)
             if w and w.machine_id == machine_id and w.state == "watching":
-                watched_panes.setdefault(w.pane_id, w)
-        if not watched_panes:
-            return {}
+                _ = watched_panes.setdefault(w.pane_id, w)
         blockers: dict[str, str] = {}
-        for proj in snap.get("projects") or []:
-            for sess in proj.get("sessions") or []:
+        for proj in snap["projects"]:
+            for sess in proj["sessions"]:
                 pid = str(sess.get("pane_id") or "")
                 w = watched_panes.get(pid)
-                if not w or sess.get("exited") or sess.get("launch_pending"):
+                if sess.get("exited") or sess.get("launch_pending"):
                     continue
-                if str(sess.get("agent_status") or "") not in ("idle", "unknown"):
+                # Agy 有时已报 done，标题仍标明需要输入。标题仅触发读屏，不决定结果。
+                needs_input = sess.get("agent") == "agy" and bool(
+                    re.match(r"^⚑\s*\d+\s+needs? you\b", str(sess.get("terminal_title") or ""))
+                )
+                if not (w or needs_input) or sess.get("agent_status") not in ("idle", "unknown", "done"):
                     continue
                 try:
                     vis = await client.call(
@@ -621,7 +622,7 @@ class HerdrService:
                 vis_text = str(((vis.get("read") if isinstance(vis, dict) else None) or {}).get("text") or "")
                 if not vis_text:
                     continue
-                allow_generic = not w.seen_working and not w.seen_seq_advance
+                allow_generic = needs_input or bool(w and not w.seen_working and not w.seen_seq_advance)
                 prompt = detect_missed_blocker(vis_text, allow_generic=allow_generic)
                 if prompt:
                     sess["agent_status"] = "blocked"

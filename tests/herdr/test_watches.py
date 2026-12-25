@@ -426,3 +426,31 @@ async def test_refresh_wakes_on_wrapped_trust_dialog_and_waits_on_startup(tmp_pa
     await svc.refresh_machine("local")
     outcome2 = await asyncio.wait_for(jobs[1].settled(), 1)
     assert outcome2 and outcome2.status == "completed" and "waiting_for_input" not in outcome2.detail
+
+
+@pytest.mark.asyncio
+async def test_agy_question_beats_done_and_title_alone_is_not_enough(tmp_path: Path) -> None:
+    svc = HerdrService(tmp_path)
+    jobs = bind(svc)
+    current = raw("done", 6)
+    current["panes"][0].update(agent="agy", terminal_title="⚑ 1 needs you · Antigravity CLI")
+    question = "Question 1/1: Choose a color?\n> 1. Red\n  2. Blue\n↑/↓ Navigate · enter Select · esc Skip"
+    client = Mock(machine=svc.registry.get("local"))
+    client.snapshot = AsyncMock(return_value=current)
+    client.call = AsyncMock(return_value={"read": {"text": question}})
+    svc._clients["local"] = client
+    # 1. 不需要预先监听。用户打开对话时也要能看到待答问题。
+    assert pane(await svc.refresh_machine("local"))["agent_status"] == "blocked"
+    client.call.return_value = {"read": {"text": "Done.\n──────\n>\n──────\n? for shortcuts"}}
+    assert pane(await svc.refresh_machine("local"))["agent_status"] == "done"
+    current["panes"][0]["terminal_title"] = "A regular chat"
+    client.call.reset_mock()
+    await svc.refresh_machine("local")
+    client.call.assert_not_awaited()
+
+    # 2. 即使标题缺失，已经在等本轮工作的会话也应收到需要输入的通知。
+    assert svc.watches.start("s", {**pane(snapshot("working", 5)), "agent": "agy"}, settle_seconds=0)
+    client.call.return_value = {"read": {"text": question}}
+    assert pane(await svc.refresh_machine("local"))["agent_status"] == "blocked"
+    result = await asyncio.wait_for(jobs[0].settled(), 1)
+    assert result and result.detail.startswith("waiting_for_input: Question 1/1: Choose a color?")
