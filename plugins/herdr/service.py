@@ -37,6 +37,7 @@ from .blocked import (
     build_answer_steps,
     classify_visible_screen,
     detect_missed_blocker,
+    has_empty_composer,
     is_startup_waiting_screen,
     parse_blocked_screen,
     raw_fallback_prompt,
@@ -1366,6 +1367,45 @@ class HerdrService:
                 return {"model": model, "effort": ""}
 
             raise HerdrError("model_switch_unavailable", f"运行器 {runner or '未知'} 暂不支持在线切换模型")
+
+    async def delegate_prompt(
+        self, pane: dict[str, Any], text: str, before_send: Callable[[dict[str, Any]], Awaitable[None]],
+    ) -> dict[str, Any]:
+        """模型派发新任务时先检查现场，禁止给工作中的 Agent 排队或向普通 shell 粘贴。"""
+        machine, pid = pane["machine_id"], pane["pane_id"]
+        async with self._pane_locks.setdefault(f"{machine}/{pid}", asyncio.Lock()):
+            # 等锁期间现场可能已经变化。新监听只能在这次确认之后替换旧监听。
+            snap = await self.refresh_machine(machine, broadcast=False)
+            if not snap["online"]:
+                raise HerdrError("offline", snap["error"] or "机器离线")
+            current = self._find_pane_meta(machine, pid)
+            if not current or current["exited"] or not current["agent"]:
+                raise HerdrError("no_agent", "目标窗格没有运行中的 Agent，未发送")
+            if current["terminal_id"] != pane["terminal_id"] or current["agent"] != pane["agent"]:
+                raise HerdrError("pane_changed", "窗格已变化，未发送。请用 herdr_list 重新确认")
+            if current["agent_status"] == "working":
+                raise HerdrError("agent_busy", "Agent 正在工作，未发送。用 herdr_follow 等待这轮结束")
+            if current["agent_status"] not in ("idle", "done") or current["launch_pending"]:
+                raise HerdrError("not_ready", "Agent 尚未就绪，未发送。请用 herdr_read 查看现场")
+            client = self._client_for(machine)
+            visible = await client.call("pane.read", {"pane_id": pid, "source": "visible", "format": "ansi"}, timeout=4.0)
+            screen = str(visible["read"]["text"])
+            if not has_empty_composer(current["agent"], screen):
+                raise HerdrError("input_in_use", "无法确认输入框为空，已保留草稿。请用 herdr_read(mode='screen') 查看")
+            await before_send(current)
+            # 由 Herdr 自己确认提交后的第一次状态变化。超时也不能盲目重发或回退到终端按键。
+            params: dict[str, Any] = {
+                "target": pid, "text": text,
+                "wait": {"until": ["working", "blocked", "done", "idle"], "timeout_ms": 6500},
+            }
+            try:
+                _ = await client.call("agent.prompt", params, timeout=10.0)
+            except HerdrError as exc:
+                if exc.code not in ("agent_prompt_stalled", "timeout"):
+                    raise
+                raise HerdrError(exc.code, "提交后未确认开始，请先用 herdr_read 检查，避免重复派发") from exc
+            _ = await self.refresh_machine(machine)
+            return current
 
     async def send_prompt(
         self,
