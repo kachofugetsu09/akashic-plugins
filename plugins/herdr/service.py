@@ -562,6 +562,8 @@ class HerdrService:
                             sess["model"] = cached_cfg["model"]
                         if cached_cfg.get("effort") and not sess.get("effort"):
                             sess["effort"] = cached_cfg["effort"]
+                        if cached_cfg.get("speed") and not sess.get("speed"):
+                            sess["speed"] = cached_cfg["speed"]
                         if cached_cfg.get("permission") and not sess.get("permission"):
                             sess["permission"] = cached_cfg["permission"]
                     st = str(sess.get("agent_status") or "")
@@ -638,10 +640,9 @@ class HerdrService:
         if meta_title and is_generic_pane_title(raw_title):
             sess["raw_title"] = raw_title
             sess["title"] = meta_title
-        if meta.get("model") and not sess.get("model"):
-            sess["model"] = str(meta["model"])
-        if meta.get("effort") and not sess.get("effort"):
-            sess["effort"] = str(meta["effort"])
+        for key in ("model", "effort", "speed"):
+            if meta.get(key) and (sess.get("agent") == "codex" or not sess.get(key)):
+                sess[key] = str(meta[key])
         if meta.get("permission") and not sess.get("permission"):
             sess["permission"] = str(meta["permission"])
         last_active = meta.get("last_active_ms")
@@ -733,6 +734,8 @@ class HerdrService:
                             sess["model"] = cached_cfg["model"]
                         if cached_cfg.get("effort"):
                             sess["effort"] = cached_cfg["effort"]
+                        if cached_cfg.get("speed"):
+                            sess["speed"] = cached_cfg["speed"]
                         if cached_cfg.get("permission"):
                             sess["permission"] = cached_cfg["permission"]
                     if use_local_fs and agent:
@@ -1546,7 +1549,8 @@ class HerdrService:
                 data_bytes,
                 pending_map,
                 local_path_obj,
-                settings=settings,
+                # 向上翻页时旧轮次只能改变展示窗口，不能回写当前模型与推理强度。
+                settings=settings if before < 0 else None,
                 full_map_override=full_map_override,
             )
             return enrich_items_for_ui(parsed)

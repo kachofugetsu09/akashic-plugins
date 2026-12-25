@@ -833,7 +833,7 @@ def _extract_file_meta(agent, path_str):
     if cached is not None:
         return dict(cached)
     a = agent.lower()
-    title, model, effort, permission = "", "", "", ""
+    title, model, effort, speed, permission = "", "", "", "", ""
     try:
         with tp.open("rb") as f:
             head = f.read(128 * 1024)
@@ -885,11 +885,16 @@ def _extract_file_meta(agent, path_str):
             pl = rec.get("payload")
             if not isinstance(pl, dict):
                 continue
-            if rt == "turn_context":
-                if isinstance(pl.get("model"), str) and pl["model"].strip():
-                    model = pl["model"].strip()
-                if isinstance(pl.get("effort"), str) and pl["effort"].strip():
-                    effort = pl["effort"].strip()
+            if rt == "turn_context" or (rt == "event_msg" and pl.get("type") == "thread_settings_applied"):
+                cfg = pl["thread_settings"] if isinstance(pl.get("thread_settings"), dict) else pl
+                if isinstance(cfg.get("model"), str) and cfg["model"].strip():
+                    model = cfg["model"].strip()
+                value = cfg.get("effort") or cfg.get("reasoning_effort")
+                if isinstance(value, str) and value.strip():
+                    effort = value.strip()
+                tier = cfg.get("service_tier")
+                if tier in ("priority", "fast", "default", "ultrafast"):
+                    speed = "fast" if tier == "priority" else tier
             elif rt == "event_msg" and pl.get("type") == "user_message" and not first_user:
                 if isinstance(pl.get("message"), str):
                     first_user = _clean_meta_title(pl["message"])
@@ -928,7 +933,7 @@ def _extract_file_meta(agent, path_str):
                     txt = " ".join(str(b.get("text") or "") for b in cnt if isinstance(b, dict) and b.get("type") == "text")
                 first_user = _clean_meta_title(txt)
         title = _clean_meta_title(custom) or _clean_meta_title(summary) or first_user
-    res = {k: v for k, v in (("title", title), ("model", model), ("effort", effort), ("permission", permission)) if v}
+    res = {k: v for k, v in (("title", title), ("model", model), ("effort", effort), ("speed", speed), ("permission", permission)) if v}
     res["last_active_ms"] = int(st.st_mtime * 1000)
     if len(_REMOTE_FILE_META_CACHE) > 2048:
         _REMOTE_FILE_META_CACHE.clear()
