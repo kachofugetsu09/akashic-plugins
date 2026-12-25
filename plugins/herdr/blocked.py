@@ -5,8 +5,6 @@ import hashlib
 import re
 from typing import Any, Literal
 
-from .codex_model import _is_idle_prompt_ready
-
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 _WORKING_RE = re.compile(
     r"(?:esc\s+to\s+interrupt|ctrl\+c\s+to\s+(?:interrupt|cancel)"
@@ -86,16 +84,48 @@ def strip_ansi(text: str) -> str:
     return _ANSI_RE.sub("", text).replace("\r\n", "\n").replace("\r", "\n")
 
 
+_IDLE_PLACEHOLDER_HINTS = (
+    "ask codex",
+    "explain ",
+    "find and fix",
+    "summarize ",
+    "improve ",
+    "write tests",
+    "implement ",
+    "refactor ",
+    "review ",
+    "debug ",
+)
+
+
+def _is_idle_prompt_ready(screen_text: str) -> bool:
+    if "esc back" in screen_text or "esc to interrupt" in screen_text.lower():
+        return False
+    for line in reversed(screen_text.splitlines()):
+        m = re.match(r"^\s*[›»](?:\s+(.*))?$", line)
+        if not m:
+            continue
+        rest = (m.group(1) or "").strip()
+        if not rest:
+            return True
+        low = rest.lower()
+        if any(low.startswith(h) for h in _IDLE_PLACEHOLDER_HINTS):
+            return True
+        return False
+    return False
+
+
 def has_empty_composer(agent: str, screen: str) -> bool:
     """只看输入区。Codex 的灰色占位符与同文草稿要靠终端样式区分。"""
-    marker = {"codex": "›", "agy": ">", "claude": "❯"}.get(agent)
-    if not marker:
+    markers = {"codex": "›»", "agy": ">", "claude": "❯"}.get(agent)
+    if not markers:
         return True
     lines = screen.splitlines()
     for index in range(len(lines) - 1, -1, -1):
         line = strip_ansi(lines[index]).strip()
-        if not line.startswith(marker):
+        if not line or line[0] not in markers:
             continue
+        marker = line[0]
         # 光标也会出现在选择菜单和历史气泡里。真实输入区下方只有空白或分隔线。
         for raw in lines[index + 1:]:
             text = strip_ansi(raw).strip()
