@@ -42,7 +42,7 @@ class Action(Args):
 
 
 class Spawn(Action):
-    notify: bool = Field(True, description="完成或等待输入时唤醒本会话。每个窗格只保留最新监听。")
+    notify: bool = Field(True, description="完成或等待输入时唤醒本会话。本会话同一窗格只保留最新监听。")
     cwd: str = Field("", description="新项目目录，或已有 workspace 内的工作目录。")
     workspace_id: str = ""
     worktree_branch: str = Field("", description="从已有 workspace 创建新 worktree 的分支名。")
@@ -55,9 +55,14 @@ class Spawn(Action):
 
 
 class Send(Action):
-    notify: bool = Field(True, description="完成或等待输入时唤醒本会话。每个窗格只保留最新监听。")
+    notify: bool = Field(True, description="完成或等待输入时唤醒本会话。本会话同一窗格只保留最新监听。")
     pane_id: str
     text: str
+
+
+class Follow(Action):
+    pane_id: str
+    stop_watch_id: str = Field("", description="仅取消本会话指定的监听，不向窗格发送按键。")
 
 
 class Read(Args):
@@ -83,7 +88,7 @@ def _validate(a: Args) -> None:
     a.machine_id = a.machine_id.strip()
     if not isinstance(a, ListArgs) and not a.machine_id:
         raise ValueError("请指定 machine_id，如 local")
-    if isinstance(a, (Read, Send, Answer)):
+    if isinstance(a, (Read, Send, Answer, Follow)):
         a.pane_id = a.pane_id.strip()
         if not a.pane_id:
             raise ValueError("请用 herdr_list 查找 pane_id")
@@ -93,6 +98,11 @@ def _validate(a: Args) -> None:
         if a.worktree_branch.strip() and not a.workspace_id.strip():
             raise ValueError("创建 worktree 需要 workspace_id")
         a.permission = normalize_permission_mode(a.agent_kind, a.permission, strict=True)
+    if isinstance(a, Follow):
+        if a.stop_watch_id and (not a.stop_watch_id.strip() or a.done_file):
+            raise ValueError("取消监听需提供有效的 stop_watch_id，不能同时指定 done_file")
+        if a.done_file and not Path(a.done_file).is_absolute():
+            raise ValueError("done_file 需要目标机器上的绝对路径")
     if isinstance(a, Send) and not a.text.strip():
         raise ValueError("发送内容不能为空")
     if isinstance(a, Answer):
@@ -201,8 +211,8 @@ class HerdrTool:
         text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
         return Result("error" if data.get("error") else "success", (ContentPart("text", text),))
 
-    def _meta(self, p: dict[str, Any]) -> dict[str, Any]:
-        w = self.service.watches.active(p["machine_id"], p["pane_id"])
+    def _meta(self, p: dict[str, Any], session: str) -> dict[str, Any]:
+        w = self.service.watches.active(p["machine_id"], p["pane_id"], session_id=session)
         status = "exited" if p.get("exited") else p["agent_status"]
         return {
             **{
@@ -210,10 +220,11 @@ class HerdrTool:
             },
             "status": status,
             "watching": bool(w),
+            "watch_id": w.watch_id if w else None,
             "waiting_for_done_file": bool(w and w.waiting_for_done_file),
         }
 
-    async def _list(self, a: ListArgs) -> dict[str, Any]:
+    async def _list(self, a: ListArgs, session: str) -> dict[str, Any]:
         machines: list[dict[str, Any]] = []
         panes: list[dict[str, Any]] = []
         for cfg in self.service.registry.list():
@@ -223,7 +234,7 @@ class HerdrTool:
             machines.append({k: snap.get(k) for k in ("id", "label", "transport", "online", "error")})
             for project in snap["projects"]:
                 for p in project["sessions"]:
-                    row = self._meta(p)
+                    row = self._meta(p, session)
                     if not a.status or row["status"] == a.status:
                         panes.append(
                             {
@@ -238,31 +249,66 @@ class HerdrTool:
 
     async def _run(self, a: Args, session: str) -> dict[str, Any]:
         if isinstance(a, ListArgs):
-            return await self._list(a)
+            return await self._list(a, session)
         machine = a.machine_id
+        if isinstance(a, Follow) and a.stop_watch_id:
+            # 离线、退出和窗格已关闭时也可以取消。旧回执不能取消新任务。
+            w = self.service.watches.active(machine, a.pane_id, session_id=session)
+            if not w or w.watch_id != a.stop_watch_id or not self.service.watches.cancel(w):
+                raise ValueError("本会话没有该活动监听，请用 herdr_list 确认 watch_id")
+            return {"ok": True, "watching": False, "watch_id": w.watch_id}
         pane: dict[str, Any] = {}
-        if isinstance(a, (Read, Send, Answer)):
+        if isinstance(a, (Read, Send, Answer, Follow)):
             snap = await self.service.refresh_machine(machine, broadcast=False)
             if not snap["online"]:
                 raise ValueError(snap["error"] or "机器离线")
             pane = self.service.pane_meta(machine, a.pane_id) or {}
             if not pane or (pane.get("exited") and not isinstance(a, Read)):
-                fleet = await self._list(ListArgs())
+                fleet = await self._list(ListArgs(), session)
                 suggestions = [
                     f"{p['machine_id']}/{p['pane_id']} · {p['title']}" for p in fleet["panes"] if not p["exited"]
                 ]
                 return {"ok": False, "error": f"未找到活动窗格 {machine}/{a.pane_id}", "suggestions": suggestions[:8]}
             if isinstance(a, Read):
-                return await self._read(a, pane)
+                return await self._read(a, pane, session)
+            if isinstance(a, Follow):
+                return await self._follow(a, pane, session)
             if isinstance(a, Send) and pane["agent_status"] == "blocked":
                 return {
                     "ok": False,
                     "error": "当前等待输入，请用 herdr_read 查看并用 herdr_answer 回答",
-                    **self._meta(pane),
+                    **self._meta(pane, session),
                     "approval": await self._visible(machine, a.pane_id),
                 }
         assert isinstance(a, (Spawn, Send, Answer))
         return await self._act(a, pane, session)
+
+    async def _follow(self, a: Follow, pane: dict[str, Any], session: str) -> dict[str, Any]:
+        """在已有 Agent 上旁听一次停顿，不发消息也不抢别的会话的通知。"""
+        if not session:
+            raise ValueError("缺少调用会话，无法通知")
+        if not pane.get("agent"):
+            raise ValueError("目标窗格没有运行中的 Agent")
+        if pane["agent_status"] == "blocked":
+            return {**self._meta(pane, session), "approval": await self._visible(a.machine_id, a.pane_id)}
+        svc = self.service
+        mtime = await svc.file_mtime(a.machine_id, a.done_file) if a.done_file else None
+        offset = await svc.chat_offset(pane)
+        w = svc.watches.active(a.machine_id, a.pane_id, session_id=session)
+        if w:
+            if w.done_file != a.done_file or w.settle_seconds != a.settle_seconds:
+                raise ValueError("本会话已有不同条件的监听，请先核对并取消原 watch_id")
+        else:
+            w = svc.watches.start(
+                session, pane, done_file=a.done_file, mtime=mtime, settle_seconds=a.settle_seconds,
+                chat_offset=offset, following=True,
+            )
+        if w is None:
+            raise ValueError("jobs plugin unavailable，未挂载监听")
+        return {
+            **self._meta(pane, session), "ok": True, "job_id": w.job_id, "chat_offset": w.chat_offset,
+            "note": "只监听一次。当前任务结束、需要输入或异常退出会唤醒本会话。空闲时等下一轮，不重复通知旧结果。",
+        }
 
     async def _visible(self, machine: str, pid: str) -> dict[str, Any]:
         try:
@@ -270,8 +316,8 @@ class HerdrTool:
         except HerdrError as exc:
             return {"error": str(exc), "hint": "请用 herdr_read 重新查看"}
 
-    async def _read(self, a: Read, p: dict[str, Any]) -> dict[str, Any]:
-        result = self._meta(p)
+    async def _read(self, a: Read, p: dict[str, Any], session: str) -> dict[str, Any]:
+        result = self._meta(p, session)
         if a.mode == "screen":
             screen = await self.service.read_screen(a.machine_id, a.pane_id, lines=a.lines, fmt="text")
             text = strip_ansi(screen["text"]).rstrip()
@@ -416,6 +462,7 @@ async def register_tools(ctx: Context, service: HerdrService) -> None:
 
     await add("herdr_list", ListArgs, "列出机器和窗格，可按状态筛选。需要最新状态时用 refresh=true。")
     await add("herdr_spawn", Spawn, "指定 cwd 或 workspace_id 启动编码 Agent。默认被动通知，启动审批见 approval。")
-    await add("herdr_send", Send, "向已有 Agent 发送下一轮任务，默认替换该窗格的监听。等待输入时用 herdr_answer。")
+    await add("herdr_send", Send, "向已有 Agent 发送下一轮任务，默认替换本会话对该窗格的监听。等待输入时用 herdr_answer。")
+    await add("herdr_follow", Follow, "旁听已有 Agent 的本轮或下一轮，无需发消息。传 stop_watch_id 只取消本会话的监听。")
     await add("herdr_read", Read, "查看最新对话、增量消息或终端尾部。审批时读取 approval 和 fingerprint。")
     await add("herdr_answer", Answer, "按指纹回答审批、取消或发送原始按键。回答后默认继续监听。")

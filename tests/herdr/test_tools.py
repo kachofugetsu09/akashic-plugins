@@ -47,9 +47,11 @@ class Fleet:
         self.ctx.require.assert_called_once_with(TOOLS)
         self.entries = {c.kwargs["name"]: c.kwargs for c in self.tools.register.await_args_list}
 
-    async def call(self, name: str, *, fail: bool = False, source: bool = True, **kwargs: Any) -> dict[str, Any]:
+    async def call(
+        self, name: str, *, fail: bool = False, source: bool = True, session: str = "session", **kwargs: Any
+    ) -> dict[str, Any]:
         async with self.entries["herdr_" + name]["open"]({}) as tool:
-            prepared = await tool.prepare(kwargs, Mock(messages=[Mock(session_id="session")]) if source else None)
+            prepared = await tool.prepare(kwargs, Mock(messages=[Mock(session_id=session)]) if source else None)
             if isinstance(prepared, str):
                 assert fail, prepared
                 return {"error": prepared}
@@ -68,7 +70,7 @@ def fleet(tmp_path: Path) -> Fleet:
 async def test_list(fleet: Fleet) -> None:
     await fleet.register()
     assert fleet.tools.declare_group.await_args_list[-1].kwargs["always_on"] is False
-    assert len(fleet.entries) == 5
+    assert "herdr_follow" in fleet.entries
     for name, entry in fleet.entries.items():
         assert entry["parallel"] == entry["idempotent"] == (name in ("herdr_read", "herdr_list"))
         assert entry["parameters"]["additionalProperties"] is False
@@ -78,6 +80,53 @@ async def test_list(fleet: Fleet) -> None:
     assert not (await fleet.call("list", status="working"))["panes"]
     fleet.agent["agent_status"] = "blocked"
     assert (await fleet.call("list", refresh=True))["panes"][0]["has_approval"]
+
+
+@pytest.mark.asyncio
+async def test_follow_is_passive_and_private_to_the_calling_session(fleet: Fleet) -> None:
+    await fleet.register()
+    fleet.agent["agent_status"] = "working"
+    first = await fleet.call("follow", pane_id="p", settle_seconds=0)
+    assert (await fleet.call("follow", pane_id="p", settle_seconds=0))["watch_id"] == first["watch_id"]
+    assert not (await fleet.call("list", session="other"))["panes"][0]["watching"]
+    second = await fleet.call("follow", pane_id="p", settle_seconds=0, session="other")
+    assert first["watch_id"] != second["watch_id"] and len(fleet.jobs) == 2
+    assert (await fleet.call("list"))["panes"][0]["watch_id"] == first["watch_id"]
+    await fleet.call("follow", pane_id="p", stop_watch_id=second["watch_id"], fail=True)
+    fleet.client.snapshot.side_effect = OSError("offline")
+    assert not (await fleet.call("follow", pane_id="p", stop_watch_id=first["watch_id"]))["watching"]
+    assert await fleet.jobs[0].settled() is None
+    fleet.client.snapshot.side_effect = None
+    fleet.agent.update(agent_status="done", state_change_seq=4)
+    await fleet.svc.refresh_machine("local")
+    assert not fleet.svc.watches.active("local")
+    assert await fleet.jobs[1].settled() and fleet.jobs[1].session_id == "other"
+    assert all(call.args[0] == "pane.read" for call in fleet.client.call.await_args_list)
+
+
+@pytest.mark.asyncio
+async def test_follow_waits_for_new_work_and_surfaces_an_existing_question(fleet: Fleet) -> None:
+    await fleet.register()
+    await fleet.call("follow", pane_id="p", fail=True, source=False)
+    await fleet.call("follow", pane_id="p", done_file="relative", fail=True)
+    fleet.agent["agent_status"] = "blocked"
+    assert (await fleet.call("follow", pane_id="p"))["approval"]["fingerprint"]
+    assert not fleet.jobs
+    fleet.agent["agent_status"] = "done"
+    fleet.client.call.return_value = {"read": {"text": "idle"}}
+    receipt = await fleet.call("follow", pane_id="p", settle_seconds=0)
+    fleet.agent.update(agent_status="idle", state_change_seq=4)
+    await fleet.svc.refresh_machine("local")
+    assert (await fleet.call("list"))["panes"][0]["watch_id"] == receipt["watch_id"]
+    fleet.agent.update(agent_status="working", state_change_seq=5)
+    await fleet.svc.refresh_machine("local")
+    fleet.agent.update(agent_status="blocked", state_change_seq=6)
+    await fleet.svc.refresh_machine("local")
+    outcome = await fleet.jobs[0].settled()
+    assert outcome and "waiting_for_input" in outcome.detail
+    fleet.svc.watches.bind(None)
+    fleet.agent.update(agent_status="working", state_change_seq=7)
+    assert "jobs" in (await fleet.call("follow", pane_id="p", fail=True))["error"]
 
 
 @pytest.mark.asyncio
