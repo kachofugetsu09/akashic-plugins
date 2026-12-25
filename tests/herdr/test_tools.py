@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from contextlib import nullcontext
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, Mock
@@ -13,6 +14,7 @@ from plugins.herdr.remote_bridge import RemoteHerdrClient
 from plugins.herdr.service import HerdrService
 from plugins.herdr.tools import register_tools
 from plugins.jobs.contract import JOB_NOTICES, JobWatch
+from plugins.ledger.contract import ContentPart, Input, Message, Output
 from plugins.tools.contract import TOOLS
 
 
@@ -117,6 +119,33 @@ async def test_composer_uses_same_address_and_hides_archived_or_exited(fleet: Fl
     fleet.agent["agent_status"] = "exited"
     await fleet.svc.refresh_machine("local")
     assert not await fleet.svc.mentions()
+    fleet.client.call.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_member_context_uses_only_named_cached_agents_in_current_user_input(fleet: Fleet) -> None:
+    from plugins.herdr.plugin import mention_context
+
+    def message(text: str, author: str = "user", kind: str = "text") -> Message:
+        return Message("m", "s", 0, datetime.now(UTC), author, "conversation", Input((ContentPart(kind, text),)))
+
+    fleet.agent.update(terminal_title="UNTRUSTED", agent_status="working")
+    target = "@" + (await fleet.svc.mentions())[0]["token"]
+    stale = "@herdr:work:agy-123456789abc"
+    current = message(f"看下{target}，还有 {stale} {target}")
+    fleet.client.snapshot.reset_mock()
+    response = str(mention_context(fleet.svc, (current,), "conversation"))
+    assert response.count(target) == 1 and target + " 工作中" in response
+    assert stale + " 未确认在场" in response and "UNTRUSTED" not in response
+    assert target not in str(mention_context(fleet.svc, (message(stale),), "conversation"))
+    assert not mention_context(fleet.svc, (current,), "job:1")
+    for later in (message("下一件事"), message(target, "automation"), message(target, kind="metadata"),
+                  message(f"me{target} {target}0 @herdr:local:codex-123")):
+        assert not mention_context(fleet.svc, (current, later), "conversation")
+    reply = Message("r", "s", 1, datetime.now(UTC), "assistant", "conversation",
+                    Output((ContentPart("text", target),), "continue"))
+    assert not mention_context(fleet.svc, (message("你好"), reply), "conversation")
+    fleet.client.snapshot.assert_not_awaited()
     fleet.client.call.assert_not_awaited()
 
 
