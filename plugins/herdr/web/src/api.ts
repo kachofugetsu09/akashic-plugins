@@ -318,10 +318,10 @@ export class HerdrApi {
     });
   }
 
-  restartSession(machineId: string, paneId: string): Promise<{ pane_id?: string; ok?: boolean }> {
+  restartSession(machineId: string, paneId: string, speed?: CodexSpeed): Promise<{ pane_id?: string; ok?: boolean; speed?: CodexSpeed }> {
     return this.json("/restart", {
       method: "POST",
-      body: { machine_id: machineId, pane_id: paneId },
+      body: { machine_id: machineId, pane_id: paneId, speed },
     });
   }
 
