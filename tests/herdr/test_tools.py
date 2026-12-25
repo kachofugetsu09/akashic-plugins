@@ -70,7 +70,7 @@ def fleet(tmp_path: Path) -> Fleet:
 async def test_list(fleet: Fleet) -> None:
     await fleet.register()
     assert fleet.tools.declare_group.await_args_list[-1].kwargs["always_on"] is False
-    assert "herdr_follow" in fleet.entries
+    assert {"herdr_list", "herdr_read", "herdr_send", "herdr_answer", "herdr_spawn"} <= fleet.entries.keys()
     for name, entry in fleet.entries.items():
         assert entry["parallel"] == entry["idempotent"] == (name in ("herdr_read", "herdr_list"))
         assert entry["parameters"]["additionalProperties"] is False
