@@ -21,12 +21,14 @@ from plugins.visuals.contract import VisualRenderer
 
 from .adapters import (
     HARNESS_CATALOG,
+    agy_truncated_steps,
     build_launch_args,
     default_permission_mode,
     discover_commands,
     enrich_items_for_ui,
     extract_session_meta,
     is_generic_pane_title,
+    load_agy_full_map,
     locate_local_transcript,
     lookup_agy_native_title,
     normalize_permission_mode,
@@ -1528,19 +1530,12 @@ class HerdrService:
                 return []
             local_path_obj = None if isinstance(client, RemoteHerdrClient) else (Path(transcript_path) if transcript_path else None)
             full_map_override: dict[int, dict[str, Any]] | None = None
-            if agent.lower() == "agy" and isinstance(client, RemoteHerdrClient) and b"truncated_fields" in data_bytes and transcript_path:
-                trunc_steps: list[int] = []
-                for raw_ln in data_bytes.splitlines():
-                    if b"truncated_fields" not in raw_ln:
-                        continue
-                    try:
-                        obj = json.loads(raw_ln.decode("utf-8", errors="replace"))
-                        if isinstance(obj, dict) and obj.get("truncated_fields") and isinstance(obj.get("step_index"), int):
-                            trunc_steps.append(obj["step_index"])
-                    except json.JSONDecodeError:
-                        continue
-                if trunc_steps:
+            if agent.lower() == "agy" and transcript_path:
+                trunc_steps = agy_truncated_steps(data_bytes)
+                if trunc_steps and isinstance(client, RemoteHerdrClient):
                     full_map_override = await client.read_agy_full_lines(transcript_path, trunc_steps)
+                elif trunc_steps:
+                    full_map_override = await asyncio.to_thread(load_agy_full_map, Path(transcript_path), set(trunc_steps))
             parsed = parse_transcript_chunk(
                 agent,
                 data_bytes,

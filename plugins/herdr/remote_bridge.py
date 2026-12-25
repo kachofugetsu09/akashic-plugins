@@ -1021,16 +1021,22 @@ def handle(req):
         t = Path(p["path"]).with_name("transcript_full.jsonl")
         want_steps = set(int(x) for x in (p.get("steps") or []))
         records = {}
-        if t.is_file() and want_steps:
-            try:
-                for line in t.read_bytes().splitlines():
-                    if not line.strip():
+        try:
+            with t.open("rb") as stream:
+                for line in stream:
+                    if not line.endswith(b"\n"):
+                        break
+                    head = re.match(rb'^\s*\{\s*"step_index"\s*:\s*(\d+)\b', line)
+                    if head and int(head[1]) not in want_steps:
                         continue
-                    obj = json.loads(line.decode("utf-8", errors="replace"))
-                    if isinstance(obj, dict) and isinstance(obj.get("step_index"), int) and obj["step_index"] in want_steps:
+                    try:
+                        obj = json.loads(line.decode("utf-8", errors="replace"))
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(obj, dict) and type(obj.get("step_index")) is int and obj["step_index"] in want_steps:
                         records[str(obj["step_index"])] = obj
-            except Exception:
-                pass
+        except FileNotFoundError:
+            pass
         return {"records": records}
     if op == "read_slice":
         t = Path(p["path"])
