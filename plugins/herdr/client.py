@@ -12,6 +12,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
+from .foreground import foreground_profile
 from .model_catalog import PROBE_SOURCE, read_probe_output
 from .protocol import (
     MAX_LINE_BYTES,
@@ -135,6 +136,10 @@ class LocalHerdrClient:
                 proc.kill()
                 await proc.wait()
         return read_probe_output(raw)
+
+    async def foreground_profile(self, pane_id: str, agent: str) -> dict[str, str]:
+        reply = await self.call("pane.process_info", {"pane_id": pane_id}, timeout=4.0)
+        return await asyncio.to_thread(foreground_profile, agent, reply["process_info"])
 
     async def snapshot(self) -> dict[str, Any]:
         res = await self.call("session.snapshot", {}, timeout=6.0)

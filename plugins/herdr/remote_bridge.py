@@ -27,7 +27,7 @@ logger = logging.getLogger(__name__)
 EventCallback = Callable[[dict[str, Any]], Coroutine[Any, Any, None]]
 ReverseHandler = Callable[[str, dict[str, Any]], Coroutine[Any, Any, dict[str, Any]]]
 
-REMOTE_BRIDGE_SCRIPT = PROBE_SOURCE + r'''
+REMOTE_BRIDGE_SCRIPT = Path(__file__).with_name("foreground.py").read_text(encoding="utf-8") + PROBE_SOURCE + r'''
 import base64, json, mimetypes, os, re, secrets, shutil, socket, sqlite3, stat, subprocess, sys, threading, time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1000,6 +1000,9 @@ def handle(req):
         return rpc_once(p["method"], p.get("params"), float(p.get("timeout", 10.0)))
     if op == "ensure_server":
         return ensure_server()
+    if op == "foreground_profile":
+        reply = rpc_once("pane.process_info", {"pane_id": p["pane_id"]}, timeout=4.0)
+        return foreground_profile(p["agent"], reply["process_info"])
     if op == "session_metas":
         return {"metas": _collect_session_metas(p.get("items") or [])}
     if op == "locate_transcript":
@@ -2157,6 +2160,9 @@ class RemoteHerdrClient:
         )
         path = res.get("path")
         return str(path) if isinstance(path, str) and path else None
+
+    async def foreground_profile(self, pane_id: str, agent: str) -> dict[str, str]:
+        return await self._request("foreground_profile", {"pane_id": pane_id, "agent": agent}, timeout=6.0)
 
     async def session_metas(self, items: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
         if not items:
