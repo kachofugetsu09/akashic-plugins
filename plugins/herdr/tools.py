@@ -67,6 +67,9 @@ class Read(Args):
     limit: int = Field(40, ge=1, le=200)
     lines: int = Field(80, ge=10, le=400)
     max_chars: int = Field(8000, ge=500, le=24000)
+    include_tool_results: bool = Field(
+        default=False, description="核实委托时按需附带工具输出摘录，每条最多 1200 字，计入 max_chars。默认仅展示摘要和执行状态。",
+    )
 
 
 class Answer(Action):
@@ -126,12 +129,14 @@ def _clip_chat_text(text: str, limit: int, *, first: bool) -> str:
             head = int(budget * 0.45)
             return text[:head] + marker + text[-(budget - head) :]
     marker = f"…[前文已截断 {omitted} 字]\n"
-    keep = max(1, limit - len(marker))
+    if limit <= len(marker):
+        return text[-limit:] if limit else ""
+    keep = limit - len(marker)
     return marker + text[-keep:]
 
 
 def _chat(chat: dict[str, Any], a: Read) -> dict[str, Any]:
-    rows: list[dict[str, str]] = []
+    rows: list[dict[str, Any]] = []
     seen: set[str] = set()
     left = a.max_chars
     truncated = False
@@ -150,8 +155,24 @@ def _chat(chat: dict[str, Any], a: Read) -> dict[str, Any]:
             truncated = True
             break
         truncated |= len(text) > left
-        rows.append({"role": role, "text": _clip_chat_text(text, left, first=not rows)})
-        left -= len(text)
+        summary = _clip_chat_text(text, left, first=not rows)
+        row: dict[str, Any] = {"role": role, "text": summary}
+        left -= len(summary)
+        if role == "tool":
+            row["name"] = tool.get("name")
+            row["done"] = bool(tool.get("done"))
+            if row["done"]:
+                row["failed"] = bool(tool.get("is_error"))
+            if type(tool.get("exit_code")) is int:
+                row["exit_code"] = tool["exit_code"]
+            if a.include_tool_results and tool.get("result"):
+                output = strip_ansi(str(tool["result"])).strip()
+                budget = min(1200, left)
+                row["result"] = _clip_chat_text(output, budget, first=True)
+                row["result_truncated"] = len(output) > budget
+                truncated |= row["result_truncated"]
+                left -= len(row["result"])
+        rows.append(row)
     return {
         "items": rows[::-1],
         "next_offset": chat["offset"],
