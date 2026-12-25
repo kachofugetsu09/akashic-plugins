@@ -437,6 +437,7 @@ async def test_agy_question_beats_done_and_title_alone_is_not_enough(tmp_path: P
     question = "Question 1/1: Choose a color?\n> 1. Red\n  2. Blue\n↑/↓ Navigate · enter Select · esc Skip"
     client = Mock(machine=svc.registry.get("local"))
     client.snapshot = AsyncMock(return_value=current)
+    client.foreground_profile = AsyncMock(return_value={})
     client.call = AsyncMock(return_value={"read": {"text": question}})
     svc._clients["local"] = client
     # 1. 不需要预先监听。用户打开对话时也要能看到待答问题。
