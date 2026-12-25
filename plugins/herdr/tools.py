@@ -32,6 +32,9 @@ class ListArgs(Args):
     machine_id: str = ""
     refresh: bool = False
     status: Literal["", "working", "blocked", "idle", "done", "exited", "unknown"] = ""
+    query: str = Field(default="", description="按工作区、目录、分支、窗格、标题或 Agent 名称检索。")
+    watching_only: bool = Field(default=False, description="仅列本会话正在等回调的 Agent。")
+    preview: bool = Field(default=False, description="按需读取最近任务和进展片段，最多 12 个匹配的 Agent。默认不读对话。")
 
 
 class Action(Args):
@@ -229,9 +232,35 @@ class HerdrTool:
             "waiting_for_done_file": bool(w and w.waiting_for_done_file),
         }
 
+    async def _preview(self, row: dict[str, Any]) -> None:
+        """仅展示最近一轮的提问和可见进展，禁止把上一轮结论当成本轮回答。"""
+        try:
+            chat = await self.service.get_chat(row["machine_id"], row["pane_id"], mode="preview", limit=12)
+        except (HerdrError, OSError, TimeoutError) as exc:
+            row["preview_error"] = str(exc) or "读取超时"
+            return
+        for key in ("model", "effort", "speed"):
+            if chat["settings"].get(key):
+                row[key] = chat["settings"][key]
+        for item in reversed(chat["items"]):
+            role = item.get("role") or item["kind"]
+            if role == "user":
+                row["task"] = str(item.get("text") or "").strip()[:180]
+                break
+            if role not in ("assistant", "tool") or "latest" in row:
+                continue
+            tool = item.get("tool") or {}
+            text = str(item.get("text") or tool.get("summary") or tool.get("name") or "").strip()
+            if text:
+                latest: dict[str, Any] = {"role": role, "text": text[:240]}
+                if role == "tool":
+                    latest.update(done=bool(tool.get("done")), failed=bool(tool.get("is_error")))
+                row["latest"] = latest
+
     async def _list(self, a: ListArgs, session: str) -> dict[str, Any]:
         machines: list[dict[str, Any]] = []
         panes: list[dict[str, Any]] = []
+        query = a.query.strip().casefold()
         for cfg in self.service.registry.list():
             if a.machine_id and cfg.id != a.machine_id:
                 continue
@@ -240,17 +269,29 @@ class HerdrTool:
             for project in snap["projects"]:
                 for p in project["sessions"]:
                     row = self._meta(p, session)
-                    if not a.status or row["status"] == a.status:
-                        panes.append(
-                            {
-                                **row,
-                                **{k: p.get(k) for k in ("workspace_id", "cwd", "title", "exited")},
-                                "has_approval": row["status"] == "blocked",
-                            }
-                        )
+                    if (a.status and row["status"] != a.status) or (a.watching_only and not row["watching"]):
+                        continue
+                    row.update(
+                        workspace=project["label"], branch=project["branch"], title=self.service.pane_title(cfg.id, p),
+                        has_approval=row["status"] == "blocked",
+                    )
+                    row.update({k: p[k] for k in (
+                        "workspace_id", "cwd", "exited", "model", "effort", "speed", "last_active_ms", "launch_pending",
+                    ) if k in p})
+                    if query and not any(query in str(row[k]).casefold() for k in (
+                        "pane_id", "workspace_id", "workspace", "branch", "title", "cwd", "agent", "agent_name",
+                    )):
+                        continue
+                    panes.append(row)
         if a.machine_id and not machines:
             raise ValueError(f"未知机器 {a.machine_id}，请用 herdr_list 查看机器")
-        return {"machines": machines, "panes": panes}
+        data: dict[str, Any] = {"machines": machines, "panes": panes}
+        if a.preview:
+            targets = [p for p in panes if p["agent"] and not p["exited"]]
+            await asyncio.gather(*(self._preview(row) for row in targets[:12]))
+            if len(targets) > 12:
+                data["preview_note"] = "只预览前 12 位，请用 query 或 status 缩小范围"
+        return data
 
     async def _run(self, a: Args, session: str) -> dict[str, Any]:
         if isinstance(a, ListArgs):
@@ -454,7 +495,7 @@ class HerdrTool:
 async def register_tools(ctx: Context, service: HerdrService) -> None:
     tools = ctx.require(TOOLS)
     await tools.declare_group(
-        ctx, always_on=False, description="在本机或 SSH 机器上派发编码任务、查阅结果并处理审批。", icon="terminal"
+        ctx, always_on=False, description="查看 Herdr 里的 Codex、Agy、Claude Code 正在做什么，接着聊、委托任务、异步等回复或处理审批。", icon="terminal"
     )
 
     async def add(name: str, schema: type[Args], description: str) -> None:
@@ -474,7 +515,7 @@ async def register_tools(ctx: Context, service: HerdrService) -> None:
             parallel=tool.idempotent,
         )
 
-    await add("herdr_list", ListArgs, "列出机器和窗格，可按状态筛选。需要最新状态时用 refresh=true。")
+    await add("herdr_list", ListArgs, "查看谁在做什么。query 查项目或名字，preview=true 看任务进展，watching_only 看自己在等谁。现场状态用 refresh=true。")
     await add("herdr_spawn", Spawn, "指定 cwd 或 workspace_id 启动编码 Agent。默认被动通知，启动审批见 approval。")
     await add("herdr_send", Send, "向空闲 Agent 发送下一轮任务。工作中用 herdr_follow，等待输入用 herdr_answer。")
     await add("herdr_follow", Follow, "旁听已有 Agent 的本轮或下一轮，无需发消息。传 stop_watch_id 只取消本会话的监听。")

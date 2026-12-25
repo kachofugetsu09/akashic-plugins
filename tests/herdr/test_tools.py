@@ -84,6 +84,41 @@ async def test_list(fleet: Fleet) -> None:
 
 
 @pytest.mark.asyncio
+async def test_roster_filters_before_opt_in_preview_and_keeps_current_turn_only(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await fleet.register()
+    snapshot = fleet.client.snapshot.return_value
+    snapshot["workspaces"][0].update(label="Paper", branch="topic/roster")
+    fleet.svc.rename_session("local", "p", "测试联系人")
+    chat = AsyncMock(return_value={
+        "settings": {"model": "test-sol", "effort": "low", "speed": "fast"},
+        "items": [
+            {"kind": "assistant", "text": "last answer"},
+            {"kind": "user", "text": "fix tests"},
+            {"kind": "thinking", "text": "private"},
+        ],
+    })
+    monkeypatch.setattr(fleet.svc, "get_chat", chat)
+    assert (await fleet.call("list", query="paper"))["panes"][0]["title"] == "测试联系人"
+    assert not (await fleet.call("list", query="other", preview=True))["panes"]
+    assert not (await fleet.call("list", watching_only=True))["panes"]
+    chat.assert_not_awaited()
+    roster = await fleet.call("list", query="联系人", preview=True)
+    first = roster["panes"][0]
+    assert first["task"] == "fix tests" and "latest" not in first and "private" not in str(first)
+    assert (first["model"], first["effort"], first["speed"]) == ("test-sol", "low", "fast")
+    chat.return_value["items"].append({"kind": "tool", "tool": {
+        "name": "run", "summary": "pytest", "result": "raw output", "is_error": True, "done": True,
+    }})
+    await fleet.call("follow", pane_id="p")
+    row = (await fleet.call("list", query="Topic/", preview=True, watching_only=True))["panes"][0]
+    assert row["latest"] == {"role": "tool", "text": "pytest", "failed": True, "done": True}
+    assert "raw output" not in str(row)
+    assert not (await fleet.call("list", session="other", watching_only=True))["panes"]
+
+
+@pytest.mark.asyncio
 async def test_follow_is_passive_and_private_to_the_calling_session(fleet: Fleet) -> None:
     await fleet.register()
     fleet.agent["agent_status"] = "working"

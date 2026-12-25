@@ -717,6 +717,10 @@ class HerdrService:
         pane = self._find_pane_meta(machine_id, pane_id)
         return pane.copy() if pane else None
 
+    def pane_title(self, machine_id: str, pane: dict[str, Any]) -> str:
+        key = f"{machine_id}/{pane['pane_id']}"
+        return str(self._ui_state["renames"].get(key) or pane["title"])
+
     async def fleet_snapshot(self, refresh: bool = False) -> dict[str, Any]:
         machines: list[dict[str, Any]] = []
         blocked_count = 0
@@ -810,9 +814,7 @@ class HerdrService:
                             need_remote_refresh = True
                     if agent and not sess.get("permission"):
                         sess["permission"] = default_permission_mode(agent)
-                    custom_title = self._ui_state["renames"].get(q_key)
-                    if isinstance(custom_title, str) and custom_title.strip():
-                        sess["title"] = custom_title.strip()
+                    sess["title"] = self.pane_title(cfg.id, sess)
                     sess["pinned"] = q_key in self._ui_state["pins"]
                     sess["muted"] = q_key in self._ui_state["mutes"]
                     sess["archived"] = q_key in self._ui_state["archived"]
@@ -1599,7 +1601,7 @@ class HerdrService:
         file_size = 0
         reset_stream = False
         q_key = f"{machine_id}/{pane_id}"
-        settings = {} if watch else self._pane_settings.setdefault(q_key, {})
+        settings = {} if watch or mode == "preview" else self._pane_settings.setdefault(q_key, {})
 
         async def _parse_data(data_bytes: bytes, pending_map: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
             if not data_bytes:
@@ -1631,7 +1633,7 @@ class HerdrService:
 
         if transcript_path:
             key = f"{machine_id}/{pane_id}:{transcript_path}"
-            use_tail = mode == "tail" or before >= 0
+            use_tail = mode in ("tail", "preview") or before >= 0
             if use_tail:
                 # 尾部优先自适应倍增读取（参考 Alma ET.readBefore）：122MB 长会话毫秒级只读尾窗！
                 target_before = before if before >= 0 else -1
@@ -1651,7 +1653,7 @@ class HerdrService:
                             sl["has_older"] = False
                     chosen_sl = sl
                     chosen_items = await _parse_data(sl.get("data") or b"", temp_pending)
-                    if len(chosen_items) >= limit or not sl.get("has_older") or win >= 8 * 1024 * 1024:
+                    if mode == "preview" or len(chosen_items) >= limit or not sl.get("has_older") or win >= 8 * 1024 * 1024:
                         break
                     win = min(8 * 1024 * 1024, win * 4)
                 file_size = int(chosen_sl.get("size") or 0)
@@ -1659,6 +1661,9 @@ class HerdrService:
                 next_offset = int(chosen_sl.get("end_offset") or 0)
                 has_older = bool(chosen_sl.get("has_older"))
                 items = chosen_items
+                if mode == "preview":
+                    # 仅取一个尾窗。预览不改变实时流的工具配对、审批状态或排队操作。
+                    return {"items": items, "settings": settings}
                 if watch:
                     if before > from_offset and self._chat_stamp(chosen_sl["data"]) != watch.chat_stamp:
                         raise HerdrError("result_unavailable", "委托记录已变化或超出读取范围，请检查现场")
@@ -1696,6 +1701,9 @@ class HerdrService:
                 next_offset = int(sl.get("offset") or 0)
                 has_older = False
                 items = await _parse_data(sl.get("data") or b"", pending)
+
+        if mode == "preview":
+            return {"items": [], "settings": {}}
 
         # 读接口不直接 pop 队列，仅在空闲时触发单实例锁内排空
         if status in ("idle", "done") and (
