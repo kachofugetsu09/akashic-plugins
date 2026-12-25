@@ -822,6 +822,8 @@ def _codex_idx_maps():
 def _codex_idx_titles():
     return _codex_idx_maps()[1]
 
+''' + Path(__file__).with_name("codex_settings.py").read_text(encoding="utf-8") + r'''
+
 def _extract_file_meta(agent, path_str):
     tp = Path(path_str)
     try:
@@ -886,15 +888,9 @@ def _extract_file_meta(agent, path_str):
             if not isinstance(pl, dict):
                 continue
             if rt == "turn_context" or (rt == "event_msg" and pl.get("type") == "thread_settings_applied"):
-                cfg = pl["thread_settings"] if isinstance(pl.get("thread_settings"), dict) else pl
-                if isinstance(cfg.get("model"), str) and cfg["model"].strip():
-                    model = cfg["model"].strip()
-                value = cfg.get("effort") or cfg.get("reasoning_effort")
-                if isinstance(value, str) and value.strip():
-                    effort = value.strip()
-                tier = cfg.get("service_tier")
-                if tier in ("priority", "fast", "default", "ultrafast"):
-                    speed = "fast" if tier == "priority" else tier
+                cfg = codex_settings(pl)
+                model, effort, speed = cfg.get("model", model), cfg.get("effort", effort), cfg.get("speed", speed)
+                permission = cfg.get("permission", permission)
             elif rt == "event_msg" and pl.get("type") == "user_message" and not first_user:
                 if isinstance(pl.get("message"), str):
                     first_user = _clean_meta_title(pl["message"])

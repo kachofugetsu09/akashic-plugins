@@ -29,11 +29,35 @@ def test_settings_apply_between_turns_and_preserve_legacy_partial_changes() -> N
     assert settings["speed"] == "default"
 
 
+@pytest.mark.parametrize(("policy", "sandbox", "reviewer", "expected"), [
+    ("on-request", "read-only", "user", "plan"),
+    ("on-request", "workspace-write", "user", "on_request"),
+    ("on-request", "workspace-write", "auto_review", "auto_review"),
+    ("on-request", "workspace-write", "guardian_subagent", "auto_review"),
+    ("never", "workspace-write", "user", "never"),
+    ("never", "danger-full-access", "user", "bypass"),
+    ("never", "", "user", "on_request"),
+])
+def test_codex_permission_matches_actual_sandbox(policy: str, sandbox: str, reviewer: str, expected: str) -> None:
+    settings: dict[str, Any] = {}
+    record = {"type": "turn_context", "payload": {
+        "approval_policy": policy, "sandbox_policy": {"type": sandbox}, "approvals_reviewer": reviewer,
+    }}
+    parse_codex_chunk(json.dumps(record).encode(), {}, settings)
+    assert settings["permission"] == expected
+
+
 @pytest.mark.asyncio
 async def test_settings_match_across_live_history_and_bridge(tmp_path: Path) -> None:
     old = b'{"type":"turn_context","payload":{"model":"before","effort":"low"}}\n'
     path = tmp_path / "codex.jsonl"
-    path.write_bytes(old + _settings(model="sol", service_tier="ultrafast", reasoning_effort="medium"))
+    profile = {"type": "managed", "network": "restricted", "file_system": {
+        "type": "restricted", "entries": [{"path": {"type": "special", "value": {"kind": "root"}}, "access": "read"}],
+    }}
+    path.write_bytes(old + _settings(
+        model="sol", service_tier="ultrafast", reasoning_effort="medium",
+        approval_policy="on-request", approvals_reviewer="user", permission_profile=profile,
+    ))
     svc = HerdrService(tmp_path / "data", local_session="test-codex-settings")
     machine = svc.registry.get("local")
     svc._snapshots["local"] = normalize_snapshot(machine, {
@@ -47,12 +71,12 @@ async def test_settings_match_across_live_history_and_bridge(tmp_path: Path) -> 
     bridge = RemoteHerdrClient(machine, local_on_host=True, mcp_socket_path=str(tmp_path / "test.sock"))
     try:
         current = await svc.get_chat("local", "p", mode="tail")
-        assert current["settings"] == {"model": "sol", "effort": "medium", "speed": "ultrafast"}
+        assert current["settings"] == {"model": "sol", "effort": "medium", "speed": "ultrafast", "permission": "plan"}
         with path.open("ab") as stream:
             stream.write(_settings(model="astra", reasoning_effort="persistent", service_tier="default"))
         live = await svc.get_chat("local", "p", from_offset=current["offset"])
         older = await svc.get_chat("local", "p", before=len(old))
-        expected = {"model": "astra", "effort": "persistent", "speed": "default"}
+        expected = {"model": "astra", "effort": "persistent", "speed": "default", "permission": "plan"}
         assert live["settings"] == older["settings"] == expected
         meta = extract_session_meta("codex", path)
         remote = await bridge.session_metas([{"agent": "codex", "kind": "path", "value": str(path), "pane_id": "p"}])
