@@ -77,7 +77,7 @@ class Read(Args):
 class Answer(Action):
     pane_id: str
     option: int | None = Field(None, ge=1)
-    options: list[StrictInt] | None = Field(None, min_length=1, description="多选题最终勾选的编号列表，必须附题目指纹。")
+    options: list[StrictInt] | None = Field(None, description="多选题最终勾选的普通编号，必须附题目指纹。Agy 可同时用 text 自填。")
     text: str | None = None
     cancel: bool = False
     expected_fingerprint: str = Field("", description="传入 approval.fingerprint，防止回答已经变化的问题。")
@@ -107,8 +107,10 @@ def _validate(a: Args) -> None:
     if isinstance(a, Send) and not a.text.strip():
         raise ValueError("发送内容不能为空")
     if isinstance(a, Answer):
-        if a.options is not None and (a.option is not None or a.text is not None or not a.expected_fingerprint):
-            raise ValueError("多选请提供题目指纹，不能同时传单选或文本")
+        if a.options is not None and (a.option is not None or not a.expected_fingerprint):
+            raise ValueError("多选请提供题目指纹，不能同时传单选")
+        if a.options == [] and not a.text:
+            raise ValueError("请勾选普通选项或提供自填文本")
         answer = a.option is not None or a.text is not None or a.options is not None
         if a.keys is not None:
             if not a.keys or any(not k.strip() for k in a.keys) or answer or a.cancel or a.expected_fingerprint:
