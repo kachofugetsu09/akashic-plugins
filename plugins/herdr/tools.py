@@ -131,6 +131,10 @@ def _approval(prompt: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def _profile(source: dict[str, Any]) -> dict[str, str]:
+    return {k: source[k] for k in ("model", "effort", "speed", "permission") if source.get(k)}
+
+
 def _clip_chat_text(text: str, limit: int, *, first: bool) -> str:
     if len(text) <= limit:
         return text
@@ -239,9 +243,7 @@ class HerdrTool:
         except (HerdrError, OSError, TimeoutError) as exc:
             row["preview_error"] = str(exc) or "读取超时"
             return
-        for key in ("model", "effort", "speed"):
-            if chat["settings"].get(key):
-                row[key] = chat["settings"][key]
+        row.update(_profile(chat["settings"]))
         for item in reversed(chat["items"]):
             role = item.get("role") or item["kind"]
             if role == "user":
@@ -276,8 +278,9 @@ class HerdrTool:
                         has_approval=row["status"] == "blocked",
                     )
                     row.update({k: p[k] for k in (
-                        "workspace_id", "cwd", "exited", "model", "effort", "speed", "last_active_ms", "launch_pending",
+                        "workspace_id", "cwd", "exited", "last_active_ms", "launch_pending",
                     ) if k in p})
+                    row.update(_profile(p))
                     if query and not any(query in str(row[k]).casefold() for k in (
                         "pane_id", "workspace_id", "workspace", "branch", "title", "cwd", "agent", "agent_name",
                     )):
@@ -371,6 +374,7 @@ class HerdrTool:
                 raise HerdrError("watch_not_settled", "监听尚未完成或已取消")
             chat = await self.service.get_chat(a.machine_id, a.pane_id, limit=a.limit, watch=watch)
             return {"watch_id": a.watch_id, "agent": watch.agent, "outcome": watch.outcome_status, **_chat(chat, a)}
+        result.update(_profile(p))
         if a.mode == "screen":
             screen = await self.service.read_screen(a.machine_id, a.pane_id, lines=a.lines, fmt="text")
             text = strip_ansi(screen["text"]).rstrip()
@@ -380,6 +384,7 @@ class HerdrTool:
                 a.machine_id, a.pane_id, from_offset=a.offset, mode="since" if a.offset else "tail", limit=a.limit
             )
             result.update(_chat(chat, a))
+            result.update(_profile(chat["settings"]))
             if chat.get("approval"):
                 result["approval"] = _approval(chat["approval"])
         if result["status"] == "blocked" and "approval" not in result:
@@ -519,5 +524,5 @@ async def register_tools(ctx: Context, service: HerdrService) -> None:
     await add("herdr_spawn", Spawn, "指定 cwd 或 workspace_id 启动编码 Agent。默认被动通知，启动审批见 approval。")
     await add("herdr_send", Send, "向空闲 Agent 发送下一轮任务。工作中用 herdr_follow，等待输入用 herdr_answer。")
     await add("herdr_follow", Follow, "旁听已有 Agent 的本轮或下一轮，无需发消息。传 stop_watch_id 只取消本会话的监听。")
-    await add("herdr_read", Read, "传 watch_id 收取本次委托结果。省略时可看最新对话、增量消息或屏幕，审批时核对 approval 和 fingerprint。")
+    await add("herdr_read", Read, "传 watch_id 收取本次委托结果。省略时可看当前模型、思考强度、速度、权限和对话或屏幕，审批时核对 approval 和 fingerprint。")
     await add("herdr_answer", Answer, "按指纹回答审批、取消或发送原始按键。回答后默认继续监听。")
