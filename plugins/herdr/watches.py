@@ -48,6 +48,7 @@ class AgentWatch:
     state: Literal["watching", "settled", "delivered", "cancelled"] = "watching"
     outcome_status: JobStatus | None = None
     outcome_detail: str = ""
+    answered_question_id: str = ""
     answering: bool = False
     following: bool = False
 
@@ -88,7 +89,9 @@ class AgentWatch:
         else:
             self.pending_since_ms = self.pending_status = None
         if status == "blocked":
-            if not self.answering or self.seen_seq_advance:
+            question_id = pane.get("question_id")
+            changed = self.answered_question_id and question_id and question_id != self.answered_question_id
+            if not self.answering or self.seen_seq_advance or changed:
                 detail = (
                     f"waiting_for_input: {blocker_question} — 用 herdr_read 查看当前问题和指纹，再用 herdr_answer 回答"
                     if blocker_question
@@ -264,6 +267,7 @@ class WatchManager:
             done_file_mtime_ms=mtime,
             settle_seconds=max(0, min(60, settle_seconds)),
             following=following,
+            answered_question_id=pane.get("question_id", "") if answering else "",
             answering=answering and pane.get("agent_status") == "blocked",
         )
         previous = self.active(w.machine_id, w.pane_id, session_id=session_id)
