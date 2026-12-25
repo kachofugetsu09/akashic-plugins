@@ -432,6 +432,7 @@ def build_launch_args(
     effort: str = "",
     permission: str = "",
     *,
+    speed: str = "",
     mcp_script_path: str = "",
 ) -> list[str]:
     """按 Harness 原生 CLI 语义构造透传在 `herdr agent start ... --` 之后的参数。"""
@@ -444,8 +445,10 @@ def build_launch_args(
     if k == "codex":
         if m:
             args.extend(["-m", m])
-        if eff in {"low", "medium", "high", "xhigh", "max", "ultra"}:
+        if eff in {"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"}:
             args.extend(["-c", f'model_reasoning_effort="{eff}"'])
+        if speed in ("default", "fast", "ultrafast"):
+            args.extend(["-c", f'service_tier="{speed}"'])
         if mcp_script_path.strip():
             args.extend([
                 "-c", 'mcp_servers.akashic.command="python3"',

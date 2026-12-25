@@ -8,6 +8,19 @@ PROBE_SOURCE = r'''
 import json, os, re, shutil, subprocess
 from pathlib import Path
 
+def _codex_speeds(model):
+    # CLI 配置名是 fast，模型目录里的服务标识是 priority。
+    tiers = model.get("service_tiers") or model.get("serviceTiers")
+    if not tiers:
+        tiers = model.get("additional_speed_tiers") or model.get("additionalSpeedTiers")
+    speeds = []
+    for tier in tiers if isinstance(tiers, list) else []:
+        name = tier.get("id") if isinstance(tier, dict) else tier
+        speed = "fast" if name == "priority" else name
+        if speed in ("fast", "ultrafast") and speed not in speeds:
+            speeds.append(speed)
+    return speeds
+
 def _read_codex_models_cache():
     codex_home = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
     cache_path = codex_home / "models_cache.json"
@@ -47,6 +60,7 @@ def _read_codex_models_cache():
             "note": desc[:80],
             "efforts": efforts,
             "default_effort": default_eff,
+            "speeds": _codex_speeds(m),
         })
     return models
 
@@ -117,6 +131,7 @@ def probe_catalog(kind):
                     "note": str(m.get("description") or "")[:80],
                     "efforts": [e["reasoningEffort"] for e in m.get("supportedReasoningEfforts", []) if isinstance(e, dict) and e.get("reasoningEffort")],
                     "default_effort": str(m.get("defaultReasoningEffort") or ""),
+                    "speeds": _codex_speeds(m),
                 }
                 for m in data if isinstance(m, dict) and m.get("model") and not m.get("hidden")
             ]

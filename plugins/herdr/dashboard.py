@@ -282,6 +282,7 @@ def register(app: FastAPI, context: DashboardContext) -> None:
                 agent_kind=str(payload.get("agent_kind") or "codex"),
                 model=str(payload.get("model") or ""),
                 effort=str(payload.get("effort") or ""),
+                speed=str(payload.get("speed") or ""),
                 permission=str(payload.get("permission") or ""),
                 title=str(payload.get("title") or ""),
                 prompt=str(payload.get("prompt") or ""),
