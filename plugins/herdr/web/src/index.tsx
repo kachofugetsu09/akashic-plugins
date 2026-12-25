@@ -194,7 +194,6 @@ function HerdrSpaceApp({
   const [approval, setApproval] = useState<BlockedApproval | null>(null);
   const [pendingModel, setPendingModel] = useState<PendingModelSwitch | null>(null);
   const [pendingPermission, setPendingPermission] = useState<string | null>(null);
-  const [switchingPermission, setSwitchingPermission] = useState(false);
   const [catalogMap, setCatalogMap] = useState<Record<string, ModelCatalog>>({});
   const [catalogGeneration, setCatalogGeneration] = useState(0);
   const forceCatalogRefreshRef = useRef(false);
@@ -228,9 +227,8 @@ function HerdrSpaceApp({
       });
     };
   }, []);
-  const [paneModels, setPaneModels] = useState<Record<string, { model: string; effort: string }>>({});
   const [paneSettings, setPaneSettings] = useState<Record<string, SessionSettings>>({});
-  const [switchingModel, setSwitchingModel] = useState(false);
+  const [changes, setChanges] = useState<Record<string, "model" | "permission">>({});
   const [workbenchLayoutsByKey, setWorkbenchLayoutsByKey] = useState<Record<string, WorkbenchLayout>>({});
   const [workbenchNarrow, setWorkbenchNarrow] = useState(false);
   const [designAttention, setDesignAttention] = useState(false);
@@ -1103,7 +1101,7 @@ function HerdrSpaceApp({
         const key = `${res.machine_id}/${res.pane_id}`;
         const id = `herdr:${key}`;
         if (chosenModel) {
-          setPaneModels((previous) => ({ ...previous, [key]: { model: chosenModel, effort: effectiveEffort } }));
+          setPaneSettings((previous) => ({ ...previous, [key]: { model: chosenModel, effort: effectiveEffort } }));
         }
         if (!activeRef.current) {
           setOptimistic((prev) => (prev?.target === surfaceId ? { ...prev, target: id } : prev));
@@ -1184,7 +1182,7 @@ function HerdrSpaceApp({
     : Boolean(machine?.online) && (!catalog || catalog.state === "ready" || catalog.state === "unsupported");
 
   const currentSettings = selectedKey ? paneSettings[selectedKey] : undefined;
-  const currentPaneModel = selectedKey ? paneModels[selectedKey] : undefined;
+  const changing = selectedKey ? changes[selectedKey] : undefined;
   const sessionTitle = activeMeta
     ? (() => {
         const raw = (activeMeta.session.title || "").trim();
@@ -1410,6 +1408,15 @@ function HerdrSpaceApp({
     [],
   );
 
+  // 请求完成时用户可能已切到其他会话，只解除发起请求的窗格。
+  const finishChange = useCallback((key: string) => {
+    setChanges((prev) => {
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+  }, []);
+
   const toolsSlot = useMemo(
     () =>
       active ? (
@@ -1418,20 +1425,19 @@ function HerdrSpaceApp({
           catalog={catalog}
           harness={activeHarness}
           runner={activeMeta?.session.agent || ""}
-          model={currentPaneModel?.model || activeMeta?.session.model || ""}
-          effort={currentPaneModel?.effort || activeMeta?.session.effort || ""}
+          model={currentSettings?.model || activeMeta?.session.model || ""}
+          effort={currentSettings?.effort || activeMeta?.session.effort || ""}
           settings={currentSettings}
           permission={activeMeta?.session.permission || currentSettings?.permission}
           pendingModel={pendingModel ?? activeMeta?.session.pending_model}
           pendingPermission={pendingPermission ?? activeMeta?.session.pending_permission}
           running={isRunning}
           online={Boolean(activeMeta?.machine.online)}
-          switching={switchingModel}
-          switchingPermission={switchingPermission}
+          switching={Boolean(changing)}
           refresh={triggerCatalogRefresh}
           apply={async (model, effort) => {
             const reqKey = `${active.machineId}/${active.paneId}`;
-            setSwitchingModel(true);
+            setChanges((prev) => ({ ...prev, [reqKey]: "model" }));
             setActionErr("");
             try {
               const result = await api.setSessionModel(active.machineId, active.paneId, model, effort);
@@ -1439,7 +1445,6 @@ function HerdrSpaceApp({
                 if (activeKeyRef.current === reqKey) setPendingModel({ model: result.model, effort: result.effort });
               } else {
                 if (activeKeyRef.current === reqKey) setPendingModel(null);
-                setPaneModels((previous) => ({ ...previous, [reqKey]: { model: result.model, effort: result.effort } }));
                 setPaneSettings((previous) => ({
                   ...previous,
                   [reqKey]: { ...previous[reqKey], model: result.model, effort: result.effort },
@@ -1448,12 +1453,12 @@ function HerdrSpaceApp({
             } catch (e) {
               if (activeKeyRef.current === reqKey) setActionErr(e instanceof Error ? e.message : String(e));
             } finally {
-              if (activeKeyRef.current === reqKey) setSwitchingModel(false);
+              finishChange(reqKey);
             }
           }}
           onChangePermission={async (mode) => {
             const reqKey = `${active.machineId}/${active.paneId}`;
-            setSwitchingPermission(true);
+            setChanges((prev) => ({ ...prev, [reqKey]: "permission" }));
             setActionErr("");
             try {
               const res = await api.setPermissionMode(active.machineId, active.paneId, mode);
@@ -1470,7 +1475,7 @@ function HerdrSpaceApp({
             } catch (e) {
               if (activeKeyRef.current === reqKey) setActionErr(e instanceof Error ? e.message : String(e));
             } finally {
-              if (activeKeyRef.current === reqKey) setSwitchingPermission(false);
+              finishChange(reqKey);
             }
           }}
           onCompact={async () => {
@@ -1499,8 +1504,9 @@ function HerdrSpaceApp({
       activeMeta,
       api,
       catalog,
-      currentPaneModel,
+      changing,
       currentSettings,
+      finishChange,
       fleet,
       handleOpenMachines,
       isRunning,
@@ -1510,8 +1516,6 @@ function HerdrSpaceApp({
       pollChat,
       selection,
       surfaceId,
-      switchingModel,
-      switchingPermission,
       triggerCatalogRefresh,
     ],
   );
@@ -1575,9 +1579,9 @@ function HerdrSpaceApp({
   const surfaceSubtitle = activeMeta
     ? `${activeMeta.machine.label} / ${activeMeta.project.label}${activeMeta.project.branch ? ` (${activeMeta.project.branch})` : ""}`
     : undefined;
-  const surfaceSendProblem = switchingModel
+  const surfaceSendProblem = changing === "model"
     ? "正在切换模型，请稍候…"
-    : switchingPermission
+    : changing === "permission"
       ? "正在应用审批模式，请稍候…"
       : machine && !machine.online
         ? "机器未连接"
@@ -1598,8 +1602,7 @@ function HerdrSpaceApp({
         : "正在等待结构化消息…"
     : undefined;
   const surfaceCanSend =
-    !switchingModel &&
-    !switchingPermission &&
+    !changing &&
     (active ? machineOnline && !(paneStatus === "blocked" && Boolean(approval)) && readState !== "unavailable" : canStart);
 
   const surfaceState = useMemo<ConversationSurfaceState>(

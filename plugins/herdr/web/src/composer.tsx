@@ -818,7 +818,6 @@ export function HerdrPaneModel({
   running,
   online,
   switching,
-  switchingPermission,
   refresh,
   apply,
   onChangePermission,
@@ -836,7 +835,6 @@ export function HerdrPaneModel({
   running: boolean;
   online: boolean;
   switching: boolean;
-  switchingPermission?: boolean;
   refresh(): void;
   apply(model: string, effort: string): Promise<void>;
   onChangePermission?: (mode: string) => Promise<void>;
@@ -884,7 +882,7 @@ export function HerdrPaneModel({
               value={permission || settings?.permission}
               pendingValue={pendingPermission}
               running={running}
-              disabled={!online || switchingPermission}
+              disabled={!online || switching}
               onSelect={(mode) => void onChangePermission(mode)}
             />
           ) : null}
@@ -909,7 +907,7 @@ export function HerdrPaneModel({
             value={permission || settings?.permission}
             pendingValue={pendingPermission}
             running={running}
-            disabled={!online || switchingPermission}
+            disabled={!online || switching}
             onSelect={(mode) => void onChangePermission(mode)}
           />
         ) : null}
