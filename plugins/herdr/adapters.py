@@ -522,9 +522,14 @@ def _agy_app_roots() -> list[Path]:
 _AGY_ISO_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.(\d+))?(.*)$")
 
 
-def _pane_id_matches_env(want_pane: str, env_raw: bytes) -> bool:
+def _pane_id_matches_env(want_pane: str, env_raw: bytes, herdr_session: str = "") -> bool:
     """精确匹配 HERDR_PANE_ID 或 HC_TERMINAL_ID（兼容 Herdr.app 的 hc:<id> 命名，对齐 Alma pJr）。"""
-    for item in env_raw.split(b"\x00"):
+    entries = env_raw.split(b"\x00")
+    if herdr_session and not want_pane.startswith("hc:"):
+        session = next((v[14:] for v in entries if v.startswith(b"HERDR_SESSION=")), b"default")
+        if session != herdr_session.encode():
+            return False
+    for item in entries:
         if item.startswith(b"HERDR_PANE_ID="):
             if item[14:].decode("utf-8", errors="ignore").strip() == want_pane:
                 return True
@@ -535,7 +540,7 @@ def _pane_id_matches_env(want_pane: str, env_raw: bytes) -> bool:
     return False
 
 
-def _scan_proc_for_pane(agent: str, pane_id: str, _cwd: str = "") -> tuple[str | None, bool]:
+def _scan_proc_for_pane(agent: str, pane_id: str, herdr_session: str = "") -> tuple[str | None, bool]:
     """扫描 /proc 精确匹配属于该 pane 的活进程及其打开的会话文件（对齐 Alma fJt，不做 cwd 串台回退）。
 
     返回 `(matched_value, pane_seen)`：
@@ -566,7 +571,7 @@ def _scan_proc_for_pane(agent: str, pane_id: str, _cwd: str = "") -> tuple[str |
             env_raw = (pdir / "environ").read_bytes()
         except OSError:
             continue
-        if not _pane_id_matches_env(want_pane, env_raw):
+        if not _pane_id_matches_env(want_pane, env_raw, herdr_session):
             continue
         pane_seen = True
         fd_dir = pdir / "fd"
@@ -822,11 +827,12 @@ def locate_local_transcript(
     pane_id: str = "",
     terminal_title: str = "",
     *,
+    herdr_session: str = "",
     since_ms: float = 0.0,
     excluded_ids: set[str] | frozenset[str] | None = None,
     has_cwd_rival: bool = False,
 ) -> Path | None:
-    """将 pane.agent_session 映射到本机落盘 Transcript 文件，缺失时按终端标题、/proc 与时间窗回退发现（对齐 Alma jGe/zP）。"""
+    """将 pane.agent_session 映射到本机落盘 Transcript 文件，缺失时依次检查进程、终端标题和时间窗。"""
     if kind == "path" and value:
         p = Path(value).expanduser()
         return p if p.is_file() else None
@@ -835,7 +841,7 @@ def locate_local_transcript(
     if a == "agy":
         conv_id = value.strip().lower() if value and _SESSION_ID_RE.match(value) else ""
         if not conv_id:
-            proc_hit, pane_seen = _scan_proc_for_pane("agy", pane_id)
+            proc_hit, pane_seen = _scan_proc_for_pane("agy", pane_id, herdr_session)
             if proc_hit and _SESSION_ID_RE.match(proc_hit):
                 conv_id = proc_hit.lower()
             elif pane_seen:
@@ -852,18 +858,20 @@ def locate_local_transcript(
         return None
     if a == "codex":
         if not value or not _SESSION_ID_RE.match(value):
-            # 优先用 Herdr 上报的终端标题精确匹配 ~/.codex/session_index.jsonl（支持 TUI /resume 恢复任意历史会话）
+            # 不同终端可以有完全相同的首条提示。打开的 rollout 比标题更可靠。
+            proc_hit, pane_seen = _scan_proc_for_pane("codex", pane_id, herdr_session)
+            if proc_hit and Path(proc_hit).is_file():
+                return Path(proc_hit)
+            if pane_seen and has_cwd_rival:
+                return None  # 新进程尚未写入，标题可能仍属于同目录的另一个会话。
             cleaned_tt = clean_terminal_title(terminal_title)
             if cleaned_tt:
                 id_by_name, _ = _codex_session_index()
                 matched_id = id_by_name.get(cleaned_tt.lower())
-                if matched_id:
+                if matched_id and matched_id not in (excluded_ids or ()):
                     hit = locate_local_transcript("codex", "id", matched_id, cwd)
                     if hit:
                         return hit
-            proc_hit, pane_seen = _scan_proc_for_pane("codex", pane_id)
-            if proc_hit and Path(proc_hit).is_file():
-                return Path(proc_hit)
             if pane_seen:
                 return None
             if has_cwd_rival:

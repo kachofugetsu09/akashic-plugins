@@ -746,6 +746,7 @@ class HerdrService:
                             str(agent_sess.get("value") or "") if agent_sess else "",
                             sess_cwd,
                             pane_id=pid,
+                            herdr_session=cfg.session,
                             terminal_title=str(sess.get("terminal_title") or ""),
                             since_ms=since_ms,
                             excluded_ids=excluded_ids,
@@ -1133,6 +1134,7 @@ class HerdrService:
                 str((agent_sess or {}).get("value") or ""),
                 str(pane.get("cwd") or snap_pane.get("cwd") or ""),
                 pane_id=pane_id,
+                herdr_session=cfg.session,
                 terminal_title=str(pane.get("terminal_title") or snap_pane.get("terminal_title") or ""),
             )
             if path:
@@ -1465,7 +1467,7 @@ class HerdrService:
                         ag, kind, val, cwd, pane_id=pane_id, terminal_title=term_title
                     )
                 else:
-                    local_p = locate_local_transcript(ag, kind, val, cwd, pane_id=pane_id, terminal_title=term_title)
+                    local_p = locate_local_transcript(ag, kind, val, cwd, pane_id=pane_id, terminal_title=term_title, herdr_session=client.machine.session)
                     transcript_path = str(local_p) if local_p else None
                 if transcript_path:
                     self._transcript_cache[cache_key] = transcript_path
@@ -1502,6 +1504,7 @@ class HerdrService:
                             val,
                             cwd,
                             pane_id=pane_id,
+                            herdr_session=client.machine.session,
                             terminal_title=term_title,
                             since_ms=since_ms,
                             excluded_ids=excluded_ids,
@@ -2119,6 +2122,7 @@ class HerdrService:
                             str((agent_sess or {}).get("value") or ""),
                             sess_cwd,
                             pane_id=pid,
+                            herdr_session=self._client_for(mid).machine.session,
                             terminal_title=str(sess.get("terminal_title") or ""),
                             since_ms=since_ms,
                             excluded_ids=excluded_ids,

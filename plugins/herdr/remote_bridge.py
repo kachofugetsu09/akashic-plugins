@@ -360,7 +360,12 @@ _AGY_ISO_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.(\d+)
 _CODEX_ROLLOUT_ID_RE = re.compile(r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?=\.jsonl$)")
 
 def _pane_matches_env(want, env_raw):
-    for item in env_raw.split(b"\x00"):
+    entries = env_raw.split(b"\x00")
+    if SESSION and not want.startswith("hc:"):
+        session = next((v[14:] for v in entries if v.startswith(b"HERDR_SESSION=")), b"default")
+        if session != SESSION.encode():
+            return False
+    for item in entries:
         if item.startswith(b"HERDR_PANE_ID="):
             if item[14:].decode("utf-8", errors="ignore").strip() == want:
                 return True
@@ -613,14 +618,16 @@ def locate_transcript(agent, kind, value, cwd, pane_id="", terminal_title="", si
         return None
     if agent == "codex":
         if not value:
+            proc_hit, pane_seen = _scan_proc("codex", pane_id)
+            if proc_hit and Path(proc_hit).is_file():
+                return proc_hit
+            if pane_seen and has_cwd_rival:
+                return None
             cleaned_tt = _clean_term_title(terminal_title)
             if cleaned_tt:
                 title_hit = _locate_codex_by_title(cleaned_tt, cwd=cwd, excluded_ids=excluded_ids)
                 if title_hit:
                     return title_hit
-            proc_hit, pane_seen = _scan_proc("codex", pane_id)
-            if proc_hit and Path(proc_hit).is_file():
-                return proc_hit
             if pane_seen or has_cwd_rival:
                 return None
             if cwd:
