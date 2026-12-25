@@ -40,8 +40,8 @@ async def test_agy_restart_rechecks_mode_even_with_hook_metadata(tmp_path: Path)
             {"id": "other", "permission": "auto"},
         ]),
     )
-    await svc._sample_agy_mode(client, pane)
-    await svc._sample_agy_mode(client, pane)
+    await svc._sample_foreground(client, pane)
+    await svc._sample_foreground(client, pane)
     assert svc._pane_settings["local/p"]["permission"] == "accept_edits"
     with patch.object(svc, "_client_for", return_value=client):
         live = await svc._fetch_live_pane("local", "p")

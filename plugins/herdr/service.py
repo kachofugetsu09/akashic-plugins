@@ -512,22 +512,30 @@ class HerdrService:
             self._broadcast_requested.discard(machine_id)
             return await self._refresh_once(machine_id, notify)
 
-    async def _sample_agy_mode(self, client: LocalHerdrClient | RemoteHerdrClient, pane: dict[str, Any]) -> None:
-        """同步外部启动或手动切换的 Agy 模式。普通快照限频，实际重启前另作实时确认。"""
+    async def _sample_foreground(self, client: LocalHerdrClient | RemoteHerdrClient, pane: dict[str, Any]) -> None:
+        """从目标机器的前台进程补齐 Claude 会话 ID 或采样 Agy 模式。"""
         key = pane["id"]
-        terminal = pane["terminal_id"]
-        sampled_terminal, last = self._agy_mode_sample.get(key, ("", 0.0))
-        now = time.monotonic()
-        if terminal == sampled_terminal and now - last < 10:
+        agent = pane["agent"]
+        expected = (pane.get("agent_session") or {}).get("value")
+        if agent == "claude" and expected:
             return
-        self._agy_mode_sample[key] = (terminal, now)
+        if agent == "agy":
+            terminal = pane["terminal_id"]
+            sampled_terminal, last = self._agy_mode_sample.get(key, ("", 0.0))
+            now = time.monotonic()
+            if terminal == sampled_terminal and now - last < 10:
+                return
+            self._agy_mode_sample[key] = (terminal, now)
         try:
             async with asyncio.timeout(1):
-                profile = await client.foreground_profile(pane["pane_id"], "agy")
+                profile = await client.foreground_profile(pane["pane_id"], agent)
         except (HerdrError, OSError, TimeoutError):
-            logger.debug("无法读取 Agy 前台模式 %s", key, exc_info=True)
+            logger.debug("无法读取前台进程 %s", key, exc_info=True)
             return
-        expected = (pane.get("agent_session") or {}).get("value")
+        if agent == "claude":
+            if profile.get("id"):
+                pane["agent_session"] = {"agent": "claude", "kind": "id", "value": profile["id"]}
+            return
         if profile.get("permission") and (not expected or expected == profile.get("id")):
             settings = self._pane_settings.setdefault(key, {})
             settings["permission"] = normalize_permission_mode("agy", profile["permission"])
@@ -563,9 +571,9 @@ class HerdrService:
         # 刷新快照时保留已确认设置，并对落定窗格调度非破坏性排队切换排空
         if snap.get("online"):
             await asyncio.gather(*(
-                self._sample_agy_mode(client, pane)
+                self._sample_foreground(client, pane)
                 for project in snap["projects"] for pane in project["sessions"]
-                if pane["agent"] == "agy" and not pane["exited"] and not pane["launch_pending"]
+                if pane["agent"] in ("agy", "claude") and not pane["exited"] and not pane["launch_pending"]
             ))
             if (
                 (self._visual_renderer is not None or self._design_bridge is not None)
