@@ -259,13 +259,17 @@ async def test_read(fleet: Fleet, monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
 async def test_answer(fleet: Fleet, monkeypatch: pytest.MonkeyPatch) -> None:
     await fleet.register()
     kwargs: dict[str, Any]
-    for kwargs in ({}, {"keys": []}, {"keys": ["enter"], "option": 1}, {"cancel": True, "text": "a"}):
+    for kwargs in (
+        {}, {"keys": []}, {"keys": ["enter"], "option": 1}, {"cancel": True, "text": "a"},
+        {"options": [1]}, {"options": [True], "expected_fingerprint": "abc"},
+        {"options": [1], "option": 2, "expected_fingerprint": "abc"},
+    ):
         await fleet.call("answer", fail=True, pane_id="p", **kwargs)
     fleet.agent["agent_status"] = "blocked"
     answer = AsyncMock()
     monkeypatch.setattr(fleet.svc, "answer_blocked", answer)
     fields: dict[str, Any]
-    for fields in ({"option": 1}, {"text": "custom"}, {"cancel": True}):
+    for fields in ({"option": 1}, {"options": [1, 3]}, {"text": "custom"}, {"cancel": True}):
         receipt = await fleet.call("answer", pane_id="p", expected_fingerprint="abc", **fields)
         assert receipt["watching"] == ("cancel" not in fields)
         assert receipt["status"] == "blocked" and receipt["approval"]["fingerprint"]

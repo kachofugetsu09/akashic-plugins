@@ -19,7 +19,8 @@ _WORKING_RE = re.compile(
 _GENERIC_IDLE_RE = re.compile(r"(?m)^\s*(?:[>❯›]\s*$|>\s*Try\s+\")")
 _OPT_RE = re.compile(r"^\s*(?:([❯›>▸])\s*)?(\d+)[.)]\s+(.+?)\s*$")
 _CURSOR_OPT_RE = re.compile(r"^(\s*)([❯›>▸])\s+(.+?)\s*$")
-_CHECK_RE = re.compile(r"^\[([ xX✓])\]\s*(.*)$")
+_CHECK_RE = re.compile(r"^\[([ xX✓✔☒])\]\s*(.*)$")
+_SUBMIT_RE = re.compile(r"^\s*([❯›>▸])?\s*(Submit|Next)(?:\s{3,}.*)?$")
 _BOX_ONLY_RE = re.compile(r"^[\s─━═╭╮╰╯│┃┌┐└┘├┤┬┴┼]+$")
 _HINT_RE = re.compile(r"(?:\benter\b|\besc\b|confirm|select|cancel|↑|↓|space)", re.IGNORECASE)
 _NAV_HINT_RE = re.compile(r"(?:↑\s*/\s*↓|navigate|↑.*↓|↓.*↑)", re.IGNORECASE)
@@ -65,14 +66,14 @@ def _annotate_prompt_safety(prompt: dict[str, Any]) -> dict[str, Any]:
         o["blocked_by_danger"] = bool(dangerous and o["is_always"])
         o["allows_text"] = bool(_CUSTOM_INPUT_RE.search(lbl))
     prompt["options"] = opts
-    prompt["fingerprint"] = prompt_fingerprint(prompt["question"], opts, context=prompt["context"])
+    prompt["fingerprint"] = prompt_fingerprint(prompt["question"], opts, context=prompt["context"], submit=prompt.get("submit"))
     return prompt
 
 
-def prompt_fingerprint(question: str, options: list[dict[str, Any]], *, context: str = "") -> str:
+def prompt_fingerprint(question: str, options: list[dict[str, Any]], *, context: str = "", submit: str | None = None) -> str:
     """命令、选项和已选内容属于题目本身。光标可移动，答复时按现场位置计算。"""
     rows = [(o["number"], o["label"], o.get("checked")) for o in options]
-    raw = json.dumps([context, question, rows], ensure_ascii=False)
+    raw = json.dumps([context, question, rows, submit], ensure_ascii=False)
     return hashlib.sha1(raw.encode("utf-8", errors="replace")).hexdigest()[:16]
 
 
@@ -228,6 +229,10 @@ def parse_blocked_screen(visible_text: str) -> dict[str, Any] | None:
     start_idx = 0
 
     for idx, line in enumerate(tail):
+        if best and (closing := _SUBMIT_RE.match(line)) and any(o["checked"] is not None for o in opts):
+            # Claude 的 Submit/Next 是独立的光标行，后面的聊天入口不参与勾选。
+            best.update(submit=closing[2], on_submit=bool(closing[1]), end=idx)
+            break
         m = _OPT_RE.match(line)
         if not m:
             continue
@@ -258,13 +263,16 @@ def parse_blocked_screen(visible_text: str) -> dict[str, Any] | None:
         hints = next((ln.strip() for ln in tail[best["end"] + 1 :] if _HINT_RE.search(ln)), "")
         has_cursor = any(o["selected"] for o in best["options"])
         # 防止把普通对话里的编号清单误判为交互审批卡：至少具备光标、按键提示或明确询问语境。
-        if has_cursor or hints or _QUESTION_CUE_RE.search(question):
-            cursor = next((i for i, o in enumerate(best["options"]) if o["selected"]), 0)
+        if has_cursor or hints or best.get("submit") or _QUESTION_CUE_RE.search(question):
+            cursor = next((i for i, o in enumerate(best["options"]) if o["selected"]), None)
+            if best.get("on_submit"):
+                cursor = len(best["options"])
             return _annotate_prompt_safety({
                 "kind": "choices",
                 "question": question,
                 "context": context,
                 "options": best["options"],
+                "submit": best.get("submit"),
                 "hints": hints,
                 "cursor": cursor,
             })
@@ -365,6 +373,44 @@ def detect_missed_blocker(visible_text: str, *, allow_generic: bool = False) -> 
     return None
 
 
+def multiselect_keys(prompt: dict[str, Any], numbers: list[int]) -> tuple[list[str], str, int]:
+    """按目标勾选集合计算差异，返回提交前须核对的屏幕指纹和光标行。"""
+    if not prompt.get("multi_select") or not numbers or len(numbers) != len(set(numbers)):
+        raise ValueError("请为多选题提供不重复的最终选项编号")
+    options: list[dict[str, Any]] = prompt["options"]
+    choices = {o["number"] for o in options if o["checked"] is not None and not o.get("allows_text") and not o.get("blocked_by_danger")}
+    if not set(numbers) <= choices:
+        raise ValueError("多选仅支持可勾选的普通选项，请核对编号")
+    cursor = prompt["cursor"]
+    if cursor is None:
+        raise ValueError("无法确定多选题光标，请打开终端核对")
+    submit = prompt.get("submit")
+    hints = prompt["hints"].lower()
+    if not submit and not ("space toggle" in hints and "enter submit" in hints):
+        raise ValueError("无法确认勾选与提交按键，请打开终端核对")
+
+    # 1. Agy 用空格切换，Claude 用回车切换。只翻转有差异的复选框。
+    keys: list[str] = []
+    expected = [o.copy() for o in options]
+    for i, opt in enumerate(expected):
+        if opt["checked"] is None or opt["checked"] == (opt["number"] in numbers):
+            continue
+        if opt["number"] not in choices:
+            raise ValueError("题目包含已填写的自定义内容或锁定项，请打开终端核对")
+        keys.extend(["down" if i > cursor else "up"] * abs(i - cursor))
+        keys.append("enter" if submit else "space")
+        opt["checked"] = not opt["checked"]
+        cursor = i
+
+    # 2. Claude 要移到提交行。Agy 需要避开 Write-in 输入行。
+    target = len(options) if submit else cursor
+    if not submit and options[cursor]["checked"] is None:
+        target = numbers[0] - 1
+    keys.extend(["down" if target > cursor else "up"] * abs(target - cursor))
+    fp = prompt_fingerprint(prompt["question"], expected, context=prompt["context"], submit=submit)
+    return keys, fp, target
+
+
 def build_answer_steps(
     prompt: dict[str, Any],
     *,
@@ -389,6 +435,8 @@ def build_answer_steps(
     if options[option - 1].get("blocked_by_danger"):
         raise ValueError("该高风险命令不允许选择始终放行，请核对后单次确认或拒绝")
 
+    if prompt.get("multi_select") and text is None:
+        raise ValueError("多选题请使用 options 提交完整选择")
     cursor = int(prompt.get("cursor") or 0)
     target_idx = option - 1
     steps: list[dict[str, Any]] = []

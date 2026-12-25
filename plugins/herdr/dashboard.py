@@ -580,12 +580,16 @@ def register(app: FastAPI, context: DashboardContext) -> None:
                 opt = int(raw_opt)
             raw_text = payload.get("text")
             txt = str(raw_text) if isinstance(raw_text, str) else None
+            selected: list[int] | None = payload.get("options")
+            if selected is not None and (not isinstance(selected, list) or any(type(i) is not int for i in selected)):
+                raise HerdrError("bad_answer", "options 必须为选项编号列表")
             return await svc().answer_blocked(
                 str(payload.get("machine_id") or "local"),
                 str(payload.get("pane_id") or ""),
                 option=opt,
+                options=selected,
                 text=txt,
-                cancel=bool(payload.get("cancel", False)),
+                cancel=_parse_bool(payload.get("cancel"), field="cancel"),
                 expected_fingerprint=str(payload.get("expected_fingerprint") or ""),
             )
         except Exception as exc:

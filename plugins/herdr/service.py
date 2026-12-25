@@ -39,6 +39,7 @@ from .blocked import (
     detect_missed_blocker,
     has_empty_composer,
     is_startup_waiting_screen,
+    multiselect_keys,
     parse_blocked_screen,
     raw_fallback_prompt,
 )
@@ -1687,12 +1688,31 @@ class HerdrService:
             "pending_permission": pending_perm,
         }
 
+    async def _select_checkboxes(
+        self, client: LocalHerdrClient | RemoteHerdrClient, pane_id: str, prompt: dict[str, Any], numbers: list[int],
+    ) -> None:
+        """只在终端显示预期选择后才允许提交。若中途换题，绝不向新题发回车。"""
+        keys, fingerprint, cursor = multiselect_keys(prompt, numbers)
+        if not keys:
+            return
+        _ = await client.call("pane.send_keys", {"pane_id": pane_id, "keys": keys}, timeout=5.0)
+        deadline = time.monotonic() + 2.0
+        while True:
+            vis = await client.call("pane.read", {"pane_id": pane_id, "source": "visible", "format": "text"}, timeout=4.0)
+            current = parse_blocked_screen(vis["read"]["text"])
+            if current and current["fingerprint"] == fingerprint and current["cursor"] == cursor:
+                return
+            if not current or current["question"] != prompt["question"] or time.monotonic() >= deadline:
+                raise HerdrError("stale_prompt", "无法确认勾选结果，未发送提交键，请刷新核对")
+            await asyncio.sleep(0.08)
+
     async def answer_blocked(
         self,
         machine_id: str,
         pane_id: str,
         *,
         option: int | None = None,
+        options: list[int] | None = None,
         text: str | None = None,
         cancel: bool = False,
         expected_fingerprint: str = "",
@@ -1704,6 +1724,11 @@ class HerdrService:
             vis = await client.call("pane.read", {"pane_id": pane_id, "source": "visible", "format": "text"}, timeout=4.0)
             vis_text = str((vis.get("read") or {}).get("text") or "")
             prompt = parse_blocked_screen(vis_text)
+            if options is not None:
+                if option is not None or text is not None or cancel or not expected_fingerprint:
+                    raise HerdrError("bad_answer", "提交 options 需要题目指纹，不能混用单选、文本或取消")
+                if not prompt:
+                    raise HerdrError("stale_prompt", "多选题已消失，请刷新核对")
             if not prompt:
                 screen_state = classify_visible_screen(vis_text)
                 if screen_state in ("working", "idle"):
@@ -1730,7 +1755,11 @@ class HerdrService:
                     if len(custom) == 1:
                         option = custom[0]
                 try:
-                    steps = build_answer_steps(prompt, option=option, text=text, cancel=cancel)
+                    if options is not None:
+                        await self._select_checkboxes(client, pane_id, prompt, options)
+                        steps = [{"keys": ["enter"]}]
+                    else:
+                        steps = build_answer_steps(prompt, option=option, text=text, cancel=cancel)
                 except ValueError as exc:
                     raise HerdrError("bad_answer", str(exc)) from exc
 

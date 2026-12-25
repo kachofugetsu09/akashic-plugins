@@ -178,6 +178,7 @@ async def register_operations(ctx: Context, service: HerdrService) -> None:
             operation_id="herdr.answer", path=("herdr", "answer"), summary="响应 blocked 状态的交互审批卡片",
             options=(
                 m_opt, p_opt, OptionSpec("option", "选项编号（1-based）", "int"),
+                OptionSpec("options", "多选题最终勾选的编号，以逗号分隔，需附题目指纹"),
                 OptionSpec("text", "补充文本", default=""), OptionSpec("cancel", "是否取消", "bool", default=False),
                 OptionSpec("expected_fingerprint", "审批问题指纹（防止过期误确认）", default=""),
             ),
@@ -187,6 +188,7 @@ async def register_operations(ctx: Context, service: HerdrService) -> None:
                 lambda r: service.answer_blocked(
                     _opt_str(r, "machine_id", "local"), _opt_str(r, "pane_id"),
                     option=_opt_maybe_int(r, "option"),
+                    options=[int(n) for n in _opt_str(r, "options").split(",")] if _opt_str(r, "options") else None,
                     text=_opt_str(r, "text") or None, cancel=_opt_bool(r, "cancel"),
                     expected_fingerprint=_opt_str(r, "expected_fingerprint"),
                 ),
