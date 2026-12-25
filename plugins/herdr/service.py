@@ -190,6 +190,7 @@ class HerdrService:
         return {
             "visuals": self._visual_renderer is not None,
             "design": self._design_bridge is not None,
+            "codex_speed_switch": True,
         }
 
     def _client_for(self, machine_id: str) -> LocalHerdrClient | RemoteHerdrClient:
