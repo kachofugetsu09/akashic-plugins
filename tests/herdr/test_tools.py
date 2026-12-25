@@ -249,3 +249,35 @@ async def test_model_discovery_preserves_target_capabilities_and_failure(fleet: 
     assert (await fleet.call("models", agent_kind="codex", refresh=True))["state"] == "login_required"
     fleet.client.call.assert_not_awaited()
     assert not fleet.jobs
+
+
+@pytest.mark.asyncio
+async def test_configure_never_queues_or_silently_restarts(fleet: Fleet, monkeypatch: pytest.MonkeyPatch) -> None:
+    await fleet.register()
+    switch = AsyncMock(return_value={"model": "sol", "effort": "high"})
+    restart = AsyncMock(return_value={"ok": True, "speed": "fast"})
+    monkeypatch.setattr(fleet.svc, "set_session_model", switch)
+    monkeypatch.setattr(fleet.svc, "restart_session", restart)
+    await fleet.call("configure", pane_id="p", agent_kind="codex", speed="fast", fail=True)
+    await fleet.call("configure", pane_id="p", agent_kind="agy", model="hydrogen", fail=True)
+    await fleet.call("configure", pane_id="p", agent_kind="codex", model="sol", speed="fast", allow_restart=True, fail=True)
+    switch.assert_not_awaited()
+    restart.assert_not_awaited()
+    await fleet.call("configure", pane_id="p", agent_kind="codex", effort="high")
+    switch.assert_awaited_once_with("local", "p", "", "high", queue_if_busy=False, expected_agent="codex")
+    await fleet.call("configure", pane_id="p", agent_kind="codex", speed="fast", allow_restart=True)
+    restart.assert_awaited_once_with("local", "p", speed="fast")
+    assert not fleet.jobs
+
+
+@pytest.mark.asyncio
+async def test_configure_rechecks_agent_and_busy_state_inside_pane_lock(fleet: Fleet, monkeypatch: pytest.MonkeyPatch) -> None:
+    await fleet.register()
+    pane = {"agent": "agy", "agent_status": "idle"}
+    monkeypatch.setattr(fleet.svc, "_fetch_live_pane", AsyncMock(return_value=pane))
+    for agent, status, code in [("agy", "idle", "pane_changed"), ("codex", "working", "agent_busy"), ("codex", "done", "bad_request")]:
+        pane.update(agent=agent, agent_status=status)
+        result = await fleet.call("configure", pane_id="p", agent_kind="codex", effort="high", fail=True)
+        assert result["code"] == code
+    fleet.client.call.assert_not_awaited()
+    assert not fleet.svc._pending_model_switches
