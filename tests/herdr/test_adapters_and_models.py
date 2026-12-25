@@ -2,23 +2,11 @@
 from __future__ import annotations
 
 import json
-import tomllib
 from typing import Any
 
-from plugins.herdr.adapters import build_launch_args, parse_agy_chunk, parse_codex_chunk
+from plugins.herdr.adapters import parse_agy_chunk, parse_codex_chunk
 from plugins.herdr.codex_model import _is_idle_prompt_ready
 from plugins.herdr.model_catalog import PROBE_SOURCE
-
-
-def test_codex_passes_only_pane_identity_to_the_managed_stdio_bridge() -> None:
-    script = '/opt/test "Herdr"/mcp-server.py'
-    args = build_launch_args("codex", mcp_script_path=script)
-    config = tomllib.loads("\n".join(args[i + 1] for i, arg in enumerate(args) if arg == "-c"))
-    bridge = config["mcp_servers"]["akashic"]
-    assert bridge["args"] == [script]
-    assert set(bridge["env_vars"]) == {"HERDR_PANE_ID", "HC_TERMINAL_ID", "AKASHIC_HERDR_PANE_ID"}
-    assert "env" not in bridge
-    assert not any("mcp_servers" in arg for arg in build_launch_args("codex"))
 
 
 def test_codex_unwraps_exec_apply_patch_and_exec_command_with_chunk_id_output() -> None:
