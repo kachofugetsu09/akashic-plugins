@@ -13,6 +13,7 @@ from typing import Any, TypeGuard
 from urllib.parse import unquote, urlparse
 
 from .protocol import clean_terminal_title
+from .claude_meta import CLAUDE_PERMISSIONS, claude_record, claude_settings, read_claude_meta
 
 _SESSION_ID_RE = re.compile(r"^[0-9a-fA-F-]{6,80}$")
 _CODEX_ROLLOUT_ID_RE = re.compile(r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?=\.jsonl$)")
@@ -280,22 +281,7 @@ _PERMISSION_ALIASES: dict[str, dict[str, str]] = {
         "always-proceed": "bypass",
         "dangerously-skip-permissions": "bypass",
     },
-    "claude": {
-        "ask": "default",
-        "default": "default",
-        "accept_edits": "accept_edits",
-        "accept-edits": "accept_edits",
-        "acceptedits": "accept_edits",
-        "plan": "plan",
-        "auto": "auto",
-        "dontask": "dont_ask",
-        "dont_ask": "dont_ask",
-        "dont-ask": "dont_ask",
-        "bypass": "bypass",
-        "bypasspermissions": "bypass",
-        "bypass_permissions": "bypass",
-        "dangerously-skip-permissions": "bypass",
-    },
+    "claude": CLAUDE_PERMISSIONS,
     "opencode": {
         "ask": "default",
         "default": "default",
@@ -1818,15 +1804,14 @@ def parse_claude_chunk(
     emitted: set[str] = set()
     for line in raw.splitlines():
         if not any(key in line for key in (
-            b'"message"', b'"queued_command"', b'"local_command"', b'"informational"', b'"away_summary"',
+            b'"message"', b'"permissionMode"', b'"queued_command"', b'"local_command"', b'"informational"', b'"away_summary"',
         )):
             continue
-        try:
-            rec = json.loads(line.decode("utf-8", errors="replace"))
-        except json.JSONDecodeError:
+        rec = claude_record(line)
+        if not rec:
             continue
-        if not _is_json_object(rec) or rec.get("isMeta") or rec.get("isSidechain"):
-            continue
+        if settings is not None:
+            settings.update(claude_settings(rec))
         rtype = rec.get("type")
         uid = str(rec.get("uuid") or _hash_id("cl", line))
         ts = rec.get("timestamp")
@@ -1849,8 +1834,6 @@ def parse_claude_chunk(
                 continue
             content = attachment.get("prompt")
         elif rtype in ("user", "assistant") and _is_json_object(msg := rec.get("message")):
-            if settings is not None and rtype == "assistant" and isinstance(msg.get("model"), str) and msg["model"].strip():
-                settings["model"] = msg["model"].strip()
             content = msg.get("content")
         else:
             continue
@@ -2098,77 +2081,11 @@ def extract_session_meta(agent: str, path: Path) -> dict[str, str]:
     permission = ""
 
     if a == "claude":
-        custom = ""
-        summary = ""
-        first_user = ""
         try:
-            with path.open("rb") as f:
-                scanned = 0
-                max_scan = 8 * 1024 * 1024
-                for raw_line in f:
-                    scanned += len(raw_line)
-                    if scanned > max_scan and first_user:
-                        break
-                    if (
-                        b'"type":"user"' not in raw_line
-                        and b'"type": "user"' not in raw_line
-                        and b'"custom-title"' not in raw_line
-                        and b'"summary"' not in raw_line
-                        and b'"permissionMode"' not in raw_line
-                        and b'"type":"assistant"' not in raw_line
-                        and b'"type": "assistant"' not in raw_line
-                    ):
-                        continue
-                    try:
-                        rec = json.loads(raw_line.decode("utf-8", errors="replace"))
-                    except json.JSONDecodeError:
-                        continue
-                    rtype = rec.get("type")
-                    if isinstance(rec.get("permissionMode"), str) and rec["permissionMode"].strip():
-                        permission = normalize_permission_mode("claude", rec["permissionMode"], strict=False)
-                    if rtype == "custom-title" and isinstance(rec.get("customTitle"), str):
-                        custom = rec["customTitle"].strip()
-                    elif rtype == "summary" and isinstance(rec.get("summary"), str) and not summary:
-                        summary = rec["summary"].strip()
-                    elif rtype == "assistant" and not model:
-                        msg = rec.get("message")
-                        if isinstance(msg, dict) and isinstance(msg.get("model"), str) and msg["model"].strip():
-                            model = msg["model"].strip()
-                    elif rtype == "user" and not rec.get("isMeta") and not rec.get("isSidechain") and not first_user:
-                        msg = rec.get("message")
-                        content = msg.get("content") if isinstance(msg, dict) else None
-                        text = ""
-                        if isinstance(content, str):
-                            text = content
-                        elif isinstance(content, list):
-                            if any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
-                                continue
-                            text = " ".join(str(b.get("text") or "") for b in content if isinstance(b, dict) and b.get("type") == "text")
-                        cleaned = _clean_derived_title(text)
-                        if cleaned:
-                            first_user = cleaned
-                    if first_user and model and scanned > 128 * 1024:
-                        break
-                # 读尾段 32KB 捕获最新 custom-title、权限模式或模型切换
-                if st.st_size > scanned:
-                    f.seek(max(0, st.st_size - 32 * 1024))
-                    for raw_line in f.read(32 * 1024).splitlines()[1:]:
-                        if b'"custom-title"' not in raw_line and b'"model"' not in raw_line and b'"permissionMode"' not in raw_line:
-                            continue
-                        try:
-                            rec = json.loads(raw_line.decode("utf-8", errors="replace"))
-                        except json.JSONDecodeError:
-                            continue
-                        if isinstance(rec.get("permissionMode"), str) and rec["permissionMode"].strip():
-                            permission = normalize_permission_mode("claude", rec["permissionMode"], strict=False)
-                        if rec.get("type") == "custom-title" and isinstance(rec.get("customTitle"), str):
-                            custom = rec["customTitle"].strip()
-                        elif rec.get("type") == "assistant":
-                            msg = rec.get("message")
-                            if isinstance(msg, dict) and isinstance(msg.get("model"), str) and msg["model"].strip():
-                                model = msg["model"].strip()
+            custom, summary, first_user, meta = read_claude_meta(path, _clean_derived_title)
         except OSError:
             return {}
+        model, permission = meta.get("model", ""), meta.get("permission", "")
         title = _clean_derived_title(custom) or _clean_derived_title(summary) or first_user
     else:
         try:

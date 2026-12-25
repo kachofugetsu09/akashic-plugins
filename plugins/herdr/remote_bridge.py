@@ -690,6 +690,8 @@ _AGY_JSON_TITLE_CACHE = {}
 _CODEX_IDX_CACHE = {}
 _REMOTE_FILE_META_CACHE = {}
 
+''' + Path(__file__).with_name("claude_meta.py").read_text(encoding="utf-8") + r'''
+
 def _clean_meta_title(raw, max_len=56):
     if not isinstance(raw, str) or not raw.strip():
         return ""
@@ -901,32 +903,11 @@ def _extract_file_meta(agent, path_str):
                         first_user = _clean_meta_title(raw_t)
         title = idx_t or first_user
     elif a == "claude":
-        custom, summary, first_user = "", "", ""
-        for ln in head_lines + tail_lines:
-            if not ln.startswith("{"):
-                continue
-            try:
-                rec = json.loads(ln)
-            except Exception:
-                continue
-            rt = rec.get("type")
-            if rt == "custom-title" and isinstance(rec.get("customTitle"), str):
-                custom = rec["customTitle"].strip()
-            elif rt == "summary" and isinstance(rec.get("summary"), str) and not summary:
-                summary = rec["summary"].strip()
-            elif rt == "assistant":
-                msg = rec.get("message")
-                if isinstance(msg, dict) and isinstance(msg.get("model"), str) and msg["model"].strip():
-                    model = msg["model"].strip()
-            elif rt == "user" and not rec.get("isMeta") and not rec.get("isSidechain") and not first_user:
-                msg = rec.get("message")
-                cnt = msg.get("content") if isinstance(msg, dict) else None
-                txt = ""
-                if isinstance(cnt, str):
-                    txt = cnt
-                elif isinstance(cnt, list) and not any(isinstance(b, dict) and b.get("type") == "tool_result" for b in cnt):
-                    txt = " ".join(str(b.get("text") or "") for b in cnt if isinstance(b, dict) and b.get("type") == "text")
-                first_user = _clean_meta_title(txt)
+        try:
+            custom, summary, first_user, meta = read_claude_meta(tp, _clean_meta_title)
+        except OSError:
+            return {}
+        model, permission = meta.get("model", ""), meta.get("permission", "")
         title = _clean_meta_title(custom) or _clean_meta_title(summary) or first_user
     res = {k: v for k, v in (("title", title), ("model", model), ("effort", effort), ("permission", permission)) if v}
     res["last_active_ms"] = int(st.st_mtime * 1000)
