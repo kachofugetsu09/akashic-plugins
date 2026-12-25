@@ -1114,6 +1114,8 @@ def _extract_codex_js_calls(code: str) -> tuple[list[tuple[str, dict[str, Any]]]
             args: dict[str, Any] = {"command": cmd}
             if parsed.get("workdir"):
                 args["workdir"] = str(parsed["workdir"])
+            if parsed.get("sandbox_permissions") == "require_escalated":
+                args["sandbox_permissions"] = "require_escalated"
             if parsed.get("justification"):
                 args["justification"] = str(parsed["justification"])
             calls.append(("Bash", args))
@@ -1189,7 +1191,7 @@ def _parse_codex_cell_output(out: Any) -> tuple[list[dict[str, Any]], str, bool]
         if clean.startswith("["):
             try:
                 arr = json.loads(clean)
-                if isinstance(arr, list) and len(arr) == 2 and isinstance(arr[1], dict):
+                if isinstance(arr, list) and len(arr) == 2 and type(arr[0]) is int and isinstance(arr[1], dict):
                     parsed_entries.append(arr[1])
                     continue
                 if isinstance(arr, list) and all(isinstance(x, dict) for x in arr):
@@ -1232,6 +1234,70 @@ def _normalize_codex_call(payload: dict[str, Any]) -> tuple[str, dict[str, Any]]
     return _humanize_mcp_tool_name(raw_name), args
 
 
+def _codex_command_completed(
+    event: dict[str, Any], pending: dict[str, dict[str, Any]], fallback_id: str, ts: Any,
+) -> dict[str, Any]:
+    """命令可能在 JS 返回、甚至本轮中断后才结束，优先认进程，再认命令和工作目录。"""
+    command = _strip_shell_wrapper(event.get("command") or "").strip()
+    cwd = str(event.get("cwd") or "")
+    if cwd.startswith("file://"):
+        cwd = unquote(urlparse(cwd).path)
+    process = str(event.get("process_id") or "")
+    key = str(event.get("id") or fallback_id)
+    row = pending.get("__execution__:" + key)
+
+    # 1. 同文并行命令的进程号不同。多次等待同一个命令也只更新一张卡片。
+    if row is None:
+        fallback = None
+        for candidate in pending.values():
+            tool = candidate.get("tool")
+            if not tool or tool["name"] != "Bash" or tool.get("execution_id"):
+                continue
+            if process and tool.get("process_id"):
+                if process == tool["process_id"]:
+                    row = candidate
+                    break
+                continue
+            if tool["done"]:
+                continue
+            args = tool["input"]
+            asked = str(args.get("command") or "").strip()
+            directory = str(args.get("workdir") or "")
+            # JS 中的变量名和相对路径不是已解析的 cwd，只有两个绝对路径才能排除匹配。
+            if asked == clip_text(command, 4000) and (not cwd or not directory.startswith("/") or directory == cwd):
+                fallback = fallback or candidate
+        row = row or fallback
+
+    # 2. 尾页可能从命令的结束事件开始，也可能根本没有可静态提取的 JS 命令。
+    if row is None:
+        row = {"id": key, "kind": "tool", "time": ts, "tool": {"id": key, "name": "Bash", "input": {}}}
+    pending["__execution__:" + key] = row
+    tool = row["tool"]
+    if command:
+        tool["input"]["command"] = clip_text(command, 4000)
+    if cwd:
+        tool["input"]["workdir"] = cwd
+    tool["summary"] = summarize_tool("Bash", tool["input"])
+    exit_code = event.get("exit_code")
+    status = event.get("status")
+    failed = status in ("failed", "declined", "cancelled") or (type(exit_code) is int and exit_code != 0)
+    result = _ANSI_RE.sub("", str(event.get("aggregated_output") or "")).strip()
+    if not result and failed:
+        result = "命令未获批准" if status == "declined" else f"命令失败（{exit_code if exit_code is not None else status}）"
+    tool.update(result=clip_text(result, 6000) or None, done=True, is_error=failed, execution_id=key)
+    if type(exit_code) is int:
+        tool["exit_code"] = exit_code
+    return row
+
+
+def _running_cell(output: Any) -> str:
+    if isinstance(output, list) and output and isinstance(output[0], dict):
+        output = output[0].get("text")
+    if isinstance(output, str) and (match := re.match(r"^Script running with cell ID (\S+)", output)):
+        return match[1]
+    return ""
+
+
 def parse_codex_chunk(
     raw: bytes,
     pending_tools: dict[str, dict[str, Any]],
@@ -1256,11 +1322,15 @@ def parse_codex_chunk(
             obj = json.loads(line.decode("utf-8", errors="replace"))
         except json.JSONDecodeError:
             continue
-        rec_type = obj.get("type")
-        payload = obj.get("payload")
-        if not isinstance(payload, dict):
+        if not isinstance(obj, dict):
             continue
-        ts = obj.get("timestamp")
+        record: dict[str, Any] = obj
+        rec_type = record.get("type")
+        data = record.get("payload")
+        if not isinstance(data, dict):
+            continue
+        payload: dict[str, Any] = data
+        ts = record.get("timestamp")
         item_id = str(payload.get("id") or _hash_id("codex", line))
 
         if rec_type == "session_meta":
@@ -1298,27 +1368,12 @@ def parse_codex_chunk(
             elif ev_type == "item_completed":
                 ev_item = payload.get("item")
                 if isinstance(ev_item, dict) and ev_item.get("type") == "CommandExecution":
-                    cmd_str = _strip_shell_wrapper(ev_item.get("command") or "")
-                    agg = _ANSI_RE.sub("", str(ev_item.get("aggregated_output") or "")).strip()
-                    ec = ev_item.get("exit_code")
-                    st = str(ev_item.get("status") or "")
-                    failed = st in {"failed", "declined"} or (isinstance(ec, int) and ec != 0)
-                    # Match pending Bash sub-call by command text first.
-                    matched: dict[str, Any] | None = None
-                    for cand in pending_tools.values():
-                        t = cand.get("tool")
-                        if not isinstance(t, dict) or t.get("name") != "Bash" or t.get("done"):
-                            continue
-                        if str((t.get("input") or {}).get("command") or "").strip() == cmd_str.strip():
-                            matched = cand
-                            break
-                    if matched:
-                        matched["tool"]["result"] = clip_text(agg, 6000) if agg else None
-                        matched["tool"]["is_error"] = failed
-                        matched["tool"]["done"] = True
-                        if matched["id"] not in emitted:
-                            emitted.add(matched["id"])
-                            items.append(matched)
+                    completed = _codex_command_completed(ev_item, pending_tools, item_id, ts)
+                    if completed["id"] not in emitted:
+                        emitted.add(completed["id"])
+                        items.append(completed)
+                    if ev_item.get("status") == "declined":
+                        items.append({"id": item_id + ":declined", "kind": "notice", "time": ts, "text": "命令未获批准"})
             continue
 
         if rec_type != "response_item":
@@ -1338,7 +1393,9 @@ def parse_codex_chunk(
             body = "\n".join(texts).strip()
             if role == "user":
                 stripped = body.lstrip()
-                if any(stripped.startswith(pref) for pref in _CODEX_SYS_PREFIXES):
+                if stripped.startswith(_CODEX_SYS_PREFIXES) or (
+                    stripped.startswith("Host notice:") and ">>> RETAINED USER INSTRUCTIONS START" in stripped
+                ):
                     continue
                 images = _merge_attached_images(
                     body,
@@ -1367,6 +1424,10 @@ def parse_codex_chunk(
             call_id = str(payload.get("call_id") or item_id)
             raw_name = str(payload.get("name") or "")
             if ptype == "function_call" and raw_name == "wait":
+                _, args = _normalize_codex_call(payload)
+                waiting = pending_tools.pop(f"__running__:{args.get('cell_id')}", None)
+                if waiting:
+                    pending_tools[f"__wait__:{call_id}"] = waiting
                 continue
             if ptype == "custom_tool_call" and raw_name == "exec":
                 code_str = str(payload.get("input") or "")
@@ -1392,6 +1453,12 @@ def parse_codex_chunk(
                         }
                         if sname == "apply_patch" and isinstance(sargs.get("patch"), str):
                             tool_item["tool"]["diff"] = _patch_to_unified_diff(sargs["patch"])
+                        if sargs.get("sandbox_permissions") == "require_escalated":
+                            why = sargs.get("justification") or tool_item["tool"]["summary"] or ""
+                            items.append({
+                                "id": sub_item_id + ":ask", "kind": "notice", "time": ts,
+                                "text": clip_text(f"请求额外权限 {why}".strip(), 500),
+                            })
                         pending_tools[sub_id] = tool_item
                         sub_ids.append(sub_id)
                         emitted.add(sub_item_id)
@@ -1419,6 +1486,13 @@ def parse_codex_chunk(
         elif ptype in {"function_call_output", "custom_tool_call_output"}:
             call_id = str(payload.get("call_id") or "")
             out = payload.get("output")
+            waited = pending_tools.pop(f"__wait__:{call_id}", None)
+            if waited:
+                call_id = waited["call_id"]
+            running = _running_cell(out)
+            if running:
+                pending_tools[f"__running__:{running}"] = {"call_id": call_id}
+                continue
             cell_ref = pending_tools.get(f"__cell__:{call_id}")
             if cell_ref and isinstance(cell_ref.get("sub_ids"), list):
                 entries, plain, script_failed = _parse_codex_cell_output(out)
@@ -1428,11 +1502,25 @@ def parse_codex_chunk(
                     if not sub_item or not isinstance(sub_item.get("tool"), dict):
                         continue
                     tool_obj = sub_item["tool"]
+                    if tool_obj.get("execution_id"):
+                        continue  # CommandExecution 已给出退出码，不能被 JS 摘要覆盖。
                     if idx < len(entries):
                         ent = entries[idx]
                         out_txt = _ANSI_RE.sub("", str(ent.get("output") or ent.get("error") or "")).strip()
                         ec = ent.get("exit_code")
-                        failed = script_failed or bool(ent.get("error")) or (isinstance(ec, int) and ec != 0)
+                        if type(ec) is int:
+                            tool_obj["exit_code"] = ec
+                        if (
+                            tool_obj["name"] == "Bash" and ent.get("session_id") is not None
+                            and ec is None and not (script_failed or payload.get("is_error") or ent.get("error"))
+                        ):
+                            tool_obj["process_id"] = str(ent["session_id"])
+                            tool_obj.update(done=False, result=clip_text(out_txt, 6000) or None)
+                            if sub_item["id"] not in emitted:
+                                emitted.add(sub_item["id"])
+                                items.append(sub_item)
+                            continue
+                        failed = script_failed or bool(payload.get("is_error")) or bool(ent.get("error")) or (isinstance(ec, int) and ec != 0)
                         if tool_obj.get("name") == "apply_patch" and not out_txt and not failed:
                             # Show clean unified diff as result for apply_patch!
                             diff_txt = tool_obj.get("diff") or ""
@@ -1443,6 +1531,11 @@ def parse_codex_chunk(
                             tool_obj["result"] = None
                         tool_obj["is_error"] = failed
                     elif not tool_obj.get("done"):
+                        if (
+                            tool_obj.get("name") == "Bash" and not script_failed and not payload.get("is_error")
+                            and (not plain or waited)
+                        ):
+                            continue
                         if tool_obj.get("name") == "apply_patch" and not script_failed:
                             diff_txt = tool_obj.get("diff") or ""
                             tool_obj["result"] = clip_text(diff_txt, 6000) if diff_txt else "已应用修改"
@@ -1459,11 +1552,24 @@ def parse_codex_chunk(
             if not found_codex_tool or not isinstance(found_codex_tool.get("tool"), dict):
                 continue
             tool_item = found_codex_tool
+            if tool_item["tool"].get("execution_id"):
+                continue
             entries, plain, script_failed = _parse_codex_cell_output(out)
             if entries:
                 ent = entries[0]
                 text = _ANSI_RE.sub("", str(ent.get("output") or ent.get("error") or "")).strip()
                 ec = ent.get("exit_code")
+                if type(ec) is int:
+                    tool_item["tool"]["exit_code"] = ec
+                if (
+                    tool_item["tool"]["name"] == "Bash" and ent.get("session_id") is not None
+                    and ec is None and not (script_failed or payload.get("is_error") or ent.get("error"))
+                ):
+                    tool_item["tool"].update(done=False, result=clip_text(text, 6000) or None, process_id=str(ent["session_id"]))
+                    if tool_item["id"] not in emitted:
+                        emitted.add(tool_item["id"])
+                        items.append(tool_item)
+                    continue
                 failed = script_failed or bool(payload.get("is_error")) or bool(ent.get("error")) or (isinstance(ec, int) and ec != 0)
             else:
                 text = plain
