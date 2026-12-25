@@ -150,6 +150,22 @@ async def test_member_context_uses_only_named_cached_agents_in_current_user_inpu
 
 
 @pytest.mark.asyncio
+async def test_recipient_is_resolved_at_invocation_not_during_preparation(fleet: Fleet) -> None:
+    await fleet.register()
+    target = (await fleet.call("list"))["panes"][0]["mention"]
+    fleet.client.snapshot.reset_mock()
+    async with fleet.entries["herdr_send"]["open"]({}) as tool:
+        args = await tool.prepare({"pane_id": f" {target} ", "text": "hello"})
+        assert args["pane_id"] == target and args["machine_id"] == "local"
+        fleet.client.snapshot.assert_not_awaited()
+        fleet.agent["terminal_id"] = "changed"
+        result = await tool.invoke("operation", args)
+    assert result.outcome == "error" and "提及已失效" in result.parts[0].value
+    fleet.client.snapshot.assert_awaited_once()
+    fleet.client.call.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_mention_matches_current_agent_and_survives_offline_cancellation(fleet: Fleet) -> None:
     await fleet.register()
     fleet.agent["agent_status"] = "working"
