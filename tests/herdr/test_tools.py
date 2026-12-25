@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from plugins.herdr.client import LocalHerdrClient
 from plugins.herdr.protocol import HerdrError, MachineConfig
 from plugins.herdr.remote_bridge import RemoteHerdrClient
 from plugins.herdr.service import HerdrService
@@ -277,12 +278,83 @@ async def test_answer(fleet: Fleet, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.asyncio
+async def test_watch_result_is_bounded_to_the_original_session_and_interval(
+    fleet: Fleet, tmp_path: Path,
+) -> None:
+    await fleet.register()
+    log = tmp_path / "rollout.jsonl"
+
+    def row(text: str) -> str:
+        return json.dumps({"type": "response_item", "payload": {
+            "type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}],
+        }}) + "\n"
+
+    log.write_text(row("previous"), encoding="utf-8")
+    pane = fleet.client.snapshot.return_value["panes"][0]
+    pane["agent_session"] = {"kind": "path", "value": str(log)}
+    fleet.client.read_file_tail = LocalHerdrClient(fleet.client.machine).read_file_tail
+    fleet.client.call.return_value = {"read": {"text": "› \n─────────"}}
+    receipt = await fleet.call("send", pane_id="p", text="go", settle_seconds=0)
+    wid = receipt["watch_id"]
+    assert receipt["chat_offset"] == log.stat().st_size
+    assert (await fleet.call("read", pane_id="p", watch_id=wid, fail=True))["code"] == "watch_not_settled"
+    log.write_text(row("previous") + row("本次内容"), encoding="utf-8")
+    fleet.agent.update(agent_status="done", state_change_seq=5)
+    await fleet.svc.refresh_machine("local")
+    assert await fleet.jobs[0].settled() and wid in fleet.jobs[0].collect_hint
+    await fleet.jobs[0].acknowledged()
+    log.write_text(row("previous") + row("本次内容") + row("later"), encoding="utf-8")
+
+    # 仅凭保存的监听重启，冷读不能依赖之前打开过 UI。
+    fleet.svc = HerdrService(tmp_path)
+    fleet.svc._clients["local"] = fleet.client
+    fleet.ctx.require.reset_mock()
+    await fleet.register()
+    result = await fleet.call("read", pane_id="p", watch_id=wid)
+    assert result["items"] == [{"role": "assistant", "text": "本次内容"}]
+    assert not result["has_older"] and result["next_offset"] < log.stat().st_size
+    assert (await fleet.call("read", session="other", pane_id="p", watch_id=wid, fail=True))["code"] == "watch_not_found"
+    await fleet.call("read", pane_id="p", watch_id=wid, offset=1, fail=True)
+    await fleet.call("read", pane_id="p", watch_id=wid, mode="screen", fail=True)
+    assert "本次内容" not in (tmp_path / "watches.json").read_text(encoding="utf-8")
+    log.write_text(row("previous") + row("其他内容") + row("later"), encoding="utf-8")
+    assert (await fleet.call("read", pane_id="p", watch_id=wid, fail=True))["code"] == "result_unavailable"
+    log.write_text(row("rewound"), encoding="utf-8")
+    assert (await fleet.call("read", pane_id="p", watch_id=wid, fail=True))["code"] == "result_unavailable"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("echoed", [True, False])
+async def test_first_send_before_rollout_creation_requires_the_matching_user_message(
+    fleet: Fleet, tmp_path: Path, echoed: bool,
+) -> None:
+    await fleet.register()
+    log = tmp_path / "new.jsonl"
+    fleet.client.snapshot.return_value["panes"][0]["agent_session"] = {"kind": "path", "value": str(log)}
+    fleet.client.read_file_tail = LocalHerdrClient(fleet.client.machine).read_file_tail
+    fleet.client.call.return_value = {"read": {"text": "› \n─────────"}}
+    receipt = await fleet.call("send", pane_id="p", text="first request", settle_seconds=0)
+    with log.open("w", encoding="utf-8") as f:
+        for role, text in [("assistant", "older"), ("user", "first request" if echoed else "another"), ("assistant", "ok")]:
+            f.write(json.dumps({"type": "response_item", "payload": {
+                "type": "message", "role": role, "content": [{"type": "output_text", "text": text}],
+            }}) + "\n")
+    fleet.agent.update(agent_status="done", state_change_seq=5)
+    result = await fleet.call("read", pane_id="p", watch_id=receipt["watch_id"], fail=not echoed)
+    if echoed:
+        assert [x["text"] for x in result["items"]] == ["first request", "ok"]
+    else:
+        assert result["code"] == "result_unavailable"
+
+
+@pytest.mark.asyncio
 async def test_remote_file(fleet: Fleet, monkeypatch: pytest.MonkeyPatch) -> None:
     await fleet.register()
     fleet.client.call.return_value = {"read": {"text": "› \n─────────"}}
     remote = RemoteHerdrClient(MachineConfig("ssh", "ssh", "ssh", "test"))
     request = AsyncMock(side_effect=[{"mtime_ms": 9}, {"mtime_ms": 9}, {"mtime_ms": 12}])
     monkeypatch.setattr(remote, "_request", request)
+    monkeypatch.setattr(remote, "locate_transcript", AsyncMock(return_value=None))
     monkeypatch.setattr(remote, "snapshot", fleet.client.snapshot)
     monkeypatch.setattr(remote, "call", fleet.client.call)
     fleet.svc.registry.upsert({"id": "ssh", "label": "ssh", "ssh_target": "test"})

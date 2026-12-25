@@ -20,7 +20,7 @@ from .adapters import normalize_permission_mode
 from .blocked import strip_ansi
 from .protocol import HerdrError
 from .service import HerdrService
-from .watches import AgentWatch
+from .watches import AgentWatch, ChatCursor
 
 
 class Args(BaseModel):
@@ -67,6 +67,7 @@ class Follow(Action):
 
 class Read(Args):
     pane_id: str
+    watch_id: str = Field("", description="只读本会话这次监听期间的消息。用回调给出的 watch_id，不能同时指定 offset 或 screen。")
     mode: Literal["chat", "screen"] = "chat"
     offset: int = Field(0, ge=0, description="0 读最新消息，正数从上次 next_offset 增量读取。")
     limit: int = Field(40, ge=1, le=200)
@@ -92,6 +93,8 @@ def _validate(a: Args) -> None:
         a.pane_id = a.pane_id.strip()
         if not a.pane_id:
             raise ValueError("请用 herdr_list 查找 pane_id")
+    if isinstance(a, Read) and a.watch_id and (a.offset or a.mode != "chat"):
+        raise ValueError("watch_id 只能单独读取本次结果，不能同时指定 offset 或 screen")
     if isinstance(a, Spawn):
         if not (a.cwd.strip() or a.workspace_id.strip()):
             raise ValueError("请提供 cwd 或已有的 workspace_id")
@@ -295,7 +298,6 @@ class HerdrTool:
             return {**self._meta(pane, session), "approval": await self._visible(a.machine_id, a.pane_id)}
         svc = self.service
         mtime = await svc.file_mtime(a.machine_id, a.done_file) if a.done_file else None
-        offset = await svc.chat_offset(pane)
         w = svc.watches.active(a.machine_id, a.pane_id, session_id=session)
         if w:
             if w.done_file != a.done_file or w.settle_seconds != a.settle_seconds:
@@ -303,7 +305,7 @@ class HerdrTool:
         else:
             w = svc.watches.start(
                 session, pane, done_file=a.done_file, mtime=mtime, settle_seconds=a.settle_seconds,
-                chat_offset=offset, following=True,
+                cursor=await svc.chat_cursor(pane), following=True,
             )
         if w is None:
             raise ValueError("jobs plugin unavailable，未挂载监听")
@@ -320,6 +322,14 @@ class HerdrTool:
 
     async def _read(self, a: Read, p: dict[str, Any], session: str) -> dict[str, Any]:
         result = self._meta(p, session)
+        if a.watch_id:
+            watch = self.service.watches.records.get(a.watch_id)
+            if not watch or not session or (watch.session_id, watch.machine_id, watch.pane_id) != (session, a.machine_id, a.pane_id):
+                raise HerdrError("watch_not_found", "当前会话在此窗格找不到这次监听")
+            if watch.state in ("watching", "cancelled"):
+                raise HerdrError("watch_not_settled", "监听尚未完成或已取消")
+            chat = await self.service.get_chat(a.machine_id, a.pane_id, limit=a.limit, watch=watch)
+            return {"watch_id": a.watch_id, "agent": watch.agent, "outcome": watch.outcome_status, **_chat(chat, a)}
         if a.mode == "screen":
             screen = await self.service.read_screen(a.machine_id, a.pane_id, lines=a.lines, fmt="text")
             text = strip_ansi(screen["text"]).rstrip()
@@ -362,7 +372,7 @@ class HerdrTool:
             if not notify:
                 return
             mtime = await svc.file_mtime(machine, a.done_file) if a.done_file else None
-            offset = await svc.chat_offset(pane) if isinstance(a, Send) else None
+            cursor = ChatCursor("", 0, "") if isinstance(a, Spawn) else await svc.chat_cursor(pane)
             with self.ctx.borrow(JOB_NOTICES) as jobs:
                 if jobs is not None:
                     watch = svc.watches.start(
@@ -370,7 +380,8 @@ class HerdrTool:
                         pane,
                         done_file=a.done_file,
                         mtime=mtime,
-                        chat_offset=offset,
+                        cursor=cursor,
+                        prompt=a.text if isinstance(a, Send) else "",
                         settle_seconds=a.settle_seconds,
                         answering=answering,
                     )
@@ -467,5 +478,5 @@ async def register_tools(ctx: Context, service: HerdrService) -> None:
     await add("herdr_spawn", Spawn, "指定 cwd 或 workspace_id 启动编码 Agent。默认被动通知，启动审批见 approval。")
     await add("herdr_send", Send, "向空闲 Agent 发送下一轮任务。工作中用 herdr_follow，等待输入用 herdr_answer。")
     await add("herdr_follow", Follow, "旁听已有 Agent 的本轮或下一轮，无需发消息。传 stop_watch_id 只取消本会话的监听。")
-    await add("herdr_read", Read, "查看最新对话、增量消息或终端尾部。审批时读取 approval 和 fingerprint。")
+    await add("herdr_read", Read, "传 watch_id 收取本次委托结果。省略时可看最新对话、增量消息或屏幕，审批时核对 approval 和 fingerprint。")
     await add("herdr_answer", Answer, "按指纹回答审批、取消或发送原始按键。回答后默认继续监听。")
