@@ -870,7 +870,8 @@
   background: var(--ak-paper-editing);
   box-shadow: var(--ak-elevation-raised);
 }
-.herdr-approval-eyebrow { font-size: 11px; font-weight: 600; color: var(--ak-color-status-error); margin-bottom: 4px; }
+.herdr-approval-eyebrow { font-size: 12px; font-weight: 600; color: var(--ak-ink-secondary); }
+.herdr-approval-card.is-dangerous .herdr-approval-eyebrow { color: var(--ak-color-status-error); }
 .herdr-approval-question { margin: 0 0 10px; font-size: 15px; font-weight: 600; }
 .herdr-approval-ctx {
   margin: 0 0 12px;
@@ -900,9 +901,11 @@
 .herdr-approval-opt.is-default { background: var(--ak-ink-primary); border-color: var(--ak-ink-primary); color: var(--ak-paper-canvas); }
 .herdr-approval-num { font-family: var(--ak-type-technical); font-size: 11px; opacity: 0.72; }
 .herdr-approval-custom { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.herdr-approval-custom button, .herdr-approval-opt { min-height: 40px; }
 .herdr-approval-custom input {
   flex: 1;
-  min-width: 160px;
+  min-width: min(152px, 100%);
+  min-height: 40px;
   padding: 6px 10px;
   border: 1px solid var(--ak-rule-default);
   border-radius: var(--ak-radius-sm);
@@ -988,6 +991,7 @@
 .herdr-group-open:focus-visible,
 .herdr-session-open:focus-visible,
 .herdr-composer-pill:focus-visible,
+.herdr-approval-custom :focus-visible,
 .herdr-approval-opt:focus-visible {
   outline: 2px solid var(--ak-rule-focus);
   outline-offset: 2px;
@@ -1003,6 +1007,8 @@
   .herdr-session-open { padding-inline-end: 36px; }
   .herdr-approval-keys { display: none; }
   .herdr-approval-opt,
+  .herdr-approval-custom input,
+  .herdr-approval-custom .herdr-btn-primary,
   .herdr-approval-card .herdr-text-btn,
   .herdr-row-menu__item { min-height: 44px; }
 }
