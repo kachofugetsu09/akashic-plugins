@@ -28,6 +28,12 @@ class Args(BaseModel):
     machine_id: str = "local"
 
 
+class Models(Args):
+    agent_kind: Literal["codex", "agy", "claude", "opencode"]
+    query: str = Field(default="", description="可按模型名称或 ID 筛选，例如 Hydrogen。")
+    refresh: bool = Field(default=False, description="向目标机器的 CLI 重新查询，跳过插件目录缓存。")
+
+
 class ListArgs(Args):
     machine_id: str = ""
     refresh: bool = False
@@ -168,7 +174,7 @@ class HerdrTool:
         self.ctx = ctx
         self.service = service
         self.schema = schema
-        self.idempotent = schema in (ListArgs, Read)
+        self.idempotent = schema in (ListArgs, Read, Models)
 
     async def prepare(
         self, arguments: Mapping[str, object], source: CallSource | None = None
@@ -240,6 +246,18 @@ class HerdrTool:
         return {"machines": machines, "panes": panes}
 
     async def _run(self, a: Args, session: str) -> dict[str, Any]:
+        if isinstance(a, Models):
+            catalog = await self.service.model_catalog(a.machine_id, a.agent_kind, refresh=a.refresh)
+            rows = catalog["models"]
+            query = a.query.strip().casefold()
+            assert isinstance(rows, list)
+            data: dict[str, Any] = {
+                "machine_id": a.machine_id, "agent_kind": a.agent_kind, "state": catalog["state"],
+                "models": [m for m in rows if query in f"{m['id']} {m['label']}".casefold()],
+            }
+            if a.agent_kind == "claude" and rows:
+                data["note"] = "Claude Code 返回常见模型别名，不能据此确认账户可用性。"
+            return data
         if isinstance(a, ListArgs):
             return await self._list(a)
         machine = a.machine_id
@@ -422,3 +440,4 @@ async def register_tools(ctx: Context, service: HerdrService) -> None:
     await add("herdr_send", Send, "向已有 Agent 发送下一轮任务，默认替换该窗格的监听。等待输入时用 herdr_answer。")
     await add("herdr_read", Read, "查看最新对话、增量消息或终端尾部。审批时读取 approval 和 fingerprint。")
     await add("herdr_answer", Answer, "按指纹回答审批、取消或发送原始按键。回答后默认继续监听。")
+    await add("herdr_models", Models, "查询目标机模型 ID、推理强度 efforts 和加速档 speeds。派发前据此确认支持的组合。")
