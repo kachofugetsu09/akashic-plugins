@@ -191,23 +191,27 @@ async def test_fiber_drains_idle_bridge_readers_before_cleanup(tmp_path: Path, m
         await root.dispose()
 
 
-def test_remote_bridge_list_dirs_does_not_truncate_at_200(tmp_path: Path) -> None:
-    import base64
+@pytest.mark.parametrize("local", [True, False])
+def test_remote_bridge_list_dirs_does_not_truncate_at_200(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, local: bool,
+) -> None:
     import subprocess
-    import sys
-    from plugins.herdr.remote_bridge import REMOTE_BRIDGE_SCRIPT
+    from plugins.herdr import remote_bridge
 
     for i in range(249):
         (tmp_path / f"dir_{i:03d}").mkdir()
     (tmp_path / "zzz_akasic_agent").mkdir()
     (tmp_path / ".hidden").mkdir()
 
-    cfg = base64.b64encode(
-        json.dumps({"event_kinds": [], "session": "default", "socket_path": "", "herdr_bin": "herdr"}).encode("utf-8")
-    ).decode("ascii")
+    # 共享解析器后原始脚本已超过 Base64 单参数上限。用真实启动命令走完一次 RPC。
+    source = remote_bridge.REMOTE_BRIDGE_SCRIPT + "\n# " + "large bridge" * 10000
+    monkeypatch.setattr(remote_bridge, "REMOTE_BRIDGE_SCRIPT", source)
+    client = RemoteHerdrClient(MachineConfig("sample", "sample", ssh_target="example"), local_on_host=local)
+    argv = client._build_argv()
+    assert max(len(arg.encode()) for arg in argv) < 128 * 1024
     req = json.dumps({"id": "req-1", "op": "list_dirs", "params": {"path": str(tmp_path)}}) + "\n"
     proc = subprocess.run(
-        [sys.executable, "-c", REMOTE_BRIDGE_SCRIPT, "bridge", cfg],
+        argv if local else ("sh", "-c", argv[-1]),
         input=req,
         text=True,
         capture_output=True,
