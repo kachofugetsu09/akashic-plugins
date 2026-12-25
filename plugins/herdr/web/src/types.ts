@@ -222,7 +222,7 @@ export interface ApprovalOption {
 }
 
 export interface BlockedApproval {
-  readonly kind: "choice" | "checkbox" | "raw";
+  readonly kind: "choice" | "checkbox" | "choices" | "confirm" | "agy_approval" | "raw";
   readonly question: string;
   readonly context: string;
   readonly options: readonly ApprovalOption[];

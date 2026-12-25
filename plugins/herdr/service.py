@@ -637,7 +637,9 @@ class HerdrService:
                         blockers[pid] = q
                         # 换题时序号未必变化。移动光标和勾选都还在同一题。
                         labels = [{"number": o["number"], "label": o["label"]} for o in prompt["options"]]
-                        sess["question_id"] = prompt_fingerprint(q, labels)
+                        sess["question_id"] = (
+                            prompt["fingerprint"] if prompt["kind"] == "agy_approval" else prompt_fingerprint(q, labels)
+                        )
                 elif is_startup_waiting_screen(vis_text):
                     sess["launch_pending"] = True
         return blockers
@@ -1733,6 +1735,8 @@ class HerdrService:
             vis = await client.call("pane.read", {"pane_id": pane_id, "source": "visible", "format": "text"}, timeout=4.0)
             vis_text = str((vis.get("read") or {}).get("text") or "")
             prompt = parse_blocked_screen(vis_text)
+            if prompt and prompt["kind"] == "agy_approval" and not expected_fingerprint:
+                raise HerdrError("bad_answer", "请先核对 Agy 子任务的命令并提供题目指纹")
             if options is not None:
                 if option is not None or cancel or not expected_fingerprint:
                     raise HerdrError("bad_answer", "提交 options 需要题目指纹，不能混用单选或取消")

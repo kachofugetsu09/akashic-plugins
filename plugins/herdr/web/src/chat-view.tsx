@@ -304,6 +304,7 @@ export function ApprovalCard({
     () => new Set(approval.options.filter((o) => o.checked && !o.allows_text).map((o) => o.number)),
   );
   const isMulti = Boolean(approval.multi_select || approval.kind === "checkbox");
+  const isSubagent = approval.kind === "agy_approval";
   const freeformOpt = approval.options.find((o) => o.allows_text && !o.blocked_by_danger);
   const terminalText = isMulti && freeformOpt?.checked != null;
   const text = customText.trim();
@@ -319,7 +320,7 @@ export function ApprovalCard({
   };
 
   useEffect(() => {
-    if (!shortcutsEnabled) return;
+    if (!shortcutsEnabled || isSubagent) return;
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.defaultPrevented || busy || ev.isComposing) return;
       const target = ev.target as HTMLElement | null;
@@ -343,7 +344,7 @@ export function ApprovalCard({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [approval.options, busy, fp, isMulti, onAnswer, shortcutsEnabled]);
+  }, [approval.options, busy, fp, isMulti, isSubagent, onAnswer, shortcutsEnabled]);
 
   const toggleMulti = (num: number) => {
     setCheckedSet((prev) => {
@@ -361,10 +362,10 @@ export function ApprovalCard({
     >
       <div className="herdr-approval-head">
         <span className="herdr-approval-eyebrow">
-          {approval.dangerous ? "高风险操作" : isMulti ? "可多选" : freeformOpt ? "请选择" : "需要确认"}
+          {approval.dangerous ? "高风险操作" : isSubagent ? "子任务审批" : isMulti ? "可多选" : freeformOpt ? "请选择" : "需要确认"}
         </span>
         <span className="herdr-approval-keys" aria-hidden="true">
-          {isMulti ? "勾选后提交 · Esc 取消" : "快捷键 1–9 · Esc 取消"}
+          {isSubagent ? "拒绝需在管理页确认" : isMulti ? "勾选后提交 · Esc 取消" : "快捷键 1–9 · Esc 取消"}
         </span>
       </div>
       <h3 className="herdr-approval-question">{approval.question}</h3>
@@ -392,7 +393,7 @@ export function ApprovalCard({
                 else void onAnswer({ option: opt.number, expected_fingerprint: fp });
               }}
             >
-              <span className="herdr-approval-num">{isMulti ? (isChecked ? "✓" : "○") : opt.number}</span>
+              {!isSubagent && <span className="herdr-approval-num">{isMulti ? (isChecked ? "✓" : "○") : opt.number}</span>}
               <span>{opt.label}</span>
               {locked ? <span className="herdr-approval-lock">已锁定</span> : null}
             </button>
@@ -429,7 +430,7 @@ export function ApprovalCard({
             提交答案
           </button>
         ) : null}
-        {!approval.options.some((o) => /取消|cancel|\besc\b/i.test(o.label)) ? (
+        {!isSubagent && !approval.options.some((o) => /取消|cancel|\besc\b/i.test(o.label)) ? (
           <button
             type="button"
             className="herdr-text-btn"
