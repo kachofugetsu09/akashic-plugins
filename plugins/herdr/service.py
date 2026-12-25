@@ -1381,7 +1381,7 @@ class HerdrService:
             current = self._find_pane_meta(machine, pid)
             if not current or current["exited"] or not current["agent"]:
                 raise HerdrError("no_agent", "目标窗格没有运行中的 Agent，未发送")
-            if current["terminal_id"] != pane["terminal_id"] or current["agent"] != pane["agent"]:
+            if any(current[k] != pane[k] for k in ("terminal_id", "agent", "agent_name")):
                 raise HerdrError("pane_changed", "窗格已变化，未发送。请用 herdr_list 重新确认")
             if current["agent_status"] == "working":
                 raise HerdrError("agent_busy", "Agent 正在工作，未发送。用 herdr_follow 等待这轮结束")

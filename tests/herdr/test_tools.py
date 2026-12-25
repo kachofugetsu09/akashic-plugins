@@ -216,6 +216,12 @@ async def test_busy_and_draft_rejection_keep_an_existing_watch(fleet: Fleet) -> 
     busy = await fleet.call("send", pane_id="p", text="next", fail=True)
     assert busy["code"] == "agent_busy" and "herdr_follow" in busy["error"]
     fleet.agent["agent_status"] = "idle"
+    # 等待锁期间，同一终端里换了一个相同类型的 Agent。
+    original = fleet.client.snapshot.return_value
+    fleet.client.snapshot.side_effect = [original, {**original, "agents": [{**fleet.agent, "name": "other"}]}]
+    changed = await fleet.call("send", pane_id="p", text="next", fail=True)
+    assert changed["code"] == "pane_changed"
+    fleet.client.snapshot.side_effect = None
     for draft in ("› Explain draft", "› /model", "› \nsecond line", "Select Model\n› 1. Choose"):
         fleet.client.call.return_value = {"read": {"text": draft + "\n─────────"}}
         error = await fleet.call("send", pane_id="p", text="next", fail=True)
