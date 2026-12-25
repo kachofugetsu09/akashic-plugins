@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
@@ -19,7 +18,7 @@ from plugins.tools.contract import TOOLS, CallSource, Result
 
 from .adapters import normalize_permission_mode
 from .blocked import strip_ansi
-from .protocol import HerdrError
+from .protocol import HerdrError, pane_mention
 from .service import HerdrService
 from .watches import AgentWatch
 
@@ -83,15 +82,6 @@ class Answer(Action):
     expected_fingerprint: str = Field("", description="传入 approval.fingerprint，防止回答已经变化的问题。")
     keys: list[str] | None = Field(None, description='原始按键，例如 ["ctrl+c"] 中断现场。不可与回答混用。')
     notify: bool | None = Field(None, description="回答默认继续监听，取消或按键默认不监听。")
-
-
-def pane_mention(pane: dict[str, Any]) -> str:
-    """提及绑定当前终端和 Agent。改标题不改变收件人，复用窗格号不能接收旧提及。"""
-    if pane.get("exited") or not pane.get("terminal_id") or not pane.get("agent_name") or not pane.get("agent"):
-        return ""
-    identity = json.dumps([pane["pane_id"], pane["terminal_id"], pane["agent_name"]])
-    suffix = hashlib.sha256(identity.encode()).hexdigest()[:12]
-    return f"@herdr:{pane['machine_id']}:{pane['agent']}-{suffix}"
 
 
 def _validate(a: Args) -> None:

@@ -8,7 +8,7 @@ from plugins.assets.contract import INSTALLED_ASSETS
 from plugins.design.contract import DESIGN_BRIDGE
 from plugins.host_execution.contract import PROCESS_STREAMS
 from plugins.jobs.contract import JOB_NOTICES
-from plugins.operations.contract import OPERATIONS_V1
+from plugins.operations.contract import OPERATIONS_V1, QueryMirror, register_query_mirrors
 from plugins.tools.contract import TOOLS
 from plugins.ui.contract import UI, UI_SLOTS, PluginUiDefinition, PluginUiRpcInvalidRequest
 from plugins.visuals.contract import VISUAL_RENDERER
@@ -60,13 +60,15 @@ async def apply(ctx: Context) -> None:
             requires=("shell.pages.v1",),
         )
 
-    async def register_cards(child: Context) -> None:
-        async def query(method: str, payload: dict[str, object], *,
-                        session_id: str | None, turn_id: str | None) -> dict[str, object]:
-            raise PluginUiRpcInvalidRequest("Herdr 委托摘要不提供查询")
+    async def query(method: str, payload: dict[str, object], *,
+                    session_id: str | None, turn_id: str | None) -> dict[str, object]:
+        if method != "mentions.list" or payload:
+            raise PluginUiRpcInvalidRequest("Herdr 提及只支持无参数读取")
+        return {"items": await service.mentions()}
 
+    async def register_cards(child: Context) -> None:
         _ = await child.require(UI_SLOTS).register_plugin_ui(
-            child, PluginUiDefinition(module="plugin_ui.js", slots=("tool.summary",)), query=query,
+            child, PluginUiDefinition(module="plugin_ui.js", slots=("tool.summary", "composer.suggest")), query=query,
         )
 
     _ = await ctx.inject((UI_SLOTS,), register_cards, name="herdr-cards")
@@ -87,4 +89,11 @@ async def apply(ctx: Context) -> None:
     _ = await ctx.inject((VISUAL_RENDERER,), attach_visuals, name="herdr-visuals")
     _ = await ctx.inject((DESIGN_BRIDGE,), attach_design, name="herdr-design")
     _ = await ctx.inject((UI, HERDR_SERVICE), register_ui, name="herdr-ui")
-    _ = await ctx.inject((OPERATIONS_V1, HERDR_SERVICE), lambda child: register_operations(child, service), name="herdr-operations")
+
+    async def register_ops(child: Context) -> None:
+        await register_operations(child, service)
+        await register_query_mirrors(child, child.require(OPERATIONS_V1), query=query, mirrors=(
+            QueryMirror("mentions.list", ("herdr", "mentions"), "列出输入框可点名的 Herdr Agent"),
+        ))
+
+    _ = await ctx.inject((OPERATIONS_V1, HERDR_SERVICE), register_ops, name="herdr-operations")
