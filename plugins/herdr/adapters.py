@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import os
 import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 from urllib.parse import unquote, urlparse
 
 from .protocol import clean_terminal_title
@@ -1694,41 +1695,178 @@ def parse_agy_chunk(
     return items
 
 
+_CLAUDE_TEAM = re.compile(r'<teammate-message\b([^>]*)>(.*?)</teammate-message>', re.DOTALL)
+_CLAUDE_REMINDER = re.compile(r"<system-reminder>.*?</system-reminder>", re.DOTALL)
+
+
+def _is_json_object(value: object) -> TypeGuard[dict[str, Any]]:
+    return isinstance(value, dict)
+
+
+def _claude_tag(text: str, tag: str) -> str:
+    match = re.search(rf"<{tag}>(.*?)</{tag}>", text, re.DOTALL)
+    return html.unescape(match[1]).strip() if match else ""
+
+
+def _claude_team_report(attrs: str, body: str) -> str:
+    """队友的正文可能是纯文本，也可能是 Claude 的结构化通知。"""
+    sender = re.search(r'\bteammate_id="([^"]*)"', attrs)
+    name = html.unescape(sender[1]) if sender else ""
+    if body.startswith("{"):
+        try:
+            data = json.loads(body)
+        except json.JSONDecodeError:
+            data = None
+        if _is_json_object(data):
+            if not name and isinstance(data.get("from"), str):
+                name = data["from"]
+            for key in ("result", "message", "content", "text", "summary", "reason", "subject", "type"):
+                value = data.get(key)
+                if isinstance(value, str) and value.strip():
+                    body = value.strip()
+                    break
+    return f"[队友 {name}] {body}" if name else f"[队友] {body}"
+
+
+def _claude_input(text: str, uid: str, ts: Any, *, queued: bool = False) -> list[dict[str, Any]]:
+    """Claude 把后台回执、跨会话消息和本地命令都写在 user 行，只有人的输入算作指令。"""
+    text = _CLAUDE_REMINDER.sub("", text).strip()
+    row: dict[str, Any] = {"id": uid, "kind": "notice", "time": ts}
+
+    # 1. 只识别行首的协议封装，保留用户引用标签的普通句子。
+    if text.startswith("<task-notification>"):
+        if queued:
+            return []
+        summary = _claude_tag(text, "summary") or _claude_tag(text, "status")
+        result = _claude_tag(text, "result")
+        task = _claude_tag(text, "task-id")
+        label = f"[后台任务 {task}]" if task else "[后台任务]"
+        body = "\n".join(part for part in (summary, result) if part)
+        return [{**row, "text": clip_text(f"{label} {body}".strip(), 8000)}]
+    team = text.removeprefix("Another Claude session sent a message:").lstrip()
+    if team.startswith("<teammate-message"):
+        if queued:
+            return []
+        return [
+            {**row, "id": f"{uid}:team:{i}", "text": clip_text(_claude_team_report(m[1], m[2].strip()), 8000)}
+            for i, m in enumerate(_CLAUDE_TEAM.finditer(team))
+        ]
+    if text.startswith(("<command-name>", "<command-message>", "<local-command-")):
+        command = _claude_tag(text, "command-name")
+        args = _claude_tag(text, "command-args")
+        output = _claude_tag(text, "local-command-stdout") or _claude_tag(text, "local-command-stderr")
+        records: list[dict[str, Any]] = []
+        if command:
+            records.append({**row, "text": f"/{command.lstrip('/')} {args}".rstrip()})
+        if output:
+            records.append({**row, "id": uid + ":out", "text": clip_text(_ANSI_RE.sub("", output), 8000)})
+        return records
+    if text.startswith("[Request interrupted"):
+        return [{**row, "text": "用户中断了请求"}]
+    if text.startswith(("<bash-input>", "<bash-stdout>", "<bash-stderr>", "<user-prompt-submit-hook>")):
+        return [{**row, "text": clip_text(_ANSI_RE.sub("", text), 8000)}]
+
+    # 2. 普通输入与排队后已被吸收的补充要求共用原有消息表示。
+    images = _merge_attached_images(text, [])
+    if not text and not images:
+        return []
+    row.update(kind="user", text=text)
+    if images:
+        row["images"] = images
+    if queued:
+        row["queued"] = True
+    return [row]
+
+
+def _claude_system(rec: dict[str, Any], uid: str, ts: Any) -> list[dict[str, Any]]:
+    """仅保留人能看到的本地命令、警告和离开期间的摘要。"""
+    raw = rec.get("content")
+    if not isinstance(raw, str):
+        return []
+    subtype = rec.get("subtype")
+    if subtype == "local_command":
+        return [row for row in _claude_input(raw, uid, ts) if row["kind"] == "notice"]
+    if subtype == "away_summary":
+        raw = raw.strip().removesuffix("(disable recaps in /config)")
+    elif subtype != "informational" or rec.get("level") not in ("warning", "error"):
+        return []
+    text = _ANSI_RE.sub("", raw).strip()
+    return [{"id": uid, "kind": "notice", "time": ts, "text": clip_text(text, 8000)}] if text else []
+
+
+def _finish_claude_task(text: str, pending: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
+    """只使用匹配调用的内联结果，不打开事件中的 output-file 路径。"""
+    source = pending.get(_claude_tag(text, "tool-use-id"))
+    if not source or not source["tool"].get("background"):
+        return None
+    status = _claude_tag(text, "status")
+    if status not in ("completed", "failed", "killed", "cancelled", "stopped"):
+        return None
+    result = _claude_tag(text, "result") or _claude_tag(text, "summary")
+    source["tool"].update(done=True, is_error=status != "completed", result=clip_text(result, 6000))
+    source["tool"].pop("task_summary", None)
+    return source
+
+
 def parse_claude_chunk(
     raw: bytes,
     pending_tools: dict[str, dict[str, Any]],
     settings: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
+    """解析 Claude 主会话，异步委托由后续同一 tool-use-id 的回执结算。"""
     items: list[dict[str, Any]] = []
     emitted: set[str] = set()
     for line in raw.splitlines():
-        if not line.strip() or b'"message"' not in line:
+        if not any(key in line for key in (
+            b'"message"', b'"queued_command"', b'"local_command"', b'"informational"', b'"away_summary"',
+        )):
             continue
         try:
             rec = json.loads(line.decode("utf-8", errors="replace"))
         except json.JSONDecodeError:
             continue
-        if rec.get("isMeta") or rec.get("isSidechain"):
+        if not _is_json_object(rec) or rec.get("isMeta") or rec.get("isSidechain"):
             continue
         rtype = rec.get("type")
-        if rec.get("isCompactSummary"):
-            items.append({"id": str(rec.get("uuid") or _hash_id("cl", line)), "kind": "notice", "time": rec.get("timestamp"), "text": "上下文已压缩"})
-            continue
-        if rtype not in {"user", "assistant"}:
-            continue
-        msg = rec.get("message") or {}
-        if settings is not None and rtype == "assistant" and isinstance(msg.get("model"), str) and msg["model"].strip():
-            settings["model"] = msg["model"].strip()
-        content = msg.get("content")
-        parts = [{"type": "text", "text": content}] if isinstance(content, str) else (content if isinstance(content, list) else [])
         uid = str(rec.get("uuid") or _hash_id("cl", line))
         ts = rec.get("timestamp")
+        if rec.get("isCompactSummary"):
+            items.append({"id": uid, "kind": "notice", "time": ts, "text": "上下文已压缩"})
+            continue
+        if rec.get("isVisibleInTranscriptOnly"):
+            continue
+        if rtype == "system":
+            items.extend(_claude_system(rec, uid, ts))
+            continue
+        if rtype == "attachment":
+            attachment = rec.get("attachment")
+            if not _is_json_object(attachment) or attachment.get("type") != "queued_command":
+                continue
+            origin = attachment.get("origin")
+            if origin and (not _is_json_object(origin) or origin.get("kind") != "human"):
+                continue
+            if attachment.get("commandMode") not in (None, "", "prompt"):
+                continue
+            content = attachment.get("prompt")
+        elif rtype in ("user", "assistant") and _is_json_object(msg := rec.get("message")):
+            if settings is not None and rtype == "assistant" and isinstance(msg.get("model"), str) and msg["model"].strip():
+                settings["model"] = msg["model"].strip()
+            content = msg.get("content")
+        else:
+            continue
+        parts: list[Any] = [{"type": "text", "text": content}] if isinstance(content, str) else (content if isinstance(content, list) else [])
+        user_text: list[str] = []
+        has_image = False
         for idx, p in enumerate(parts):
-            if not isinstance(p, dict):
+            if not _is_json_object(p):
                 continue
             pid = f"{uid}:{idx}" if idx else uid
             ptype = p.get("type")
-            if rtype == "assistant" and ptype == "text":
+            if rtype in ("user", "attachment") and ptype == "text":
+                user_text.append(str(p.get("text") or ""))
+            elif rtype in ("user", "attachment") and ptype == "image":
+                has_image = True
+            elif rtype == "assistant" and ptype == "text":
                 text = str(p.get("text") or "").strip()
                 if text:
                     items.append({"id": pid, "kind": "assistant", "time": ts, "text": text})
@@ -1741,7 +1879,7 @@ def parse_claude_chunk(
                 tname = str(p.get("name") or "tool")
                 raw_targs = p.get("input")
                 targs: dict[str, Any] = raw_targs if isinstance(raw_targs, dict) else {}
-                tool_item = {
+                tool_item: dict[str, Any] = {
                     "id": pid,
                     "kind": "tool",
                     "time": ts,
@@ -1750,33 +1888,41 @@ def parse_claude_chunk(
                 pending_tools[tid] = tool_item
                 emitted.add(pid)
                 items.append(tool_item)
-            elif ptype == "tool_result":
+            elif rtype == "user" and ptype == "tool_result":
                 tid = str(p.get("tool_use_id") or "")
                 found_tool = pending_tools.get(tid)
                 if not found_tool:
                     continue
                 tool_item = found_tool
+                meta = rec.get("toolUseResult")
+                if (
+                    tool_item["tool"]["name"] in ("Agent", "Task") and _is_json_object(meta)
+                    and (meta.get("isAsync") is True or meta.get("status") == "async_launched")
+                ):
+                    tool_item["tool"]["background"] = True
+                    continue
                 rc: Any = p.get("content")
                 if isinstance(rc, str):
                     text = rc
                 elif isinstance(rc, list):
-                    text = "\n".join(str(x.get("text") or "") for x in rc if isinstance(x, dict))
+                    text = "\n".join(str(x.get("text") or "") for x in rc if _is_json_object(x))
                 else:
                     text = ""
                 tool_item["tool"]["result"] = clip_text(_ANSI_RE.sub("", text).strip(), 6000) or None
                 tool_item["tool"]["is_error"] = bool(p.get("is_error"))
                 tool_item["tool"]["done"] = True
+                tool_item["tool"].pop("task_summary", None)
                 if tool_item["id"] not in emitted:
                     emitted.add(tool_item["id"])
                     items.append(tool_item)
-            elif rtype == "user" and ptype == "text":
-                text = str(p.get("text") or "").strip()
-                images = _merge_attached_images(text, [])
-                if text or images:
-                    row: dict[str, Any] = {"id": pid, "kind": "user", "time": ts, "text": text}
-                    if images:
-                        row["images"] = images
-                    items.append(row)
+        if user_text or has_image:
+            text = "\n".join(user_text).strip() or ("[图片]" if has_image else "")
+            if rtype == "user" and text.startswith("<task-notification>"):
+                finished = _finish_claude_task(text, pending_tools)
+                if finished and finished["id"] not in emitted:
+                    items.append(finished)
+                    emitted.add(finished["id"])
+            items.extend(_claude_input(text, uid, ts, queued=rtype == "attachment"))
     return items
 
 
