@@ -24,3 +24,27 @@ def test_agent_note_is_not_a_dialog_and_does_not_hide_the_next_question() -> Non
 def test_plain_confirmation_in_history_cannot_be_answered() -> None:
     assert parse_blocked_screen("Run it? (Y/n)\n──────\n>\n──────") is None
     assert parse_blocked_screen("──────\n>\n──────\nRun it? (Y/n)")
+
+
+def test_wrapped_question_keeps_option_numbers_and_cursor() -> None:
+    screen = (
+        "Question 1/2: Pick a sample\nproject?\n\n"
+        "  1. (Recommended)\nShow the keyboard\nshortcuts first\n"
+        "> 2.\n整理界面里的图标和\n样式指南。\n"
+        "  3. Write-in...\n\n↑/↓ Navigate · enter Select · esc Skip"
+    )
+    prompt = parse_blocked_screen(screen)
+    assert prompt and prompt["question"] == "Question 1/2: Pick a sample project?"
+    assert prompt["cursor"] == 1
+    assert [o["label"] for o in prompt["options"]] == [
+        "(Recommended) Show the keyboard shortcuts first", "整理界面里的图标和样式指南。", "Write-in...",
+    ]
+    assert prompt["options"][2]["allows_text"]
+
+
+def test_wrapped_multiselect_preserves_checkboxes() -> None:
+    prompt = parse_blocked_screen(
+        "Question 1/1: Pick the colors\n\n> 1. [ ] Dark\nblue\n  2. [x] Green\n↑/↓ Navigate · space Toggle · enter Submit"
+    )
+    assert prompt and prompt["question"] == "Question 1/1: Pick the colors"
+    assert [(o["label"], o["checked"]) for o in prompt["options"]] == [("Dark blue", False), ("Green", True)]

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import unicodedata
 from typing import Any, Literal
 
 from .codex_model import _is_idle_prompt_ready
@@ -29,7 +30,9 @@ _DANGEROUS_CMD_RE = re.compile(
     re.IGNORECASE,
 )
 _ALWAYS_ALLOW_RE = re.compile(r"(?:\balways\b|don'?t\s+ask|for\s+this\s+session|始终允许|不再询问|永久允许)", re.IGNORECASE)
-_CUSTOM_INPUT_RE = re.compile(r"(?:type\s+something|custom|other|其他|输入自定义)", re.IGNORECASE)
+_CUSTOM_INPUT_RE = re.compile(r"(?:type\s+something|^write-in\b|custom|other|其他|输入自定义)", re.IGNORECASE)
+_AGY_QUESTION = re.compile(r"^Question \d+/\d+\s*:")
+_AGY_NUMBER = re.compile(r"^[>❯›]?\s*\d+[.)](?:\s|$)")
 _STARTUP_WAITING_RE = re.compile(r"^\s*Waiting\s+for\s+startup(?:\s*[·•]\s*esc\s+cancel)?\s*$", re.IGNORECASE)
 _IDLE_COMPOSER_RE = re.compile(
     r"^\s*(?:[›>❯]\s*Ask\s+\w+\s+to\s+do\s+anything|\?\s+for\s+shortcuts)\s*$", re.IGNORECASE
@@ -73,6 +76,8 @@ def _pick_question(before: list[str]) -> tuple[str, str]:
     ctx_lines = [ln.strip() for ln in before[-10:] if ln.strip() and not _BOX_ONLY_RE.match(ln)]
     if not ctx_lines:
         return "等待确认", ""
+    if _AGY_QUESTION.match(ctx_lines[-1]):
+        return ctx_lines[-1], "\n".join(ctx_lines[:-1])
     q_line = next((ln for ln in reversed(ctx_lines) if "?" in ln or "？" in ln), "")
     if q_line:
         rest = [ln for ln in ctx_lines if ln != q_line]
@@ -183,9 +188,36 @@ def _dialog_tail(visible_text: str) -> list[str]:
     return tail[start:]
 
 
+def _join_question_lines(lines: list[str]) -> list[str]:
+    """Agy 窄屏问题会折回首列，有时序号和选项占两行。其他菜单保持原样。"""
+    result: list[str] = []
+    wrapping = False
+    in_question = False
+    for line in lines:
+        text = line.strip()
+        if _AGY_QUESTION.match(text):
+            in_question = True
+            wrapping = True
+        elif in_question and _AGY_NUMBER.match(text):
+            wrapping = True
+        elif not text or _BOX_ONLY_RE.fullmatch(text) or _NAV_HINT_RE.search(text) or text.lower().startswith("esc "):
+            wrapping = False
+            if text:
+                in_question = False
+        elif wrapping and line == text:
+            # 全角字之间直接拼接；英文单词之间补回折行处的空格。
+            both_wide = all(unicodedata.east_asian_width(c) in "WF" for c in (result[-1][-1], text[0]))
+            result[-1] += ("" if both_wide else " ") + text
+            continue
+        else:
+            wrapping = False
+        result.append(line)
+    return result
+
+
 def parse_blocked_screen(visible_text: str) -> dict[str, Any] | None:
     """从 Herdr pane.read(source='visible') 识别等待用户确认的编号选项或 Y/N 审批。"""
-    tail = _dialog_tail(visible_text)
+    tail = _join_question_lines(_dialog_tail(visible_text))
 
     best: dict[str, Any] | None = None
     opts: list[dict[str, Any]] = []
