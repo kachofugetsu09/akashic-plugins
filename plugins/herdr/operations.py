@@ -292,9 +292,14 @@ async def register_operations(ctx: Context, service: HerdrService) -> None:
         ),
         OperationSpec(
             operation_id="herdr.session.restart", path=("herdr", "session", "restart"), summary="在原窗格重启并续接 Agent 会话",
-            options=(m_opt, p_opt),
+            options=(m_opt, p_opt, OptionSpec("speed", "仅 Codex，重启本次会话选择 default、fast 或 ultrafast", default="")),
             mirrors=("http:herdr:POST /api/dashboard/herdr/restart",),
-            handler=_wrap(lambda _: "已重启会话", lambda r: service.restart_session(_opt_str(r, "machine_id", "local"), _opt_str(r, "pane_id"))),
+            handler=_wrap(
+                lambda d: "已重启会话" if d["resumed"] else "已是所选速度，未重启",
+                lambda r: service.restart_session(
+                    _opt_str(r, "machine_id", "local"), _opt_str(r, "pane_id"), speed=_opt_str(r, "speed"),
+                ),
+            ),
         ),
         OperationSpec(
             operation_id="herdr.session.compact", path=("herdr", "session", "compact"), summary="向空闲 Agent 会话发送上下文压缩指令（/compact）",
