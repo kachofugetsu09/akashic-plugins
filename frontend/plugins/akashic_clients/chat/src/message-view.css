@@ -15,10 +15,12 @@
   background: var(--chat-chip, var(--ak-paper-sheet));
   font-size: var(--chat-type-body, 1rem);
   line-height: var(--chat-user-leading, 1.5);
-  overflow-wrap: break-word;
+  overflow-wrap: anywhere;
   text-autospace: normal;
+  text-spacing-trim: normal;
   text-wrap: pretty;
   line-break: strict;
+  hanging-punctuation: allow-end;
 }
 
 /* 视口外的占位行与完整行同高：用户气泡占位同样收在 12 行，升级时不塌陷。 */
@@ -101,8 +103,9 @@
   text-rendering: optimizeLegibility;
   font-kerning: auto;
   -webkit-font-smoothing: auto;
-  overflow-wrap: break-word;
+  overflow-wrap: anywhere;
   text-autospace: normal;
+  text-spacing-trim: normal;
   text-wrap: pretty;
   line-break: strict;
   user-select: text;
@@ -138,6 +141,7 @@
 .agent-content p,
 .process-text p {
   text-wrap: pretty;
+  hanging-punctuation: allow-end;
 }
 
 .agent-content :where(p, li) :where(strong, b) {
@@ -269,7 +273,9 @@
   font-family: var(--ak-type-technical, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
   font-size: 0.875em;
   font-weight: 400;
-  overflow-wrap: break-word;
+  overflow-wrap: anywhere;
+  text-autospace: no-autospace;
+  text-spacing-trim: space-all;
 }
 
 /* Markstream 的行内代码自带 (0,2,0) 工具类且在懒加载后插入：用三级作用域显式压过，
@@ -284,7 +290,9 @@
   font-family: var(--ak-type-technical);
   font-size: 0.875em;
   font-weight: 400;
-  overflow-wrap: break-word;
+  overflow-wrap: anywhere;
+  text-autospace: no-autospace;
+  text-spacing-trim: space-all;
 }
 
 /* 长标识符折行时每一段都自带内边距与圆角，不在断开处被硬切成半块底色。 */
@@ -1406,7 +1414,10 @@
   font-family: var(--chat-reading-font, var(--ak-type-reading));
   font-size: 0.75rem;
   line-height: 1.55;
-  overflow-wrap: break-word;
+  overflow-wrap: anywhere;
+  text-autospace: normal;
+  text-spacing-trim: normal;
+  line-break: strict;
   white-space: pre-wrap;
   user-select: text;
 }
@@ -1420,12 +1431,16 @@
   min-width: 0;
   /* 展开的思考可能是 Markdown：与正文同一阅读字体。 */
   font-family: var(--chat-reading-font, var(--ak-type-reading));
-  overflow-wrap: break-word;
+  overflow-wrap: anywhere;
+  text-autospace: normal;
+  text-spacing-trim: normal;
+  text-wrap: pretty;
+  line-break: strict;
   white-space: normal;
 }
 
 .process-markdown-fallback {
-  overflow-wrap: break-word;
+  overflow-wrap: anywhere;
   white-space: pre-wrap;
 }
 
@@ -1437,10 +1452,29 @@
   font-weight: 600;
   line-height: 1.4;
   letter-spacing: 0;
+  text-wrap: balance;
 }
 
 .process-markdown :where(p, ul, ol, blockquote, pre, table) {
   margin-block-end: 0.65em;
+}
+
+.process-markdown p {
+  text-wrap: pretty;
+  hanging-punctuation: allow-end;
+}
+
+/* Safari 上 text-wrap: pretty 对 CJK 段落存在已知折行缩窄问题（WebKit #332074），用仅 Safari 命中的特性查询退回 wrap。 */
+@supports (hanging-punctuation: first) {
+  .user-bubble,
+  .user-text-clamp,
+  .agent-content,
+  .agent-content p,
+  .process-text p,
+  .process-markdown,
+  .process-markdown p {
+    text-wrap: wrap;
+  }
 }
 
 .tool-step {
