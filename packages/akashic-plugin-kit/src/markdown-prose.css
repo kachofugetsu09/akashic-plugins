@@ -4,6 +4,10 @@
   font-size: 15px;
   line-height: 1.75;
   overflow-wrap: anywhere;
+  text-autospace: normal;
+  text-spacing-trim: normal;
+  text-wrap: pretty;
+  line-break: strict;
 }
 
 .md-prose h1,
@@ -14,13 +18,18 @@
   font-weight: 600;
   line-height: 1.35;
   scroll-margin-top: 12px;
+  text-wrap: balance;
 }
 
 .md-prose h1 { margin-block: 0 20px; font-size: 1.6em; }
 .md-prose h2 { margin-block: 32px 10px; font-size: 1.3em; }
 .md-prose h3 { margin-block: 24px 8px; font-size: 1.1em; }
 .md-prose h4 { margin-block: 20px 6px; font-size: 1em; }
-.md-prose p { margin-block: 10px; }
+.md-prose p {
+  margin-block: 10px;
+  text-wrap: pretty;
+  hanging-punctuation: allow-end;
+}
 .md-prose ul, .md-prose ol { padding-inline-start: 24px; }
 .md-prose ul { list-style: disc; }
 .md-prose ol { list-style: decimal; }
@@ -72,6 +81,8 @@
   background: var(--ak-paper-sheet);
   font-family: var(--ak-type-technical);
   font-size: 0.86em;
+  text-autospace: no-autospace;
+  text-spacing-trim: space-all;
 }
 
 .md-prose pre {
@@ -83,6 +94,8 @@
   line-height: 1.6;
   white-space: pre;
   overflow-wrap: normal;
+  text-autospace: no-autospace;
+  text-spacing-trim: space-all;
 }
 
 .md-prose pre code {
@@ -129,4 +142,11 @@
   color: var(--ak-ink-muted);
   font-family: var(--ak-type-ui);
   font-size: 12px;
+}
+
+@supports (hanging-punctuation: first) {
+  .md-prose,
+  .md-prose p {
+    text-wrap: wrap;
+  }
 }

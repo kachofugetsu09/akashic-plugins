@@ -36,10 +36,12 @@ input {
   font: inherit;
 }
 
-/* 等宽字体（JetBrains Mono）默认开上下文连字，>= != -> 会画成 ≥ ≠ →，看到的和复制出来的不一样。
-   聊天里读代码以字面为准，所有等宽场景关掉连字；高亮组件在 shadow DOM 里，靠宿主继承。 */
+/* 等宽字体（JetBrains Mono）默认开上下文连字，>= != -> 会画成 ≥ ≠ →，看到的和复制出来的不一样；
+   代码区也关掉中西文自动留空与标点挤压，保持字面与列对齐。高亮组件在 shadow DOM 里，靠宿主继承。 */
 :where(code, pre, kbd, samp, diffs-container, .font-mono) {
   font-variant-ligatures: none;
+  text-autospace: no-autospace;
+  text-spacing-trim: space-all;
 }
 
 /* 选区跟随主色的淡底、保留原文字色：浏览器默认的亮蓝白字在纸面上太刺眼。

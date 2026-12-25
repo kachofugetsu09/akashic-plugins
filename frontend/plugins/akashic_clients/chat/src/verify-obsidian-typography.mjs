@@ -176,6 +176,7 @@ try {
     const th = content.querySelector('th');
     const td = content.querySelector('td');
     const hr = content.querySelector('hr');
+    const pre = content.querySelector('.code-block-container');
 
     const cs = (el) => getComputedStyle(el);
     const rect = (el) => el.getBoundingClientRect();
@@ -186,6 +187,13 @@ try {
       bodyFontSize: cs(p).fontSize,
       bodyLineHeight: cs(p).lineHeight,
       bodyColor: cs(p).color,
+      bodyOverflowWrap: cs(p).overflowWrap,
+      bodyLineBreak: cs(p).lineBreak,
+      bodyTextAutospace: cs(p).textAutospace,
+      bodyTextSpacingTrim: cs(p).textSpacingTrim,
+      codeTextAutospace: cs(code).textAutospace,
+      codeTextSpacingTrim: cs(code).textSpacingTrim,
+      preTextAutospace: pre ? cs(pre.querySelector('diffs-container, pre') ?? pre).textAutospace : null,
       h1: { fs: cs(h1).fontSize, fw: cs(h1).fontWeight, ls: cs(h1).letterSpacing, color: cs(h1).color },
       h2: { fs: cs(h2).fontSize, fw: cs(h2).fontWeight, ls: cs(h2).letterSpacing, color: cs(h2).color },
       h3: { fs: cs(h3).fontSize, fw: cs(h3).fontWeight, ls: cs(h3).letterSpacing, color: cs(h3).color },
@@ -218,6 +226,13 @@ try {
   assert.equal(metrics.contentWidth, 700, `正文版心宽度应为 700px，实际: ${metrics.contentWidth}`);
   assert.equal(metrics.bodyFontSize, '16px', `正文字号实际: ${metrics.bodyFontSize}`);
   assert.equal(metrics.bodyLineHeight, '24px', `正文行高实际: ${metrics.bodyLineHeight}`);
+  assert.equal(metrics.bodyOverflowWrap, 'anywhere', `正文 overflowWrap 实际: ${metrics.bodyOverflowWrap}`);
+  assert.equal(metrics.bodyLineBreak, 'strict', `正文 lineBreak 实际: ${metrics.bodyLineBreak}`);
+  assert.equal(metrics.bodyTextAutospace, 'normal', `正文 textAutospace 实际: ${metrics.bodyTextAutospace}`);
+  assert.equal(metrics.bodyTextSpacingTrim, 'normal', `正文 textSpacingTrim 实际: ${metrics.bodyTextSpacingTrim}`);
+  assert.equal(metrics.codeTextAutospace, 'no-autospace', `行内代码 textAutospace 实际: ${metrics.codeTextAutospace}`);
+  assert.equal(metrics.codeTextSpacingTrim, 'space-all', `行内代码 textSpacingTrim 实际: ${metrics.codeTextSpacingTrim}`);
+  assert.equal(metrics.preTextAutospace, 'no-autospace', `代码块 textAutospace 实际: ${metrics.preTextAutospace}`);
   assert.equal(metrics.h3.color, metrics.bodyColor, `H3 不应染色，实际: ${metrics.h3.color} vs ${metrics.bodyColor}`);
   assert.equal(metrics.h1.fw, '700', `H1 字重实际: ${metrics.h1.fw}`);
   assert.equal(metrics.h2.fw, '680', `H2 字重实际: ${metrics.h2.fw}`);
