@@ -1664,22 +1664,95 @@ def _extract_agy_user_text(raw_content: str, settings: dict[str, Any] | None = N
     return _AGY_META_STRIP_RE.sub("", raw_content).strip()
 
 
-def _load_agy_full_map(transcript_path: Path | None) -> dict[int, dict[str, Any]]:
-    if not transcript_path:
-        return {}
+_AGY_CUT = re.compile(r"<truncated [0-9]+ bytes>")
+
+
+def _agy_strings(record: dict[str, Any]) -> dict[str, str]:
+    """仅比较 Agy 会裁短的正文字段和工具参数。"""
+    fields = {k: v for k in ("content", "thinking", "error") if isinstance(v := record.get(k), str) and v}
+    raw_calls = record.get("tool_calls")
+    calls: list[Any] = raw_calls if isinstance(raw_calls, list) else []
+    for idx, entry in enumerate(calls):
+        if not isinstance(entry, dict):
+            continue
+        call: dict[str, Any] = entry
+        if isinstance(call.get("args"), dict):
+            args: dict[str, Any] = call["args"]
+            for k, v in args.items():
+                if isinstance(v, str) and v:
+                    fields[f"{idx}/{call.get('name')}/{k}"] = v
+    return fields
+
+
+def _agy_truncated(record: dict[str, Any]) -> bool:
+    return bool(record.get("truncated_fields")) or any(_AGY_CUT.search(v) for v in _agy_strings(record).values())
+
+
+def _agy_record(line: bytes) -> dict[str, Any] | None:
+    try:
+        value = json.loads(line.decode("utf-8", errors="replace"))
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(value, dict):
+        return None
+    record: dict[str, Any] = value
+    return record if type(record.get("step_index")) is int else None
+
+
+def agy_truncated_steps(raw: bytes) -> list[int]:
+    """本地和 SSH 只读取本次增量中可能被截断的步骤。"""
+    steps: set[int] = set()
+    for line in raw.splitlines():
+        if b'"truncated_fields"' not in line and b'truncated ' not in line:
+            continue
+        record = _agy_record(line)
+        if record and _agy_truncated(record):
+            steps.add(record["step_index"])
+    return sorted(steps)
+
+
+def _agy_full_matches(compact: dict[str, Any], full: dict[str, Any]) -> bool:
+    """回退会复用步骤号，仅在时间与可见片段相符时使用完整副本。"""
+    if full.get("step_index") != compact["step_index"] or full.get("type") != compact.get("type"):
+        return False
+    if full.get("status") and compact.get("status") and full["status"] != compact["status"]:
+        return False
+    created, other = compact.get("created_at"), full.get("created_at")
+    if created and other and created != other:
+        # 同一时间可以分别以秒和毫秒写入。拒绝明显来自别轮的副本。
+        a, b = _parse_agy_iso_ms(created), _parse_agy_iso_ms(other)
+        if not a or not b or abs(a - b) >= 1000:
+            return False
+    whole = _agy_strings(full)
+    matched = False
+    for key, part in _agy_strings(compact).items():
+        text = whole.get(key, "")
+        pieces = _AGY_CUT.split(part, maxsplit=1)
+        prefix = pieces[0].rstrip("\r\n\ufffd")
+        suffix = pieces[1].lstrip("\r\n\ufffd") if len(pieces) > 1 else ""
+        if not text.startswith(prefix) or not text.endswith(suffix):
+            return False
+        matched |= bool(prefix or suffix)
+    return matched or bool(created and created == other)
+
+
+def load_agy_full_map(transcript_path: Path, steps: set[int]) -> dict[int, dict[str, Any]]:
+    """逐行扫描所需的完整步骤；一条坏记录不影响其后的有效行。"""
     full_file = transcript_path.with_name("transcript_full.jsonl")
-    if not full_file.is_file():
-        return {}
     by_step: dict[int, dict[str, Any]] = {}
     try:
-        for line in full_file.read_bytes().splitlines():
-            if not line.strip():
-                continue
-            obj = json.loads(line.decode("utf-8", errors="replace"))
-            if isinstance(obj, dict) and isinstance(obj.get("step_index"), int):
-                by_step[obj["step_index"]] = obj
-    except (OSError, json.JSONDecodeError):
-        pass
+        with full_file.open("rb") as stream:
+            for line in stream:
+                if not line.endswith(b"\n"):
+                    break
+                head = re.match(rb'^\s*\{\s*"step_index"\s*:\s*(\d+)\b', line)
+                if head and int(head[1]) not in steps:
+                    continue
+                record = _agy_record(line)
+                if record and record["step_index"] in steps:
+                    by_step[record["step_index"]] = record
+    except FileNotFoundError:
+        return {}
     return by_step
 
 
@@ -1698,17 +1771,7 @@ def parse_agy_chunk(
     emitted: set[str] = set()
     last_step_holder = pending_tools.setdefault("__agy_last_step__", {"step": -1})
 
-    records: list[dict[str, Any]] = []
-    for line in raw.splitlines():
-        if not line.strip():
-            continue
-        try:
-            rec = json.loads(line.decode("utf-8", errors="replace"))
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(rec, dict) or not isinstance(rec.get("step_index"), int):
-            continue
-        records.append(rec)
+    records = [record for line in raw.splitlines() if (record := _agy_record(line))]
 
     # Drop superseded steps on rewind (keep latest occurrence of any rewound step_index).
     kept: list[dict[str, Any]] = []
@@ -1721,11 +1784,14 @@ def parse_agy_chunk(
         kept.append(rec)
     kept.reverse()
 
+    truncated = {int(r["step_index"]) for r in kept if _agy_truncated(r)}
+    if truncated and full_map is None and transcript_path:
+        full_map = load_agy_full_map(transcript_path, truncated)
     for rec in kept:
-        if rec.get("truncated_fields"):
-            if full_map is None:
-                full_map = _load_agy_full_map(transcript_path)
-            rec = full_map.get(rec["step_index"], rec)
+        if rec["step_index"] in truncated and full_map:
+            full = full_map.get(rec["step_index"])
+            if full and _agy_full_matches(rec, full):
+                rec = full
 
         step = int(rec["step_index"])
         last_step_holder["step"] = step
