@@ -1,13 +1,51 @@
 """Claude JSONL 的用户输入、队友消息与异步回执必须有各自的来源。"""
 
 import json
+from pathlib import Path
 from typing import Any
 
-from plugins.herdr.adapters import enrich_items_for_ui, parse_claude_chunk
+import pytest
+
+from plugins.herdr.adapters import enrich_items_for_ui, extract_session_meta, parse_claude_chunk
+from plugins.herdr.remote_bridge import RemoteHerdrClient
+from plugins.herdr.service import HerdrService
 
 
 def lines(*rows: object) -> bytes:
     return b"".join(json.dumps(row, ensure_ascii=False).encode() + b"\n" for row in rows)
+
+
+@pytest.mark.asyncio
+async def test_claude_permission_between_turns_survives_long_tool_outputs(tmp_path: Path) -> None:
+    path = tmp_path / "claude.jsonl"
+    data = lines(
+        {"type": "user", "message": {"content": "第一条问题"}, "permissionMode": "acceptEdits"},
+        {"type": "assistant", "message": {"model": "before"}},
+        {"type": "progress", "data": "x" * 140000},
+        {"type": "permission-mode", "permissionMode": "plan"},
+        {"type": "assistant", "message": {"model": "current"}},
+        {"type": "progress", "data": "x" * 240000},
+        {"type": "user", "permissionMode": "bypassPermissions", "isSidechain": True},
+        {"type": "assistant", "message": {"model": "<synthetic>"}},
+        {"type": "custom-title", "customTitle": "自定义标题"},
+    )
+    path.write_bytes(data)
+    settings: dict[str, Any] = {}
+    items = parse_claude_chunk(data, {}, settings)
+    assert [item["text"] for item in items] == ["第一条问题"]
+    assert settings == {"model": "current", "permission": "plan"}
+    svc = HerdrService(tmp_path / "state")
+    bridge = RemoteHerdrClient(svc.registry.get("local"), local_on_host=True, mcp_socket_path=str(tmp_path / "bridge.sock"))
+    try:
+        remote = await bridge.session_metas([{"pane_id": "p", "agent": "claude", "kind": "path", "value": str(path)}])
+        for meta in (extract_session_meta("claude", path), remote["p"]):
+            assert meta["title"] == "自定义标题"
+            assert {k: meta[k] for k in settings} == settings
+    finally:
+        await bridge.close()
+        await svc.close()
+    assert not parse_claude_chunk(lines({"type": "permission-mode", "permissionMode": "dontAsk"}), {}, settings)
+    assert settings == {"model": "current", "permission": "dont_ask"}
 
 
 def test_absorbed_messages_do_not_promote_teammates_or_hidden_reminders_to_user() -> None:
