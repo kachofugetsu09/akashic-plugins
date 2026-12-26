@@ -47,11 +47,14 @@ export interface RailActionLike {
   readonly onActivate: () => void;
 }
 
+export type CodexSpeed = "default" | "fast" | "ultrafast";
+
 export interface HarnessModelOption {
   readonly id: string;
   readonly label: string;
   readonly note: string;
   readonly efforts?: readonly string[];
+  readonly speeds?: readonly CodexSpeed[];
   readonly default_effort?: string;
   readonly context_window?: number;
   readonly vision?: boolean;

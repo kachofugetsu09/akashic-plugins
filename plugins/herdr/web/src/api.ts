@@ -3,6 +3,7 @@ import type { WebHostContextV1 } from "@akashic/web-ui-v1";
 import type {
   ArchivedSessionItem,
   ChatResponse,
+  CodexSpeed,
   CommandItem,
   DirListResponse,
   FileEntry,
@@ -42,6 +43,7 @@ export interface CreateSessionPayload {
   agent_kind: string;
   model?: string;
   effort?: string;
+  speed?: CodexSpeed;
   permission?: string;
   title?: string;
   prompt?: string;
