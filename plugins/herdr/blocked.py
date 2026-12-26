@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import unicodedata
 from typing import Any, Literal
@@ -62,11 +63,14 @@ def _annotate_prompt_safety(prompt: dict[str, Any]) -> dict[str, Any]:
         o["blocked_by_danger"] = bool(dangerous and o["is_always"])
         o["allows_text"] = bool(_CUSTOM_INPUT_RE.search(lbl))
     prompt["options"] = opts
+    prompt["fingerprint"] = prompt_fingerprint(prompt["question"], opts, context=prompt["context"])
     return prompt
 
 
-def prompt_fingerprint(question: str, options: list[dict[str, Any]]) -> str:
-    raw = question + "\n" + "\n".join(f"{o.get('number')}:{o.get('label')}" for o in options)
+def prompt_fingerprint(question: str, options: list[dict[str, Any]], *, context: str = "") -> str:
+    """命令、选项和已选内容属于题目本身。光标可移动，答复时按现场位置计算。"""
+    rows = [(o["number"], o["label"], o.get("checked")) for o in options]
+    raw = json.dumps([context, question, rows], ensure_ascii=False)
     return hashlib.sha1(raw.encode("utf-8", errors="replace")).hexdigest()[:16]
 
 
@@ -178,7 +182,7 @@ def raw_fallback_prompt(visible_text: str) -> dict[str, Any]:
         "options": raw_opts,
         "hints": "",
         "cursor": 0,
-        "fingerprint": prompt_fingerprint(ctx_text[-240:], raw_opts),
+        "fingerprint": prompt_fingerprint(ctx_text, raw_opts),
         "dangerous": False,
         "danger_reason": "",
     }
@@ -293,7 +297,6 @@ def parse_blocked_screen(visible_text: str) -> dict[str, Any] | None:
                 "options": best["options"],
                 "hints": hints,
                 "cursor": cursor,
-                "fingerprint": prompt_fingerprint(question, best["options"]),
             })
 
     # 识别无编号的光标选择菜单（必须具备明确的 ↑/↓ 导航提示，避免误判普通对话输入框）
@@ -339,7 +342,6 @@ def parse_blocked_screen(visible_text: str) -> dict[str, Any] | None:
                     "options": parsed_opts,
                     "hints": tail[hint_idx].strip(),
                     "cursor": cursor,
-                    "fingerprint": prompt_fingerprint(question, parsed_opts),
                 })
 
     # 回退：识别非编号的 Y/N 或命令确认
@@ -356,7 +358,6 @@ def parse_blocked_screen(visible_text: str) -> dict[str, Any] | None:
             "options": yn_opts,
             "hints": "Enter 确认 / Esc 取消",
             "cursor": 0,
-            "fingerprint": prompt_fingerprint(non_empty[-1], yn_opts),
         })
     return None
 
@@ -415,6 +416,8 @@ def build_answer_steps(
     options = list(prompt.get("options") or [])
     if option is None or option < 1 or option > len(options):
         raise ValueError(f"无效选项编号: {option}（可选 1..{len(options)}）")
+    if options[option - 1].get("blocked_by_danger"):
+        raise ValueError("该高风险命令不允许选择始终放行，请核对后单次确认或拒绝")
 
     cursor = int(prompt.get("cursor") or 0)
     target_idx = option - 1
