@@ -10,7 +10,7 @@ from plugins.host_execution.contract import PROCESS_STREAMS
 from plugins.jobs.contract import JOB_NOTICES
 from plugins.operations.contract import OPERATIONS_V1
 from plugins.tools.contract import TOOLS
-from plugins.ui.contract import UI
+from plugins.ui.contract import UI, UI_SLOTS, PluginUiDefinition, PluginUiRpcInvalidRequest
 from plugins.visuals.contract import VISUAL_RENDERER
 
 from . import dashboard
@@ -59,6 +59,17 @@ async def apply(ctx: Context) -> None:
             dashboard=lambda: dashboard,
             requires=("shell.pages.v1",),
         )
+
+    async def register_cards(child: Context) -> None:
+        async def query(method: str, payload: dict[str, object], *,
+                        session_id: str | None, turn_id: str | None) -> dict[str, object]:
+            raise PluginUiRpcInvalidRequest("Herdr 委托摘要不提供查询")
+
+        _ = await child.require(UI_SLOTS).register_plugin_ui(
+            child, PluginUiDefinition(module="plugin_ui.js", slots=("tool.summary",)), query=query,
+        )
+
+    _ = await ctx.inject((UI_SLOTS,), register_cards, name="herdr-cards")
 
     async def attach_streams(child: Context) -> None:
         service.attach_process_streams(child, child.require(PROCESS_STREAMS))
