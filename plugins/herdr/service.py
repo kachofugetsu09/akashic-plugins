@@ -103,6 +103,7 @@ class HerdrService:
         self._pane_transcript_cache: dict[tuple[str, str, str], tuple[float, str]] = {}
         self._pane_first_seen: dict[str, float] = {}
         self._pane_settings: dict[str, dict[str, str]] = {}
+        self._agy_mode_sample: dict[str, tuple[str, float]] = {}
         self._pending_model_switches: dict[str, tuple[str, str]] = {}
         self._pending_permission_switches: dict[str, str] = {}
         self._pending_drain_tasks: dict[str, asyncio.Task[None]] = {}
@@ -273,6 +274,7 @@ class HerdrService:
         if drain and not drain.done():
             drain.cancel()
         self._pane_settings.pop(q_key, None)
+        self._agy_mode_sample.pop(q_key, None)
         self._pane_locks.pop(q_key, None)
         self._remote_meta_cache.pop(q_key, None)
         for key in [k for k in self._pending_tools if k.startswith(q_key + ":")]:
@@ -290,6 +292,7 @@ class HerdrService:
             | {k for k in self._pending_permission_switches if k.startswith(prefix)}
             | {k for k in self._pending_drain_tasks if k.startswith(prefix)}
             | {k for k in self._pane_settings if k.startswith(prefix)}
+            | {k for k in self._agy_mode_sample if k.startswith(prefix)}
             | {k for k in self._pane_locks if k.startswith(prefix)}
             | {k for k in self._remote_meta_cache if k.startswith(prefix)}
         )
@@ -520,6 +523,26 @@ class HerdrService:
             self._broadcast_requested.discard(machine_id)
             return await self._refresh_once(machine_id, notify)
 
+    async def _sample_agy_mode(self, client: LocalHerdrClient | RemoteHerdrClient, pane: dict[str, Any]) -> None:
+        """同步外部启动或手动切换的 Agy 模式。普通快照限频，实际重启前另作实时确认。"""
+        key = pane["id"]
+        terminal = pane["terminal_id"]
+        sampled_terminal, last = self._agy_mode_sample.get(key, ("", 0.0))
+        now = time.monotonic()
+        if terminal == sampled_terminal and now - last < 10:
+            return
+        self._agy_mode_sample[key] = (terminal, now)
+        try:
+            async with asyncio.timeout(1):
+                profile = await client.foreground_profile(pane["pane_id"], "agy")
+        except (HerdrError, OSError, TimeoutError):
+            logger.debug("无法读取 Agy 前台模式 %s", key, exc_info=True)
+            return
+        expected = (pane.get("agent_session") or {}).get("value")
+        if profile.get("permission") and (not expected or expected == profile.get("id")):
+            settings = self._pane_settings.setdefault(key, {})
+            settings["permission"] = normalize_permission_mode("agy", profile["permission"])
+
     async def _refresh_once(self, machine_id: str, broadcast: bool) -> dict[str, Any]:
         cfg = self.registry.get(machine_id)
         if not cfg:
@@ -550,6 +573,11 @@ class HerdrService:
         blockers: dict[str, str] = {}
         # 刷新快照时保留已确认设置，并对落定窗格调度非破坏性排队切换排空
         if snap.get("online"):
+            await asyncio.gather(*(
+                self._sample_agy_mode(client, pane)
+                for project in snap["projects"] for pane in project["sessions"]
+                if pane["agent"] == "agy" and not pane["exited"] and not pane["launch_pending"]
+            ))
             if (
                 (self._visual_renderer is not None or self._design_bridge is not None)
                 and machine_id not in self._mcp_script_by_machine
@@ -1191,11 +1219,14 @@ class HerdrService:
                 raise HerdrError("pane_changed", "读取时目标窗格发生了变化")
             if current.get("agent_session"):
                 pane["agent_session"] = current["agent_session"]
-            else:
-                profile = await client.foreground_profile(pane_id, runner)
-                if profile.get("id"):
-                    pane["agent_session"] = {"agent": runner, "kind": "id", "value": profile["id"]}
-                    pane["launch_settings"] = profile
+        if (runner == "agy" or (runner == "codex" and not pane.get("agent_session"))) and pane.get("agent_status") in ("idle", "done"):
+            profile = await client.foreground_profile(pane_id, runner)
+            if profile.get("id"):
+                expected = (pane.get("agent_session") or {}).get("value")
+                if expected and expected != profile["id"]:
+                    raise HerdrError("pane_changed", "Agy 前台进程与当前会话不符，取消原位重启")
+                pane["agent_session"] = {"agent": runner, "kind": "id", "value": profile["id"]}
+                pane["launch_settings"] = profile
         return pane
 
     def _resolve_effective_settings(self, machine_id: str, pane_id: str, pane: dict[str, Any], runner: str) -> dict[str, str]:
@@ -1232,7 +1263,10 @@ class HerdrService:
         launch: dict[str, str] = pane.get("launch_settings") or {}
         model = model or str(launch.get("model") or "")
         effort = effort or str(launch.get("effort") or "")
-        raw_perm = raw_perm or str(launch.get("permission") or "")
+        if runner == "agy" and launch.get("permission"):
+            raw_perm = launch["permission"]
+        else:
+            raw_perm = raw_perm or str(launch.get("permission") or "")
         permission = normalize_permission_mode(runner, raw_perm, strict=False) if raw_perm else default_permission_mode(runner)
         return {"model": model, "effort": effort, "speed": speed, "permission": permission}
 
