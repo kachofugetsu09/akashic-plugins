@@ -13,7 +13,7 @@ description: 在本机和 SSH 远端派发、续跑、查看和审批 Codex、Ag
 - 用 `herdr_spawn` 在 `cwd` 启动，或传 `workspace_id` 复用项目。创建独立 worktree 时同时传 `worktree_branch`。用 `prompt` 交代目标、约束和验收方式。
 - 用 `herdr_send` 给空闲 Agent 派下一轮任务。正在工作时用 `herdr_follow`。草稿或菜单占用输入框时先读屏，保留用户现场。提交后未确认开始时先读屏和对话，避免重复派发。新监听只会替换本会话对该窗格的旧监听。
 - 只想等已有任务的结果时用 `herdr_follow(pane_id="…")`，无需发送“进度如何”。正在工作就等这轮，空闲就等下一轮，已在等待输入则直接返回问题。每次只通知一次。不同会话可以同时监听。
-- 用户点名 `@herdr:…` 时，把整段提及原样传给 `herdr_read`、`herdr_send`、`herdr_follow` 或 `herdr_answer` 的 `pane_id`，可省略机器。提及只定位收件人，具体动作以用户要求为准。过期时重新核对，不按相同标题猜测替代者。
+- 用户点名 `@herdr:…` 时，凡是需要 `pane_id` 的工具都可直接接收完整提及，可省略机器。提及只定位收件人，具体动作以用户要求为准。过期时重新核对，不按相同标题猜测替代者。
 - `herdr_list` 和 `herdr_read` 返回的 `watch_id` 属于本会话。用 `herdr_follow(pane_id="…", stop_watch_id="…")` 只取消自己的通知，离线时也可操作。
 - 用 `herdr_read` 收取最新对话。传上次的 `next_offset` 增量读取。没有转写时用 `mode="screen"` 查看终端尾部。
 - 遇到 `blocked` 或 `blocked_on_start`，先看 `approval` 的问题、选项和危险标记。确认授权后用 `herdr_answer(option=…, expected_fingerprint=…)`，自定义选项可附 `text`。指纹变化时重新读取。启动审批通过后会发送排队的首条指令，无需重发。

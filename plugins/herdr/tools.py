@@ -7,7 +7,7 @@ import json
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from agent.plugin_composition import Context
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError
@@ -110,14 +110,13 @@ class Answer(Action):
     notify: bool | None = Field(None, description="回答默认继续监听，取消或按键默认不监听。")
 
 
+@runtime_checkable
+class PaneTarget(Protocol):
+    machine_id: str
+    pane_id: str
+
+
 def _validate(a: Args) -> None:
-    if isinstance(a, (Read, Send, Answer, Follow)) and a.pane_id.strip().startswith("@herdr:"):
-        target = a.pane_id.strip().split(":", 2)
-        if len(target) != 3 or not target[1] or not target[2]:
-            raise ValueError("请传入完整的 @herdr 提及")
-        if "machine_id" in a.model_fields_set and a.machine_id.strip() != target[1]:
-            raise ValueError("machine_id 与提及中的机器不一致")
-        a.machine_id = target[1]
     a.machine_id = a.machine_id.strip()
     if isinstance(a, Configure):
         a.pane_id, a.model, a.effort = a.pane_id.strip(), a.model.strip(), a.effort.strip().lower()
@@ -131,8 +130,7 @@ def _validate(a: Args) -> None:
             raise ValueError("此操作将重启 CLI 并续接原会话，经允许后传 allow_restart=true")
     if not isinstance(a, ListArgs) and not a.machine_id:
         raise ValueError("请指定 machine_id，如 local")
-    if isinstance(a, (Read, Send, Answer, Follow)):
-        a.pane_id = a.pane_id.strip()
+    if isinstance(a, PaneTarget):
         if not a.pane_id:
             raise ValueError("请用 herdr_list 查找 pane_id")
     if isinstance(a, Read) and a.watch_id and (a.offset or a.mode != "chat"):
@@ -248,11 +246,26 @@ class HerdrTool:
         self.schema = schema
         self.idempotent = schema in (ListArgs, Read, Models)
 
+    def _parse(self, arguments: Mapping[str, object]) -> Args:
+        """用已声明的参数模式识别窗格地址，准备与执行阶段都核对机器。"""
+        a = self.schema.model_validate(arguments)
+        if not isinstance(a, PaneTarget):
+            return a
+        a.pane_id = a.pane_id.strip()
+        if a.pane_id.startswith("@herdr:"):
+            target = a.pane_id.split(":", 2)
+            if len(target) != 3 or not target[1] or not target[2]:
+                raise ValueError("请传入完整的 @herdr 提及")
+            if "machine_id" in a.model_fields_set and a.machine_id.strip() != target[1]:
+                raise ValueError("machine_id 与提及中的机器不一致")
+            a.machine_id = target[1]
+        return a
+
     async def prepare(
         self, arguments: Mapping[str, object], source: CallSource | None = None
     ) -> Mapping[str, object] | str:
         try:
-            a = self.schema.model_validate(arguments)
+            a = self._parse(arguments)
             _validate(a)
         except ValidationError as exc:
             err = exc.errors()[0]
@@ -274,7 +287,9 @@ class HerdrTool:
         try:
             args = dict(arguments)
             session = str(args.pop("_session", ""))
-            a = self.schema.model_validate(args)
+            a = self._parse(args)
+            if isinstance(a, PaneTarget) and not (isinstance(a, Follow) and a.stop_watch_id):
+                await self._resolve_pane(a)
             _validate(a)
             data: dict[str, Any] = await self._run(a, session)
         except HerdrError as exc:
@@ -283,6 +298,22 @@ class HerdrTool:
             data = {"ok": False, "error": str(exc) or type(exc).__name__}
         text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
         return Result("error" if data.get("error") else "success", (ContentPart("text", text),))
+
+    async def _resolve_pane(self, target: PaneTarget) -> None:
+        """所有指定窗格的调用统一核对地址。取消监听只核对原回执，不依赖在线状态。"""
+        snap = await self.service.refresh_machine(target.machine_id.strip(), broadcast=False)
+        if not snap["online"]:
+            raise ValueError(snap["error"] or "机器离线")
+        address = target.pane_id
+        if not address.startswith("@herdr:"):
+            return
+        matches = [
+            p["pane_id"] for project in snap["projects"] for p in project["sessions"]
+            if pane_mention(p) == address
+        ]
+        if len(matches) != 1:
+            raise HerdrError("stale_mention", "此提及已失效，请用 herdr_list 重新核对收件人")
+        target.pane_id = matches[0]
 
     def _meta(self, p: dict[str, Any], session: str) -> dict[str, Any]:
         w = self.service.watches.active(p["machine_id"], p["pane_id"], session_id=session)
@@ -394,17 +425,6 @@ class HerdrTool:
             raise ValueError("本会话没有该活动监听，请用 herdr_list 确认 watch_id")
         pane: dict[str, Any] = {}
         if isinstance(a, (Read, Send, Answer, Follow)):
-            snap = await self.service.refresh_machine(machine, broadcast=False)
-            if not snap["online"]:
-                raise ValueError(snap["error"] or "机器离线")
-            if a.pane_id.startswith("@herdr:"):
-                matches = [
-                    p["pane_id"] for project in snap["projects"] for p in project["sessions"]
-                    if pane_mention(p) == a.pane_id
-                ]
-                if len(matches) != 1:
-                    raise HerdrError("stale_mention", "此提及已失效，请用 herdr_list 重新核对收件人")
-                a.pane_id = matches[0]
             pane = self.service.pane_meta(machine, a.pane_id) or {}
             if not pane or (pane.get("exited") and not isinstance(a, Read)):
                 fleet = await self._list(ListArgs(), session)
@@ -620,7 +640,7 @@ async def register_tools(ctx: Context, service: HerdrService) -> None:
             name=name,
             parameters=schema.model_json_schema(),
             description=description + (
-                " pane_id 可直接传入 @herdr:… 提及，保留完整原文。" if schema in (Read, Send, Answer, Follow) else ""
+                " pane_id 可直接传入 @herdr:… 提及，保留完整原文。" if "pane_id" in schema.model_fields else ""
             ),
             open=open_tool,
             idempotent=tool.idempotent,
