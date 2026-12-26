@@ -215,6 +215,8 @@ def test_remote_bridge_list_dirs_does_not_truncate_at_200(tmp_path: Path) -> Non
         check=True,
     )
     lines = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+    hello = next(item for item in lines if item.get("kind") == "hello")
+    assert Path(hello["mcp_socket"]).is_relative_to(tmp_path)
     res = next(item for item in lines if item.get("kind") == "res" and item.get("id") == "req-1")
     names = [entry["name"] for entry in res["result"]["entries"]]
     assert len(names) == 250
