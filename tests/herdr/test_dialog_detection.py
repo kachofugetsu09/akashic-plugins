@@ -1,7 +1,7 @@
 """识别真实审批与输入框上方的对话内容。"""
 import pytest
 
-from plugins.herdr.blocked import detect_missed_blocker, parse_blocked_screen
+from plugins.herdr.blocked import build_answer_steps, detect_missed_blocker, parse_blocked_screen
 
 
 @pytest.mark.parametrize("composer", [">", "› Ask Codex to do anything", "» 本地草稿", "│❯ 下一步│"])
@@ -24,6 +24,28 @@ def test_agent_note_is_not_a_dialog_and_does_not_hide_the_next_question() -> Non
 def test_plain_confirmation_in_history_cannot_be_answered() -> None:
     assert parse_blocked_screen("Run it? (Y/n)\n──────\n>\n──────") is None
     assert parse_blocked_screen("──────\n>\n──────\nRun it? (Y/n)")
+
+
+def test_agy_quota_navigates_actions_not_their_descriptions() -> None:
+    screen = (
+        "──────\n>\n──────\nAntigravity CLI  quota limit reached\nQuota limit reached (Ultra)\n\n"
+        "  Add AI credits\n  Open the credits page in your browser\n"
+        "> Switch model\n  Pick a different available model\n"
+        "  Not now\n  Wait until your quota resets\n\nKeyboard: ↑/↓ Navigate  enter Select  esc Close"
+    )
+    prompt = detect_missed_blocker(screen)
+    assert prompt and prompt["question"] == "Quota limit reached (Ultra)"
+    assert [o["label"] for o in prompt["options"]] == ["Add AI credits", "Switch model", "Not now"]
+    assert "3. Wait until" in prompt["context"]
+    assert build_answer_steps(prompt, option=3) == [{"keys": ["down"]}, {"keys": ["enter"]}]
+    assert parse_blocked_screen(screen.replace("  Pick a different available model\n", "")) is None
+    assert parse_blocked_screen(screen.replace("> Switch model\n  Pick", "  Switch model\n> Pick")) is None
+
+
+def test_agy_plain_model_menu_keeps_all_rows() -> None:
+    screen = "Select model\n\n> Star\n  An extended model label\n  Sun\n  Another extended model label\n\nKeyboard: ↑/↓ Navigate"
+    prompt = parse_blocked_screen(screen)
+    assert prompt and len(prompt["options"]) == 4
 
 
 def test_wrapped_question_keeps_option_numbers_and_cursor() -> None:

@@ -340,6 +340,18 @@ def parse_blocked_screen(visible_text: str) -> dict[str, Any] | None:
             if len(block) >= 2:
                 before = tail[: block[0][0]]
                 question, context = _pick_question(before)
+                # Agy 的配额菜单把每个操作和它的解释画成同缩进的两行。
+                title = next((line.strip() for line in reversed(before) if line.strip()), "")
+                if title.startswith("Quota limit reached") and tail[hint_idx].strip().startswith("Keyboard:"):
+                    details = block[1::2]
+                    if len(block) % 2 or any(
+                        selected or len(detail.split()) < 4 or len(detail) <= len(action)
+                        for (_, action, _), (_, detail, selected) in zip(block[::2], details, strict=True)
+                    ):
+                        return None
+                    question = title
+                    context = "\n".join(f"{i}. {row[1]}" for i, row in enumerate(details, 1))
+                    block = block[::2]
                 parsed_opts = [
                     {"number": i + 1, "label": lbl, "selected": sel, "checked": None}
                     for i, (_, lbl, sel) in enumerate(block)
@@ -393,6 +405,8 @@ def detect_missed_blocker(visible_text: str, *, allow_generic: bool = False) -> 
     if _STRONG_DIALOG_RE.search(collapsed):
         return prompt
     if _AGY_QUESTION.match(prompt["question"]) and _NAV_HINT_RE.search(prompt["hints"]):
+        return prompt
+    if prompt["question"].startswith("Quota limit reached") and prompt["hints"].startswith("Keyboard:"):
         return prompt
     if not allow_generic:
         return None
