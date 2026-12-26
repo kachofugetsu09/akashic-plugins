@@ -179,11 +179,43 @@ def raw_fallback_prompt(visible_text: str) -> dict[str, Any]:
     }
 
 
+_INPUT_EDGE = re.compile(r"^(?:[─━═]{3,}|╭[─━]+╮|╰[─━]+╯)$")
+_INPUT_ROW = re.compile(r"^[>❯›»](?:\s|$)")
+_NOTE_START = re.compile(r"<hc(?:\s[^>]*)?>")
+
+
+def _dialog_tail(visible_text: str) -> list[str]:
+    """排除转述的终端内容和输入框上方的对话，保留框下方新弹出的菜单。"""
+    lines: list[str] = []
+    in_note = False
+    for line in strip_ansi(visible_text).splitlines():
+        # 1. Herdr 给主窗格的通知可能完整引用另一个窗格的菜单。
+        if _INPUT_EDGE.fullmatch(line.strip()):
+            in_note = False
+        if in_note or _NOTE_START.search(line):
+            in_note = "</hc>" not in line
+            lines.append("")
+        else:
+            lines.append(line.rstrip())
+
+    # 2. 编号选项也有光标。只有分隔线之间的普通输入行才是输入框。
+    tail = lines[-40:]
+    edge = -1
+    start = 0
+    for i, line in enumerate(tail):
+        if not _INPUT_EDGE.fullmatch(line.strip()):
+            continue
+        if edge >= 0 and i - edge <= 10:
+            row = next((s.strip(" │┃║") for s in tail[edge + 1:i] if s.strip(" │┃║")), "")
+            if _INPUT_ROW.match(row) and not _OPT_RE.match(row):
+                start = i + 1
+        edge = i
+    return tail[start:]
+
+
 def parse_blocked_screen(visible_text: str) -> dict[str, Any] | None:
     """从 Herdr pane.read(source='visible') 识别等待用户确认的编号选项或 Y/N 审批。"""
-    clean = strip_ansi(visible_text)
-    lines = [ln.rstrip() for ln in clean.split("\n")]
-    tail = lines[-40:]
+    tail = _dialog_tail(visible_text)
 
     best: dict[str, Any] | None = None
     opts: list[dict[str, Any]] = []
