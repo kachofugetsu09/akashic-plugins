@@ -1,4 +1,4 @@
-import type { PluginUiDefinition, ToolSummaryFacts, ToolTaskSummary } from "@akashic/chat-ui-v1";
+import type { ComposerSuggestion, ComposerSuggestProvider, PluginUiDefinition, ToolSummaryFacts, ToolTaskSummary } from "@akashic/chat-ui-v1";
 
 const agentNames: Record<string, string> = {
   codex: "Codex", agy: "Agy", claude: "Claude Code", opencode: "OpenCode",
@@ -28,7 +28,7 @@ function describe({ name, status, arguments: input, value }: ToolSummaryFacts): 
     kind: "task",
     title: title.slice(0, 120),
     tags: [agentNames[agent] || "Herdr"],
-    detail: [pane && machine + "/" + pane, text(args.model), text(args.effort), text(args.speed)].filter(Boolean).join(" · "),
+    detail: [pane.startsWith("@") ? pane : pane && machine + "/" + pane, text(args.model), text(args.effort), text(args.speed)].filter(Boolean).join(" · "),
     cwd: text(args.cwd) || undefined,
   };
   if (status === "running") return card;
@@ -47,5 +47,40 @@ function describe({ name, status, arguments: input, value }: ToolSummaryFacts): 
   };
 }
 
-const definition: PluginUiDefinition = { slots: { "tool.summary": { describe } } };
+const statusNames: Record<string, string> = {
+  idle: "空闲", done: "已回复", working: "工作中", blocked: "等输入",
+};
+
+// 宿主随每次按键请求建议。只在连续输入时复用，实际投递总会重新核对收件人。
+let recent: { until: number; rows: ComposerSuggestion[] } | undefined;
+const mentions: ComposerSuggestProvider = {
+  label: "Herdr 成员",
+  sigils: ["@"],
+  prefix: "@",
+  empty: "没有可点名的 Agent",
+  async load(context) {
+    if (recent && performance.now() < recent.until) return recent.rows;
+    const { items } = await context.query("mentions.list", {}, { cache: "none" });
+    if (!Array.isArray(items)) throw new Error("无法读取 Herdr 成员");
+    const rows = items.map((item: unknown) => {
+      const row = record(item);
+      const token = text(row.token);
+      const agent = text(row.agent);
+      if (!token.startsWith("herdr:") || !agent) throw new Error("Herdr 成员缺少地址");
+      const title = text(row.title) || text(row.name);
+      const label = [agentNames[agent] || agent, title].filter(Boolean).join(" · ");
+      const description = [
+        statusNames[text(row.status)] || "状态未知", text(row.project), text(row.branch), text(row.machine),
+        title !== row.name ? text(row.name) : "",
+      ].filter(Boolean).join(" · ");
+      return { token, label, description };
+    });
+    recent = { rows, until: performance.now() + 1000 };
+    return rows;
+  },
+};
+
+const definition: PluginUiDefinition = {
+  slots: { "tool.summary": { describe }, "composer.suggest": mentions },
+};
 export default definition;

@@ -1,6 +1,8 @@
 """Herdr Socket Protocol v19 常量、错误类型与多机快照标准化。"""
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import re
 from dataclasses import dataclass
@@ -8,6 +10,15 @@ from pathlib import Path
 from typing import Any
 
 MAX_LINE_BYTES = 32 * 1024 * 1024
+
+
+def pane_mention(pane: dict[str, Any]) -> str:
+    """提及绑定当前终端和 Agent。改标题不改变收件人，复用窗格号不能接收旧提及。"""
+    if pane.get("exited") or not pane.get("terminal_id") or not pane.get("agent_name") or not pane.get("agent"):
+        return ""
+    identity = json.dumps([pane["pane_id"], pane["terminal_id"], pane["agent_name"]])
+    suffix = hashlib.sha256(identity.encode()).hexdigest()[:12]
+    return f"@herdr:{pane['machine_id']}:{pane['agent']}-{suffix}"
 
 
 def is_valid_image_bytes(data: bytes) -> bool:

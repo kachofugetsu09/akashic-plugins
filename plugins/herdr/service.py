@@ -59,7 +59,7 @@ from .mcp_bridge import (
     herdr_design_session_id,
     sync_local_agent_assets,
 )
-from .protocol import HerdrError, is_valid_image_bytes, normalize_snapshot
+from .protocol import HerdrError, is_valid_image_bytes, normalize_snapshot, pane_mention
 from .remote_bridge import RemoteHerdrClient
 from .watches import AgentWatch, ChatCursor, WatchManager, now_ms, prompt_digest
 
@@ -748,6 +748,24 @@ class HerdrService:
                     self._remote_meta_tasks.pop(machine_id, None)
 
         self._remote_meta_tasks[machine_id] = asyncio.create_task(_run(), name=f"herdr-meta-{machine_id}")
+
+    async def mentions(self) -> list[dict[str, str]]:
+        """从在场快照构建输入框候选。无需逐个读取聊天、屏幕或模型目录。"""
+        machines = await asyncio.gather(*(self.machine_snapshot(cfg.id) for cfg in self.registry.list()))
+        rows: list[dict[str, str]] = []
+        for machine in machines:
+            for project in machine["projects"]:
+                for pane in project["sessions"]:
+                    token = pane_mention(pane)
+                    if not token or pane["id"] in self._ui_state["archived"]:
+                        continue
+                    rows.append({
+                        "token": token[1:], "agent": pane["agent"], "name": pane["agent_name"],
+                        "title": self._ui_state["renames"].get(pane["id"]) or pane["title"],
+                        "project": project["label"], "branch": project["branch"],
+                        "machine": machine["label"], "status": pane["agent_status"],
+                    })
+        return rows
 
     async def machine_snapshot(self, machine_id: str, refresh: bool = False) -> dict[str, Any]:
         if refresh or machine_id not in self._snapshots:

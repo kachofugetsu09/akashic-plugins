@@ -141,6 +141,22 @@ async def test_follow_is_passive_and_private_to_the_calling_session(fleet: Fleet
 
 
 @pytest.mark.asyncio
+async def test_composer_uses_same_address_and_hides_archived_or_exited(fleet: Fleet) -> None:
+    await fleet.register()
+    target = (await fleet.call("list"))["panes"][0]["mention"]
+    _ = fleet.svc.rename_session("local", "p", "检查导航")
+    row, = await fleet.svc.mentions()
+    assert "@" + row["token"] == target and row["title"] == "检查导航"
+    _ = fleet.svc.archive_session("local", "p", True)
+    assert not await fleet.svc.mentions()
+    _ = fleet.svc.archive_session("local", "p", False)
+    fleet.agent["agent_status"] = "exited"
+    await fleet.svc.refresh_machine("local")
+    assert not await fleet.svc.mentions()
+    fleet.client.call.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_mention_matches_current_agent_and_survives_offline_cancellation(fleet: Fleet) -> None:
     await fleet.register()
     fleet.agent["agent_status"] = "working"
