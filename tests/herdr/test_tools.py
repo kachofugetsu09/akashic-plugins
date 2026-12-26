@@ -94,7 +94,7 @@ async def test_roster_filters_before_opt_in_preview_and_keeps_current_turn_only(
     snapshot["workspaces"][0].update(label="Paper", branch="topic/roster")
     fleet.svc.rename_session("local", "p", "测试联系人")
     chat = AsyncMock(return_value={
-        "settings": {"model": "test-sol", "effort": "low", "speed": "fast"},
+        "settings": {"model": "test-sol", "effort": "low", "speed": "fast", "permission": "plan"},
         "items": [
             {"kind": "assistant", "text": "last answer"},
             {"kind": "user", "text": "fix tests"},
@@ -110,6 +110,7 @@ async def test_roster_filters_before_opt_in_preview_and_keeps_current_turn_only(
     first = roster["panes"][0]
     assert first["task"] == "fix tests" and "latest" not in first and "private" not in str(first)
     assert (first["model"], first["effort"], first["speed"]) == ("test-sol", "low", "fast")
+    assert first["permission"] == "plan"
     chat.return_value["items"].append({"kind": "tool", "tool": {
         "name": "run", "summary": "pytest", "result": "raw output", "is_error": True, "done": True,
     }})
@@ -341,6 +342,7 @@ async def test_busy_and_draft_rejection_keep_an_existing_watch(fleet: Fleet) -> 
 @pytest.mark.asyncio
 async def test_read(fleet: Fleet, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     await fleet.register()
+    fleet.svc._pane_settings["local/p"] = {"permission": "plan", "model": "before"}
     fleet.client.call.return_value = {"read": {"text": "› \n─────────"}}
     await fleet.call("send", pane_id="p", text="go", done_file=str(tmp_path / "absent"))
     fleet.client.call.return_value = {"read": {"text": "Allow? (y/n)"}}
@@ -348,12 +350,15 @@ async def test_read(fleet: Fleet, monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
     chat = AsyncMock(
         return_value={
             "items": [{"kind": "user", "text": "old"}, {"kind": "assistant", "text": "latest"}],
+            "settings": {"model": "sol", "effort": "low", "speed": "fast", "cwd": "internal"},
             "offset": 17,
             "has_older": True,
         }
     )
     monkeypatch.setattr(fleet.svc, "get_chat", chat)
     data = await fleet.call("read", pane_id="p", limit=1)
+    assert (data["model"], data["effort"], data["speed"], data["permission"]) == ("sol", "low", "fast", "plan")
+    assert "cwd" not in data
     assert data["items"] == [{"role": "assistant", "text": "latest"}] and data["next_offset"] == 17
     assert data["waiting_for_done_file"] and data["watching"] and chat.await_args_list[-1].kwargs["mode"] == "tail"
     await fleet.call("read", pane_id="p", offset=17)
@@ -361,9 +366,10 @@ async def test_read(fleet: Fleet, monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
     fleet.agent["agent_status"] = "blocked"
     monkeypatch.setattr(fleet.svc, "read_screen", AsyncMock(return_value={"text": "a" * 900 + "\033[31mend\033[0m  "}))
     data = await fleet.call("read", pane_id="p", mode="screen", max_chars=500)
+    assert data["permission"] == "plan"
     assert data["text"] == "a" * 497 + "end" and data["truncated"] and data["approval"]["fingerprint"]
     long_msg = "SUMMARY_HEAD " + ("x" * 1000) + " TAIL_END"
-    chat.return_value = {"items": [{"kind": "assistant", "text": long_msg}], "offset": 20, "has_older": False}
+    chat.return_value = {"items": [{"kind": "assistant", "text": long_msg}], "offset": 20, "has_older": False, "settings": {}}
     clipped = await fleet.call("read", pane_id="p", max_chars=500)
     assert clipped["truncated"] and clipped["items"][0]["text"].startswith("SUMMARY_HEAD")
     assert clipped["items"][0]["text"].endswith("TAIL_END") and "已截断" in clipped["items"][0]["text"]
@@ -432,6 +438,7 @@ async def test_watch_result_is_bounded_to_the_original_session_and_interval(
     fleet.ctx.require.reset_mock()
     await fleet.register()
     result = await fleet.call("read", pane_id="p", watch_id=wid)
+    assert "model" not in result and "permission" not in result
     assert result["items"] == [{"role": "assistant", "text": "本次内容"}]
     assert not result["has_older"] and result["next_offset"] < log.stat().st_size
     assert (await fleet.call("read", session="other", pane_id="p", watch_id=wid, fail=True))["code"] == "watch_not_found"
