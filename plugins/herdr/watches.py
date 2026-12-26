@@ -49,6 +49,7 @@ class AgentWatch:
     outcome_status: JobStatus | None = None
     outcome_detail: str = ""
     answering: bool = False
+    following: bool = False
 
     def observe(
         self, pane: dict[str, Any] | None, mtime: int | None, sampled_at: int, *, blocker_question: str = ""
@@ -71,6 +72,11 @@ class AgentWatch:
         status = pane.get("agent_status")
         self.seen_working |= status == "working"
         evidence = self.seen_working or self.seen_seq_advance or self.baseline_status in ("working", "blocked")
+        # 单次 done → idle 可能只是用户看过了旧回复。旁听者要等到下一轮工作或完整的两次状态切换。
+        if self.following and self.baseline_status in ("idle", "done"):
+            evidence = self.seen_working or (
+                type(seq) is int and self.baseline_seq is not None and seq >= self.baseline_seq + 2
+            )
         idle = status in ("idle", "done") and not pane.get("launch_pending")
         self.waiting_for_done_file = idle and not ready
         if idle and ready and (evidence or self.done_file):
@@ -210,12 +216,13 @@ class WatchManager:
         self._finish(w, "cancelled")
         return True
 
-    def active(self, machine: str, pane: str = "") -> AgentWatch | None:
+    def active(self, machine: str, pane: str = "", *, session_id: str | None = None) -> AgentWatch | None:
         return next(
             (
                 w
                 for w in self.records.values()
                 if w.state == "watching" and w.machine_id == machine and (not pane or w.pane_id == pane)
+                and (session_id is None or w.session_id == session_id)
             ),
             None,
         )
@@ -230,6 +237,7 @@ class WatchManager:
         settle_seconds: float = 3,
         chat_offset: int | None = None,
         answering: bool = False,
+        following: bool = False,
     ) -> AgentWatch | None:
         if self._jobs is None or not session_id:
             return None
@@ -255,9 +263,10 @@ class WatchManager:
             done_file_existed=mtime is not None,
             done_file_mtime_ms=mtime,
             settle_seconds=max(0, min(60, settle_seconds)),
+            following=following,
             answering=answering and pane.get("agent_status") == "blocked",
         )
-        previous = self.active(w.machine_id, w.pane_id)
+        previous = self.active(w.machine_id, w.pane_id, session_id=session_id)
         self.records[wid] = w
         try:
             self._register(w)
