@@ -6,6 +6,8 @@ import base64
 import json
 import logging
 import secrets
+import shlex
+import zlib
 from collections.abc import Callable, Coroutine
 from pathlib import Path
 from typing import Any
@@ -1897,7 +1899,8 @@ class RemoteHerdrClient:
             logger.debug("Reverse reply failed", exc_info=True)
 
     def _build_argv(self) -> tuple[str, ...]:
-        script_b64 = base64.b64encode(REMOTE_BRIDGE_SCRIPT.encode("utf-8")).decode("ascii")
+        # Linux 4 KiB 页下单个参数上限为 128 KiB，SSH 会把整个远端命令放进一个参数。
+        script_b64 = base64.b64encode(zlib.compress(REMOTE_BRIDGE_SCRIPT.encode("utf-8"))).decode("ascii")
         cfg_b64 = base64.b64encode(
             json.dumps(
                 {
@@ -1911,22 +1914,15 @@ class RemoteHerdrClient:
                 }
             ).encode("utf-8")
         ).decode("ascii")
+        command = (
+            "python3", "-u", "-c",
+            "import base64,sys,zlib; exec(zlib.decompress(base64.b64decode(sys.argv[1])))",
+            script_b64, cfg_b64,
+        )
         if self._local_on_host:
-            return (
-                "python3",
-                "-u",
-                "-c",
-                "import base64,sys; exec(base64.b64decode(sys.argv[1]))",
-                script_b64,
-                cfg_b64,
-            )
+            return command
         if not self.machine.ssh_target:
             raise HerdrUnavailableError(f"机器 {self.machine.id} 未配置 ssh_target")
-        remote_cmd = (
-            "python3 -u -c "
-            "'import base64,sys; exec(base64.b64decode(sys.argv[1]))' "
-            f"{script_b64} {cfg_b64}"
-        )
         return (
             "ssh",
             "-o",
@@ -1939,7 +1935,7 @@ class RemoteHerdrClient:
             "ServerAliveCountMax=3",
             "--",
             self.machine.ssh_target,
-            remote_cmd,
+            shlex.join(command),
         )
 
     async def _drain_stderr(self, proc: asyncio.subprocess.Process) -> None:
