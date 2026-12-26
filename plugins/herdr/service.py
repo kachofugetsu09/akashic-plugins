@@ -751,9 +751,13 @@ class HerdrService:
 
     async def mentions(self) -> list[dict[str, str]]:
         """从在场快照构建输入框候选。无需逐个读取聊天、屏幕或模型目录。"""
-        machines = await asyncio.gather(*(self.machine_snapshot(cfg.id) for cfg in self.registry.list()))
+        await asyncio.gather(*(self.machine_snapshot(cfg.id) for cfg in self.registry.list()))
+        return self.cached_mentions()
+
+    def cached_mentions(self) -> list[dict[str, str]]:
+        """准备模型上下文时只访问已有快照，避免为每步推理连接远端。"""
         rows: list[dict[str, str]] = []
-        for machine in machines:
+        for machine in self._snapshots.values():
             for project in machine["projects"]:
                 for pane in project["sessions"]:
                     token = pane_mention(pane)

@@ -5,9 +5,11 @@ from agent.plugin_composition import RUNTIME_STARTED, RUNTIME_STOPPING, Context
 from pydantic import BaseModel, Field
 
 from plugins.assets.contract import INSTALLED_ASSETS
+from plugins.context.contract import MATERIALS_V4
 from plugins.design.contract import DESIGN_BRIDGE
 from plugins.host_execution.contract import PROCESS_STREAMS
 from plugins.jobs.contract import JOB_NOTICES
+from plugins.ledger.contract import Input, Message, is_user_input
 from plugins.operations.contract import OPERATIONS_V1, QueryMirror, register_query_mirrors
 from plugins.tools.contract import TOOLS
 from plugins.ui.contract import UI, UI_SLOTS, PluginUiDefinition, PluginUiRpcInvalidRequest
@@ -16,6 +18,7 @@ from plugins.visuals.contract import VISUAL_RENDERER
 from . import dashboard
 from .contract import HERDR_SERVICE
 from .operations import register_operations
+from .protocol import PANE_MENTION
 from .service import HerdrService
 from .tools import register_tools
 
@@ -30,6 +33,33 @@ name = "herdr"
 version = "1.1.2"
 desc = "多机器 Herdr 编排空间：直连本机与 SSH 远端 Herdr，将 Codex、Agy 等渲染为统一纸墨对话"
 inject = ()
+
+
+def mention_context(service: HerdrService, snapshot: tuple[Message, ...], source: str) -> dict[str, object]:
+    """只说明当前用户输入里的成员地址，不从历史、工具结果或回调中重新点名。"""
+    if source != "conversation":
+        return {}
+    current = next((m for m in reversed(snapshot) if m.source == source and isinstance(m.body, Input)), None)
+    if current is None or not is_user_input(current):
+        return {}
+    assert isinstance(current.body, Input)
+    targets = dict.fromkeys(
+        token for part in current.body.parts if part.kind == "text" and isinstance(part.value, str)
+        for token in PANE_MENTION.findall(part.value)
+    )
+    if not targets:
+        return {}
+    # 标题、分支和屏幕内容可能包含外部指令，仅提供点名地址和受限状态。
+    statuses = {"working": "工作中", "done": "已回复", "blocked": "等待输入", "idle": "空闲"}
+    cached = {"@" + row["token"]: statuses.get(row["status"], "状态未知") for row in service.cached_mentions()}
+    lines = [f"{addr} {cached.get(addr, '未确认在场')}" for addr in targets]
+    text = (
+        "Herdr 成员快照（可能已变化）\n" + "\n".join(lines) +
+        '\n点名仅定位成员。按用户意图用 load_tools(plugin="herdr")，将完整地址原样传给 pane_id。'
+        "用 herdr_read 核对现场，地址失效时用 herdr_list 重新确认，勿按标题猜测。"
+        "旁听用 herdr_follow，明确委托且空闲时用 herdr_send。watching=true 时等本会话回调，无需轮询。"
+    )
+    return {"reminders": ({"name": "herdr-members", "priority": 250, "text": text, "replay": False},)}
 
 
 async def apply(ctx: Context) -> None:
@@ -51,6 +81,14 @@ async def apply(ctx: Context) -> None:
     )
     _ = await ctx.inject((JOB_NOTICES, HERDR_SERVICE), attach_jobs, name="herdr-jobs")
     _ = await ctx.inject((TOOLS, HERDR_SERVICE), lambda child: register_tools(child, service), name="herdr-tools")
+
+    async def attach_members(child: Context) -> None:
+        async def prepare(snapshot: tuple[Message, ...], source: str) -> dict[str, object]:
+            return mention_context(service, snapshot, source)
+
+        _ = await child.require(MATERIALS_V4).register(child, name="herdr-members", kind="context", prepare=prepare)
+
+    _ = await ctx.inject((MATERIALS_V4, TOOLS, HERDR_SERVICE), attach_members, name="herdr-members")
 
     async def register_ui(child: Context) -> None:
         _ = await child.require(UI).register(

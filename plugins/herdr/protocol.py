@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 MAX_LINE_BYTES = 32 * 1024 * 1024
+PANE_MENTION = re.compile(r"(?<![a-zA-Z0-9_@])@herdr:[a-z0-9_-]+:[a-z0-9_-]+-[a-f0-9]{12}(?![a-zA-Z0-9_-])")
 
 
 def pane_mention(pane: dict[str, Any]) -> str:
