@@ -102,6 +102,7 @@ export interface HerdrSessionMeta {
   readonly exited: boolean;
   readonly model?: string;
   readonly effort?: string;
+  readonly speed?: CodexSpeed;
   readonly pinned?: boolean;
   readonly muted?: boolean;
   readonly archived?: boolean;
@@ -177,6 +178,7 @@ export interface ToolDesignPayload {
 export interface HerdrCapabilities {
   readonly visuals: boolean;
   readonly design: boolean;
+  readonly codex_speed_switch?: boolean;
 }
 
 export interface HerdrVisualDocument {
@@ -241,6 +243,7 @@ export interface SessionSettings {
   readonly model?: string;
   readonly model_label?: string;
   readonly effort?: string;
+  readonly speed?: CodexSpeed;
   readonly cwd?: string;
   readonly git_branch?: string;
   readonly permission?: string;

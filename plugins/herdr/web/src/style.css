@@ -573,6 +573,14 @@
 .herdr-composer-pill.is-static { cursor: default; }
 .herdr-composer-pill.herdr-speed { flex: none; min-height: 40px; }
 .herdr-speeds .herdr-pop-row { min-height: 40px; }
+.herdr-speed-note {
+  margin: 6px 8px 12px;
+  color: var(--ak-ink-secondary);
+  font-size: 0.8125rem;
+  line-height: 1.6;
+}
+.herdr-speed-actions { display: flex; gap: 6px; }
+.herdr-speed-actions .herdr-pop-row { justify-content: center; }
 .herdr-speeds .herdr-pop-row:focus-visible {
   outline: 2px solid var(--ak-ink-secondary);
   outline-offset: -2px;

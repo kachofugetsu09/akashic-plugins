@@ -228,7 +228,7 @@ function HerdrSpaceApp({
     };
   }, []);
   const [paneSettings, setPaneSettings] = useState<Record<string, SessionSettings>>({});
-  const [changes, setChanges] = useState<Record<string, "model" | "permission">>({});
+  const [changes, setChanges] = useState<Record<string, "model" | "permission" | "speed">>({});
   const [workbenchLayoutsByKey, setWorkbenchLayoutsByKey] = useState<Record<string, WorkbenchLayout>>({});
   const [workbenchNarrow, setWorkbenchNarrow] = useState(false);
   const [designAttention, setDesignAttention] = useState(false);
@@ -1427,6 +1427,7 @@ function HerdrSpaceApp({
           runner={activeMeta?.session.agent || ""}
           model={currentSettings?.model || activeMeta?.session.model || ""}
           effort={currentSettings?.effort || activeMeta?.session.effort || ""}
+          speed={currentSettings?.speed || activeMeta?.session.speed}
           settings={currentSettings}
           permission={activeMeta?.session.permission || currentSettings?.permission}
           pendingModel={pendingModel ?? activeMeta?.session.pending_model}
@@ -1434,7 +1435,23 @@ function HerdrSpaceApp({
           running={isRunning}
           online={Boolean(activeMeta?.machine.online)}
           switching={Boolean(changing)}
+          canRestart={readState === "ready" && (paneStatus === "idle" || paneStatus === "done")}
           refresh={triggerCatalogRefresh}
+          changeSpeed={caps.codex_speed_switch ? async (speed) => {
+            const reqKey = `${active.machineId}/${active.paneId}`;
+            setChanges((prev) => ({ ...prev, [reqKey]: "speed" }));
+            setActionErr("");
+            try {
+              const result = await api.restartSession(active.machineId, active.paneId, speed);
+              if (!result.ok || result.speed !== speed) throw new Error("未确认 Codex 速度，请刷新会话查看。");
+              setPaneSettings((prev) => ({ ...prev, [reqKey]: { ...prev[reqKey], speed } }));
+              void loadFleet(true);
+            } catch (e) {
+              if (activeKeyRef.current === reqKey) setActionErr(e instanceof Error ? e.message : String(e));
+            } finally {
+              finishChange(reqKey);
+            }
+          } : undefined}
           apply={async (model, effort) => {
             const reqKey = `${active.machineId}/${active.paneId}`;
             setChanges((prev) => ({ ...prev, [reqKey]: "model" }));
@@ -1504,7 +1521,10 @@ function HerdrSpaceApp({
       activeMeta,
       api,
       catalog,
+      caps.codex_speed_switch,
       changing,
+      paneStatus,
+      readState,
       currentSettings,
       finishChange,
       fleet,
@@ -1579,8 +1599,8 @@ function HerdrSpaceApp({
   const surfaceSubtitle = activeMeta
     ? `${activeMeta.machine.label} / ${activeMeta.project.label}${activeMeta.project.branch ? ` (${activeMeta.project.branch})` : ""}`
     : undefined;
-  const surfaceSendProblem = changing === "model"
-    ? "正在切换模型，请稍候…"
+  const surfaceSendProblem = changing === "model" || changing === "speed"
+    ? (changing === "speed" ? "正在切换速度并续接原对话…" : "正在切换模型，请稍候…")
     : changing === "permission"
       ? "正在应用审批模式，请稍候…"
       : machine && !machine.online

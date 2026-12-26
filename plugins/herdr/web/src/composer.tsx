@@ -465,19 +465,32 @@ function availableSpeeds(catalog: ModelCatalog | null, model: string) {
 
 /** 显式关闭加速与沿用 Codex 配置是两个不同的选项。 */
 function SpeedPicker({
-  catalog, model, value, onSelect,
+  catalog, model, value, onSelect, restart, disabled,
 }: {
   catalog: ModelCatalog | null;
   model: string;
   value: CodexSpeed | "";
+  restart?: boolean;
+  disabled?: boolean;
   onSelect(speed: CodexSpeed | ""): void;
 }) {
   const [open, setOpen] = useState(false);
+  const [confirm, setConfirm] = useState<CodexSpeed | null>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const speeds = availableSpeeds(catalog, model);
-  const options: (CodexSpeed | "")[] = ["", "default", ...speeds];
+  const options: (CodexSpeed | "")[] = restart ? ["default", ...speeds] : ["", "default", ...speeds];
   const hint = !model ? "选择模型后查看加速档" : speeds.length ? "加速会额外消耗额度" : "当前模型未提供加速档";
   const label = `Codex 速度：${SPEED_LABELS[value]}`;
+  const close = () => {
+    setConfirm(null);
+    setOpen(false);
+  };
+  const finish = (speed: CodexSpeed | "") => {
+    if (speed !== value) onSelect(speed);
+    close();
+    trigger.current?.focus({ preventScroll: true });
+  };
+  if (restart && options.length === 1 && value === "default") return null;
   return (
     <>
       <button
@@ -485,23 +498,32 @@ function SpeedPicker({
         type="button"
         className={`herdr-composer-pill herdr-speed${open ? " is-open" : ""}`}
         aria-label={label}
-        title={label}
+        title={disabled ? `${label}，等待会话空闲后可切换` : label}
+        disabled={disabled}
         aria-haspopup="dialog"
         aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
+        onClick={() => open ? close() : setOpen(true)}
       >
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.75" aria-hidden="true">
           <path d="M13.5 2 4 14h7l-1 8 10-13h-7z" />
         </svg>
         <span>{value ? SPEED_LABELS[value] : "速度"}</span>
       </button>
-      <AnchoredPopover open={open} anchorRef={trigger} onClose={() => setOpen(false)} label="Codex 速度" width={256}>
+      <AnchoredPopover open={open} anchorRef={trigger} onClose={close} label="Codex 速度" width={256}>
         <div className="herdr-pop-section-head herdr-pop-perm-head">
           <span>Codex 速度</span>
-          <span className="herdr-pop-perm-hint">{hint}</span>
+          <span className="herdr-pop-perm-hint">{confirm === "default" ? "仅当前会话" : hint}</span>
         </div>
         <div className="herdr-pop-list herdr-speeds">
-          {options.map((speed) => (
+          {confirm ? (
+            <>
+              <p className="herdr-speed-note">从 {SPEED_LABELS[value]} 切换到 {SPEED_LABELS[confirm]} 需要重启当前 Codex 进程，并续接原对话。</p>
+              <div className="herdr-speed-actions">
+                <button type="button" className="herdr-pop-row" autoFocus onClick={() => finish(value)}>取消</button>
+                <button type="button" className="herdr-pop-row is-selected" onClick={() => finish(confirm)}>重启并续接</button>
+              </div>
+            </>
+          ) : options.map((speed) => (
             <button
               key={speed}
               type="button"
@@ -509,9 +531,8 @@ function SpeedPicker({
               aria-pressed={speed === value}
               autoFocus={speed === value}
               onClick={() => {
-                onSelect(speed);
-                setOpen(false);
-                trigger.current?.focus({ preventScroll: true });
+                if (restart && speed && speed !== value) setConfirm(speed);
+                else finish(speed);
               }}
             >
               {SPEED_LABELS[speed]}
@@ -811,6 +832,7 @@ export function HerdrPaneModel({
   runner,
   model,
   effort,
+  speed,
   settings,
   permission,
   pendingModel,
@@ -820,6 +842,8 @@ export function HerdrPaneModel({
   switching,
   refresh,
   apply,
+  canRestart,
+  changeSpeed,
   onChangePermission,
   onCompact,
 }: {
@@ -828,6 +852,7 @@ export function HerdrPaneModel({
   runner: string;
   model: string;
   effort: string;
+  speed?: CodexSpeed;
   settings?: SessionSettings;
   permission?: string;
   pendingModel?: PendingModelSwitch | null;
@@ -837,6 +862,8 @@ export function HerdrPaneModel({
   switching: boolean;
   refresh(): void;
   apply(model: string, effort: string): Promise<void>;
+  canRestart: boolean;
+  changeSpeed?: (speed: CodexSpeed) => Promise<void>;
   onChangePermission?: (mode: string) => Promise<void>;
   onCompact?: () => Promise<void>;
 }) {
@@ -846,6 +873,7 @@ export function HerdrPaneModel({
 
   const activeModelId = pendingModel?.model || model || settings?.model || "";
   const activeEffort = pendingModel?.effort || effort || settings?.effort || "";
+  const speedDisabled = !canRestart || !online || running || switching || Boolean(pendingModel || pendingPermission);
 
   const runtimes = useMemo(
     () => toChatRuntimes(normalizedRunner, catalog, harness, activeModelId, settings?.model_label),
@@ -933,6 +961,17 @@ export function HerdrPaneModel({
             void apply(targetId, nextEffort);
           }}
         />
+        {normalizedRunner === "codex" && speed && changeSpeed && (
+          <SpeedPicker
+            key={`${activeModelId}/${speed}/${speedDisabled}`}
+            catalog={catalog}
+            model={activeModelId}
+            value={speed}
+            restart
+            disabled={speedDisabled}
+            onSelect={(next) => { if (next) void changeSpeed(next); }}
+          />
+        )}
       </div>
     </div>
   );
