@@ -73,7 +73,7 @@ async def test_list(fleet: Fleet) -> None:
     assert fleet.tools.declare_group.await_args_list[-1].kwargs["always_on"] is False
     assert {"herdr_list", "herdr_read", "herdr_send", "herdr_answer", "herdr_spawn"} <= fleet.entries.keys()
     for name, entry in fleet.entries.items():
-        assert entry["parallel"] == entry["idempotent"] == (name in ("herdr_read", "herdr_list"))
+        assert entry["parallel"] == entry["idempotent"] == (name in ("herdr_read", "herdr_list", "herdr_models"))
         assert entry["parameters"]["additionalProperties"] is False
     data = await fleet.call("list", machine_id="local", status="idle")
     assert data["panes"][0]["state_change_seq"] == 3
@@ -417,3 +417,20 @@ async def test_stale_fingerprint_cancels_watch_without_sending_keys(fleet: Fleet
     assert "变化" in error["error"]
     assert await fleet.jobs[-1].settled() is None
     assert all(c.args[0] == "pane.read" for c in fleet.client.call.await_args_list)
+
+
+@pytest.mark.asyncio
+async def test_model_discovery_preserves_target_capabilities_and_failure(fleet: Fleet) -> None:
+    await fleet.register()
+    model = {"id": "gpt-sol", "label": "Test Sol", "speeds": ["fast"], "efforts": ["medium"]}
+    fleet.client.model_catalog = AsyncMock(return_value={
+        "state": "ready", "models": [model, {"id": "other", "label": "Other"}],
+    })
+    result = await fleet.call("models", agent_kind="codex", query="TEST SOL", refresh=True)
+    assert result["models"] == [model]
+    assert len((await fleet.call("models", agent_kind="codex"))["models"]) == 2
+    fleet.client.model_catalog.assert_awaited_once_with("codex")
+    fleet.client.model_catalog.return_value = {"state": "login_required", "models": []}
+    assert (await fleet.call("models", agent_kind="codex", refresh=True))["state"] == "login_required"
+    fleet.client.call.assert_not_awaited()
+    assert not fleet.jobs
