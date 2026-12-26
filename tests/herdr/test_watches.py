@@ -479,3 +479,27 @@ async def test_next_question_without_an_agent_transition(tmp_path: Path, status:
     await svc.refresh_machine("local")
     result = await asyncio.wait_for(jobs[0].settled(), 1)
     assert result and "waiting_for_input: Question 2/2: Which time?" in result.detail
+
+
+@pytest.mark.asyncio
+async def test_write_in_seq_change_is_still_the_same_agy_question(tmp_path: Path) -> None:
+    svc = HerdrService(tmp_path)
+    jobs = bind(svc)
+    current = raw("blocked", 57)
+    current["panes"][0].update(agent="agy", terminal_title="⚑ 1 needs you")
+    options = "Question 1/1: Which fruit?\n  1. Pear\n  2. Banana\n> 3. Write-in...\n"
+    client = Mock(machine=svc.registry.get("local"), snapshot=AsyncMock(return_value=current))
+    client.foreground_profile = AsyncMock(return_value={})
+    client.call = AsyncMock(return_value={"read": {"text": options + "↑/↓ Navigate · enter Write-in · esc Skip"}})
+    svc._clients["local"] = client
+    w = svc.watches.start("s", pane(await svc.refresh_machine("local")), answering=True, settle_seconds=0)
+    assert w
+    current["panes"][0]["agent_status"] = "done"
+    current["agents"][0]["state_change_seq"] = 58
+    client.call.return_value = {"read": {"text": options + "\n  Your answer:\n  Mango\n\n  enter Submit · esc Back"}}
+    assert pane(await svc.refresh_machine("local"))["agent_status"] == "blocked"
+    assert w.state == "watching"
+    client.call.return_value = {"read": {"text": "Mango\n──────\n>\n──────\n? for shortcuts"}}
+    _ = await svc.refresh_machine("local")
+    result = await asyncio.wait_for(jobs[0].settled(), 1)
+    assert result and result.detail == "agy · done"
