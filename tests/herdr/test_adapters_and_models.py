@@ -5,7 +5,7 @@ import json
 from typing import Any
 
 from plugins.herdr.adapters import parse_agy_chunk, parse_codex_chunk
-from plugins.herdr.codex_model import _is_idle_prompt_ready
+from plugins.herdr.blocked import _is_idle_prompt_ready
 from plugins.herdr.model_catalog import PROBE_SOURCE
 
 

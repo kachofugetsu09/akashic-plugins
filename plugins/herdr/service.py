@@ -1322,6 +1322,11 @@ class HerdrService:
             if catalog.get("state") != "ready" or match is None:
                 raise HerdrError("bad_request", "目标机器的实时目录中没有此模型")
 
+            if runner == "codex":
+                supported_effs = match.get("efforts", [])
+                if effort and (effort not in _EFFORT or (isinstance(supported_effs, list) and supported_effs and effort not in supported_effs)):
+                    raise HerdrError("bad_request", "目标模型不支持该推理强度")
+
             if status not in ("idle", "done", "unknown"):
                 if queue_if_busy:
                     self._pending_model_switches[q_key] = (model, effort)
@@ -1332,9 +1337,6 @@ class HerdrService:
             cur_settings = self._resolve_effective_settings(machine_id, pane_id, pane, runner or "codex")
 
             if runner == "codex":
-                supported_effs = match.get("efforts", [])
-                if effort and (effort not in _EFFORT or (isinstance(supported_effs, list) and supported_effs and effort not in supported_effs)):
-                    raise HerdrError("bad_request", "目标模型不支持该推理强度")
                 if not pane.get("interactive_ready") and status not in ("idle", "done"):
                     raise HerdrError("model_switch_unavailable", "只有空闲的交互式 Codex 会话支持切换模型")
                 actual_effort = await switch_model(client.call, pane_id, model, str(match["label"]), effort)
