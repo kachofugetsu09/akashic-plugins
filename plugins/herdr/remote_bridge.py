@@ -29,7 +29,11 @@ logger = logging.getLogger(__name__)
 EventCallback = Callable[[dict[str, Any]], Coroutine[Any, Any, None]]
 ReverseHandler = Callable[[str, dict[str, Any]], Coroutine[Any, Any, dict[str, Any]]]
 
-REMOTE_BRIDGE_SCRIPT = Path(__file__).with_name("foreground.py").read_text(encoding="utf-8") + PROBE_SOURCE + r'''
+REMOTE_BRIDGE_SCRIPT = (
+    Path(__file__).with_name("foreground.py").read_text(encoding="utf-8")
+    + Path(__file__).with_name("transcript_io.py").read_text(encoding="utf-8")
+    + PROBE_SOURCE
+) + r'''
 import base64, json, mimetypes, os, re, secrets, shutil, socket, sqlite3, stat, subprocess, sys, threading, time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1055,65 +1059,16 @@ def handle(req):
         except FileNotFoundError:
             pass
         return {"records": records}
-    if op == "read_slice":
-        t = Path(p["path"])
-        if not t.is_file():
-            return {"exists": False, "size": 0, "offset": 0, "b64": ""}
-        sz = t.stat().st_size
-        start = min(max(0, int(p.get("offset", 0))), sz)
-        lim = max(0, min(int(p.get("limit", 512*1024)), sz - start))
-        with t.open("rb") as fh:
-            fh.seek(start)
-            chunk = fh.read(lim)
-        nl = chunk.rfind(b"\n")
-        if nl >= 0:
-            chunk = chunk[: nl + 1]
-        elif start + len(chunk) < sz and len(chunk) >= int(p.get("limit", 512*1024)):
-            with t.open("rb") as fh:
-                fh.seek(start + len(chunk))
-                chunk = chunk + fh.readline(4 * 1024 * 1024)
-        else:
-            chunk = b""
-        return {"exists": True, "size": sz, "offset": start + len(chunk), "b64": base64.b64encode(chunk).decode("ascii")}
-    if op == "read_tail":
-        t = Path(p["path"])
-        if not t.is_file():
-            return {"exists": False, "size": 0, "start_offset": 0, "end_offset": 0, "has_older": False, "b64": ""}
-        sz = t.stat().st_size
-        if sz == 0:
-            return {"exists": True, "size": 0, "start_offset": 0, "end_offset": 0, "has_older": False, "b64": ""}
-        before_off = int(p.get("before_offset", -1))
-        max_b = max(16 * 1024, int(p.get("max_bytes", 512 * 1024)))
-        end = sz if before_off < 0 or before_off > sz else before_off
-        if end == 0:
-            return {"exists": True, "size": sz, "start_offset": 0, "end_offset": 0, "has_older": False, "b64": ""}
-        read_start = max(0, end - max_b)
-        with t.open("rb") as fh:
-            fh.seek(read_start)
-            raw = fh.read(end - read_start)
-        if before_off < 0:
-            last_nl = raw.rfind(b"\n")
-            if last_nl >= 0:
-                end = read_start + last_nl + 1
-                raw = raw[: last_nl + 1]
+    if op in ("read_slice", "read_tail"):
+        try:
+            if op == "read_slice":
+                page = read_records(p["path"], int(p["limit"]), offset=int(p["offset"]))
             else:
-                return {"exists": True, "size": sz, "start_offset": 0, "end_offset": 0, "has_older": False, "b64": ""}
-        start = read_start
-        if start > 0:
-            first_nl = raw.find(b"\n")
-            if first_nl >= 0:
-                start = read_start + first_nl + 1
-                raw = raw[first_nl + 1 :]
-            else:
-                return {"exists": True, "size": sz, "start_offset": end, "end_offset": end, "has_older": True, "b64": ""}
-        return {
-            "exists": True,
-            "size": sz,
-            "start_offset": start,
-            "end_offset": end,
-            "has_older": start > 0,
-            "b64": base64.b64encode(raw).decode("ascii"),
-        }
+                page = read_records(p["path"], int(p["max_bytes"]), before=int(p["before_offset"]))
+        except OverflowError as exc:
+            raise RuntimeError(f"too_large:{exc}") from exc
+        page["b64"] = base64.b64encode(page.pop("data")).decode("ascii")
+        return page
     if op == "list_dirs":
         r = Path(p.get("path") or "~").expanduser().resolve()
         if not r.is_dir():
