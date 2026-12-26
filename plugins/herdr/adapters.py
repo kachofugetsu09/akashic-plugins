@@ -1210,6 +1210,20 @@ def _parse_codex_cell_output(out: Any) -> tuple[list[dict[str, Any]], str, bool]
     return parsed_entries, plain, is_script_failed
 
 
+def _codex_settings(payload: dict[str, Any]) -> dict[str, str]:
+    """兼容 turn_context、平铺事件和 0.180 的 thread_settings 快照。"""
+    source: dict[str, Any] = payload["thread_settings"] if isinstance(payload.get("thread_settings"), dict) else payload
+    values: dict[str, str] = {}
+    for key in ("model", "effort", "cwd"):
+        val = source.get(key) or (source.get("reasoning_effort") if key == "effort" else None)
+        if isinstance(val, str) and val.strip():
+            values[key] = val.strip()
+    tier = source.get("service_tier")
+    if isinstance(tier, str) and tier in ("priority", "fast", "default", "ultrafast"):
+        values["speed"] = "fast" if tier == "priority" else tier
+    return values
+
+
 def _normalize_codex_call(payload: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     raw_name = str(payload.get("name") or "tool")
     raw_args = payload.get("arguments")
@@ -1347,12 +1361,7 @@ def parse_codex_chunk(
 
         if rec_type == "turn_context":
             if settings is not None:
-                if payload.get("model"):
-                    settings["model"] = str(payload["model"])
-                if payload.get("effort"):
-                    settings["effort"] = str(payload["effort"])
-                if payload.get("cwd"):
-                    settings["cwd"] = str(payload["cwd"])
+                settings.update(_codex_settings(payload))
             continue
 
         if rec_type == "compacted":
@@ -1364,10 +1373,7 @@ def parse_codex_chunk(
             if ev_type == "turn_aborted":
                 items.append({"id": item_id, "kind": "notice", "time": ts, "text": "本轮已中断"})
             elif ev_type == "thread_settings_applied" and settings is not None:
-                if payload.get("model"):
-                    settings["model"] = str(payload["model"])
-                if payload.get("effort") or payload.get("reasoning_effort"):
-                    settings["effort"] = str(payload.get("effort") or payload.get("reasoning_effort"))
+                settings.update(_codex_settings(payload))
             elif ev_type == "item_completed":
                 ev_item = payload.get("item")
                 if isinstance(ev_item, dict) and ev_item.get("type") == "CommandExecution":
@@ -2328,6 +2334,7 @@ def extract_session_meta(agent: str, path: Path) -> dict[str, str]:
     title = ""
     model = ""
     effort = ""
+    speed = ""
     permission = ""
 
     if a == "claude":
@@ -2443,11 +2450,11 @@ def extract_session_meta(agent: str, path: Path) -> dict[str, str]:
                 payload = rec.get("payload")
                 if not isinstance(payload, dict):
                     continue
-                if rtype == "turn_context":
-                    if isinstance(payload.get("model"), str) and payload["model"].strip():
-                        model = payload["model"].strip()
-                    if isinstance(payload.get("effort"), str) and payload["effort"].strip():
-                        effort = payload["effort"].strip()
+                if rtype == "turn_context" or (rtype == "event_msg" and payload.get("type") == "thread_settings_applied"):
+                    cfg = _codex_settings(payload)
+                    model, effort, speed = cfg.get("model", model), cfg.get("effort", effort), cfg.get("speed", speed)
+                    if rtype != "turn_context":
+                        continue
                     ap = payload.get("approval_policy")
                     sp = payload.get("sandbox_policy")
                     reviewer = payload.get("approval_reviewer")
@@ -2509,7 +2516,7 @@ def extract_session_meta(agent: str, path: Path) -> dict[str, str]:
                         model = lbl.strip()
             title = agy_native_title or first_user
 
-    result = {k: v for k, v in (("title", title), ("model", model), ("effort", effort), ("permission", permission)) if v}
+    result = {k: v for k, v in (("title", title), ("model", model), ("effort", effort), ("speed", speed), ("permission", permission)) if v}
     if len(_SESSION_META_CACHE) > 2048:
         _SESSION_META_CACHE.clear()
     _SESSION_META_CACHE[key] = result
