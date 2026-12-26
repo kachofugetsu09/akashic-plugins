@@ -28,6 +28,15 @@ class Args(BaseModel):
     machine_id: str = "local"
 
 
+class Configure(Args):
+    pane_id: str
+    agent_kind: Literal["codex", "agy"]
+    model: str = Field(default="", description="herdr_models 返回的模型 ID。Agy 直接选对应强度的 ID。")
+    effort: str = Field(default="", description="Codex 推理强度。单独指定时沿用可确认的当前模型。")
+    speed: Literal["", "default", "fast", "ultrafast"] = Field(default="", description="仅 Codex。单独调整，快速档消耗更多额度。")
+    allow_restart: bool = Field(default=False, description="Agy 换模型或 Codex 切速会重启并续接原会话。仅明确允许时设置。")
+
+
 class Models(Args):
     agent_kind: Literal["codex", "agy", "claude", "opencode"]
     query: str = Field(default="", description="可按模型名称或 ID 筛选，例如 Hydrogen。")
@@ -102,6 +111,16 @@ class Answer(Action):
 
 def _validate(a: Args) -> None:
     a.machine_id = a.machine_id.strip()
+    if isinstance(a, Configure):
+        a.pane_id, a.model, a.effort = a.pane_id.strip(), a.model.strip(), a.effort.strip().lower()
+        if not a.pane_id or not (a.model or a.effort or a.speed):
+            raise ValueError("请指定 pane_id 和要调整的设置")
+        if a.agent_kind == "agy" and (a.speed or a.effort):
+            raise ValueError("Agy 请从 herdr_models 选择对应档位的 model")
+        if a.speed and (a.model or a.effort):
+            raise ValueError("切换速度需要续接，请和模型、推理强度分开操作")
+        if (a.speed or a.agent_kind == "agy") and not a.allow_restart:
+            raise ValueError("此操作将重启 CLI 并续接原会话，经允许后传 allow_restart=true")
     if not isinstance(a, ListArgs) and not a.machine_id:
         raise ValueError("请指定 machine_id，如 local")
     if isinstance(a, (Read, Send, Answer, Follow)):
@@ -324,6 +343,13 @@ class HerdrTool:
         return data
 
     async def _run(self, a: Args, session: str) -> dict[str, Any]:
+        if isinstance(a, Configure):
+            if a.speed:
+                return await self.service.restart_session(a.machine_id, a.pane_id, speed=a.speed)
+            result = await self.service.set_session_model(
+                a.machine_id, a.pane_id, a.model, a.effort, queue_if_busy=False, expected_agent=a.agent_kind,
+            )
+            return {"ok": True, "machine_id": a.machine_id, "pane_id": a.pane_id, **result}
         if isinstance(a, Models):
             catalog = await self.service.model_catalog(a.machine_id, a.agent_kind, refresh=a.refresh)
             rows = catalog["models"]
@@ -564,3 +590,4 @@ async def register_tools(ctx: Context, service: HerdrService) -> None:
     await add("herdr_read", Read, "传 watch_id 收取本次委托结果。省略时可看最新对话、增量消息或屏幕，审批时核对 approval 和 fingerprint。")
     await add("herdr_answer", Answer, "按指纹回答审批、取消或发送原始按键。回答后默认继续监听。")
     await add("herdr_models", Models, "查询目标机模型 ID、推理强度 efforts 和加速档 speeds。派发前据此确认支持的组合。")
+    await add("herdr_configure", Configure, "调整空闲 Codex 的模型、推理强度或速度，或续接 Agy 更换型号。只作用于指定会话，忙时不排队。")

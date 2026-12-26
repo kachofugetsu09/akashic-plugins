@@ -1432,7 +1432,8 @@ class HerdrService:
                 self._pending_drain_tasks.pop(q_key, None)
 
     async def set_session_model(
-        self, machine_id: str, pane_id: str, model: str, effort: str, *, queue_if_busy: bool = True
+        self, machine_id: str, pane_id: str, model: str, effort: str, *,
+        queue_if_busy: bool = True, expected_agent: str = "",
     ) -> dict[str, Any]:
         client = self._client_for(machine_id)
         q_key = f"{machine_id}/{pane_id}"
@@ -1443,6 +1444,18 @@ class HerdrService:
                 raise HerdrError("pane_not_found", f"未找到窗格 {machine_id}/{pane_id}")
             runner = str(pane.get("agent") or "").strip().lower()
             status = str(pane.get("agent_status") or "")
+
+            if expected_agent:
+                if runner != expected_agent:
+                    raise HerdrError("pane_changed", "实际 Agent 与目标不符，请用 herdr_list 重新核对")
+                if status not in ("idle", "done") or pane.get("launch_pending"):
+                    raise HerdrError("agent_busy", "请等会话空闲后再切换设置")
+                if not model and effort and runner == "codex":
+                    sid = str((pane.get("agent_session") or {}).get("value") or "")
+                    current = await self._codex_profile(client, pane_id, sid) if sid else {}
+                    model = str(current.get("model") or "")
+                    if not model:
+                        raise HerdrError("bad_request", "无法确认当前型号，请显式提供 model")
 
             catalog = await self.model_catalog(machine_id, runner)
             models = catalog.get("models", [])
