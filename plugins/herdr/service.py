@@ -14,7 +14,7 @@ import time
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from plugins.design.contract import DesignBridge
 from plugins.visuals.contract import VisualRenderer
@@ -856,6 +856,8 @@ class HerdrService:
             if now_wall - float(saved_at) > 86400 or data.get("state") != "ready":
                 continue
             mid, kind = k.split("|", 1)
+            if kind == "codex" and any("speeds" not in m for m in data.get("models", []) if isinstance(m, dict)):
+                continue  # 缺少速度能力的旧目录需要重新探测。
             # 标记为可立即展示，同时超过 300s 后台自动刷新
             self._catalog_cache[(mid, kind)] = (now_mono - 240.0, data)
 
@@ -942,6 +944,27 @@ class HerdrService:
         await self.refresh_machine(machine_id)
         return res
 
+    async def _check_codex_options(self, machine_id: str, model: str, speed: str, effort: str) -> None:
+        """在创建工作树或窗格前，向目标机器核实加速和持续工作能力。"""
+        if speed not in ("", "default", "fast", "ultrafast"):
+            raise HerdrError("bad_request", "Codex 速度可选 default、fast 或 ultrafast")
+        if effort and effort not in _EFFORT and effort != "persistent":
+            raise HerdrError("bad_request", "无法识别所选的 Codex 推理强度")
+        accelerated = speed in ("fast", "ultrafast")
+        if not accelerated and effort != "persistent":
+            return
+        if not model:
+            raise HerdrError("bad_request", "请先选择模型，以便核实目标机器支持的速度与推理强度")
+        catalog = await self.model_catalog(machine_id, "codex")
+        models = cast(list[dict[str, Any]], catalog.get("models", []))
+        selected = next((r for r in models if r.get("id") == model), None)
+        if catalog.get("state") != "ready" or not selected:
+            raise HerdrError("bad_request", f"无法在目标机器的 Codex 目录中确认 {model}")
+        if accelerated and speed not in selected.get("speeds", ()):
+            raise HerdrError("bad_request", f"{model} 不支持 {speed}，请更换速度或模型")
+        if effort and effort not in selected.get("efforts", ()):
+            raise HerdrError("bad_request", f"{model} 不支持 {effort} 推理强度")
+
     async def create_session(
         self,
         *,
@@ -952,12 +975,19 @@ class HerdrService:
         agent_kind: str = "codex",
         model: str = "",
         effort: str = "",
+        speed: str = "",
         permission: str = "",
         title: str = "",
         prompt: str = "",
         image_paths: list[str] | None = None,
         before_send: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     ) -> dict[str, Any]:
+        speed = speed.strip().lower()
+        if agent_kind == "codex":
+            model, effort = model.strip(), effort.strip().lower()
+            await self._check_codex_options(machine_id, model, speed, effort)
+        elif speed:
+            raise HerdrError("bad_request", "speed 仅支持 Codex 会话")
         client = self._client_for(machine_id)
         await client.ensure_server()
         ws_id = workspace_id.strip()
@@ -1011,6 +1041,7 @@ class HerdrService:
             model=model,
             effort=effort,
             permission=norm_permission,
+            speed=speed,
             mcp_script_path=mcp_script,
         )
         start_params: dict[str, Any] = {
@@ -1061,6 +1092,7 @@ class HerdrService:
         created = {
             "machine_id": machine_id, "workspace_id": ws_id, "pane_id": pane_id,
             "agent": agent_kind, "agent_name": agent_name, "blocked_on_start": blocked_on_start,
+            **({"speed": speed} if speed else {}),
         }
         if before_send:
             await self.refresh_machine(machine_id, broadcast=False)
@@ -1082,6 +1114,7 @@ class HerdrService:
         self._pane_settings.setdefault(f"{machine_id}/{pane_id}", {}).update({
             **({"model": model} if model else {}),
             **({"effort": effort} if effort else {}),
+            **({"speed": speed} if speed else {}),
             "permission": norm_permission,
         })
         if target_cwd:
@@ -1129,9 +1162,10 @@ class HerdrService:
         snap_pane = self._find_pane_meta(machine_id, pane_id) or {}
         model = str(cached.get("model") or pane.get("model") or snap_pane.get("model") or "").strip()
         effort = str(cached.get("effort") or pane.get("effort") or snap_pane.get("effort") or "").strip()
+        speed = str(cached.get("speed") or pane.get("speed") or snap_pane.get("speed") or "").strip()
         raw_perm = str(cached.get("permission") or pane.get("permission") or snap_pane.get("permission") or "").strip()
         cfg = self.registry.get(machine_id)
-        if cfg and cfg.transport == "local" and runner and (not model or not effort or not raw_perm):
+        if cfg and cfg.transport == "local" and runner and (not model or not effort or not raw_perm or (runner == "codex" and not speed)):
             agent_sess = pane.get("agent_session") if isinstance(pane.get("agent_session"), dict) else snap_pane.get("agent_session")
             path = locate_local_transcript(
                 runner,
@@ -1147,10 +1181,12 @@ class HerdrService:
                     model = str(meta["model"])
                 if not effort and meta.get("effort"):
                     effort = str(meta["effort"])
+                if not speed and meta.get("speed"):
+                    speed = meta["speed"]
                 if not raw_perm and meta.get("permission"):
                     raw_perm = str(meta["permission"])
         permission = normalize_permission_mode(runner, raw_perm, strict=False) if raw_perm else default_permission_mode(runner)
-        return {"model": model, "effort": effort, "permission": permission}
+        return {"model": model, "effort": effort, "speed": speed, "permission": permission}
 
     async def _stop_pane_agent_and_wait(self, client: LocalHerdrClient | RemoteHerdrClient, pane_id: str) -> bool:
         """向窗格发送退出序列并确认旧 Agent 进程已真正退出；超时返回 False，绝不并发启动第二个实例。"""
@@ -1175,6 +1211,7 @@ class HerdrService:
         model: str,
         effort: str,
         permission: str,
+        speed: str = "",
         mcp_script_path: str = "",
     ) -> list[str]:
         base = build_launch_args(
@@ -1182,6 +1219,7 @@ class HerdrService:
             model=model,
             effort=effort,
             permission=permission,
+            speed=speed,
             mcp_script_path=mcp_script_path,
         )
         if not sess_val:
@@ -1247,6 +1285,7 @@ class HerdrService:
                         model=target_model,
                         effort=target_effort,
                         permission=target_perm,
+                        speed=cur["speed"],
                         mcp_script_path=mcp_script,
                     )
                     agent_name = str(pane.get("name") or pane.get("agent_name") or _make_agent_name(runner))
@@ -2054,6 +2093,7 @@ class HerdrService:
                 model=cur["model"],
                 effort=cur["effort"],
                 permission=cur["permission"],
+                speed=cur["speed"],
                 mcp_script_path=mcp_script,
             )
             agent_name = str(pane.get("name") or pane.get("agent_name") or _make_agent_name(runner))
@@ -2121,6 +2161,7 @@ class HerdrService:
                 model=cur["model"],
                 effort=cur["effort"],
                 permission=clean,
+                speed=cur["speed"],
                 mcp_script_path=mcp_script,
             )
             agent_name = str(pane.get("name") or pane.get("agent_name") or _make_agent_name(runner))

@@ -48,7 +48,10 @@ class Spawn(Action):
     worktree_branch: str = Field("", description="从已有 workspace 创建新 worktree 的分支名。")
     agent_kind: Literal["codex", "agy", "claude", "opencode"] = "codex"
     model: str = ""
-    effort: str = ""
+    effort: str = Field("", description="推理强度。persistent 仅适用于目标机目录明确支持的 Codex 模型。")
+    speed: Literal["", "default", "fast", "ultrafast"] = Field(
+        "", description="Codex 留空继承配置，default 用标准速度。加速消耗更多额度，需要指定支持该档的 model。"
+    )
     permission: str = Field("", description="留空用原生默认。仅明确授权时用 bypass（YOLO，Codex/Agy/Claude）。")
     title: str = ""
     prompt: str = ""
