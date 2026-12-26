@@ -30,7 +30,9 @@ _DANGEROUS_CMD_RE = re.compile(
     re.IGNORECASE,
 )
 _ALWAYS_ALLOW_RE = re.compile(r"(?:\balways\b|don'?t\s+ask|for\s+this\s+session|始终允许|不再询问|永久允许)", re.IGNORECASE)
-_CUSTOM_INPUT_RE = re.compile(r"(?:type\s+something|^write-in\b|custom|other|其他|输入自定义)", re.IGNORECASE)
+_CUSTOM_INPUT_RE = re.compile(
+    r"^(?:(?:no,\s*)?type\s+something\b|write-in[.…]*$|输入自定义|其他[（(]请(?:输入|说明))", re.IGNORECASE,
+)
 _AGY_QUESTION = re.compile(r"^Question \d+/\d+\s*:")
 _AGY_NUMBER = re.compile(r"^[>❯›]?\s*\d+[.)](?:\s|$)")
 _STARTUP_WAITING_RE = re.compile(r"^\s*Waiting\s+for\s+startup(?:\s*[·•]\s*esc\s+cancel)?\s*$", re.IGNORECASE)
@@ -441,6 +443,22 @@ def multiselect_keys(prompt: dict[str, Any], numbers: list[int]) -> tuple[list[s
     return keys, fp, target
 
 
+def agy_write_in_ready(screen: str, prompt: dict[str, Any]) -> bool:
+    """确认 Agy 已在原问题上打开空的自填框。重绘导致的上文滚动不改变题目。"""
+    current = parse_blocked_screen(screen)
+    if not current or current["question"] != prompt["question"]:
+        return False
+    if prompt_fingerprint(current["question"], current["options"]) != prompt_fingerprint(
+        prompt["question"], prompt["options"],
+    ):
+        return False
+    cursor = current["cursor"]
+    return bool(
+        cursor is not None and cursor < len(current["options"]) and current["options"][cursor]["allows_text"]
+        and re.search(r"(?mi)^\s*Your answer:\s*enter Submit\s*·\s*esc Back\s*$", strip_ansi(screen))
+    )
+
+
 def build_answer_steps(
     prompt: dict[str, Any],
     *,
@@ -453,6 +471,8 @@ def build_answer_steps(
         return [{"keys": ["esc"]}]
 
     if prompt.get("kind") == "confirm":
+        if text is not None:
+            raise ValueError("确认题不接收文本")
         if option == 1:
             return [{"text": "y"}, {"keys": ["enter"]}]
         if option == 2:
@@ -462,12 +482,18 @@ def build_answer_steps(
     options = list(prompt.get("options") or [])
     if option is None or option < 1 or option > len(options):
         raise ValueError(f"无效选项编号: {option}（可选 1..{len(options)}）")
-    if options[option - 1].get("blocked_by_danger"):
+    choice = options[option - 1]
+    if choice.get("blocked_by_danger"):
         raise ValueError("该高风险命令不允许选择始终放行，请核对后单次确认或拒绝")
-
+    if text is not None and not choice.get("allows_text"):
+        raise ValueError("当前选项不接收文本，请选择自填项")
+    if choice.get("allows_text") and not (text and text.strip()):
+        raise ValueError("自填项需要提供非空文本")
     if prompt.get("multi_select") and text is None:
         raise ValueError("多选题请使用 options 提交完整选择")
-    cursor = int(prompt.get("cursor") or 0)
+    cursor = prompt.get("cursor")
+    if cursor is None:
+        raise ValueError("无法确定光标位置，请打开终端核对")
     target_idx = option - 1
     steps: list[dict[str, Any]] = []
     delta = target_idx - cursor
@@ -477,8 +503,16 @@ def build_answer_steps(
         steps.append({"keys": ["up"] * (-delta)})
 
     if text is not None and text.strip():
-        steps.append({"keys": ["enter"]})
-        steps.append({"text": text.strip()})
+        label = choice["label"].lower()
+        # Claude 的 Type something 直接编辑，Agy 的 Write-in 先进入单独的输入框。
+        if label.startswith("type something"):
+            if prompt.get("submit"):
+                raise ValueError("Claude 多选自填需在终端核对并提交")
+        else:
+            if "esc back" in prompt["hints"].lower():
+                raise ValueError("正在编辑自填内容，请在终端继续")
+            steps.append({"keys": ["enter"]})
+        steps.append({"text": text.strip(), "write_in": label.startswith("write-in")})
         steps.append({"keys": ["enter"]})
     else:
         steps.append({"keys": ["enter"]})

@@ -37,6 +37,7 @@ from .adapters import (
     search_transcript_snippet,
 )
 from .blocked import (
+    agy_write_in_ready,
     build_answer_steps,
     classify_visible_screen,
     detect_missed_blocker,
@@ -2039,6 +2040,11 @@ class HerdrService:
                 if step.get("keys"):
                     await client.call("pane.send_keys", {"pane_id": pane_id, "keys": step["keys"]}, timeout=5.0)
                 elif "text" in step:
+                    if step.get("write_in"):
+                        assert prompt is not None
+                        current = await client.call("pane.read", {"pane_id": pane_id, "source": "visible", "format": "text"}, timeout=4.0)
+                        if not agy_write_in_ready(current["read"]["text"], prompt):
+                            raise HerdrError("stale_prompt", "未确认当前题目的空白自填框，未输入文本，请核对现场")
                     await client.call("pane.send_text", {"pane_id": pane_id, "text": step["text"]}, timeout=5.0)
                 await asyncio.sleep(0.12)
 
