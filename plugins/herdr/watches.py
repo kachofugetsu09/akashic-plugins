@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import tempfile
@@ -10,7 +11,7 @@ import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 from uuid import uuid4
 
 from plugins.jobs.contract import JobNotices, JobOutcome, JobStatus, JobWatch
@@ -18,6 +19,16 @@ from plugins.jobs.contract import JobNotices, JobOutcome, JobStatus, JobWatch
 
 def now_ms() -> int:
     return time.time_ns() // 1_000_000
+
+
+def prompt_digest(text: str) -> str:
+    return hashlib.sha256(text.strip().encode()).hexdigest()
+
+
+class ChatCursor(NamedTuple):
+    source: str
+    offset: int
+    stamp: str
 
 
 @dataclass
@@ -50,6 +61,10 @@ class AgentWatch:
     outcome_detail: str = ""
     answering: bool = False
     following: bool = False
+    chat_source: str = ""
+    chat_end: int | None = None
+    chat_stamp: str = ""
+    first_prompt: str = ""
 
     def observe(
         self, pane: dict[str, Any] | None, mtime: int | None, sampled_at: int, *, blocker_question: str = ""
@@ -173,7 +188,8 @@ class WatchManager:
 
         target = f"machine_id={w.machine_id!r}, pane_id={w.pane_id!r}"
         hint = (
-            f"herdr_read({target}) · 等待输入时用 herdr_answer({target}, option=…, expected_fingerprint=…)。"
+            f"本次结果用 herdr_read({target}, watch_id={w.watch_id!r})。"
+            f"等输入或无记录时用 herdr_read({target}) 看现场，再用 herdr_answer({target}, option=…, expected_fingerprint=…)。"
             '停止通知只取消监听。中断现场用 herdr_answer(keys=["ctrl+c"]) 并指定同一窗格。'
         )
         try:
@@ -235,7 +251,8 @@ class WatchManager:
         done_file: str = "",
         mtime: int | None = None,
         settle_seconds: float = 3,
-        chat_offset: int | None = None,
+        cursor: ChatCursor | None = None,
+        prompt: str = "",
         answering: bool = False,
         following: bool = False,
     ) -> AgentWatch | None:
@@ -258,7 +275,9 @@ class WatchManager:
             baseline_seq=pane.get("state_change_seq"),
             baseline_terminal_id=pane.get("terminal_id", ""),
             baseline_status=pane.get("agent_status", "unknown"),
-            chat_offset=chat_offset,
+            chat_offset=cursor.offset if cursor else (0 if prompt else None),
+            chat_source=cursor.source if cursor else "",
+            first_prompt=prompt_digest(prompt) if prompt and not cursor else "",
             done_file=done_file,
             done_file_existed=mtime is not None,
             done_file_mtime_ms=mtime,
@@ -304,6 +323,7 @@ class WatchManager:
         *,
         sampled_at: int | None = None,
         blockers: dict[str, str] | None = None,
+        cursors: dict[str, ChatCursor | None] | None = None,
     ) -> None:
         if mtimes is None:
             mtimes = dict.fromkeys(self.targets(machine))
@@ -323,6 +343,12 @@ class WatchManager:
                 w.state = "settled"
                 w.outcome_status = outcome.status
                 w.outcome_detail = outcome.detail
+                end = (cursors or {}).get(w.pane_id)
+                if (
+                    outcome.status == "completed" and end and w.chat_offset is not None
+                    and end.offset >= w.chat_offset and (w.chat_source == end.source or (not w.chat_source and w.chat_offset == 0))
+                ):
+                    w.chat_source, w.chat_end, w.chat_stamp = end
             if before != vars(w):
                 try:
                     self._changed(w)

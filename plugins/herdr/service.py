@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import logging
 import mimetypes
@@ -58,7 +59,7 @@ from .mcp_bridge import (
 )
 from .protocol import HerdrError, is_valid_image_bytes, normalize_snapshot
 from .remote_bridge import RemoteHerdrClient
-from .watches import AgentWatch, WatchManager, now_ms
+from .watches import AgentWatch, ChatCursor, WatchManager, now_ms, prompt_digest
 
 logger = logging.getLogger(__name__)
 
@@ -225,21 +226,27 @@ class HerdrService:
     async def file_mtime(self, machine: str, path: str) -> int | None:
         return await self._client_for(machine).file_mtime(path)
 
-    async def chat_offset(self, pane: dict[str, Any]) -> int | None:
-        machine, pid = pane["machine_id"], pane["pane_id"]
-        agent = pane["agent"].lower()
-        session = pane.get("agent_session")
-        if not isinstance(session, dict):
-            session = {}
-        path = self._transcript_cache.get((machine, agent, str(session.get("value") or "")))
-        if not path:
-            path = self._pane_transcript_cache.get((machine, agent, pid), (0, ""))[1]
-        if path:
-            try:
-                async with asyncio.timeout(0.3):
-                    return (await self._client_for(machine).read_file_tail(path, max_bytes=16384)).get("end_offset")
-            except (OSError, HerdrError, TimeoutError):
-                return None
+    @staticmethod
+    def _chat_stamp(data: bytes) -> str:
+        """用最后一行的尾段检查历史是否已被重写，无需在监听记录里保存正文。"""
+        tail = data[-129:-1].rsplit(b"\n", 1)[-1]
+        return hashlib.sha256(tail).hexdigest()
+
+    async def chat_cursor(self, pane: dict[str, Any]) -> ChatCursor | None:
+        """冷窗格也找一次真实日志。没有可确认的游标时，保留通知但不猜测结果范围。"""
+        try:
+            async with asyncio.timeout(2):
+                _, path = await self._chat_source(pane["machine_id"], pane)
+                if not path:
+                    return None
+                client = self._client_for(pane["machine_id"])
+                sample = await client.read_file_tail(path, max_bytes=16 * 1024)
+                if not sample["data"] and sample["size"]:
+                    sample = await client.read_file_tail(path, max_bytes=512 * 1024)
+                if sample["exists"] and (sample["data"] or not sample["size"]):
+                    return ChatCursor(hashlib.sha256(path.encode()).hexdigest(), sample["end_offset"], self._chat_stamp(sample["data"]))
+        except (OSError, HerdrError, TimeoutError):
+            logger.debug("无法确定监听的对话范围", exc_info=True)
         return None
 
     async def start(self) -> None:
@@ -584,8 +591,22 @@ class HerdrService:
                         mtimes[wid] = await client.file_mtime(path)
                     except (HerdrError, OSError, ValueError):
                         logger.warning("Cannot check done_file %s on %s", path, machine_id, exc_info=True)
+            # 在同一份快照上冻结结束位置。多个会话旁听同一窗格只取一次尾部。
+            panes = {p["pane_id"]: p for project in snap["projects"] for p in project["sessions"]}
+            due: dict[str, dict[str, Any]] = {}
+            for wid in targets:
+                watch = self.watches.records.get(wid)
+                if not watch or watch.state != "watching" or watch.chat_offset is None:
+                    continue
+                pane = panes.get(watch.pane_id)
+                if pane and (pane["agent_status"] == "blocked" or (
+                    pane["agent_status"] in ("idle", "done") and (not watch.settle_seconds or watch.pending_since_ms is not None)
+                )):
+                    due[watch.pane_id] = pane
+            samples = await asyncio.gather(*(self.chat_cursor(p) for p in due.values()))
+            cursors = dict(zip(due, samples, strict=True))
             try:
-                self.watches.on_snapshot(machine_id, snap, mtimes, sampled_at=sampled_at, blockers=blockers)
+                self.watches.on_snapshot(machine_id, snap, mtimes, sampled_at=sampled_at, blockers=blockers, cursors=cursors)
             except OSError:
                 logger.exception("Herdr watch persistence failed on %s, will retry", machine_id)
         was_active = self._has_active_work(machine_id)
@@ -1566,28 +1587,11 @@ class HerdrService:
                     return sess
         return None
 
-    async def get_chat(
-        self,
-        machine_id: str,
-        pane_id: str,
-        from_offset: int = 0,
-        *,
-        mode: str = "since",
-        before: int = -1,
-        limit: int = 60,
-    ) -> dict[str, Any]:
-        if machine_id not in self._snapshots:
-            await self.refresh_machine(machine_id, broadcast=False)
-        pane = self._find_pane_meta(machine_id, pane_id)
-        if not pane:
-            await self.refresh_machine(machine_id, broadcast=False)
-            pane = self._find_pane_meta(machine_id, pane_id)
-        if not pane:
-            raise HerdrError("pane_not_found", f"未找到窗格 {machine_id}/{pane_id}")
-
+    async def _chat_source(self, machine_id: str, pane: dict[str, Any]) -> tuple[str, str | None]:
+        """读取和监听使用同一套会话定位，定位本身不触发队列、审批或设置更新。"""
+        pane_id = pane["pane_id"]
         client = self._client_for(machine_id)
         agent = str(pane.get("agent") or "")
-        status = str(pane.get("agent_status") or "unknown")
         sess_info = pane.get("agent_session") if isinstance(pane.get("agent_session"), dict) else None
         cwd = str(pane.get("cwd") or "")
 
@@ -1658,6 +1662,40 @@ class HerdrService:
                         self._pane_transcript_cache.pop(pane_cache_key, None)
             agent = ag or agent
 
+        return agent, transcript_path
+
+    async def get_chat(
+        self,
+        machine_id: str,
+        pane_id: str,
+        from_offset: int = 0,
+        *,
+        mode: str = "since",
+        before: int = -1,
+        limit: int = 60,
+        watch: AgentWatch | None = None,
+    ) -> dict[str, Any]:
+        if machine_id not in self._snapshots:
+            await self.refresh_machine(machine_id, broadcast=False)
+        pane = self._find_pane_meta(machine_id, pane_id)
+        if not pane:
+            await self.refresh_machine(machine_id, broadcast=False)
+            pane = self._find_pane_meta(machine_id, pane_id)
+        if not pane:
+            raise HerdrError("pane_not_found", f"未找到窗格 {machine_id}/{pane_id}")
+
+        client = self._client_for(machine_id)
+        agent, transcript_path = await self._chat_source(machine_id, pane)
+        status = str(pane.get("agent_status") or "unknown")
+        if watch:
+            if (
+                watch.chat_offset is None or watch.chat_end is None or not transcript_path
+                or (watch.baseline_terminal_id and watch.baseline_terminal_id != pane.get("terminal_id"))
+                or hashlib.sha256(transcript_path.encode()).hexdigest() != watch.chat_source
+            ):
+                raise HerdrError("result_unavailable", "无法确认原会话及本次范围，请省略 watch_id 查看现场")
+            from_offset, before = watch.chat_offset, watch.chat_end
+
         items: list[dict[str, Any]] = []
         start_offset = max(0, from_offset)
         next_offset = max(0, from_offset)
@@ -1665,7 +1703,7 @@ class HerdrService:
         file_size = 0
         reset_stream = False
         q_key = f"{machine_id}/{pane_id}"
-        settings = self._pane_settings.setdefault(q_key, {})
+        settings = {} if watch else self._pane_settings.setdefault(q_key, {})
 
         async def _parse_data(data_bytes: bytes, pending_map: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
             stream = pending_map.get("__agy_last_step__", {})
@@ -1714,6 +1752,13 @@ class HerdrService:
                 for _ in range(4):
                     temp_pending = {}
                     sl = await client.read_file_tail(transcript_path, before_offset=target_before, max_bytes=win)
+                    if watch:
+                        if not sl["exists"] or sl["end_offset"] != before:
+                            raise HerdrError("result_unavailable", "委托对应的历史已缺失")
+                        if sl["start_offset"] <= from_offset:
+                            sl["data"] = sl["data"][from_offset - sl["start_offset"]:]
+                            sl["start_offset"] = from_offset
+                            sl["has_older"] = False
                     chosen_sl = sl
                     chosen_items = await _parse_data(sl.get("data") or b"", temp_pending)
                     if len(chosen_items) >= limit or not sl.get("has_older") or win >= 8 * 1024 * 1024:
@@ -1724,6 +1769,24 @@ class HerdrService:
                 next_offset = int(chosen_sl.get("end_offset") or 0)
                 has_older = bool(chosen_sl.get("has_older"))
                 items = chosen_items
+                if watch:
+                    if before > from_offset and self._chat_stamp(chosen_sl["data"]) != watch.chat_stamp:
+                        raise HerdrError("result_unavailable", "委托记录已变化或超出读取范围，请检查现场")
+                    if watch.first_prompt:
+                        # Codex 可能到第一条消息才创建日志。找不到原指令时不能回传其他轮次。
+                        for i in range(len(items) - 1, -1, -1):
+                            item = items[i]
+                            if item["kind"] != "user":
+                                continue
+                            text = str(item.get("text") or "")
+                            if prompt_digest(text) == watch.first_prompt or (
+                                agent == "agy" and prompt_digest(text.removeprefix("/plan ")) == watch.first_prompt
+                            ):
+                                items, has_older = items[i:], False
+                                break
+                        else:
+                            raise HerdrError("result_unavailable", "无法定位本轮首条指令，请检查现场")
+                    return {"items": items, "offset": next_offset, "has_older": has_older}
                 if before < 0:
                     # 首次尾读完成后把 pending_tools 对齐到文件末尾供后续增量 WS 使用
                     self._pending_tools[key] = temp_pending
