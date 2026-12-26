@@ -1154,7 +1154,23 @@ class HerdrService:
         if not pane:
             await self.refresh_machine(machine_id, broadcast=False)
             pane = self._find_pane_meta(machine_id, pane_id)
-        return dict(pane) if isinstance(pane, dict) else None
+        if not pane:
+            return None
+        pane = dict(pane)
+        runner = str(pane.get("agent") or "").lower()
+        if runner in ("codex", "agy") and not pane.get("agent_session") and pane.get("agent_status") in ("idle", "done"):
+            # agent.list 不一定有钩子报告的 ID。续接只认当前窗格或其前台进程，禁止按同目录或标题猜测。
+            current = (await client.call("pane.get", {"pane_id": pane_id}, timeout=3.0))["pane"]
+            if current.get("terminal_id") != pane.get("terminal_id") or current.get("agent") != runner:
+                raise HerdrError("pane_changed", "读取时目标窗格发生了变化")
+            if current.get("agent_session"):
+                pane["agent_session"] = current["agent_session"]
+            else:
+                profile = await client.foreground_profile(pane_id, runner)
+                if profile.get("id"):
+                    pane["agent_session"] = {"agent": runner, "kind": "id", "value": profile["id"]}
+                    pane["launch_settings"] = profile
+        return pane
 
     def _resolve_effective_settings(self, machine_id: str, pane_id: str, pane: dict[str, Any], runner: str) -> dict[str, str]:
         """在停止旧进程前收集当前窗格已生效的 model / effort / permission（本机与 SSH 统一合同）。"""
@@ -1187,11 +1203,31 @@ class HerdrService:
                     speed = meta["speed"]
                 if not raw_perm and meta.get("permission"):
                     raw_perm = str(meta["permission"])
+        launch: dict[str, str] = pane.get("launch_settings") or {}
+        model = model or str(launch.get("model") or "")
+        effort = effort or str(launch.get("effort") or "")
+        raw_perm = raw_perm or str(launch.get("permission") or "")
         permission = normalize_permission_mode(runner, raw_perm, strict=False) if raw_perm else default_permission_mode(runner)
         return {"model": model, "effort": effort, "speed": speed, "permission": permission}
 
-    async def _stop_pane_agent_and_wait(self, client: LocalHerdrClient | RemoteHerdrClient, pane_id: str) -> bool:
-        """向窗格发送退出序列并确认旧 Agent 进程已真正退出；超时返回 False，绝不并发启动第二个实例。"""
+    async def _stop_pane_agent_and_wait(self, client: LocalHerdrClient | RemoteHerdrClient, pane: dict[str, Any]) -> bool:
+        """确认仍是原来的空闲窗格，保留用户草稿，等待旧进程退出才允许原位续接。"""
+        pane_id = pane["pane_id"]
+        agent = pane.get("agent")
+        current = (await client.call("pane.get", {"pane_id": pane_id}, timeout=3.0))["pane"]
+        if not agent or current.get("terminal_id") != pane.get("terminal_id") or current.get("agent") != agent:
+            raise HerdrError("pane_changed", "目标窗格的 Agent 已变化，取消原位重启")
+        if current.get("agent_status") not in ("idle", "done") or current.get("launch_pending"):
+            raise HerdrError("agent_busy", "请等当前操作结束再重启")
+        if pane.get("launch_settings"):
+            profile = await client.foreground_profile(pane_id, agent)
+            if profile.get("id") != pane["agent_session"]["value"]:
+                raise HerdrError("pane_changed", "会话已变化，取消原位重启")
+        elif current.get("agent_session") and current["agent_session"] != pane.get("agent_session"):
+            raise HerdrError("pane_changed", "会话已变化，取消原位重启")
+        visible = await client.call("pane.read", {"pane_id": pane_id, "source": "visible", "format": "ansi"}, timeout=3.0)
+        if not has_empty_composer(agent, visible["read"]["text"]):
+            raise HerdrError("input_in_use", "输入框中有草稿或菜单，取消原位重启")
         for key in ("esc", "ctrl+c", "ctrl+c"):
             await client.call("pane.send_keys", {"pane_id": pane_id, "keys": [key]}, timeout=3.0)
             await asyncio.sleep(0.2)
@@ -1204,6 +1240,35 @@ class HerdrService:
             if not cur or not cur.get("agent"):
                 return True
         return False
+
+    async def _resume_pane(
+        self, client: LocalHerdrClient | RemoteHerdrClient, pane: dict[str, Any], args: list[str],
+    ) -> None:
+        """在同一窗格续接。agent.start 可能早于 CLI 恢复历史，验证原 ID 后才提交设置。"""
+        pane_id = pane["pane_id"]
+        runner = pane["agent"]
+        name = pane.get("name") or pane.get("agent_name") or _make_agent_name(runner)
+        if not await self._stop_pane_agent_and_wait(client, pane):
+            raise HerdrError("conflict", "原进程尚未退出，未启动第二个实例")
+        await client.call(
+            "agent.start",
+            {"name": name, "kind": runner, "pane_id": pane_id, "args": args, "timeout_ms": 45_000},
+            timeout=50.0,
+        )
+        if runner not in ("codex", "agy"):
+            return
+        expected = pane["agent_session"]["value"]
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            live = await self._fetch_live_pane(client.machine.id, pane_id)
+            if live and live.get("agent") == runner and live.get("agent_status") in ("idle", "done"):
+                actual = (live.get("agent_session") or {}).get("value")
+                if actual == expected:
+                    return
+                if actual:
+                    raise HerdrError("pane_changed", "Agent 已重启，但会话 ID 发生变化，请检查窗格")
+            await asyncio.sleep(0.25)
+        raise HerdrError("resume_unconfirmed", "Agent 已启动，尚未确认原会话就绪，请查看现场，避免重复重启")
 
     def _build_resume_args(
         self,
@@ -1276,10 +1341,6 @@ class HerdrService:
                 # 若同时排队了权限切换与模型切换，且支持原位重启，合并为一次重启避免二次中断
                 if pending_perm is not None and runner in {"agy", "claude", "codex", "opencode"} and sess_val:
                     client = self._client_for(machine_id)
-                    exited = await self._stop_pane_agent_and_wait(client, pane_id)
-                    if not exited:
-                        self._broadcast({"type": "switch_failed", "machine_id": machine_id, "pane_id": pane_id, "error": "旧进程未在限定时间内退出"})
-                        return
                     mcp_script = await self.ensure_machine_mcp_assets(machine_id) if (self._visual_renderer or self._design_bridge) else ""
                     args = self._build_resume_args(
                         runner,
@@ -1290,12 +1351,7 @@ class HerdrService:
                         speed=cur["speed"],
                         mcp_script_path=mcp_script,
                     )
-                    agent_name = str(pane.get("name") or pane.get("agent_name") or _make_agent_name(runner))
-                    await client.call(
-                        "agent.start",
-                        {"name": agent_name, "kind": runner, "pane_id": pane_id, "args": args, "timeout_ms": 45_000},
-                        timeout=50.0,
-                    )
+                    await self._resume_pane(client, pane, args)
                     self._pane_settings.setdefault(q_key, {}).update({"model": target_model, "effort": target_effort, "permission": target_perm})
                     self._pending_permission_switches.pop(q_key, None)
                     self._pending_model_switches.pop(q_key, None)
@@ -1323,7 +1379,7 @@ class HerdrService:
                     await self.set_session_model(machine_id, pane_id, pending_model[0], pending_model[1], queue_if_busy=False)
                     self._broadcast({"type": "model_switched", "machine_id": machine_id, "pane_id": pane_id, "model": pending_model[0], "effort": pending_model[1]})
                 except HerdrError as exc:
-                    if exc.code in {"bad_request", "pane_not_found"}:
+                    if exc.code not in {"agent_busy", "model_switch_unavailable"}:
                         self._pending_model_switches.pop(q_key, None)
                         self._broadcast({"type": "switch_failed", "machine_id": machine_id, "pane_id": pane_id, "error": str(exc)})
             if pending_perm is not None:
@@ -1332,11 +1388,18 @@ class HerdrService:
                     if not res.get("applied") and not res.get("queued"):
                         self._pending_permission_switches.pop(q_key, None)
                 except HerdrError as exc:
-                    if exc.code in {"bad_request", "pane_not_found"}:
+                    if exc.code not in {"agent_busy", "model_switch_unavailable"}:
                         self._pending_permission_switches.pop(q_key, None)
                         self._broadcast({"type": "switch_failed", "machine_id": machine_id, "pane_id": pane_id, "error": str(exc)})
         except asyncio.CancelledError:
             raise
+        except HerdrError as exc:
+            if exc.code == "agent_busy":
+                return
+            # 已发出的重启不能重放，尤其不能在会话被替换后向新进程重放。
+            self._pending_permission_switches.pop(q_key, None)
+            self._pending_model_switches.pop(q_key, None)
+            self._broadcast({"type": "switch_failed", "machine_id": machine_id, "pane_id": pane_id, "error": str(exc)})
         except Exception as exc:
             logger.debug("Herdr switch failed", exc_info=True)
             self._broadcast({"type": "switch_failed", "machine_id": machine_id, "pane_id": pane_id, "error": str(exc)})
@@ -1390,16 +1453,8 @@ class HerdrService:
                 conv_id = str((sess_info or {}).get("value") or "").strip()
                 if not conv_id:
                     raise HerdrError("model_switch_unavailable", "未能识别当前 Agy 会话 ID，无法原地续接换模型")
-                exited = await self._stop_pane_agent_and_wait(client, pane_id)
-                if not exited:
-                    raise HerdrError("conflict", "旧 Agy 进程未在限定时间内退出，已取消原位重启")
-                agent_name = str(pane.get("name") or pane.get("agent_name") or _make_agent_name("agy"))
                 resume_args = self._build_resume_args("agy", conv_id, model=model, effort=effort, permission=cur_settings["permission"])
-                await client.call(
-                    "agent.start",
-                    {"name": agent_name, "kind": "agy", "pane_id": pane_id, "args": resume_args, "timeout_ms": 45_000},
-                    timeout=50.0,
-                )
+                await self._resume_pane(client, pane, resume_args)
                 self._pending_model_switches.pop(q_key, None)
                 self._pane_settings.setdefault(q_key, {}).update({"model": model, "effort": effort, "permission": cur_settings["permission"]})
                 await self.refresh_machine(machine_id)
@@ -2085,10 +2140,6 @@ class HerdrService:
                 raise HerdrError("conflict", "当前会话尚无落盘会话 ID，已取消原位重启以避免丢失上下文")
             cur = self._resolve_effective_settings(machine_id, pane_id, pane, runner)
 
-            exited = await self._stop_pane_agent_and_wait(client, pane_id)
-            if not exited:
-                raise HerdrError("conflict", "旧 Agent 进程未在限定时间内退出，已取消原位重启")
-
             mcp_script = await self.ensure_machine_mcp_assets(machine_id) if (self._visual_renderer or self._design_bridge) else ""
             args = self._build_resume_args(
                 runner,
@@ -2099,12 +2150,7 @@ class HerdrService:
                 speed=cur["speed"],
                 mcp_script_path=mcp_script,
             )
-            agent_name = str(pane.get("name") or pane.get("agent_name") or _make_agent_name(runner))
-            await client.call(
-                "agent.start",
-                {"name": agent_name, "kind": runner, "pane_id": pane_id, "args": args, "timeout_ms": 45_000},
-                timeout=50.0,
-            )
+            await self._resume_pane(client, pane, args)
             self._pane_settings.setdefault(q_key, {}).update(cur)
             await self.refresh_machine(machine_id)
             return {"ok": True, "pane_id": pane_id, "resumed": bool(sess_val)}
@@ -2153,10 +2199,6 @@ class HerdrService:
                 }
 
             client = self._client_for(machine_id)
-            exited = await self._stop_pane_agent_and_wait(client, pane_id)
-            if not exited:
-                raise HerdrError("conflict", "旧 Agent 进程未在限定时间内退出，审批模式未切换")
-
             mcp_script = await self.ensure_machine_mcp_assets(machine_id) if (self._visual_renderer or self._design_bridge) else ""
             args = self._build_resume_args(
                 runner,
@@ -2167,12 +2209,7 @@ class HerdrService:
                 speed=cur["speed"],
                 mcp_script_path=mcp_script,
             )
-            agent_name = str(pane.get("name") or pane.get("agent_name") or _make_agent_name(runner))
-            await client.call(
-                "agent.start",
-                {"name": agent_name, "kind": runner, "pane_id": pane_id, "args": args, "timeout_ms": 45_000},
-                timeout=50.0,
-            )
+            await self._resume_pane(client, pane, args)
             # 仅在新进程成功启动后提交新模式，失败时保持原有显示状态不变
             self._pending_permission_switches.pop(q_key, None)
             self._pane_settings.setdefault(q_key, {}).update({
