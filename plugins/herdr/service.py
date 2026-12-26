@@ -44,6 +44,7 @@ from .blocked import (
     is_startup_waiting_screen,
     multiselect_keys,
     parse_blocked_screen,
+    prompt_fingerprint,
     raw_fallback_prompt,
 )
 from .client import LocalHerdrClient
@@ -666,7 +667,10 @@ class HerdrService:
                 needs_input = sess.get("agent") == "agy" and bool(
                     re.match(r"^⚑\s*\d+\s+needs? you\b", str(sess.get("terminal_title") or ""))
                 )
-                if not (w or needs_input) or sess.get("agent_status") not in ("idle", "unknown", "done"):
+                blocked = sess.get("agent_status") == "blocked"
+                if not (w or needs_input or (blocked and sess.get("agent") == "agy")):
+                    continue
+                if not blocked and sess.get("agent_status") not in ("idle", "unknown", "done"):
                     continue
                 try:
                     vis = await client.call(
@@ -678,12 +682,15 @@ class HerdrService:
                 if not vis_text:
                     continue
                 allow_generic = needs_input or bool(w and not w.seen_working and not w.seen_seq_advance)
-                prompt = detect_missed_blocker(vis_text, allow_generic=allow_generic)
+                prompt = parse_blocked_screen(vis_text) if blocked else detect_missed_blocker(vis_text, allow_generic=allow_generic)
                 if prompt:
                     sess["agent_status"] = "blocked"
                     q = str(prompt.get("question") or "").strip()
                     if q:
                         blockers[pid] = q
+                        # 换题时序号未必变化。移动光标和勾选都还在同一题。
+                        labels = [{"number": o["number"], "label": o["label"]} for o in prompt["options"]]
+                        sess["question_id"] = prompt_fingerprint(q, labels)
                 elif is_startup_waiting_screen(vis_text):
                     sess["launch_pending"] = True
         return blockers

@@ -455,3 +455,27 @@ async def test_agy_question_beats_done_and_title_alone_is_not_enough(tmp_path: P
     assert pane(await svc.refresh_machine("local"))["agent_status"] == "blocked"
     result = await asyncio.wait_for(jobs[0].settled(), 1)
     assert result and result.detail.startswith("waiting_for_input: Question 1/1: Choose a color?")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["blocked", "done"])
+async def test_next_question_without_an_agent_transition(tmp_path: Path, status: str) -> None:
+    svc = HerdrService(tmp_path)
+    jobs = bind(svc)
+    current = raw(status, 30)
+    current["panes"][0].update(agent="agy", terminal_title="⚑ 1 needs you")
+    first = "Question 1/2: Which season?\n> 1. [ ] Spring\n  2. [ ] Winter\n↑/↓ Navigate · enter Select"
+    second = "Question 2/2: Which time?\n> 1. Day\n  2. Night\n↑/↓ Navigate · enter Submit All"
+    client = Mock(machine=svc.registry.get("local"), snapshot=AsyncMock(return_value=current))
+    client.foreground_profile = AsyncMock(return_value={})
+    client.call = AsyncMock(return_value={"read": {"text": first}})
+    svc._clients["local"] = client
+    w = svc.watches.start("s", pane(await svc.refresh_machine("local")), answering=True)
+    assert w
+    client.call.return_value = {"read": {"text": first.replace("[ ] Spring", "[x] Spring")}}
+    await svc.refresh_machine("local")
+    assert w.state == "watching"
+    client.call.return_value = {"read": {"text": second}}
+    await svc.refresh_machine("local")
+    result = await asyncio.wait_for(jobs[0].settled(), 1)
+    assert result and "waiting_for_input: Question 2/2: Which time?" in result.detail
