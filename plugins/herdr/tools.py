@@ -647,7 +647,10 @@ class HerdrTool:
 async def register_tools(ctx: Context, service: HerdrService) -> None:
     tools = ctx.require(TOOLS)
     await tools.declare_group(
-        ctx, always_on=False, description="查看 Herdr 里的 Codex、Agy、Claude Code 正在做什么，接着聊、委托任务、异步等回复或处理审批。", icon="terminal"
+        ctx,
+        always_on=False,
+        description="与外部编码 Agent（Codex/Astra、Agy、Claude Code、OpenCode）讨论、评审、委托任务、查看进展或处理审批的默认入口。提到找 Astra/Codex 等交流时直接加载使用；启动前先调 herdr_models 查目标机最新可用模型，不猜旧版本号。",
+        icon="terminal",
     )
 
     async def add(name: str, schema: type[Args], description: str) -> None:
@@ -670,10 +673,10 @@ async def register_tools(ctx: Context, service: HerdrService) -> None:
         )
 
     await add("herdr_list", ListArgs, "查看谁在做什么。query 查项目或名字，preview=true 看任务进展，watching_only 看自己在等谁。现场状态用 refresh=true。")
-    await add("herdr_spawn", Spawn, "指定 cwd 或 workspace_id 启动编码 Agent。默认被动通知，启动审批见 approval。")
+    await add("herdr_spawn", Spawn, "指定 cwd 或 workspace_id 启动外部编码 Agent（Codex/Astra、Agy、Claude Code、OpenCode）开展讨论或任务。启动前先调 herdr_models 查目标机实时可用模型并优先选对应系列最新版本，不猜旧版本号。默认被动通知，启动审批见 approval。")
     await add("herdr_send", Send, "向空闲 Agent 发送下一轮任务。工作中用 herdr_follow，等待输入用 herdr_answer。")
     await add("herdr_follow", Follow, "旁听已有 Agent 的本轮或下一轮，无需发消息。传 stop_watch_id 只取消本会话的监听。")
     await add("herdr_read", Read, "传 watch_id 收取本次委托结果。省略时可看当前模型、思考强度、速度、权限和对话或屏幕，审批时核对 approval 和 fingerprint。")
     await add("herdr_answer", Answer, "按指纹回答审批、取消或发送原始按键。回答后默认继续监听。")
-    await add("herdr_models", Models, "查询目标机模型 ID、推理强度 efforts 和加速档 speeds。派发前据此确认支持的组合。")
+    await add("herdr_models", Models, "查询目标机实时可用模型 ID、推理强度 efforts 和加速档 speeds。讨论或派发前先查此工具确认最新可用型号，不依赖记忆里的旧版本号。")
     await add("herdr_configure", Configure, "调整空闲 Codex 的模型、推理强度或速度，或续接 Agy 更换型号。只作用于指定会话，忙时不排队。")

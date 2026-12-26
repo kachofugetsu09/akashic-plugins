@@ -1,6 +1,6 @@
 ---
 name: herdr
-description: 在本机和 SSH 远端派发、续跑、查看和审批 Codex、Agy、Claude、OpenCode 任务。
+description: 与本机或 SSH 远端的外部编码 Agent（Codex/Astra、Agy、Claude Code、OpenCode）讨论、评审、派发、续跑、查看和审批任务。提到找 Astra/Codex 交流或委派时默认走 Herdr，启动前先用 herdr_models 查实时最新模型。
 ---
 
 # Herdr 多机编排
@@ -31,7 +31,7 @@ description: 在本机和 SSH 远端派发、续跑、查看和审批 Codex、Ag
 
 ## 权限与管理
 
-有明确的型号、速度或推理强度要求时，先用 `herdr_models(machine_id=…, agent_kind=…, query=…)` 查目标机。用返回的准确模型 ID 启动；Agy 的 Hydrogen 各档可能是独立 ID。Codex 只选该型号列出的 `efforts` 和 `speeds`，其中 `persistent` 是推理强度。速度留空继承，`default` 为标准，`fast` / `ultrafast` 会额外消耗额度。不要擅自换成其他型号或更贵的档位。
+启动或切换模型前，先用 `herdr_models(machine_id=…, agent_kind=…, query=…)` 查目标机实时模型列表，优先选择对应系列的最新可用版本（例如提到 Astra 就选当前最新的 `gpt-*-astra`），不依赖记忆里的旧版本号。用返回的准确模型 ID 启动；Agy 的 Hydrogen 各档可能是独立 ID。Codex 只选该型号列出的 `efforts` 和 `speeds`，其中 `persistent` 是推理强度。速度留空继承，`default` 为标准，`fast` / `ultrafast` 会额外消耗额度。不要擅自换成其他型号或更贵的档位。
 
 用 `herdr_configure` 调整已空闲的窗格。核对机器、窗格和 `agent_kind`，Codex 可只改 `effort`。Agy 换型号或 Codex 单独设置 `speed` 会重启 CLI 并续接原会话，须先确认允许重启再传 `allow_restart=true`。不支持的组合不要改用聊天消息尝试。
 

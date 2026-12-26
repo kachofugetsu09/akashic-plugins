@@ -26,10 +26,6 @@
   - 改带界面或服务的项目（含 Akashic 自身）时，在宿主上隔离地起真实服务、假掉外部依赖、用 computer 浏览器（`http://localhost:<端口>`）真实操作截图，验完再提 PR；附 OpenAI 兼容假模型脚本与 Akashic 开发实例参考。
   - 文件：`skills/develop-and-verify/SKILL.md`
 
-- `codex-delegate`
-  - 把长代码库任务委托给本机 Codex CLI 后台执行，完成时由后台任务通知回到当前会话。
-  - 文件：`skills/codex-delegate/SKILL.md`
-
 - `skill-creater`
   - 创建或改写技能 `SKILL.md`，用于新增技能与结构迁移。
   - 文件：`skills/skill-creater/SKILL.md`
