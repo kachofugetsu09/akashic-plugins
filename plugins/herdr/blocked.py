@@ -127,6 +127,35 @@ def _is_idle_prompt_ready(screen_text: str) -> bool:
     return False
 
 
+_CODEX_FOOTER_HINT_RE = re.compile(
+    r"(?:←\s*for\s+agents|\?\s*for\s+shortcuts|context\s+left|f2\s+to\s+view|shift\+tab|·)",
+    re.IGNORECASE,
+)
+
+
+def _is_codex_composer_footer(trailing_lines: list[str]) -> bool:
+    """Codex 0.177+ 在空输入行下方会渲染空行与底部模型/路径/快捷键状态栏。"""
+    saw_blank = False
+    footer_lines: list[str] = []
+    for raw in trailing_lines:
+        text = strip_ansi(raw).strip()
+        if not text:
+            if not footer_lines:
+                saw_blank = True
+            continue
+        if _BOX_ONLY_RE.fullmatch(text):
+            return True
+        if not saw_blank and not _CODEX_FOOTER_HINT_RE.search(text):
+            # 紧贴输入行下一行的非状态栏文本属于多行草稿，例如 "› \nsecond line"。
+            return False
+        if _OPT_RE.match(text) or text[0] in "›»❯>":
+            return False
+        footer_lines.append(text)
+    if not footer_lines:
+        return True
+    return len(footer_lines) <= 4 and any(_CODEX_FOOTER_HINT_RE.search(ln) for ln in footer_lines)
+
+
 def has_empty_composer(agent: str, screen: str) -> bool:
     """只看输入区。Codex 的灰色占位符与同文草稿要靠终端样式区分。"""
     markers = {"codex": "›»", "agy": ">", "claude": "❯"}.get(agent)
@@ -140,13 +169,18 @@ def has_empty_composer(agent: str, screen: str) -> bool:
         if not line or line[0] not in markers:
             continue
         marker = line[0]
-        # 光标也会出现在选择菜单和历史气泡里。真实输入区下方只有空白或分隔线。
-        for raw in lines[index + 1:]:
-            text = strip_ansi(raw).strip()
-            if text:
-                if not _BOX_ONLY_RE.fullmatch(text):
-                    return False
-                break
+        trailing = lines[index + 1:]
+        # 光标也会出现在选择菜单和历史气泡里。真实输入区下方只有空白、分隔线或 Codex 状态栏。
+        if agent == "codex":
+            if not _is_codex_composer_footer(trailing):
+                return False
+        else:
+            for raw in trailing:
+                text = strip_ansi(raw).strip()
+                if text:
+                    if not _BOX_ONLY_RE.fullmatch(text):
+                        return False
+                    break
         value = line[len(marker):].strip()
         if not value:
             return True

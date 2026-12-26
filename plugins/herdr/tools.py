@@ -543,10 +543,21 @@ class HerdrTool:
             if not notify:
                 return None
             mtime = await svc.file_mtime(machine, a.done_file) if a.done_file else None
+            queued = svc._queued_prompts.get(f"{machine}/{pane['pane_id']}") if answering and not isinstance(a, Spawn) else None
             cursor = ChatCursor("", 0, "") if isinstance(a, Spawn) else await svc.chat_cursor(pane)
-            return lambda: start_watch(pane, answering, mtime, cursor)
+            queued_prompt = ""
+            if cursor is None and queued:
+                cursor = ChatCursor("", 0, "")
+                queued_prompt = queued[0]
+            return lambda: start_watch(pane, answering, mtime, cursor, queued_prompt)
 
-        def start_watch(pane: dict[str, Any], answering: bool, mtime: int | None, cursor: ChatCursor | None) -> None:
+        def start_watch(
+            pane: dict[str, Any],
+            answering: bool,
+            mtime: int | None,
+            cursor: ChatCursor | None,
+            queued_prompt: str = "",
+        ) -> None:
             nonlocal watch
             with self.ctx.borrow(JOB_NOTICES) as jobs:
                 if jobs is not None:
@@ -556,7 +567,7 @@ class HerdrTool:
                         done_file=a.done_file,
                         mtime=mtime,
                         cursor=cursor,
-                        prompt=a.text if isinstance(a, Send) else "",
+                        prompt=a.text if isinstance(a, Send) else queued_prompt,
                         settle_seconds=a.settle_seconds,
                         answering=answering,
                     )

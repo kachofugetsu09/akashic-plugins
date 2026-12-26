@@ -68,3 +68,47 @@ async def test_agy_subagent_approval_is_bound_to_one_command(tmp_path: Path, mon
         await svc.answer_blocked("local", "p", option=option, expected_fingerprint=prompt["fingerprint"])
     sent = [req.args[1]["keys"] for req in client.call.await_args_list if req.args[0] == "pane.send_keys"]
     assert sent == [["alt+j"], ["ctrl+k"]]
+
+
+def test_codex_0177_footer_below_empty_composer_is_still_empty() -> None:
+    screen = (
+        "• Done.\n\n"
+        "› \x1b[2mAsk Codex to do anything\x1b[0m\n\n"
+        "  GPT-6.3-Astra high · /srv/data/services/akashic/\n"
+        "  state/workspace/plugin-src/live2d-companion · brief\n"
+        "  ← for agents               ⚠ 1 warning · f2 to view"
+    )
+    assert has_empty_composer("codex", screen)
+    # 真实草稿、多行草稿和选择菜单仍必须被拦截
+    assert not has_empty_composer("codex", screen.replace("\x1b[2mAsk Codex to do anything\x1b[0m", "Ask Codex to do anything"))
+    assert not has_empty_composer("codex", "› \nsecond line\n\n  GPT-6.3-Astra high · /tmp\n  ← for agents")
+    assert not has_empty_composer("codex", "Select Model\n› 1. Choose\n\n  ← for agents")
+
+
+@pytest.mark.asyncio
+async def test_answer_blocked_drops_queued_prompt_when_agent_exits_to_shell(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    svc = HerdrService(tmp_path)
+    update_dialog = "Update available · 0.177.3 → 0.180.0\n› 1. Update now\n  2. Skip\n  3. Skip until next version"
+    prompt = parse_blocked_screen(update_dialog)
+    assert prompt
+    svc._queued_prompts["local/p"] = ("run baseline", None, "codex-1")
+    shell_screen = "╭╴huashen@hua-home live2d-companion\n╰┄➜"
+    reads = iter([{"read": {"text": update_dialog}}, {"read": {"text": shell_screen}}])
+
+    async def fake_call(method: str, params: dict, timeout: float = 4.0):
+        if method == "pane.read":
+            return next(reads)
+        return {}
+
+    client = Mock(machine=svc.registry.get("local"), call=AsyncMock(side_effect=fake_call))
+    svc._clients["local"] = client
+    svc._snapshots["local"] = {"online": True, "panes": [{"pane_id": "p", "agent": "", "exited": False, "agent_status": "unknown"}]}
+    monkeypatch.setattr(svc, "refresh_machine", AsyncMock())
+    monkeypatch.setattr(svc, "_send_prompt", AsyncMock())
+    monkeypatch.setattr("plugins.herdr.service.asyncio.sleep", AsyncMock())
+
+    with pytest.raises(HerdrError) as exc:
+        await svc.answer_blocked("local", "p", option=2, expected_fingerprint=prompt["fingerprint"])
+    assert exc.value.code == "no_agent"
+    assert "local/p" not in svc._queued_prompts
+    svc._send_prompt.assert_not_awaited()
