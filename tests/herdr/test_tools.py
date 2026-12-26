@@ -380,7 +380,11 @@ async def test_answer(fleet: Fleet, monkeypatch: pytest.MonkeyPatch) -> None:
     ):
         await fleet.call("answer", fail=True, pane_id="p", **kwargs)
     fleet.agent["agent_status"] = "blocked"
-    answer = AsyncMock()
+    def submit(*_args: Any, **kwargs: Any) -> None:
+        if kwargs["before_answer"]:
+            kwargs["before_answer"]()
+
+    answer = AsyncMock(side_effect=submit)
     monkeypatch.setattr(fleet.svc, "answer_blocked", answer)
     fields: dict[str, Any]
     for fields in ({"option": 1}, {"options": [1, 3]}, {"text": "custom"}, {"cancel": True}):
@@ -486,12 +490,20 @@ async def test_remote_file(fleet: Fleet, monkeypatch: pytest.MonkeyPatch) -> Non
 
 
 @pytest.mark.asyncio
-async def test_stale_fingerprint_cancels_watch_without_sending_keys(fleet: Fleet) -> None:
+async def test_rejected_answer_preserves_active_watch_and_sends_no_keys(fleet: Fleet) -> None:
     await fleet.register()
     fleet.agent["agent_status"] = "blocked"
+    receipt = await fleet.call("answer", pane_id="p", keys=["enter"], notify=True, settle_seconds=0)
+    original = fleet.svc.watches.records[receipt["watch_id"]]
+    assert original.state == "watching"
+    fleet.client.call.reset_mock()
     error = await fleet.call("answer", fail=True, pane_id="p", option=1, expected_fingerprint="expired")
     assert "变化" in error["error"]
-    assert await fleet.jobs[-1].settled() is None
+    await fleet.call("answer", fail=True, pane_id="p", option=77)
+    assert len(fleet.jobs) == 1 and original.state == "watching"
+    fleet.agent.update(agent_status="done", state_change_seq=5)
+    _ = await fleet.svc.refresh_machine("local")
+    assert await fleet.jobs[0].settled()
     assert all(c.args[0] == "pane.read" for c in fleet.client.call.await_args_list)
 
 

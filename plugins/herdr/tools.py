@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
@@ -500,12 +500,16 @@ class HerdrTool:
                     receipt["notice"] = "缺少调用会话，无法通知"
                     notify = False
 
-        async def register(pane: dict[str, Any], *, answering: bool = False) -> None:
-            nonlocal watch
+        async def prepare_watch(pane: dict[str, Any], *, answering: bool) -> Callable[[], None] | None:
+            """提前采样可能跨 SSH 的游标和文件时间。验证问题后只需同步注册。"""
             if not notify:
-                return
+                return None
             mtime = await svc.file_mtime(machine, a.done_file) if a.done_file else None
             cursor = ChatCursor("", 0, "") if isinstance(a, Spawn) else await svc.chat_cursor(pane)
+            return lambda: start_watch(pane, answering, mtime, cursor)
+
+        def start_watch(pane: dict[str, Any], answering: bool, mtime: int | None, cursor: ChatCursor | None) -> None:
+            nonlocal watch
             with self.ctx.borrow(JOB_NOTICES) as jobs:
                 if jobs is not None:
                     watch = svc.watches.start(
@@ -531,6 +535,11 @@ class HerdrTool:
                 )
             else:
                 receipt["notice"] = "jobs plugin unavailable"
+
+        async def register(pane: dict[str, Any], *, answering: bool = False) -> None:
+            start = await prepare_watch(pane, answering=answering)
+            if start:
+                start()
 
         async def before_send(info: dict[str, Any]) -> None:
             assert isinstance(a, Spawn)
@@ -560,8 +569,8 @@ class HerdrTool:
                         chat_offset=watch.chat_offset if watch else None,
                     )
                 else:
-                    await register(p, answering=True)
                     if a.keys:
+                        await register(p, answering=True)
                         await svc.send_keys(machine, a.pane_id, a.keys)
                     else:
                         await svc.answer_blocked(
@@ -572,6 +581,7 @@ class HerdrTool:
                             text=a.text,
                             cancel=a.cancel,
                             expected_fingerprint=a.expected_fingerprint,
+                            before_answer=await prepare_watch(p, answering=True),
                         )
         except (Exception, asyncio.CancelledError):
             if watch:

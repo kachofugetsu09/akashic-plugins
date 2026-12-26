@@ -1984,6 +1984,7 @@ class HerdrService:
         text: str | None = None,
         cancel: bool = False,
         expected_fingerprint: str = "",
+        before_answer: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         q_key = f"{machine_id}/{pane_id}"
         lock = self._pane_locks.setdefault(q_key, asyncio.Lock())
@@ -2031,6 +2032,9 @@ class HerdrService:
                 except ValueError as exc:
                     raise HerdrError("bad_answer", str(exc)) from exc
 
+            # 过期、无效或已经消失的问题都不能替换原监听。提交前挂载，避免漏掉快速回复。
+            if before_answer:
+                before_answer()
             for step in steps:
                 if step.get("keys"):
                     await client.call("pane.send_keys", {"pane_id": pane_id, "keys": step["keys"]}, timeout=5.0)
