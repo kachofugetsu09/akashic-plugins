@@ -67,3 +67,46 @@ def test_spawn_and_resume_keep_speed_effort_and_permissions_separate(tmp_path: P
     assert args[:2] == ["resume", "session"]
     assert 'service_tier="fast"' in args and 'model_reasoning_effort="persistent"' in args
     assert "read-only" in args and "on-request" in args
+
+
+@pytest.mark.asyncio
+async def test_speed_change_checks_original_session_and_only_restarts_for_a_supported_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    svc = HerdrService(tmp_path)
+    client = Mock(machine=svc.registry.get("local"), call=AsyncMock())
+    svc._clients["local"] = client
+    pane = {
+        "pane_id": "p", "agent": "codex", "agent_status": "working", "agent_session": {"value": "original"},
+        "model": "sol", "effort": "medium", "permission": "plan", "speed": "default",
+    }
+    stop = AsyncMock(return_value=True)
+    profile = {"model": "sol", "effort": "low", "speed": "default"}
+    observed = AsyncMock(return_value=profile)
+    monkeypatch.setattr(svc, "_fetch_live_pane", AsyncMock(return_value=pane))
+    monkeypatch.setattr(svc, "_stop_pane_agent_and_wait", stop)
+    monkeypatch.setattr(svc, "_codex_profile", observed)
+    monkeypatch.setattr(svc, "refresh_machine", AsyncMock())
+    monkeypatch.setattr(svc, "model_catalog", AsyncMock(return_value={"state": "ready", "models": [
+        {"id": "sol", "efforts": ["low"], "speeds": ["fast"]},
+    ]}))
+    with pytest.raises(HerdrError) as busy:
+        await svc.restart_session("local", "p", speed="fast")
+    assert busy.value.code == "agent_busy"
+    pane["agent_status"] = "idle"
+    with pytest.raises(HerdrError) as unsupported:
+        await svc.restart_session("local", "p", speed="ultrafast")
+    assert unsupported.value.code == "bad_request"
+    unchanged = await svc.restart_session("local", "p", speed="default")
+    assert not unchanged["resumed"]
+    stop.assert_not_awaited()
+    client.call.assert_not_awaited()
+
+    observed.side_effect = [profile, {**profile, "speed": "fast"}]
+    result = await svc.restart_session("local", "p", speed="fast")
+    args = client.call.await_args.args[1]["args"]
+    assert result["resumed"] and result["speed"] == "fast"
+    assert args[:2] == ["resume", "original"] and "read-only" in args
+    assert 'service_tier="fast"' in args and 'model_reasoning_effort="low"' in args
+    assert svc._pane_settings["local/p"]["speed"] == "fast"
+    stop.assert_awaited_once()

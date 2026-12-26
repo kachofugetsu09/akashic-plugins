@@ -194,6 +194,7 @@ class HerdrService:
         return {
             "visuals": self._visual_renderer is not None,
             "design": self._design_bridge is not None,
+            "codex_speed_switch": True,
         }
 
     def _client_for(self, machine_id: str) -> LocalHerdrClient | RemoteHerdrClient:
@@ -2195,7 +2196,19 @@ class HerdrService:
         )
         return {"archived": rows, "items": rows}
 
-    async def restart_session(self, machine_id: str, pane_id: str) -> dict[str, Any]:
+    async def _codex_profile(
+        self, client: LocalHerdrClient | RemoteHerdrClient, pane_id: str, session_id: str,
+    ) -> dict[str, Any]:
+        """按原会话 ID 读取 Codex 实际落盘的配置，避免把申请值当成生效值。"""
+        if isinstance(client, RemoteHerdrClient):
+            profiles = await client.session_metas([
+                {"pane_id": pane_id, "agent": "codex", "kind": "id", "value": session_id},
+            ])
+            return profiles.get(pane_id, {})
+        path = await asyncio.to_thread(locate_local_transcript, "codex", "id", session_id)
+        return await asyncio.to_thread(extract_session_meta, "codex", path) if path else {}
+
+    async def restart_session(self, machine_id: str, pane_id: str, *, speed: str = "") -> dict[str, Any]:
         """原位无损重启 Agent（锁内确认旧进程退出后再以原会话 ID 续接）。"""
         q_key = f"{machine_id}/{pane_id}"
         lock = self._pane_locks.setdefault(q_key, asyncio.Lock())
@@ -2210,6 +2223,20 @@ class HerdrService:
             if not sess_val:
                 raise HerdrError("conflict", "当前会话尚无落盘会话 ID，已取消原位重启以避免丢失上下文")
             cur = self._resolve_effective_settings(machine_id, pane_id, pane, runner)
+            if speed:
+                if pane.get("agent") != "codex":
+                    raise HerdrError("bad_request", "速度调整只适用于 Codex")
+                if pane.get("agent_status") not in {"idle", "done"} or pane.get("launch_pending"):
+                    raise HerdrError("agent_busy", "请等会话空闲后再调整速度")
+                current = await self._codex_profile(client, pane_id, sess_val)
+                if not current.get("model") or not current.get("speed"):
+                    raise HerdrError("conflict", "无法从原会话确认模型和速度，未重启")
+                if speed == current["speed"]:
+                    return {"ok": True, "pane_id": pane_id, "resumed": False, "speed": speed}
+                cur["model"] = current["model"]
+                cur["effort"] = current.get("effort") or cur["effort"]
+                await self._check_codex_options(machine_id, cur["model"], speed, cur["effort"])
+                cur["speed"] = current["speed"]
 
             mcp_script = await self.ensure_machine_mcp_assets(machine_id) if (self._visual_renderer or self._design_bridge) else ""
             args = self._build_resume_args(
@@ -2218,13 +2245,23 @@ class HerdrService:
                 model=cur["model"],
                 effort=cur["effort"],
                 permission=cur["permission"],
-                speed=cur["speed"],
+                speed=speed or cur["speed"],
                 mcp_script_path=mcp_script,
             )
             await self._resume_pane(client, pane, args)
             self._pane_settings.setdefault(q_key, {}).update(cur)
+            if speed:
+                deadline = time.monotonic() + 8
+                while True:
+                    live = await self._codex_profile(client, pane_id, sess_val)
+                    if live.get("speed") == speed and live.get("model") == cur["model"]:
+                        self._pane_settings[q_key]["speed"] = speed
+                        break
+                    if time.monotonic() >= deadline:
+                        raise HerdrError("speed_unconfirmed", "已重启，未确认 Codex 采用所选速度，请检查现场，避免重复操作")
+                    await asyncio.sleep(0.25)
             await self.refresh_machine(machine_id)
-            return {"ok": True, "pane_id": pane_id, "resumed": bool(sess_val)}
+            return {"ok": True, "pane_id": pane_id, "resumed": True, **({"speed": speed} if speed else {})}
 
     async def compact_session(self, machine_id: str, pane_id: str) -> dict[str, Any]:
         return await self.send_prompt(machine_id, pane_id, "/compact")

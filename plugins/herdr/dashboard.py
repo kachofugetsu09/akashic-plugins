@@ -36,6 +36,9 @@ def _http_error(exc: Exception) -> HTTPException:
             "no_prompt": 409,
             "stale_prompt": 409,
             "model_switch_unavailable": 409,
+            "agent_busy": 409,
+            "input_in_use": 409,
+            "pane_changed": 409,
             "invalid_machine": 400,
             "partial_send": 502,
         }
@@ -420,6 +423,7 @@ def register(app: FastAPI, context: DashboardContext) -> None:
             return await svc().restart_session(
                 str(payload.get("machine_id") or "local"),
                 str(payload.get("pane_id") or ""),
+                speed=str(payload.get("speed") or ""),
             )
         except Exception as exc:
             raise _http_error(exc) from exc
