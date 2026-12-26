@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from agent.plugin_composition import Context
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError
 
 from plugins.jobs.contract import JOB_NOTICES
 from plugins.ledger.contract import ContentPart
@@ -102,6 +102,7 @@ class Read(Args):
 class Answer(Action):
     pane_id: str
     option: int | None = Field(None, ge=1)
+    options: list[StrictInt] | None = Field(None, min_length=1, description="多选题最终勾选的编号列表，必须附题目指纹。")
     text: str | None = None
     cancel: bool = False
     expected_fingerprint: str = Field("", description="传入 approval.fingerprint，防止回答已经变化的问题。")
@@ -143,12 +144,14 @@ def _validate(a: Args) -> None:
     if isinstance(a, Send) and not a.text.strip():
         raise ValueError("发送内容不能为空")
     if isinstance(a, Answer):
-        answer = a.option is not None or a.text is not None
+        if a.options is not None and (a.option is not None or a.text is not None or not a.expected_fingerprint):
+            raise ValueError("多选请提供题目指纹，不能同时传单选或文本")
+        answer = a.option is not None or a.text is not None or a.options is not None
         if a.keys is not None:
             if not a.keys or any(not k.strip() for k in a.keys) or answer or a.cancel or a.expected_fingerprint:
                 raise ValueError("keys 需为非空按键列表，不能与回答、取消或指纹混用")
         elif (not answer and not a.cancel) or (answer and a.cancel) or (a.text is not None and not a.text.strip()):
-            raise ValueError("请选择 option、text、cancel=true 或 keys，取消不能同时回答")
+            raise ValueError("请选择 option、options、text、cancel=true 或 keys，取消不能同时回答")
         if a.notify is None:
             a.notify = not a.cancel and a.keys is None
     if isinstance(a, (Spawn, Send, Answer)) and a.done_file and (not a.notify or not Path(a.done_file).is_absolute()):
@@ -156,7 +159,7 @@ def _validate(a: Args) -> None:
 
 
 def _approval(prompt: dict[str, Any]) -> dict[str, Any]:
-    result = {k: prompt.get(k) for k in ("kind", "question", "options", "fingerprint", "dangerous")}
+    result = {k: prompt.get(k) for k in ("kind", "question", "options", "multi_select", "fingerprint", "dangerous")}
     if prompt.get("context"):
         result["context"] = prompt["context"][-1200:]
     return result
@@ -544,6 +547,7 @@ class HerdrTool:
                             machine,
                             a.pane_id,
                             option=a.option,
+                            options=a.options,
                             text=a.text,
                             cancel=a.cancel,
                             expected_fingerprint=a.expected_fingerprint,
