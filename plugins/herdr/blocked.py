@@ -405,9 +405,11 @@ def detect_missed_blocker(visible_text: str, *, allow_generic: bool = False) -> 
     return None
 
 
-def multiselect_keys(prompt: dict[str, Any], numbers: list[int]) -> tuple[list[str], str, int]:
+def multiselect_keys(
+    prompt: dict[str, Any], numbers: list[int], *, write_in: bool = False,
+) -> tuple[list[str], str, int]:
     """按目标勾选集合计算差异，返回提交前须核对的屏幕指纹和光标行。"""
-    if not prompt.get("multi_select") or not numbers or len(numbers) != len(set(numbers)):
+    if not prompt.get("multi_select") or (not numbers and not write_in) or len(numbers) != len(set(numbers)):
         raise ValueError("请为多选题提供不重复的最终选项编号")
     options: list[dict[str, Any]] = prompt["options"]
     choices = {o["number"] for o in options if o["checked"] is not None and not o.get("allows_text") and not o.get("blocked_by_danger")}
@@ -418,7 +420,7 @@ def multiselect_keys(prompt: dict[str, Any], numbers: list[int]) -> tuple[list[s
         raise ValueError("无法确定多选题光标，请打开终端核对")
     submit = prompt.get("submit")
     hints = prompt["hints"].lower()
-    if not submit and not ("space toggle" in hints and "enter submit" in hints):
+    if not submit and not ("space toggle" in hints and ("enter submit" in hints or "enter write-in" in hints)):
         raise ValueError("无法确认勾选与提交按键，请打开终端核对")
 
     # 1. Agy 用空格切换，Claude 用回车切换。只翻转有差异的复选框。
@@ -436,7 +438,12 @@ def multiselect_keys(prompt: dict[str, Any], numbers: list[int]) -> tuple[list[s
 
     # 2. Claude 要移到提交行。Agy 需要避开 Write-in 输入行。
     target = len(options) if submit else cursor
-    if not submit and options[cursor]["checked"] is None:
+    if write_in:
+        rows = [i for i, o in enumerate(options) if o["allows_text"] and o["label"].lower().startswith("write-in")]
+        if submit or len(rows) != 1:
+            raise ValueError("该多选题不支持同时提交自填文本")
+        target = rows[0]
+    elif not submit and options[cursor]["checked"] is None:
         target = numbers[0] - 1
     keys.extend(["down" if target > cursor else "up"] * abs(target - cursor))
     fp = prompt_fingerprint(prompt["question"], expected, context=prompt["context"], submit=submit)

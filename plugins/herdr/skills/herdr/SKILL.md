@@ -17,7 +17,7 @@ description: 在本机和 SSH 远端派发、续跑、查看和审批 Codex、Ag
 - `herdr_list` 和 `herdr_read` 返回的 `watch_id` 属于本会话。用 `herdr_follow(pane_id="…", stop_watch_id="…")` 只取消自己的通知，离线时也可操作。
 - 用 `herdr_read` 收取最新对话。传上次的 `next_offset` 增量读取。没有转写时用 `mode="screen"` 查看终端尾部。
 - 遇到 `blocked` 或 `blocked_on_start`，先看 `approval` 的问题、选项和危险标记。确认授权后用 `herdr_answer(option=…, expected_fingerprint=…)`，自定义选项可附 `text`。指纹变化时重新读取。启动审批通过后会发送排队的首条指令，无需重发。
-- 多选题用 `herdr_answer(options=[1, 3], expected_fingerprint=…)` 提交最后希望勾选的所有编号。仅选有复选框的普通选项。跨页问题每页重新读题和指纹。
+- 多选题用 `herdr_answer(options=[1, 3], expected_fingerprint=…)` 提交最后希望勾选的所有普通编号。Agy 有 Write-in 时可同时带 `text`，仅需自填时用 `options=[]` 清除原有勾选。不要把自填行当成复选框。跨页问题每页重新读题和指纹。
 
 ## 等待结果
 

@@ -41,6 +41,25 @@ def test_claude_closing_row_is_not_a_checkbox(close: str) -> None:
     assert result and result["cursor"] == cursor == 3 and result["fingerprint"] == expected
     with pytest.raises(ValueError):
         multiselect_keys(prompt, [3])
+    with pytest.raises(ValueError, match="自填"):
+        multiselect_keys(prompt, [1], write_in=True)
+
+
+def test_agy_write_in_is_the_last_step_after_checking_or_clearing() -> None:
+    prompt = parse_blocked_screen(AGY)
+    assert prompt
+    keys, expected, target = multiselect_keys(prompt, [1, 2], write_in=True)
+    assert keys == ["space", "down", "down"] and target == 3
+    selected = parse_blocked_screen(
+        AGY.replace("> 2. [ ]", "  2. [x]").replace("  4.", "> 4.").replace("enter Submit", "enter Write-in")
+    )
+    assert selected and selected["fingerprint"] == expected
+    assert multiselect_keys(selected, [1, 2], write_in=True)[0] == []
+    assert multiselect_keys(selected, [1, 2])[0] == ["up"] * 3
+    cleared, _, row = multiselect_keys(prompt, [], write_in=True)
+    assert cleared == ["up", "space", "down", "down", "down"] and row == 3
+    with pytest.raises(ValueError, match="普通选项"):
+        multiselect_keys(prompt, [4], write_in=True)
 
 
 @pytest.mark.asyncio
