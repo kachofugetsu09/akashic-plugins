@@ -14,6 +14,7 @@ from typing import Any
 
 from .foreground import foreground_profile
 from .model_catalog import PROBE_SOURCE, read_probe_output
+from .preview import read_task_inputs
 from .protocol import (
     MAX_LINE_BYTES,
     HerdrError,
@@ -268,6 +269,9 @@ class LocalHerdrClient:
                     pass
             if not resubscribe:
                 break
+
+    async def task_inputs(self, path: str, agent: str, end: int) -> bytes:
+        return await asyncio.to_thread(read_task_inputs, path, agent, end)
 
     async def file_mtime(self, path: str) -> int | None:
         try:

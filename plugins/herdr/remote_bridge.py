@@ -978,9 +978,14 @@ def _collect_session_metas(items):
             out[pid] = meta
     return out
 
+''' + Path(__file__).with_name("preview.py").read_text(encoding="utf-8") + r'''
+
 def handle(req):
     op = req.get("op")
     p = req.get("params") or {}
+    if op == "task_inputs":
+        lines = read_task_inputs(p["path"], p["agent"], p["end"])
+        return {"data": base64.b64encode(lines).decode("ascii")}
     if op == "file_stat":
         try:
             info = Path(p["path"]).stat()
@@ -1694,7 +1699,7 @@ def respond(req):
 start_sub_thread()
 start_mcp_socket_server()
 emit({"kind": "hello", "home": str(Path.home()), "mcp_socket": str(_mcp_sock_path())})
-_ASYNC_OPS = {"model_catalog", "list_files", "browse_workspace", "read_workspace_file", "read_workspace_binary", "git_status", "git_diff", "sync_agent_assets"}
+_ASYNC_OPS = {"model_catalog", "task_inputs", "list_files", "browse_workspace", "read_workspace_file", "read_workspace_binary", "git_status", "git_diff", "sync_agent_assets"}
 _ASYNC_SEM = threading.BoundedSemaphore(16)
 
 def _run_async_req(req):
@@ -2127,6 +2132,10 @@ class RemoteHerdrClient:
         if not isinstance(raw_recs, dict):
             return {}
         return {int(k): v for k, v in raw_recs.items() if str(k).isdigit() and isinstance(v, dict)}
+
+    async def task_inputs(self, path: str, agent: str, end: int) -> bytes:
+        res = await self._request("task_inputs", {"path": path, "agent": agent, "end": end}, timeout=6.0)
+        return base64.b64decode(res["data"], validate=True)
 
     async def file_mtime(self, path: str) -> int | None:
         return (await self._request("file_stat", {"path": path}, timeout=3.0)).get("mtime_ms")
