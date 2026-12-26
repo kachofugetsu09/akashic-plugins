@@ -1942,12 +1942,13 @@ class HerdrService:
                     elif screen_state == "idle":
                         status = "idle"
                         self._patch_snapshot_pane_status(machine_id, pane_id, "idle")
-                        queued = self._queued_prompts.pop(q_key, None)
-                        if queued:
-                            q_text, q_imgs, q_agent = queued
-                            asyncio.create_task(
-                                self.send_prompt(machine_id, pane_id, q_text, image_paths=q_imgs, agent_name=q_agent)
-                            )
+                        if pane.get("agent") and not pane.get("exited"):
+                            queued = self._queued_prompts.pop(q_key, None)
+                            if queued:
+                                q_text, q_imgs, q_agent = queued
+                                asyncio.create_task(
+                                    self.send_prompt(machine_id, pane_id, q_text, image_paths=q_imgs, agent_name=q_agent)
+                                )
                     else:
                         approval = raw_fallback_prompt(vis_text)
             except HerdrError:
@@ -2076,12 +2077,21 @@ class HerdrService:
                 self._queued_prompts.pop(q_key, None)
             elif q_key in self._queued_prompts:
                 await asyncio.sleep(1.8)
+                await self.refresh_machine(machine_id, broadcast=False)
+                pane_after = self._find_pane_meta(machine_id, pane_id)
+                if not pane_after or pane_after.get("exited") or not pane_after.get("agent"):
+                    self._queued_prompts.pop(q_key, None)
+                    raise HerdrError("no_agent", "确认后目标 Agent 已退出或退回 shell，已取消排队指令，未发送")
                 try:
                     vis2 = await client.call("pane.read", {"pane_id": pane_id, "source": "visible", "format": "text"}, timeout=4.0)
                     still_blocked = bool(parse_blocked_screen(str((vis2.get("read") or {}).get("text") or "")))
                 except HerdrError:
                     still_blocked = True
-                if not still_blocked:
+                if (
+                    not still_blocked
+                    and not pane_after.get("launch_pending")
+                    and pane_after.get("agent_status") in ("idle", "done")
+                ):
                     queued = self._queued_prompts.pop(q_key, None)
                     if queued:
                         q_prompt, q_imgs, q_agent_name = queued
