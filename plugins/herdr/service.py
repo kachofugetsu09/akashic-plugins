@@ -1566,12 +1566,24 @@ class HerdrService:
         settings = self._pane_settings.setdefault(q_key, {})
 
         async def _parse_data(data_bytes: bytes, pending_map: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
-            if not data_bytes:
+            stream = pending_map.get("__agy_last_step__", {})
+            waiting = stream.get("waiting")
+            if not data_bytes and not waiting:
                 return []
             local_path_obj = None if isinstance(client, RemoteHerdrClient) else (Path(transcript_path) if transcript_path else None)
             full_map_override: dict[int, dict[str, Any]] | None = None
             if agent.lower() == "agy" and transcript_path:
                 trunc_steps = agy_truncated_steps(data_bytes)
+                if waiting:
+                    # 副本在紧凑日志之后落盘。仅在副本变化时补查，避免每次 WS 心跳扫描全文件。
+                    full_path = posixpath.join(posixpath.dirname(transcript_path), "transcript_full.jsonl")
+                    mtime = await client.file_mtime(full_path)
+                    if "full_mtime" not in stream or stream["full_mtime"] != mtime:
+                        trunc_steps.extend(waiting)
+                        stream["full_mtime"] = mtime
+                    full_map_override = {}
+                if not data_bytes and not trunc_steps:
+                    return []
                 if trunc_steps and isinstance(client, RemoteHerdrClient):
                     full_map_override = await client.read_agy_full_lines(transcript_path, trunc_steps)
                 elif trunc_steps:
@@ -1612,6 +1624,8 @@ class HerdrService:
                 if before < 0:
                     # 首次尾读完成后把 pending_tools 对齐到文件末尾供后续增量 WS 使用
                     self._pending_tools[key] = temp_pending
+                    if "__agy_last_step__" in temp_pending:
+                        temp_pending["__agy_last_step__"]["offset"] = next_offset
             else:
                 if from_offset <= 0:
                     self._pending_tools[key] = {}
@@ -1628,6 +1642,14 @@ class HerdrService:
                 next_offset = int(sl.get("offset") or 0)
                 has_older = False
                 items = await _parse_data(sl.get("data") or b"", pending)
+                if (stream := pending.get("__agy_last_step__")) is not None:
+                    if stream.pop("rewound", False) and stream.get("offset") == from_offset:
+                        # 旧分支可能比新分支长。整页替换让下游移除已经撤回的回答。
+                        settings.clear()
+                        fresh = await self.get_chat(machine_id, pane_id, mode="tail", limit=limit)
+                        fresh["reset"] = True
+                        return fresh
+                    stream["offset"] = next_offset
 
         # 读接口不直接 pop 队列，仅在空闲时触发单实例锁内排空
         if status in ("idle", "done") and (

@@ -1756,6 +1756,47 @@ def load_agy_full_map(transcript_path: Path, steps: set[int]) -> dict[int, dict[
     return by_step
 
 
+def _apply_agy_result(item: dict[str, Any], rec: dict[str, Any]) -> None:
+    """工具进度与最终结果更新同一行，并保留失败原因。"""
+    tool = item["tool"]
+    status = rec.get("status")
+    pieces = [str(rec.get("content") or "").strip(), str(rec.get("error") or "").strip()]
+    cleaned = _AGY_TS_HEADER_RE.sub("", _ANSI_RE.sub("", "\n".join(dict.fromkeys(filter(None, pieces))))).strip()
+    failed = status in ("ERROR", "FAILED", "CANCELLED", "CANCELED") or bool(rec.get("error"))
+    tool.update(done=status != "RUNNING", is_error=failed, result=clip_text(cleaned, 6000) or None)
+    if tool["done"] and not failed and cleaned:
+        _attach_visual_design_markers(tool, cleaned)
+
+
+def _agy_late_updates(
+    waiting: dict[int, dict[str, Any]],
+    pending: dict[str, dict[str, Any]],
+    full_map: dict[int, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """原始步骤晚到时仅更新已有项；不重复消费工具队列或恢复过期模型。"""
+    updates: dict[str, dict[str, Any]] = {}
+    for step, entry in list(waiting.items()):
+        full = full_map.get(step)
+        if not full or not _agy_full_matches(entry["compact"], full):
+            continue
+        del waiting[step]
+        if full.get("type") in _AGY_RESULT_RECORD_TYPES:
+            previous = pending.get(entry.get("tool_id", ""))
+            if previous:
+                _apply_agy_result(previous, full)
+                updates[previous["id"]] = previous
+            continue
+        # 只投影该步骤。工具的返回值可能已经落到原卡片。
+        for row in parse_agy_chunk(json.dumps(full).encode(), {}):
+            previous = pending.get(row["id"])
+            if row["kind"] == "tool" and previous:
+                for key in ("name", "input", "summary"):
+                    previous["tool"][key] = row["tool"][key]
+                row = previous
+            updates[row["id"]] = row
+    return list(updates.values())
+
+
 def parse_agy_chunk(
     raw: bytes,
     pending_tools: dict[str, dict[str, Any]],
@@ -1784,22 +1825,39 @@ def parse_agy_chunk(
         kept.append(rec)
     kept.reverse()
 
+    # 1. 回退可能发生在两批增量之间，旧步骤不再接收迟到的回执。
+    waiting: dict[int, dict[str, Any]] = last_step_holder.setdefault("waiting", {})
+    if kept and kept[0]["step_index"] <= last_step_holder["step"]:
+        last_step_holder["rewound"] = True
+        waiting.clear()
+        fifo.clear()
+
+    # 2. 先修正上一批的显示，再处理新步骤，保持同一工具的队列位置。
     truncated = {int(r["step_index"]) for r in kept if _agy_truncated(r)}
-    if truncated and full_map is None and transcript_path:
-        full_map = load_agy_full_map(transcript_path, truncated)
+    if (truncated or waiting) and full_map is None and transcript_path:
+        full_map = load_agy_full_map(transcript_path, truncated | set(waiting))
+    if waiting and full_map:
+        items.extend(_agy_late_updates(waiting, pending_tools, full_map))
+        emitted.update(i["id"] for i in items)
+
     for rec in kept:
-        if rec["step_index"] in truncated and full_map:
-            full = full_map.get(rec["step_index"])
+        step = int(rec["step_index"])
+        if step in truncated:
+            full = (full_map or {}).get(step)
             if full and _agy_full_matches(rec, full):
                 rec = full
-
-        step = int(rec["step_index"])
+            else:
+                # 仅缓存最近的紧凑记录；更早的记录由历史翻页重新读取。
+                waiting[step] = {"compact": rec}
+                if len(waiting) > 16:
+                    del waiting[next(iter(waiting))]
         last_step_holder["step"] = step
         mid = f"agy:{step}"
         ts = rec.get("created_at")
         rtype = str(rec.get("type") or "")
 
         if rtype == "USER_INPUT":
+            fifo.clear()
             raw_content = str(rec.get("content") or "")
             text = _extract_agy_user_text(raw_content, settings)
             images = _merge_attached_images(
@@ -1850,18 +1908,19 @@ def parse_agy_chunk(
                 continue
             is_running_step = rec.get("status") == "RUNNING"
             tool_item = fifo[0] if is_running_step else fifo.pop(0)
-            raw_res = str(rec.get("content") or rec.get("error") or "")
-            cleaned = _AGY_TS_HEADER_RE.sub("", _ANSI_RE.sub("", raw_res)).strip()
-            tool_item["tool"]["is_error"] = rec.get("status") == "ERROR"
-            tool_item["tool"]["done"] = not is_running_step
-            if not is_running_step and not tool_item["tool"]["is_error"] and cleaned:
-                _attach_visual_design_markers(tool_item["tool"], cleaned)
-            tool_item["tool"]["result"] = clip_text(cleaned, 6000) if cleaned else None
+            # 后续进度取代之前的进度，迟到的完整 RUNNING 不可覆盖 DONE。
+            for old_step, entry in list(waiting.items()):
+                if entry.get("tool_id") == tool_item["id"]:
+                    del waiting[old_step]
+            if step in waiting:
+                waiting[step]["tool_id"] = tool_item["id"]
+            _apply_agy_result(tool_item, rec)
             if tool_item["id"] not in emitted:
                 emitted.add(tool_item["id"])
                 items.append(tool_item)
         elif rtype == "ERROR_MESSAGE":
-            err = str(rec.get("error") or "").strip()
+            fifo.clear()
+            err = str(rec.get("error") or rec.get("content") or "").strip()
             if err:
                 items.append({"id": mid, "kind": "notice", "time": ts, "text": clip_text(err, 2000)})
         elif rtype == "CHECKPOINT":
