@@ -7,7 +7,7 @@ description: 在本机和 SSH 远端派发、续跑、查看和审批 Codex、Ag
 
 - 用 `herdr_list` 查机器和窗格。跨机器操作始终带上 `machine_id` 和 `pane_id`。需要现场状态时用 `refresh=true`，待审批可筛选 `status="blocked"`。
 - 用 `herdr_spawn` 在 `cwd` 启动，或传 `workspace_id` 复用项目。创建独立 worktree 时同时传 `worktree_branch`。用 `prompt` 交代目标、约束和验收方式。
-- 用 `herdr_send` 给已有 Agent 派下一轮任务。新监听只会替换本会话对该窗格的旧监听。
+- 用 `herdr_send` 给空闲 Agent 派下一轮任务。正在工作时用 `herdr_follow`。草稿或菜单占用输入框时先读屏，保留用户现场。提交后未确认开始时先读屏和对话，避免重复派发。新监听只会替换本会话对该窗格的旧监听。
 - 只想等已有任务的结果时用 `herdr_follow(pane_id="…")`，无需发送“进度如何”。正在工作就等这轮，空闲就等下一轮，已在等待输入则直接返回问题。每次只通知一次。不同会话可以同时监听。
 - `herdr_list` 和 `herdr_read` 返回的 `watch_id` 属于本会话。用 `herdr_follow(pane_id="…", stop_watch_id="…")` 只取消自己的通知，离线时也可操作。
 - 用 `herdr_read` 收取最新对话。传上次的 `next_offset` 增量读取。没有转写时用 `mode="screen"` 查看终端尾部。

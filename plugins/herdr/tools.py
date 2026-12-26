@@ -205,7 +205,9 @@ class HerdrTool:
             session = str(args.pop("_session", ""))
             a = self.schema.model_validate(args)
             _validate(a)
-            data = await self._run(a, session)
+            data: dict[str, Any] = await self._run(a, session)
+        except HerdrError as exc:
+            data = {"ok": False, "error": str(exc), "code": exc.code}
         except Exception as exc:  # noqa: BLE001 - map provider failures to a tool result
             data = {"ok": False, "error": str(exc) or type(exc).__name__}
         text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
@@ -405,26 +407,27 @@ class HerdrTool:
                 receipt.update(created)
             else:
                 receipt.update(pane_id=a.pane_id)
-                await register(p, answering=isinstance(a, Answer))
                 if isinstance(a, Send):
-                    await svc.send_prompt(machine, a.pane_id, a.text)
+                    p = await svc.delegate_prompt(p, a.text, register)
                     receipt.update(
                         agent=p["agent"],
                         agent_name=p["agent_name"],
                         baseline_seq=p.get("state_change_seq"),
                         chat_offset=watch.chat_offset if watch else None,
                     )
-                elif a.keys:
-                    await svc.send_keys(machine, a.pane_id, a.keys)
                 else:
-                    await svc.answer_blocked(
-                        machine,
-                        a.pane_id,
-                        option=a.option,
-                        text=a.text,
-                        cancel=a.cancel,
-                        expected_fingerprint=a.expected_fingerprint,
-                    )
+                    await register(p, answering=True)
+                    if a.keys:
+                        await svc.send_keys(machine, a.pane_id, a.keys)
+                    else:
+                        await svc.answer_blocked(
+                            machine,
+                            a.pane_id,
+                            option=a.option,
+                            text=a.text,
+                            cancel=a.cancel,
+                            expected_fingerprint=a.expected_fingerprint,
+                        )
         except (Exception, asyncio.CancelledError):
             if watch:
                 svc.watches.cancel(watch)
@@ -462,7 +465,7 @@ async def register_tools(ctx: Context, service: HerdrService) -> None:
 
     await add("herdr_list", ListArgs, "列出机器和窗格，可按状态筛选。需要最新状态时用 refresh=true。")
     await add("herdr_spawn", Spawn, "指定 cwd 或 workspace_id 启动编码 Agent。默认被动通知，启动审批见 approval。")
-    await add("herdr_send", Send, "向已有 Agent 发送下一轮任务，默认替换本会话对该窗格的监听。等待输入时用 herdr_answer。")
+    await add("herdr_send", Send, "向空闲 Agent 发送下一轮任务。工作中用 herdr_follow，等待输入用 herdr_answer。")
     await add("herdr_follow", Follow, "旁听已有 Agent 的本轮或下一轮，无需发消息。传 stop_watch_id 只取消本会话的监听。")
     await add("herdr_read", Read, "查看最新对话、增量消息或终端尾部。审批时读取 approval 和 fingerprint。")
     await add("herdr_answer", Answer, "按指纹回答审批、取消或发送原始按键。回答后默认继续监听。")

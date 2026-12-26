@@ -86,6 +86,35 @@ def strip_ansi(text: str) -> str:
     return _ANSI_RE.sub("", text).replace("\r\n", "\n").replace("\r", "\n")
 
 
+def has_empty_composer(agent: str, screen: str) -> bool:
+    """只看输入区。Codex 的灰色占位符与同文草稿要靠终端样式区分。"""
+    marker = {"codex": "›", "agy": ">", "claude": "❯"}.get(agent)
+    if not marker:
+        return True
+    lines = screen.splitlines()
+    for index in range(len(lines) - 1, -1, -1):
+        line = strip_ansi(lines[index]).strip()
+        if not line.startswith(marker):
+            continue
+        # 光标也会出现在选择菜单和历史气泡里。真实输入区下方只有空白或分隔线。
+        for raw in lines[index + 1:]:
+            text = strip_ansi(raw).strip()
+            if text:
+                if not _BOX_ONLY_RE.fullmatch(text):
+                    return False
+                break
+        value = line[len(marker):].strip()
+        if not value:
+            return True
+        styled_value = lines[index].split(marker, 1)[1]
+        if agent == "codex":
+            return "\x1b[2m" in styled_value and _is_idle_prompt_ready(line)
+        if agent == "agy":
+            return value.startswith(('Try "', 'Plan mode: research & plan only')) and "\x1b[38;5;8m" in styled_value
+        return value.startswith('Try "') and "\x1b[2m" in styled_value
+    return False
+
+
 def classify_visible_screen(visible_text: str) -> Literal["working", "idle", "unknown"]:
     """当未解析出明确审批菜单时，识别屏幕是否实际处于运行中（Working / esc to interrupt）或空闲提示符。"""
     clean = strip_ansi(visible_text)

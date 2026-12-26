@@ -175,7 +175,7 @@ async def test_spawn(fleet: Fleet, monkeypatch: pytest.MonkeyPatch, blocked: boo
 
 
 @pytest.mark.asyncio
-async def test_send(fleet: Fleet, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_send(fleet: Fleet) -> None:
     await fleet.register()
     for name in ("send", "answer", "read"):
         args: dict[str, Any] = {} if name == "read" else {"text": "hi"}
@@ -185,19 +185,23 @@ async def test_send(fleet: Fleet, monkeypatch: pytest.MonkeyPatch) -> None:
     err = await fleet.call("send", fail=True, pane_id="p", text="hi")
     assert err["approval"]["fingerprint"] and not fleet.jobs
     fleet.agent["agent_status"] = "idle"
-    send = AsyncMock()
-    monkeypatch.setattr(fleet.svc, "send_prompt", send)
+    ready = {"read": {"text": "› \x1b[2mAsk Codex to do anything\x1b[0m\n─────────"}}
+    fleet.client.call.return_value = ready
     receipt = await fleet.call("send", pane_id="p", text="first")
     assert receipt["baseline_seq"] == 3 and receipt["job_id"] == fleet.jobs[0].job_id
 
-    async def broken(*args: Any) -> None:
+    async def broken(method: str, params: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        if method == "pane.read":
+            return ready
         assert len(fleet.jobs) == 2
-        raise HerdrError("send", "failed")
+        assert method == "agent.prompt" and params["target"] == "p" and "working" in params["wait"]["until"]
+        raise HerdrError("agent_prompt_stalled", "stalled")
 
-    send.side_effect = broken
-    await fleet.call("send", fail=True, pane_id="p", text="second")
+    fleet.client.call.side_effect = broken
+    stalled = await fleet.call("send", fail=True, pane_id="p", text="second")
+    assert stalled["code"] == "agent_prompt_stalled" and "重复" in stalled["error"]
     assert await fleet.jobs[0].settled() is None and await fleet.jobs[1].settled() is None
-    send.side_effect = None
+    fleet.client.call.side_effect = None
     fleet.ctx.borrow.side_effect = lambda key: nullcontext(None)
     receipt = await fleet.call("send", pane_id="p", text="third")
     assert not receipt["watching"] and receipt["notice"] == "jobs plugin unavailable"
@@ -205,9 +209,33 @@ async def test_send(fleet: Fleet, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.asyncio
+async def test_busy_and_draft_rejection_keep_an_existing_watch(fleet: Fleet) -> None:
+    await fleet.register()
+    fleet.agent["agent_status"] = "working"
+    watch = await fleet.call("follow", pane_id="p")
+    busy = await fleet.call("send", pane_id="p", text="next", fail=True)
+    assert busy["code"] == "agent_busy" and "herdr_follow" in busy["error"]
+    fleet.agent["agent_status"] = "idle"
+    # 等待锁期间，同一终端里换了一个相同类型的 Agent。
+    original = fleet.client.snapshot.return_value
+    fleet.client.snapshot.side_effect = [original, {**original, "agents": [{**fleet.agent, "name": "other"}]}]
+    changed = await fleet.call("send", pane_id="p", text="next", fail=True)
+    assert changed["code"] == "pane_changed"
+    fleet.client.snapshot.side_effect = None
+    for draft in ("› Explain draft", "› /model", "› \nsecond line", "Select Model\n› 1. Choose"):
+        fleet.client.call.return_value = {"read": {"text": draft + "\n─────────"}}
+        error = await fleet.call("send", pane_id="p", text="next", fail=True)
+        assert error["code"] == "input_in_use"
+    assert (await fleet.call("list"))["panes"][0]["watch_id"] == watch["watch_id"]
+    assert all(c.args[0] == "pane.read" for c in fleet.client.call.await_args_list)
+
+
+@pytest.mark.asyncio
 async def test_read(fleet: Fleet, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     await fleet.register()
+    fleet.client.call.return_value = {"read": {"text": "› \n─────────"}}
     await fleet.call("send", pane_id="p", text="go", done_file=str(tmp_path / "absent"))
+    fleet.client.call.return_value = {"read": {"text": "Allow? (y/n)"}}
     fleet.agent["state_change_seq"] = 5
     chat = AsyncMock(
         return_value={
@@ -257,6 +285,7 @@ async def test_answer(fleet: Fleet, monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.asyncio
 async def test_remote_file(fleet: Fleet, monkeypatch: pytest.MonkeyPatch) -> None:
     await fleet.register()
+    fleet.client.call.return_value = {"read": {"text": "› \n─────────"}}
     remote = RemoteHerdrClient(MachineConfig("ssh", "ssh", "ssh", "test"))
     request = AsyncMock(side_effect=[{"mtime_ms": 9}, {"mtime_ms": 9}, {"mtime_ms": 12}])
     monkeypatch.setattr(remote, "_request", request)
