@@ -2408,8 +2408,13 @@ form.composer:focus-within [data-slot="input-group"] {
   display: flex;
   width: 100%;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-end;
   gap: 6px;
+}
+
+/* 展开态附件钮锚定左下角，插件动作（如语音入口）与发送/停止钮紧贴右下角。 */
+.composer.is-expanded .composer__trail > .composer-tool {
+  margin-inline-end: auto;
 }
 
 /* 按钮与卡片同心：18 − 5 − 1 = 12。 */
