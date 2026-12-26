@@ -132,6 +132,8 @@ def has_empty_composer(agent: str, screen: str) -> bool:
     markers = {"codex": "›»", "agy": ">", "claude": "❯"}.get(agent)
     if not markers:
         return True
+    if agent == "agy" and "ctrl+k approve" in strip_ansi(screen) and parse_blocked_screen(screen):
+        return False
     lines = screen.splitlines()
     for index in range(len(lines) - 1, -1, -1):
         line = strip_ansi(lines[index]).strip()
@@ -196,8 +198,8 @@ _INPUT_ROW = re.compile(r"^[>❯›»](?:\s|$)")
 _NOTE_START = re.compile(r"<hc(?:\s[^>]*)?>")
 
 
-def _dialog_tail(visible_text: str) -> list[str]:
-    """排除转述的终端内容和输入框上方的对话，保留框下方新弹出的菜单。"""
+def _dialog_lines(visible_text: str) -> tuple[list[str], list[str]]:
+    """分出最后一个输入框上方的内容与框下方的菜单，排除转述的终端内容。"""
     lines: list[str] = []
     in_note = False
     for line in strip_ansi(visible_text).splitlines():
@@ -214,6 +216,7 @@ def _dialog_tail(visible_text: str) -> list[str]:
     tail = lines[-40:]
     edge = -1
     start = 0
+    before_input: list[str] = []
     for i, line in enumerate(tail):
         if not _INPUT_EDGE.fullmatch(line.strip()):
             continue
@@ -221,8 +224,30 @@ def _dialog_tail(visible_text: str) -> list[str]:
             row = next((s.strip(" │┃║") for s in tail[edge + 1:i] if s.strip(" │┃║")), "")
             if _INPUT_ROW.match(row) and not _OPT_RE.match(row):
                 start = i + 1
+                before_input = tail[:edge]
         edge = i
-    return tail[start:]
+    return before_input, tail[start:]
+
+
+def _agy_approval(before_input: list[str]) -> dict[str, Any] | None:
+    """Agy 子任务的审批面板紧贴输入框上边缘，按快捷键处理，没有选中项。"""
+    lines = [s.strip() for s in before_input if s.strip() and not _BOX_ONLY_RE.fullmatch(s)]
+    if not lines or not re.fullmatch(r"┃\s*ctrl\+k approve\s*·\s*alt\+j manage", lines[-1]):
+        return None
+    start = len(lines) - 1
+    while start and lines[start - 1].startswith("┃"):
+        start -= 1
+    body = [s[1:].strip() for s in lines[start:-1]]
+    if len(body) < 2 or " needs approval for " not in body[0] or not body[1].startswith(("● ", "• ")):
+        return None
+    return _annotate_prompt_safety({
+        "kind": "agy_approval", "question": body[0], "context": "\n".join(body[1:]),
+        "cursor": -1, "hints": lines[-1][1:].strip(),
+        "options": [
+            {"number": 1, "label": "仅允许这一次", "selected": False, "checked": None},
+            {"number": 2, "label": "打开审批管理（可拒绝）", "selected": False, "checked": None},
+        ],
+    })
 
 
 def _join_question_lines(lines: list[str]) -> list[str]:
@@ -254,7 +279,8 @@ def _join_question_lines(lines: list[str]) -> list[str]:
 
 def parse_blocked_screen(visible_text: str) -> dict[str, Any] | None:
     """从 Herdr pane.read(source='visible') 识别等待用户确认的编号选项或 Y/N 审批。"""
-    tail = _join_question_lines(_dialog_tail(visible_text))
+    before_input, menu = _dialog_lines(visible_text)
+    tail = _join_question_lines(menu)
 
     best: dict[str, Any] | None = None
     opts: list[dict[str, Any]] = []
@@ -381,7 +407,7 @@ def parse_blocked_screen(visible_text: str) -> dict[str, Any] | None:
             "hints": "Enter 确认 / Esc 取消",
             "cursor": 0,
         })
-    return None
+    return _agy_approval(before_input)
 
 
 def is_startup_waiting_screen(visible_text: str) -> bool:
@@ -402,7 +428,7 @@ def detect_missed_blocker(visible_text: str, *, allow_generic: bool = False) -> 
         return None
     tail = "\n".join(clean.splitlines()[-40:])
     collapsed = " ".join(tail.split())
-    if _STRONG_DIALOG_RE.search(collapsed):
+    if prompt["kind"] == "agy_approval" or _STRONG_DIALOG_RE.search(collapsed):
         return prompt
     if _AGY_QUESTION.match(prompt["question"]) and _NAV_HINT_RE.search(prompt["hints"]):
         return prompt
@@ -488,6 +514,10 @@ def build_answer_steps(
     cancel: bool = False,
 ) -> list[dict[str, Any]]:
     """将 GUI 的审批或选择动作编译为按序发送给 Herdr 的 keys/text 步骤。"""
+    if prompt["kind"] == "agy_approval":
+        if cancel or text is not None or option not in (1, 2):
+            raise ValueError("请明确选择单次批准或打开审批管理页，拒绝需在管理页确认")
+        return [{"keys": ["ctrl+k" if option == 1 else "alt+j"]}]
     if cancel:
         return [{"keys": ["esc"]}]
 
