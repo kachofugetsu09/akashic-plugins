@@ -447,9 +447,11 @@ def build_launch_args(
         if eff in {"low", "medium", "high", "xhigh", "max", "ultra"}:
             args.extend(["-c", f'model_reasoning_effort="{eff}"'])
         if mcp_script_path.strip():
+            # Codex 默认会过滤 stdio 子进程环境，桥接端需要真实窗格才能把 Design 发回原会话。
             args.extend([
                 "-c", 'mcp_servers.akashic.command="python3"',
                 "-c", f"mcp_servers.akashic.args=[{json.dumps(mcp_script_path.strip())}]",
+                "-c", 'mcp_servers.akashic.env_vars=["HERDR_PANE_ID","HC_TERMINAL_ID","AKASHIC_HERDR_PANE_ID"]',
             ])
         if perm == "bypass":
             args.append("--dangerously-bypass-approvals-and-sandbox")
