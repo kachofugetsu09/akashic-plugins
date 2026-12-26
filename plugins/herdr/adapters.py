@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, TypeGuard
 from urllib.parse import unquote, urlparse
 
+from .codex_settings import codex_settings
 from .protocol import clean_terminal_title
 
 _SESSION_ID_RE = re.compile(r"^[0-9a-fA-F-]{6,80}$")
@@ -1221,20 +1222,6 @@ def _parse_codex_cell_output(out: Any) -> tuple[list[dict[str, Any]], str, bool]
     return parsed_entries, plain, is_script_failed
 
 
-def _codex_settings(payload: dict[str, Any]) -> dict[str, str]:
-    """兼容 turn_context、平铺事件和 0.180 的 thread_settings 快照。"""
-    source: dict[str, Any] = payload["thread_settings"] if isinstance(payload.get("thread_settings"), dict) else payload
-    values: dict[str, str] = {}
-    for key in ("model", "effort", "cwd"):
-        val = source.get(key) or (source.get("reasoning_effort") if key == "effort" else None)
-        if isinstance(val, str) and val.strip():
-            values[key] = val.strip()
-    tier = source.get("service_tier")
-    if isinstance(tier, str) and tier in ("priority", "fast", "default", "ultrafast"):
-        values["speed"] = "fast" if tier == "priority" else tier
-    return values
-
-
 def _normalize_codex_call(payload: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     raw_name = str(payload.get("name") or "tool")
     raw_args = payload.get("arguments")
@@ -1372,7 +1359,7 @@ def parse_codex_chunk(
 
         if rec_type == "turn_context":
             if settings is not None:
-                settings.update(_codex_settings(payload))
+                settings.update(codex_settings(payload))
             continue
 
         if rec_type == "compacted":
@@ -1384,7 +1371,7 @@ def parse_codex_chunk(
             if ev_type == "turn_aborted":
                 items.append({"id": item_id, "kind": "notice", "time": ts, "text": "本轮已中断"})
             elif ev_type == "thread_settings_applied" and settings is not None:
-                settings.update(_codex_settings(payload))
+                settings.update(codex_settings(payload))
             elif ev_type == "item_completed":
                 ev_item = payload.get("item")
                 if isinstance(ev_item, dict) and ev_item.get("type") == "CommandExecution":
@@ -2462,30 +2449,9 @@ def extract_session_meta(agent: str, path: Path) -> dict[str, str]:
                 if not isinstance(payload, dict):
                     continue
                 if rtype == "turn_context" or (rtype == "event_msg" and payload.get("type") == "thread_settings_applied"):
-                    cfg = _codex_settings(payload)
+                    cfg = codex_settings(payload)
                     model, effort, speed = cfg.get("model", model), cfg.get("effort", effort), cfg.get("speed", speed)
-                    if rtype != "turn_context":
-                        continue
-                    ap = payload.get("approval_policy")
-                    sp = payload.get("sandbox_policy")
-                    reviewer = payload.get("approval_reviewer")
-                    # Codex 新版落盘把沙箱类型写在 sandbox_policy.type（旧版为 mode）；必须优先读取 type 避免把 danger-full-access 误判为沙箱内
-                    sp_val = (sp.get("type") or sp.get("mode")) if isinstance(sp, dict) else (sp if isinstance(sp, str) else "")
-                    sp_low = str(sp_val or "").strip().lower()
-                    ap_low = ap.strip().lower() if isinstance(ap, str) and ap.strip() else ""
-                    if sp_low in {"read-only", "read_only"}:
-                        permission = "plan"
-                    elif ap_low == "never" and sp_low in {"danger-full-access", "danger_full_access"}:
-                        permission = "bypass"
-                    elif ap_low == "never" and sp_low in {"workspace-write", "workspace_write"}:
-                        permission = "never"
-                    elif ap_low == "never":
-                        # 沙箱类型未知或缺失时保守按按需审批处理，绝不推断为 bypass 避免重启时关闭沙箱
-                        permission = "on_request"
-                    elif reviewer or ap_low in {"auto-review", "auto_review", "approve-for-me"}:
-                        permission = "auto_review"
-                    elif ap_low:
-                        permission = normalize_permission_mode("codex", ap_low, strict=False)
+                    permission = cfg.get("permission", permission)
                 elif rtype == "event_msg" and payload.get("type") == "user_message" and not first_user:
                     msg = payload.get("message")
                     if isinstance(msg, str):
