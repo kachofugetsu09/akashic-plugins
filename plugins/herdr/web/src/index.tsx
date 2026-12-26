@@ -1552,7 +1552,7 @@ function HerdrSpaceApp({
           ) : null}
           {approval ? (
             <ApprovalCard
-              key={approval.fingerprint}
+              key={`${surfaceId}/${approval.fingerprint}`}
               approval={approval}
               busy={busyAnswer}
               shortcutsEnabled={!(workbenchLayout.open && (workbenchLayout.maximized || workbenchNarrow))}
@@ -1575,6 +1575,7 @@ function HerdrSpaceApp({
       pendingPermission,
       pollChat,
       stableAnswer,
+      surfaceId,
       workbenchLayout.maximized,
       workbenchLayout.open,
       workbenchNarrow,
@@ -1606,11 +1607,9 @@ function HerdrSpaceApp({
       : machine && !machine.online
         ? "机器未连接"
         : active
-          ? paneStatus === "blocked" && Boolean(approval)
-            ? "当前正在等待审批，请先处理上方审批卡片。"
-            : readState === "unavailable"
-              ? "暂无法读取该会话，请刷新或查看终端。"
-              : undefined
+          ? readState === "unavailable"
+            ? "暂无法读取该会话，请刷新或查看终端。"
+            : undefined
           : catalog && catalog.state !== "ready" && catalog.state !== "unsupported"
             ? catalogProblem(catalog)
             : undefined;
