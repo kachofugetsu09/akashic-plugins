@@ -141,6 +141,33 @@ async def test_follow_is_passive_and_private_to_the_calling_session(fleet: Fleet
 
 
 @pytest.mark.asyncio
+async def test_mention_matches_current_agent_and_survives_offline_cancellation(fleet: Fleet) -> None:
+    await fleet.register()
+    fleet.agent["agent_status"] = "working"
+    target = (await fleet.call("list"))["panes"][0]["mention"]
+    assert target.startswith("@herdr:local:codex-")
+    fleet.agent["terminal_title"] = "New task"
+    receipt = await fleet.call("follow", pane_id=target)
+    assert receipt["watching"] and receipt["pane_id"] == "p"
+    conflict = await fleet.call("send", fail=True, machine_id="other", pane_id=target, text="hi")
+    assert "不一致" in conflict["error"]
+    fleet.client.snapshot.side_effect = OSError("offline")
+    await fleet.call("follow", pane_id=target, session="other", stop_watch_id=receipt["watch_id"], fail=True)
+    assert not (await fleet.call("follow", pane_id=target, stop_watch_id=receipt["watch_id"]))["watching"]
+    fleet.client.snapshot.side_effect = None
+    for field in ("terminal_id", "name"):
+        previous = fleet.agent.get(field)
+        fleet.agent[field] = "replacement"
+        stale = await fleet.call("send", fail=True, pane_id=target, text="hi")
+        assert "提及已失效" in stale["error"]
+        if previous is None:
+            del fleet.agent[field]
+        else:
+            fleet.agent[field] = previous
+    assert all(call.args[0] == "pane.read" for call in fleet.client.call.await_args_list)
+
+
+@pytest.mark.asyncio
 async def test_follow_waits_for_new_work_and_surfaces_an_existing_question(fleet: Fleet) -> None:
     await fleet.register()
     await fleet.call("follow", pane_id="p", fail=True, source=False)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
@@ -110,7 +111,23 @@ class Answer(Action):
     notify: bool | None = Field(None, description="回答默认继续监听，取消或按键默认不监听。")
 
 
+def pane_mention(pane: dict[str, Any]) -> str:
+    """提及绑定当前终端和 Agent。改标题不改变收件人，复用窗格号不能接收旧提及。"""
+    if pane.get("exited") or not pane.get("terminal_id") or not pane.get("agent_name") or not pane.get("agent"):
+        return ""
+    identity = json.dumps([pane["pane_id"], pane["terminal_id"], pane["agent_name"]])
+    suffix = hashlib.sha256(identity.encode()).hexdigest()[:12]
+    return f"@herdr:{pane['machine_id']}:{pane['agent']}-{suffix}"
+
+
 def _validate(a: Args) -> None:
+    if isinstance(a, (Read, Send, Answer, Follow)) and a.pane_id.strip().startswith("@herdr:"):
+        target = a.pane_id.strip().split(":", 2)
+        if len(target) != 3 or not target[1] or not target[2]:
+            raise ValueError("请传入完整的 @herdr 提及")
+        if "machine_id" in a.model_fields_set and a.machine_id.strip() != target[1]:
+            raise ValueError("machine_id 与提及中的机器不一致")
+        a.machine_id = target[1]
     a.machine_id = a.machine_id.strip()
     if isinstance(a, Configure):
         a.pane_id, a.model, a.effort = a.pane_id.strip(), a.model.strip(), a.effort.strip().lower()
@@ -279,6 +296,7 @@ class HerdrTool:
                 k: p.get(k) for k in ("machine_id", "pane_id", "agent", "agent_name", "state_change_seq", "terminal_id")
             },
             "status": status,
+            "mention": pane_mention(p),
             "watching": bool(w),
             "watch_id": w.watch_id if w else None,
             "waiting_for_done_file": bool(w and w.waiting_for_done_file),
@@ -370,15 +388,28 @@ class HerdrTool:
         machine = a.machine_id
         if isinstance(a, Follow) and a.stop_watch_id:
             # 离线、退出和窗格已关闭时也可以取消。旧回执不能取消新任务。
-            w = self.service.watches.active(machine, a.pane_id, session_id=session)
-            if not w or w.watch_id != a.stop_watch_id or not self.service.watches.cancel(w):
-                raise ValueError("本会话没有该活动监听，请用 herdr_list 确认 watch_id")
-            return {"ok": True, "watching": False, "watch_id": w.watch_id}
+            w = self.service.watches.records.get(a.stop_watch_id)
+            if w and w.machine_id == machine and w.session_id == session and a.pane_id in (
+                w.pane_id, pane_mention({
+                    "machine_id": machine, "pane_id": w.pane_id, "agent": w.agent,
+                    "terminal_id": w.baseline_terminal_id, "agent_name": w.agent_name,
+                })
+            ) and self.service.watches.cancel(w):
+                return {"ok": True, "watching": False, "watch_id": w.watch_id}
+            raise ValueError("本会话没有该活动监听，请用 herdr_list 确认 watch_id")
         pane: dict[str, Any] = {}
         if isinstance(a, (Read, Send, Answer, Follow)):
             snap = await self.service.refresh_machine(machine, broadcast=False)
             if not snap["online"]:
                 raise ValueError(snap["error"] or "机器离线")
+            if a.pane_id.startswith("@herdr:"):
+                matches = [
+                    p["pane_id"] for project in snap["projects"] for p in project["sessions"]
+                    if pane_mention(p) == a.pane_id
+                ]
+                if len(matches) != 1:
+                    raise HerdrError("stale_mention", "此提及已失效，请用 herdr_list 重新核对收件人")
+                a.pane_id = matches[0]
             pane = self.service.pane_meta(machine, a.pane_id) or {}
             if not pane or (pane.get("exited") and not isinstance(a, Read)):
                 fleet = await self._list(ListArgs(), session)
@@ -581,7 +612,9 @@ async def register_tools(ctx: Context, service: HerdrService) -> None:
             ctx,
             name=name,
             parameters=schema.model_json_schema(),
-            description=description,
+            description=description + (
+                " pane_id 可直接传入 @herdr:… 提及，保留完整原文。" if schema in (Read, Send, Answer, Follow) else ""
+            ),
             open=open_tool,
             idempotent=tool.idempotent,
             parallel=tool.idempotent,
