@@ -195,6 +195,7 @@ class WatchManager:
         target = f"machine_id={w.machine_id!r}, pane_id={w.pane_id!r}"
         hint = (
             f"本次结果用 herdr_read({target}, watch_id={w.watch_id!r})。"
+            "同时等多人时只领取已通知的结果，其他成员会分别回调。"
             f"等输入或无记录时用 herdr_read({target}) 看现场，再用 herdr_answer({target}, option=…, expected_fingerprint=…)。"
             '停止通知只取消监听。中断现场用 herdr_answer(keys=["ctrl+c"]) 并指定同一窗格。'
         )

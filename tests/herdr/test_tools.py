@@ -445,6 +445,37 @@ async def test_answer(fleet: Fleet, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.asyncio
+async def test_first_receipt_only_lists_pending_peers_in_its_own_session(fleet: Fleet, tmp_path: Path) -> None:
+    await fleet.register()
+    snap = fleet.client.snapshot.return_value
+    for pid in ("q", "other"):
+        snap["panes"].append({"pane_id": pid, "tab_id": "t", "agent": "codex", "terminal_id": "term-" + pid})
+        snap["agents"].append({"pane_id": pid, "agent_status": "working", "state_change_seq": 3, "name": pid})
+    log = tmp_path / "rollout.jsonl"
+    log.touch()
+    snap["panes"][0]["agent_session"] = {"kind": "path", "value": str(log)}
+    fleet.client.read_file_tail = LocalHerdrClient(fleet.client.machine).read_file_tail
+    fleet.agent["agent_status"] = "working"
+    first = await fleet.call("follow", pane_id="p", settle_seconds=0)
+    second = await fleet.call("follow", pane_id="q")
+    await fleet.call("follow", pane_id="other", session="private")
+    log.write_text(json.dumps({"type": "response_item", "payload": {
+        "type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "first"}],
+    }}) + "\n", encoding="utf-8")
+    fleet.agent.update(agent_status="done", state_change_seq=4)
+    await fleet.svc.refresh_machine("local")
+    result = await fleet.call("read", pane_id="p", watch_id=first["watch_id"])
+    assert result["items"] == [{"role": "assistant", "text": "first"}]
+    assert result["still_watching"] == [{"machine_id": "local", "pane_id": "q", "agent": "codex"}]
+    wid = second["watch_id"]
+    assert wid not in str(result)
+    assert (await fleet.call("read", pane_id="q", watch_id=wid, fail=True))["code"] == "watch_not_settled"
+    await fleet.call("follow", pane_id="q", stop_watch_id=wid)
+    assert (await fleet.call("read", pane_id="q", watch_id=wid, fail=True))["code"] == "watch_cancelled"
+    assert "still_watching" not in await fleet.call("read", pane_id="p", watch_id=first["watch_id"])
+
+
+@pytest.mark.asyncio
 async def test_watch_result_is_bounded_to_the_original_session_and_interval(
     fleet: Fleet, tmp_path: Path,
 ) -> None:
