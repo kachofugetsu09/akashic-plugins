@@ -85,6 +85,23 @@ export function sortSessions(rows: DesktopSidebarSession[], sort: SessionSortId,
   });
 }
 
+/** 未置顶分组按组内最近活动时间倒序上浮；无会话或时间戳缺失的分组保持原顺序垫底。 */
+export function sortGroupsByActivity<T extends { readonly id: string }>(
+  groups: readonly T[],
+  dimension: string,
+  latestActivity: ReadonlyMap<string, number>,
+): T[] {
+  if (groups.length <= 1) return [...groups];
+  return groups
+    .map((group, index) => ({
+      group,
+      index,
+      ts: latestActivity.get(`${dimension}:${group.id}`) ?? Number.NEGATIVE_INFINITY,
+    }))
+    .sort((a, b) => (a.ts === b.ts ? a.index - b.index : b.ts - a.ts))
+    .map(({ group }) => group);
+}
+
 /** 会话区的排序入口（挂在区标题或第一个日期组标签右侧）；选中项持久化，菜单复用行菜单的浮层样式。 */
 export function SessionSortMenu({ sort, onSort }: { sort: SessionSortId; onSort: (sort: SessionSortId) => void }) {
   const current = SESSION_SORT_CHOICES.find((choice) => choice.id === sort) ?? SESSION_SORT_CHOICES[0];
