@@ -23,6 +23,7 @@ from plugins.models.contract import (
 )
 from plugins.models.contract import BoundChatModel, BoundModelDescriptor
 from plugins.ledger.contract import has_partial_text
+from plugins.content.contract import display_artifact_alts, display_artifact_ids
 from plugins.ledger.contract import (
     CallRef,
     ContentPart,
@@ -645,6 +646,9 @@ class MessageProjection:
         calls: list[dict[str, Any]] = []
         observations: list[Mapping[str, Any]] = []
         attached: list[Mapping[str, Any]] = []
+        display_notes: list[str] = []
+        display_ids = display_artifact_ids(message.metadata) if isinstance(body, Output) else frozenset()
+        display_alts = display_artifact_alts(message.metadata) if isinstance(body, Output) else {}
         unsent: list[Mapping[str, Any]] = []
         spans: list[tuple[int, ContentPart, int]] = []
         if reminder is not None:
@@ -686,9 +690,14 @@ class MessageProjection:
                     if not any(block.get("text") == REJECTED_OUTPUT_NOTICE for block in blocks):
                         blocks.append({"type": "text", "text": REJECTED_OUTPUT_NOTICE})
                 elif part.kind == "artifact_ref" and isinstance(body, Output):
-                    # 回复里的附件由内容协议解出，不是模型写的字；标签留在 assistant 正文里，
-                    # 模型下一轮会照抄成一段假附件 JSON，所以移到随后的 user 行。
-                    attached.extend(render(message, index, msg_refs))
+                    # 正文展示引用默认不重复注入像素，只留轻量文字记录；其他协议附件沿用原有回放。
+                    art_id = str(part.value)
+                    if art_id in display_ids:
+                        display_notes.append(display_alts.get(art_id, "图片"))
+                    else:
+                        # 回复里的附件由内容协议解出，不是模型写的字；标签留在 assistant 正文里，
+                        # 模型下一轮会照抄成一段假附件 JSON，所以移到随后的 user 行。
+                        attached.extend(render(message, index, msg_refs))
                 elif part.kind != "model.facts":
                     blocks.extend(render(message, index, msg_refs))
                     spans.append((index, part, len(blocks)))
@@ -799,6 +808,11 @@ class MessageProjection:
             msg_rows.append({"role": "user", "content": [
                 {"type": "text", "text": "宿主随上面这条 Agent 回复发出的附件（由回复里的内容标记生成，不是回复文字，不要在回复里写出）："},
                 *attached,
+            ]})
+        if display_notes:
+            summary = "、".join(display_notes)
+            msg_rows.append({"role": "user", "content": [
+                {"type": "text", "text": f"宿主记录：上面这条回复向用户内联展示了 {len(display_notes)} 张图片（{summary}），像素未重复注入。"},
             ]})
         # 提示只从本行派生，不进账本；历史重放逐字相同，所以缓存前缀稳定。放弃之后不再有断点可接。
         partial = has_partial_text(body)

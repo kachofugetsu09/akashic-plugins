@@ -7,6 +7,7 @@ import hashlib
 import json
 from typing import TYPE_CHECKING, Protocol
 
+from plugins.content.contract import is_published_output
 from plugins.ledger.contract import MessageCatalog
 from plugins.ledger.contract import Input, Message, Output, encode_body
 
@@ -182,7 +183,8 @@ def dialogue_turn(
     ending = sample.ending
     if not isinstance(ending.body, Output) or ending.body.finish != "complete" or not users:
         return None
-    answer = text(ending)
+    published = [m for m in sample.messages if is_published_output(m)]
+    answer = "\n\n".join(part for m in published if (part := text(m).strip())) if published else text(ending)
     if not any(text(message).strip() for message in users) or not answer.strip():
         return None
 

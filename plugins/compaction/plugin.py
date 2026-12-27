@@ -1196,7 +1196,8 @@ async def apply(ctx: Context) -> None:
                     tool_display = ctx.require(TOOL_DISPLAY)
                     artifact_reader = ctx.require(ARTIFACT_READ)
                     identities = tuple(message.message_id for message in snapshot)
-                    refs = await run_file_io(lambda: reader.attachments_for(identities))
+                    raw_refs = await run_file_io(lambda: reader.attachments_for(identities))
+                    refs = model_content.filter_replay_attachments(snapshot, raw_refs)
                     artifacts = await model_content.load_artifacts(
                         artifact_reader, refs,
                         accepts_images="image" in business.descriptor.capabilities.input_modalities,
