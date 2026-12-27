@@ -18,6 +18,7 @@ import {
   readSessionOrder,
   readSessionSort,
   sessionDayGroup,
+  sortGroupsByActivity,
   sortSessions,
   type DesktopSidebarSession,
 } from "./sidebar-order";
@@ -318,13 +319,33 @@ export const DesktopSidebar = memo(function DesktopSidebar({
     for (const [key, items] of byGroup) byGroup.set(key, [...items.filter((item) => item.pinned), ...items.filter((item) => !item.pinned)]);
     return byGroup;
   }, [sortedSessions, groupOf, surface, pinnedSessions, hiddenIds]);
-  const pinnedGroups = new Set(navigationPins.pins.filter((pin) => pin.kind !== "session").map((pin) => groupKey({ dimension: pin.kind, id: pin.id })));
-  const visibleGroup = (key: string, label: string) => !needle || label.toLowerCase().includes(needle)
-    || Boolean(sessionsByGroup.get(key)?.some((item) => !item.hidden));
-  const sectionGroups = sections.map((section) => section.groups.filter((group) => {
-    const key = groupKey({ dimension: section.source.provider.dimension, id: group.id });
-    return !pinnedGroups.has(key) && visibleGroup(key, group.label);
-  }));
+  const sessionById = useMemo(() => new Map(allSessions.map((session) => [session.id, session])), [allSessions]);
+  const latestActivityByGroup = useMemo(() => {
+    const latest = new Map<string, number>();
+    for (const session of allSessions) {
+      const key = groupOf(session);
+      if (!key || !session.updatedAt) continue;
+      const ts = Date.parse(session.updatedAt);
+      if (!Number.isFinite(ts)) continue;
+      const prev = latest.get(key);
+      if (prev === undefined || ts > prev) latest.set(key, ts);
+    }
+    return latest;
+  }, [allSessions, groupOf]);
+  const pinnedGroups = useMemo(
+    () => new Set(navigationPins.pins.filter((pin) => pin.kind !== "session").map((pin) => groupKey({ dimension: pin.kind, id: pin.id }))),
+    [navigationPins.pins],
+  );
+  const visibleGroup = useCallback((key: string, label: string) => !needle || label.toLowerCase().includes(needle)
+    || Boolean(sessionsByGroup.get(key)?.some((item) => !item.hidden)), [needle, sessionsByGroup]);
+  const sectionGroups = useMemo(() => sections.map((section) => {
+    const { dimension } = section.source.provider;
+    const unpinned = section.groups.filter((group) => {
+      const key = groupKey({ dimension, id: group.id });
+      return !pinnedGroups.has(key) && visibleGroup(key, group.label);
+    });
+    return sortGroupsByActivity(unpinned, dimension, latestActivityByGroup);
+  }), [sections, pinnedGroups, visibleGroup, latestActivityByGroup]);
   // 搜索时只留有匹配行的置顶分组，空分组标题一起收起。
   const visiblePins = navigationPins.pins.filter((pin) => {
     if (pin.kind !== "session") {
@@ -332,7 +353,7 @@ export const DesktopSidebar = memo(function DesktopSidebar({
       const known = knownGroups.get(key);
       if (known) return visibleGroup(key, known.group.label);
     } else {
-      const session = allSessions.find((item) => item.id === pin.id);
+      const session = sessionById.get(pin.id);
       // 分组里的会话置顶在自己的文件夹内，不进全局置顶区；分组已不在时仍按普通置顶显示。
       if (session && groupOf(session)) return false;
       if (session) {
@@ -341,8 +362,12 @@ export const DesktopSidebar = memo(function DesktopSidebar({
     }
     return pin.id.toLowerCase().includes(needle);
   });
+  const hasGlobalPins = useMemo(() => navigationPins.pins.some((pin) => {
+    if (pin.kind !== "session") return true;
+    const session = sessionById.get(pin.id);
+    return !session || !groupOf(session);
+  }), [navigationPins.pins, sessionById, groupOf]);
   const hasMatches = visibleRecentCount > 0 || sectionGroups.some((items) => items.length > 0) || visiblePins.length > 0;
-  const sessionById = useMemo(() => new Map(allSessions.map((session) => [session.id, session])), [allSessions]);
   // 行 memo 需要稳定身份：navigationPins 对象每渲染新建，只取字段级依赖。
   const { ready: pinsReady, pending: pinsPending, setPinned } = navigationPins;
   const pinAction = useCallback((pin: NavigationPin, pinned: boolean): NavigationRowAction[] => [{
@@ -453,7 +478,7 @@ export const DesktopSidebar = memo(function DesktopSidebar({
         <span>{navigationPins.error}</span>
         <button type="button" disabled={navigationPins.pending} onClick={() => { void navigationPins.reload(); }}>刷新置顶列表</button>
       </div> : null}
-      {navigationPins.pins.length && (!searching || visiblePins.length) ? <section className="pinned-navigation" aria-label="置顶">
+      {hasGlobalPins && (!searching || visiblePins.length) ? <section className="pinned-navigation" aria-label="置顶">
         <header className="navigation-section__header"><span>置顶</span></header>
         {/* 行按全量置顶渲染、用 hidden 收窄；visiblePins 只决定搜索时整个分区是否保留。 */}
         {navigationPins.pins.map((pin) => {
@@ -473,9 +498,11 @@ export const DesktopSidebar = memo(function DesktopSidebar({
               renderSession={(item) => groupSessionRow(item, known.section.source.provider.label)}
             /> : null;
           } else {
-            const session = allSessions.find((item) => item.id === pin.id);
+            const session = sessionById.get(pin.id);
+            // 分组里的会话置顶在自己的文件夹内，不进全局置顶区；分组已不在时仍按普通置顶显示。
+            if (session && groupOf(session)) return null;
             // 置顶区会话行同样只隐藏不卸载：逐键过滤只翻转 hidden，行身份与内部状态保持。
-            if (session && !groupOf(session)) return <ConversationSessionRow
+            if (session) return <ConversationSessionRow
               key={`session:${pin.id}`} session={sessionViews.get(session.id) ?? session} pendingSessionId={pendingSessionId}
               hidden={Boolean(needle) && !`${session.title} ${session.preview}`.toLowerCase().includes(needle) || undefined}
               onActivate={onSelectSession} onPrefetch={onPrefetchSession}
