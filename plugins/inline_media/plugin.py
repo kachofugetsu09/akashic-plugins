@@ -286,7 +286,7 @@ async def apply(ctx: Context) -> None:
 
     _ = await tools.register(
         ctx,
-        name=_ImportImageTool.name,
+        name="import_image",
         description=_ImportImageTool.description,
         parameters=_ImportImageTool.parameters,
         open=open_import_image,

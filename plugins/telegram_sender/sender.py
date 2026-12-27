@@ -289,7 +289,12 @@ async def read_content(
         for part in message.body.parts
         if isinstance(part, ContentPart) and part.kind == "artifact_ref"
     }
-    if needed_ids - refs.keys():
+    if (
+        needed_ids - refs.keys()
+        and hasattr(reader, "latest_input_seq")
+        and hasattr(reader, "scan")
+        and hasattr(reader, "attachments_for")
+    ):
         latest_input = reader.latest_input_seq(message.source, through_seq=message.seq)
         prior_ids = reader.scan(
             lambda rows: tuple(row.message_id for row in rows if isinstance(row.body, Output)),
