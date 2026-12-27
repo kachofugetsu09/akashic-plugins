@@ -3183,3 +3183,62 @@ button.tool-step-summary:active {
 :is(.agent-content, .process-markdown) img:not(:is(a, button) img) {
   cursor: zoom-in;
 }
+
+/* 正文内联图文混排大图：沿正文宽度自然排布，保留点击预览与悬浮下载。 */
+.inline-message-image {
+  margin-block: 0.75rem;
+  margin-inline: 0;
+}
+.inline-message-image-frame {
+  position: relative;
+  display: inline-block;
+  max-width: 100%;
+  border-radius: var(--ak-radius-md);
+  overflow: hidden;
+  border: 1px solid var(--ak-color-image-outline);
+  background: var(--ak-paper-quiet);
+}
+.agent-content .inline-message-image-frame > img,
+.inline-message-image-frame > img {
+  display: block;
+  margin: 0;
+  border-radius: 0;
+  outline: none;
+  max-width: 100%;
+  max-height: 460px;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  cursor: zoom-in;
+}
+.inline-message-image-frame:focus-within .message-figure-download { opacity: 1; }
+@media (hover: hover) {
+  .inline-message-image-frame:hover .message-figure-download { opacity: 1; }
+}
+.inline-message-caption {
+  margin-top: 0.25rem;
+  color: var(--ak-color-text-secondary);
+  font-size: 0.8125rem;
+  line-height: 1.4;
+}
+.inline-message-image-broken {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.5rem 0.75rem;
+  border-radius: var(--ak-radius-md);
+  border: 1px solid var(--ak-rule-subtle);
+  background: var(--ak-paper-quiet);
+  color: var(--ak-color-text-secondary);
+  font-size: 0.875rem;
+}
+.inline-image-pending {
+  display: inline-flex;
+  align-items: center;
+  margin-block: 0.5rem;
+  padding: 0.5rem 0.75rem;
+  border-radius: var(--ak-radius-md);
+  border: 1px dashed var(--ak-rule-subtle);
+  color: var(--ak-color-text-secondary);
+  font-size: 0.8125rem;
+}

@@ -487,6 +487,67 @@ export function timelineSourceRefreshTokens(messages: TimelineMessage[], activit
 }
 
 /** 完成或停止展示时，把同来源的过程归到末条输出；不改变 Turn。 */
+
+/** 检查消息是否为已提交给用户的中间正式正文（partial_answer）。 */
+export function isPartialAnswerMessage(message: TimelineMessage): boolean {
+  if (message.body.kind !== "output" || message.body.finish !== "continue") return false;
+  const meta = message.metadata;
+  if (!meta || typeof meta !== "object") return false;
+  const check = (value: unknown): boolean => {
+    if (!value || typeof value !== "object") return false;
+    const pres = (value as Record<string, unknown>).reply_presentation;
+    return Boolean(pres && typeof pres === "object" && (pres as Record<string, unknown>).phase === "partial_answer");
+  };
+  if (check(meta)) return true;
+  return Object.values(meta).some(check);
+}
+
+/** 统一判断一条输出是否属于已发布的正式正文（末条 complete 或中间 partial_answer）。 */
+export function isPublishedBody(message: TimelineMessage): boolean {
+  if (message.body.kind !== "output") return false;
+  return message.body.finish === "complete" || isPartialAnswerMessage(message);
+}
+
+/** 从消息 metadata 中读取正文展示图片的 artifact_id -> alt 映射。 */
+export function displayArtifactAlts(metadata: Record<string, unknown> | undefined): Map<string, string> {
+  const alts = new Map<string, string>();
+  if (!metadata || typeof metadata !== "object") return alts;
+  for (const value of Object.values(metadata)) {
+    if (!value || typeof value !== "object") continue;
+    const list = (value as Record<string, unknown>).display_artifacts;
+    if (!Array.isArray(list)) continue;
+    for (const item of list) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item as Record<string, unknown>;
+      const id = typeof rec.artifact_id === "string" ? rec.artifact_id : "";
+      const alt = typeof rec.alt === "string" ? rec.alt.trim() : "";
+      if (id && alt && !alts.has(id)) alts.set(id, alt);
+    }
+  }
+  return alts;
+}
+
+/** 从当前会话消息重建 img-<seq>-<partIndex> 短句柄到图片附件的映射，供流式预览使用。 */
+export function collectInlineImageHandles(messages: readonly TimelineMessage[]): Map<string, TimelineAttachment> {
+  const map = new Map<string, TimelineAttachment>();
+  for (const msg of messages) {
+    if (msg.body.kind !== "tool_result" && msg.body.kind !== "input") continue;
+    if (!msg.attachments.length) continue;
+    const byId = new Map<string, TimelineAttachment>();
+    for (const att of msg.attachments) {
+      if (att.kind === "image") byId.set(att.artifact_id, att);
+    }
+    if (!byId.size) continue;
+    msg.body.parts.forEach((part, partIndex) => {
+      if (!("display" in part) && !("archive" in part) && part.kind === "artifact_ref") {
+        const att = byId.get(part.value);
+        if (att) map.set(`img-${msg.seq}-${partIndex}`, att);
+      }
+    });
+  }
+  return map;
+}
+
 export function timelineReplyGroups(messages: TimelineMessage[], activities: ReplyActivity[] = [], replySynced = true) {
   const pending = new Map<string, TimelineMessage[]>();
   const completed = new Map<string, TimelineMessage[]>();
@@ -501,7 +562,7 @@ export function timelineReplyGroups(messages: TimelineMessage[], activities: Rep
     if (body.kind === "output") {
       const members = pending.get(key) ?? [];
       const prior = members.at(-1);
-      if (prior) hiddenBodies.add(prior.id);
+      if (prior && !isPublishedBody(prior)) hiddenBodies.add(prior.id);
       members.push(message);
       // 被截断的正文是回答的一段，不是过程：留在原位，续写接在下面，末尾才挂时间与操作。
       if (timelineTruncated(message)) {
@@ -555,7 +616,7 @@ export function timelineReplyGroups(messages: TimelineMessage[], activities: Rep
   // 仅归并全部部件均可由 timelineFlow 完整投影的连续纯过程/旁白输出，遇到含 reply_ref 或自定义正文部件的输出时断开，
   // 避免吞掉可见部件或丢掉原始锚点。
   const canFoldPendingOutput = (message: TimelineMessage): boolean => {
-    if (message.body.kind !== "output" || message.attachments.length > 0) return false;
+    if (message.body.kind !== "output" || message.attachments.length > 0 || isPublishedBody(message)) return false;
     return message.body.parts.every((part) => {
       if (!isTimelinePartVisible(part)) return true;
       if ("display" in part) return part.display === "thinking";
@@ -731,7 +792,17 @@ export function timelineVisibleMessages(messages: TimelineMessage[], groups = ti
   const { superseded } = timelineFailureRetries(messages);
   return messages.filter((message) => {
     if (superseded.has(message.id)) return false;
-    if (groups.moved.has(message.id) && !message.attachments.length) return false;
+    if (groups.moved.has(message.id)) {
+      if (!message.attachments.length) return false;
+      if (isPublishedBody(message) && message.body.kind === "output") {
+        const refs = new Set(
+          message.body.parts
+            .filter((part): part is { kind: "artifact_ref"; value: string } => !("display" in part) && part.kind === "artifact_ref")
+            .map((part) => part.value),
+        );
+        if (message.attachments.every((att) => refs.has(att.artifact_id))) return false;
+      }
+    }
     if (!isTimelineMessageVisible(message) && !groups.completed.has(message.id)
       && !userInput(message)) return false;
     if (groups.hiddenBodies.has(message.id) && !message.attachments.length && message.body.kind === "output"

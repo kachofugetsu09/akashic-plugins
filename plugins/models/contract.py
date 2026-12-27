@@ -674,6 +674,9 @@ class ModelContent(Protocol):
         read_message: Callable[[str], Message | None] | None = None,
     ) -> tuple[Mapping[str, Any], ...]: ...
 
+    def filter_replay_attachments(
+        self, messages: Sequence[Message], refs: Sequence[AttachmentRef],
+    ) -> tuple[AttachmentRef, ...]: ...
     async def load_artifacts(
         self,
         reader: ArtifactRead,

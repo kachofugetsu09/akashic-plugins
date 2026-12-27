@@ -9,6 +9,7 @@ import {
   timelineReplyGroups,
   timelineSourceKey,
   timelineSourceRefreshTokens,
+  collectInlineImageHandles,
   timelineToolResults,
   type ReplyActivity,
   type TimelineReply,
@@ -68,6 +69,7 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
   const refreshTokens = useMemo(() => timelineSourceRefreshTokens(shownTimeline, shownActivities, controller.timelineRefresh),
     [shownTimeline, shownActivities, controller.timelineRefresh]);
   const toolResults = useMemo(() => timelineToolResults(shownTimeline), [shownTimeline]);
+  const inlineImages = useMemo(() => collectInlineImageHandles(shownTimeline), [shownTimeline]);
   const {
     surface, sidebarSessions, activeSessionId, pendingSessionId, chatReady, messages, timelineMessages, replyActivities, replyAvailable, status,
     streamStore, messageElementsRef, copiedMessageId, shellState, stopPending, liveToolToken,
@@ -220,7 +222,7 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
                   onCopied={handleCopiedMessage} onError={reportError}
                 />
                 {replyActivities.map((activity) => <ReplyActivityView key={activity.handle}
-                  activity={activity} committed={committed} inputStarts={inputStarts} refreshToken={refreshTokens.get(timelineSourceKey(activity))} processMessages={replyGroups.active.get(activity.handle)} toolResults={toolResults} onError={reportError} onStop={stopTurn} />)}</>}
+                  activity={activity} committed={committed} inputStarts={inputStarts} refreshToken={refreshTokens.get(timelineSourceKey(activity))} processMessages={replyGroups.active.get(activity.handle)} toolResults={toolResults} inlineImages={inlineImages} onError={reportError} onStop={stopTurn} />)}</>}
               </MessageRendererErrorBoundary>
             )}
             {!historyWindow && status === "submitted" && !replyActivities.some((activity) => activity.active) ? <ThinkingPlaceholder /> : null}

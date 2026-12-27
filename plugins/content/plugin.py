@@ -353,5 +353,33 @@ class Content:
                     view.close()
 
 
+_PARTIAL_ANSWER_LINE = re.compile(r"(?m)^[ \t]*<partial_answer>[ \t]*(?:\r?\n)?")
+_PARTIAL_ANSWER_PROMPT = (
+    "在长任务或多步骤执行过程中，若某一段阶段性结论或图文讲解已经完整、"
+    "希望立刻作为正式正文展示给用户（结束后不被收进过程折叠区）并继续调用后续工具，"
+    "请在回复开头单独一行写 `<partial_answer>`；普通工作说明或思考不要加此标记。"
+)
+
+
+async def _decode_reply_presentation(
+    source: TextSource, _references: Sequence[Reference],
+) -> tuple[tuple[Span, ...], Mapping[str, object]]:
+    matches = tuple(source.matches(_PARTIAL_ANSWER_LINE))
+    if not matches:
+        return (), {}
+    spans = tuple(Span(match.start(), match.end(), ()) for match in matches)
+    return spans, {"reply_presentation": {"phase": "partial_answer"}}
+
+
 async def apply(ctx: Context) -> None:
-    _ = await ctx.provide(CONTENT, Content(ctx))
+    service = Content(ctx)
+    _ = await ctx.provide(CONTENT, service)
+    _ = await service.register(
+        ctx,
+        {
+            "name": "reply_presentation",
+            "prompt": _PARTIAL_ANSWER_PROMPT,
+            "content": {},
+            "decode": _decode_reply_presentation,
+        },
+    )

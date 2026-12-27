@@ -1,5 +1,6 @@
 import {
   historyTranscript,
+  isPublishedBody,
   isTimelinePartVisible,
   readToolIcon,
   timelineToolOutput,
@@ -57,7 +58,7 @@ export function timelineFlow(messages: TimelineMessage[], finalId: string | unde
             : outcome && outcome !== "success" ? outcomeLabels[outcome] : undefined } }];
       }
       if (part.kind === "context.notice") return [{ kind: "notice", key, origin, index, part, text: part.value.text }];
-      if (origin.id === finalId) {
+      if (origin.id === finalId || isPublishedBody(origin)) {
         return isTimelinePartVisible(part) ? [{ kind: "part", key, origin, index, part }] : [];
       }
       if (part.kind === "text" && isTimelinePartVisible(part)) {

@@ -23,7 +23,7 @@ from plugins.channels.contract import (
 from plugins.ledger.contract import (
     ArtifactRead,
     ContentPart,
-    Control,
+    Control, Output,
     Input,
     Message,
     MessageCatalog,
@@ -279,10 +279,32 @@ async def read_content(
     """先读完全部附件，避免发送正文后才发现文件损坏。"""
     if isinstance(message.body, Control):
         return ()
+    reader = catalog.reader(message.session_id)
     refs = {
         ref.artifact_id: ref
-        for ref in catalog.reader(message.session_id).attachments(message.message_id)
+        for ref in reader.attachments(message.message_id)
     }
+    needed_ids = {
+        cast(str, part.value)
+        for part in message.body.parts
+        if isinstance(part, ContentPart) and part.kind == "artifact_ref"
+    }
+    if (
+        needed_ids - refs.keys()
+        and hasattr(reader, "latest_input_seq")
+        and hasattr(reader, "scan")
+        and hasattr(reader, "attachments_for")
+    ):
+        latest_input = reader.latest_input_seq(message.source, through_seq=message.seq)
+        prior_ids = reader.scan(
+            lambda rows: tuple(row.message_id for row in rows if isinstance(row.body, Output)),
+            source=message.source,
+            after_seq=-1 if latest_input is None else latest_input,
+            through_seq=message.seq,
+        )
+        if prior_ids:
+            for ref in reader.attachments_for(prior_ids):
+                refs.setdefault(ref.artifact_id, ref)
     parts: list[str | File] = []
     for part in message.body.parts:
         if not isinstance(part, ContentPart):

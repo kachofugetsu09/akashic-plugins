@@ -19,6 +19,7 @@ from agent.plugin_composition import (
 from plugins.ledger.contract import BINDINGS
 from plugins.ledger.contract import MESSAGE_CATALOG, MessageReader
 from agent.plugin_composition.tasks import ExternalRootPermit, RestartRejectedError
+from plugins.content.contract import is_partial_answer, is_published_output
 from plugins.ledger.contract import ContentPart, Input, Message, Output, ToolCall
 from plugins.delivery_policy.contract import (
     INPUT_ORIGIN as INPUT_ORIGIN,
@@ -61,8 +62,12 @@ def _visible_origin(
 ) -> tuple[str, str] | None:
     """默认回复发往其消息前缀中最后一次同来源输入；后来消息不改变旧目的地。"""
     body = message.body
-    if (not isinstance(body, Output) or body.finish != "complete"
-            or any(isinstance(part, ToolCall) for part in body.parts)):
+    if not isinstance(body, Output):
+        return None
+    if body.finish == "complete":
+        if any(isinstance(part, ToolCall) for part in body.parts):
+            return None
+    elif not is_partial_answer(message):
         return None
     visible = any(isinstance(part, ContentPart) and (
         part.kind == "artifact_ref" or part.kind == "text" and isinstance(part.value, str) and part.value.strip()
@@ -243,7 +248,7 @@ async def apply(ctx: Context) -> None:
                         messages = reader.snapshot(after_seq=head)
                     for message in messages:
                         if (message.source != source or source not in config.sources
-                                or not isinstance(message.body, Output) or message.body.finish != "complete"
+                                or not is_published_output(message)
                                 or reader.attributes.visibility == "internal"):
                             continue
                         try:

@@ -10,7 +10,7 @@ from typing import Protocol, TypedDict
 
 from agent.plugin_composition import Context, Effect, ServiceKey
 from plugins.ledger.contract import Bindings
-from plugins.ledger.contract import ContentPart, ContentReferences, Message
+from plugins.ledger.contract import ContentPart, ContentReferences, Message, Output
 
 ContentCheck = Callable[[ContentPart], ContentReferences]
 
@@ -88,3 +88,61 @@ class SpanData(TypedDict):
     start: int
     end: int
     parts: tuple[ContentPart, ...]
+
+
+DISPLAY_ARTIFACTS_KEY = "display_artifacts"
+REPLY_PRESENTATION_KEY = "reply_presentation"
+
+
+def display_artifact_entries(metadata: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+    """收集消息 metadata 中各内容协议声明的正文展示图片记录，保留顺序。"""
+    entries: list[Mapping[str, object]] = []
+    for value in metadata.values():
+        if not isinstance(value, Mapping):
+            continue
+        raw = value.get(DISPLAY_ARTIFACTS_KEY)
+        if not isinstance(raw, (list, tuple)):
+            continue
+        for item in raw:
+            if isinstance(item, Mapping) and isinstance(item.get("artifact_id"), str) and item["artifact_id"]:
+                entries.append(item)
+    return tuple(entries)
+
+
+def display_artifact_ids(metadata: Mapping[str, object]) -> frozenset[str]:
+    """返回消息中标记为正文展示引用的 artifact_id 集合（下轮默认不重复喂像素）。"""
+    return frozenset(
+        str(item["artifact_id"]) for item in display_artifact_entries(metadata)
+    )
+
+
+def display_artifact_alts(metadata: Mapping[str, object]) -> dict[str, str]:
+    """返回正文展示图片的 artifact_id -> 首条非空 alt 映射。"""
+    alts: dict[str, str] = {}
+    for item in display_artifact_entries(metadata):
+        artifact_id = str(item["artifact_id"])
+        alt = item.get("alt")
+        if isinstance(alt, str) and alt.strip() and artifact_id not in alts:
+            alts[artifact_id] = alt.strip()
+    return alts
+
+
+def is_partial_answer(message: Message) -> bool:
+    """判断消息是否为已提交给用户、结束后保持展开的中间正文（partial_answer）。"""
+    if not isinstance(message.body, Output) or message.body.finish != "continue":
+        return False
+    for value in message.metadata.values():
+        if not isinstance(value, Mapping):
+            continue
+        pres = value.get(REPLY_PRESENTATION_KEY)
+        if isinstance(pres, Mapping) and pres.get("phase") == "partial_answer":
+            return True
+    pres = message.metadata.get(REPLY_PRESENTATION_KEY)
+    return isinstance(pres, Mapping) and pres.get("phase") == "partial_answer"
+
+
+def is_published_output(message: Message) -> bool:
+    """判断消息是否属于已发布给用户的正式正文（完整回复或 partial_answer）。"""
+    if not isinstance(message.body, Output):
+        return False
+    return message.body.finish == "complete" or is_partial_answer(message)

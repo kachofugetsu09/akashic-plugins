@@ -1279,30 +1279,64 @@ def with_truncated_head(reader: MessageReader, message: Message) -> Message:
     if not isinstance(body, Output) or body.finish != "complete":
         return message
 
-    def collect(rows: Iterable[Message]) -> str:
-        head, gap = "", False
+    def collect(rows: Iterable[Message]) -> tuple[tuple[ContentPart, ...], bool]:
+        parts: list[ContentPart] = []
+        gap = False
         for row in rows:
             if has_partial_text(row.body):
-                head = _join_segment(head + ("\n\n" if gap and head else ""), _body_text(cast(Output, row.body)))
+                output = cast(Output, row.body)
+                first_visible = True
+                for part in output.parts:
+                    if not isinstance(part, ContentPart) or part.kind not in {"text", "artifact_ref"}:
+                        continue
+                    if part.kind == "text":
+                        text_val = cast(str, part.value)
+                        if parts and parts[-1].kind == "text":
+                            prev = cast(str, parts[-1].value)
+                            prefix = prev + ("\n\n" if gap and first_visible and prev else "")
+                            parts[-1] = ContentPart("text", _join_segment(prefix, text_val))
+                        else:
+                            parts.append(ContentPart("text", text_val))
+                    else:
+                        parts.append(part)
+                    first_visible = False
                 gap = False
             elif isinstance(row.body, Output):
                 gap = True
             elif isinstance(row.body, Control) and row.body.action == "abandon":
-                head, gap = "", False
-        return head + ("\n\n" if gap and head else "")
+                parts.clear()
+                gap = False
+        return tuple(parts), gap
 
     latest_input = reader.latest_input_seq(message.source, through_seq=message.seq)
-    head = reader.scan(collect, source=message.source, through_seq=message.seq - 1,
-                       after_seq=-1 if latest_input is None else latest_input)
-    if not head:
+    head_parts, trailing_gap = reader.scan(
+        collect, source=message.source, through_seq=message.seq - 1,
+        after_seq=-1 if latest_input is None else latest_input,
+    )
+    if not head_parts:
         return message
-    index = next((i for i, part in enumerate(body.parts)
-                  if isinstance(part, ContentPart) and part.kind == "text"), None)
-    if index is None:
-        return replace(message, body=replace(body, parts=(ContentPart("text", head.rstrip()), *body.parts)))
-    tail = cast(str, cast(ContentPart, body.parts[index]).value)
-    joined = ContentPart("text", _join_segment(head, tail))
-    return replace(message, body=replace(body, parts=(*body.parts[:index], joined, *body.parts[index + 1:])))
+    if (
+        head_parts[-1].kind == "text"
+        and len(body.parts) > 0
+        and isinstance(body.parts[0], ContentPart)
+        and body.parts[0].kind == "text"
+    ):
+        prev = cast(str, head_parts[-1].value)
+        prefix = prev + ("\n\n" if trailing_gap and prev else "")
+        tail = cast(str, body.parts[0].value)
+        joined = ContentPart("text", _join_segment(prefix, tail))
+        return replace(message, body=replace(body, parts=(*head_parts[:-1], joined, *body.parts[1:])))
+    if len(head_parts) == 1 and head_parts[0].kind == "text":
+        head_str = cast(str, head_parts[0].value)
+        head_with_gap = head_str + ("\n\n" if trailing_gap and head_str else "")
+        index = next((i for i, part in enumerate(body.parts)
+                      if isinstance(part, ContentPart) and part.kind == "text"), None)
+        if index is None:
+            return replace(message, body=replace(body, parts=(ContentPart("text", head_with_gap.rstrip()), *body.parts)))
+        tail = cast(str, cast(ContentPart, body.parts[index]).value)
+        joined = ContentPart("text", _join_segment(head_with_gap, tail))
+        return replace(message, body=replace(body, parts=(*body.parts[:index], joined, *body.parts[index + 1:])))
+    return replace(message, body=replace(body, parts=(*head_parts, *body.parts)))
 
 
 def is_user_input(message: Message) -> bool:

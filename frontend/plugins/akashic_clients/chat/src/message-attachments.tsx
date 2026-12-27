@@ -1,5 +1,5 @@
 import type { TimelineAttachment, TimelineMessage } from "./message-timeline";
-import { memo, type ReactNode, useLayoutEffect, useRef } from "react";
+import { memo, type ReactNode, useLayoutEffect, useRef, useState } from "react";
 import { PluginUiSlot } from "./plugin-ui-runtime";
 import { SentAttachments } from "./attachment-card";
 import { timelineAttachmentItem } from "./message-flow";
@@ -66,3 +66,47 @@ export const MessageAttachments = memo(function MessageAttachments({ attachments
   return <SentAttachments pending={pending && attachments.some((item) => item.url.startsWith("blob:"))}
     items={attachments.map((item) => ({ id: item.id, name: item.filename ?? "附件", mediaType: item.mediaType, url: item.url, sizeBytes: item.sizeBytes }))} />;
 });
+
+
+/** 正文内联图片：沿正文宽度自然呈现，支持点击放大预览、下载与加载失败降级。 */
+export function InlineMessageImage({ attachment, alt }: {
+  attachment: TimelineAttachment;
+  alt?: string;
+}) {
+  const [failed, setFailed] = useState(false);
+  const url = `/api/chat/artifacts/${encodeURIComponent(attachment.artifact_id)}`;
+  const label = alt?.trim() || attachment.filename || "图片";
+  const showCaption = Boolean(alt?.trim() && alt.trim() !== attachment.filename);
+  if (failed) {
+    return (
+      <figure className="inline-message-image inline-message-image-fallback">
+        <div className="inline-message-image-broken">
+          <span>图片暂无法加载：{label}</span>
+          <a href={url} download={attachment.filename ?? "图片"}>下载原图</a>
+        </div>
+      </figure>
+    );
+  }
+  return (
+    <figure className="inline-message-image" data-artifact-id={attachment.artifact_id}>
+      <div className="inline-message-image-frame">
+        <img
+          src={url}
+          alt={label}
+          loading="lazy"
+          decoding="async"
+          onError={() => setFailed(true)}
+        />
+        <a
+          className="message-figure-download"
+          href={url}
+          download={attachment.filename ?? "图片"}
+          aria-label={`下载原图 ${label}`}
+        >
+          <Download size={16} aria-hidden="true" />
+        </a>
+      </div>
+      {showCaption ? <figcaption className="inline-message-caption">{alt}</figcaption> : null}
+    </figure>
+  );
+}

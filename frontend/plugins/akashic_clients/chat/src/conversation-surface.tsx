@@ -19,7 +19,7 @@ import { SelectionQuote } from "./selection-quote";
 import { ReplyActivityView } from "./message-view";
 import { MarkdownImageSource } from "./markdown-images";
 import { PaperTooltipLayer } from "./paper-tooltip";
-import { timelineReplyGroups, timelineToolResults, type ReplyActivity } from "./message-timeline";
+import { timelineReplyGroups, collectInlineImageHandles, timelineToolResults, type ReplyActivity } from "./message-timeline";
 import { WebUiErrorBoundary } from "./webui-error-boundary";
 
 const noAction = () => {};
@@ -60,6 +60,7 @@ function ConversationSurface({ state }: { state: ConversationSurfaceState }) {
   }] : [], [busy, id, messages]);
   const grouping = useMemo(() => timelineReplyGroups(messages, active), [messages, active]);
   const toolResults = useMemo(() => timelineToolResults(messages), [messages]);
+  const inlineImages = useMemo(() => collectInlineImageHandles(messages), [messages]);
   const committed = useMemo(() => new Set(messages.map((row) => row.id)), [messages]);
   const onError = (issue: unknown) => setLocalError(issue instanceof Error ? issue.message : String(issue));
   const openMarkdownImage = (event: React.MouseEvent) => {
@@ -173,7 +174,7 @@ function ConversationSurface({ state }: { state: ConversationSurfaceState }) {
             : waiting ? <p className="history-switch-loading" role="status">{waiting}</p>
             : fresh && emptyState ? emptyState : null}
           {active.map((activity) => <ReplyActivityView standalone key={activity.handle} activity={activity}
-            processMessages={grouping.active.get(activity.handle)} committed={committed} toolResults={toolResults} onError={onError} />)}
+            processMessages={grouping.active.get(activity.handle)} committed={committed} toolResults={toolResults} inlineImages={inlineImages} onError={onError} />)}
           {afterMessages}
         </ConversationContent>
         <SurfaceAutoScroll sessionId={id} messages={messages} busy={busy} sendNonce={sendNonce} />

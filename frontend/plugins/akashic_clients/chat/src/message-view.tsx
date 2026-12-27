@@ -1,5 +1,7 @@
 import {
   historyTranscript,
+  collectInlineImageHandles,
+  displayArtifactAlts,
   isPartOnlyMessage,
   isTimelinePartVisible,
   needsBeforeReasoningFallback,
@@ -34,7 +36,7 @@ import { AttemptStatus, MessageBody, PacedMessageBody, RetryStatus, RichMarkdown
 import { PluginUiSlot, pluginSlotAccepts } from "./plugin-ui-runtime";
 import { ThinkingPlaceholder } from "./thinking-placeholder";
 import type { AgentBlock, ChatMessage, ToolBlock } from "./chat-message";
-import { MessageAttachmentFigure, MessageAttachments, UserPlainText, attachmentOrigin } from "./message-attachments";
+import { InlineMessageImage, MessageAttachmentFigure, MessageAttachments, UserPlainText, attachmentOrigin } from "./message-attachments";
 import { Message, MessageContent } from "@/components/ai-elements/message";
 import { messageNeedsMarkdown } from "@/message-rendering-policy";
 import { slotFallbackDeferred, usePluginUiCatalogVersion } from "./plugin-ui-catalog";
@@ -63,7 +65,92 @@ import {
 } from "./tool-details";
 
 /** 草稿复用聊天的等待和思考组件，提交后由相同样式的历史行接替。 */
-export function ReplyActivityView({ activity, committed, onError, onStop, processMessages = [], toolResults = new Map(), inputStarts = new Map(), refreshToken, standalone = false }: {
+type StreamingInlineSegment =
+  | { kind: "text"; key: string; content: string }
+  | { kind: "image"; key: string; attachment: TimelineAttachment; alt: string }
+  | { kind: "pending-image"; key: string };
+
+const STREAMING_PARTIAL_TAG = /^[ \t]*<partial_answer>[ \t]*(?:\r?\n)?/;
+const STREAMING_PARTIAL_PREFIX = /^[ \t]*<(?:p(?:a(?:r(?:t(?:i(?:a(?:l(?:_(?:a(?:n(?:s(?:w(?:e(?:r)?)?)?)?)?)?)?)?)?)?)?)?)?)?$/;
+const STREAMING_INLINE_IMAGE_RE = /!\[([^\]]*)\]\(artifact:\/\/(img-\d+-\d+)\)/g;
+const MAX_PENDING_IMAGE_BUFFER = 160;
+
+function parseStreamingInlineSegments(
+  rawText: string,
+  knownImages: ReadonlyMap<string, TimelineAttachment>,
+  streaming: boolean,
+): StreamingInlineSegment[] {
+  let text = rawText.replace(STREAMING_PARTIAL_TAG, "");
+  if (streaming && STREAMING_PARTIAL_PREFIX.test(text)) return [];
+  let pendingImage = false;
+  if (streaming) {
+    const tailIdx = text.lastIndexOf("![");
+    if (tailIdx >= 0) {
+      const tail = text.slice(tailIdx);
+      if (tail.length <= MAX_PENDING_IMAGE_BUFFER && !tail.includes("\n\n") && !tail.includes(")")) {
+        text = text.slice(0, tailIdx);
+        pendingImage = true;
+      }
+    }
+  }
+  const segments: StreamingInlineSegment[] = [];
+  let cursor = 0;
+  let imageCount = 0;
+  STREAMING_INLINE_IMAGE_RE.lastIndex = 0;
+  for (let match = STREAMING_INLINE_IMAGE_RE.exec(text); match !== null; match = STREAMING_INLINE_IMAGE_RE.exec(text)) {
+    const start = match.index;
+    const end = start + match[0].length;
+    const alt = match[1].trim();
+    const handle = match[2];
+    const attachment = knownImages.get(handle);
+    if (!attachment) continue;
+    if (start > cursor) {
+      const chunk = text.slice(cursor, start);
+      if (chunk) segments.push({ kind: "text", key: `t:${cursor}`, content: chunk });
+    }
+    segments.push({ kind: "image", key: `img:${attachment.artifact_id}:${imageCount++}`, attachment, alt });
+    cursor = end;
+  }
+  if (cursor < text.length) {
+    segments.push({ kind: "text", key: `t:${cursor}`, content: text.slice(cursor) });
+  }
+  if (pendingImage) {
+    segments.push({ kind: "pending-image", key: "pending-image" });
+  }
+  return segments;
+}
+
+function StreamingInlineDraft({ content, streaming, knownImages, onError }: {
+  content: string;
+  streaming: boolean;
+  knownImages: ReadonlyMap<string, TimelineAttachment>;
+  onError?: (error: unknown) => void;
+}) {
+  const segments = useMemo(
+    () => parseStreamingInlineSegments(content, knownImages, streaming),
+    [content, knownImages, streaming],
+  );
+  if (!segments.length) return null;
+  if (segments.length === 1 && segments[0].kind === "text") {
+    return <PacedMessageBody content={segments[0].content} streaming={streaming} onError={onError} />;
+  }
+  const lastTextIdx = segments.reduce((acc, seg, idx) => (seg.kind === "text" ? idx : acc), -1);
+  return (
+    <>
+      {segments.map((seg, idx) =>
+        seg.kind === "text" ? (
+          <PacedMessageBody key={seg.key} content={seg.content} streaming={streaming && idx === lastTextIdx} onError={onError} />
+        ) : seg.kind === "image" ? (
+          <InlineMessageImage key={seg.key} attachment={seg.attachment} alt={seg.alt} />
+        ) : (
+          <div key={seg.key} className="inline-image-pending" role="status">正在插入图片…</div>
+        ),
+      )}
+    </>
+  );
+}
+
+export function ReplyActivityView({ activity, committed, onError, onStop, processMessages = [], toolResults = new Map(), inlineImages, inputStarts = new Map(), refreshToken, standalone = false }: {
   activity: ReplyActivity;
   standalone?: boolean;
   onStop?: () => void;
@@ -72,6 +159,7 @@ export function ReplyActivityView({ activity, committed, onError, onStop, proces
   committed: ReadonlySet<string>;
   processMessages?: TimelineMessage[];
   toolResults?: ReadonlyMap<string, TimelineMessage>;
+  inlineImages?: ReadonlyMap<string, TimelineAttachment>;
   onError?: (error: unknown) => void;
 }) {
   // 展示保留最后草稿直到同 ID 落库；provider 退出预览 scope 不让正文倒退。
@@ -95,10 +183,26 @@ export function ReplyActivityView({ activity, committed, onError, onStop, proces
     data-preview-message-id={draft?.message_id} aria-busy={activity.active}>
     <div className="agent-content" data-akashic-private="container">
       <TimelineProcess flow={flow} draftThinking={draft?.thinking} draftThinkingActive={activity.active && !text}
-        draftLead={attemptLine} beforeReasoning={beforeReasoning} />
+        draftLead={attemptLine} beforeReasoning={beforeReasoning}
+        partView={flow.some((item) => item.kind === "part") ? {
+          attachment: (id, owner) => {
+            const ref = (owner?.attachments ?? processMessages.flatMap((m) => m.attachments)).find((item) => item.artifact_id === id);
+            if (!ref) return null;
+            if (ref.kind === "image") {
+              const alt = owner ? displayArtifactAlts(owner.metadata).get(ref.artifact_id) : undefined;
+              return <InlineMessageImage attachment={ref} alt={alt} />;
+            }
+            return <SentAttachments items={[timelineAttachmentItem(ref)]} />;
+          },
+          lookupMessage: (id) => processMessages.find((m) => m.id === id),
+          onNavigate: () => {},
+          onError,
+          canLoadReferences: false,
+        } : undefined} />
       {activity.active && statusText ? <RetryStatus text={statusText} attempt={draft?.attempt} onStop={onStop} /> : null}
       {activity.active && !statusText && !text && !draft?.thinking && !flow.length ? <ThinkingPlaceholder /> : null}
-      {text ? <PacedMessageBody content={text} streaming={Boolean(draft?.text) && activity.active} onError={onError} />
+      {text ? <StreamingInlineDraft content={text} streaming={Boolean(draft?.text) && activity.active}
+        knownImages={inlineImages ?? collectInlineImageHandles([...toolResults.values()])} onError={onError} />
         : activity.active ? <RichMarkdownWarmup /> : null}
     </div>
   </div>;
@@ -229,7 +333,7 @@ function ContextNoticeRow({ text }: { text: string }) {
 }
 
 interface FlowPartViewProps {
-  attachment: (id: string) => ReactNode;
+  attachment: (id: string, owner?: TimelineMessage) => ReactNode;
   lookupMessage: (id: string) => TimelineMessage | undefined;
   onNavigate: (id: string, partIndex?: number) => void;
   onError?: (error: unknown) => void;
@@ -462,9 +566,14 @@ const SettledTurnFlow = memo(function SettledTurnFlow({ flow, startedAt, endedAt
   if (running || !worthSummary) {
     return <TimelineProcess flow={flow} beforeReasoning={beforeReasoning} partView={partView} />;
   }
-  // 1. 有末条回复时，它之前的过程连同中途旁白收成一行：读者要的是结论，旁白是工作记录。
+  const hasPublishedParts = flow.some((item) => item.kind === "part");
+  // 1. 有末条回复且前面没有已发布的中间正文（partial_answer）时，它之前的过程连同中途旁白收成一行。
   const answerStart = trailingAnswerStart(flow);
-  if (answerStart > 0 && flow.slice(0, answerStart).some((item) => item.kind === "narration")) {
+  if (
+    answerStart > 0
+    && !flow.slice(0, answerStart).some((item) => item.kind === "part")
+    && flow.slice(0, answerStart).some((item) => item.kind === "narration")
+  ) {
     const head = flow.slice(0, answerStart);
     return <>
       <TurnProcessSummary items={head} durationMs={turnDurationMs(startedAt, endedAt)} lead={beforeReasoning?.(process[0].origin)}>
@@ -473,10 +582,11 @@ const SettledTurnFlow = memo(function SettledTurnFlow({ flow, startedAt, endedAt
       <TimelineProcess flow={flow.slice(answerStart)} partView={partView} />
     </>;
   }
-  // 2. 没有末条回复（只剩旁白）时，正文不因后面还有工具调用而并入过程摘要。
+  // 2. 存在中间已发布正文（partial_answer）时，只有 part 保持展开并切断过程折叠，narration 并入相邻过程；
+  //    没有任何正式回复（只剩旁白）时，旁白照旧不并入过程摘要。
   const groups: { body: boolean; items: FlowItem[] }[] = [];
   for (const item of flow) {
-    const body = isBody(item);
+    const body = hasPublishedParts ? item.kind === "part" : isBody(item);
     const previous = groups.at(-1);
     if (previous?.body === body) previous.items.push(item);
     else groups.push({ body, items: [item] });
@@ -492,7 +602,7 @@ const SettledTurnFlow = memo(function SettledTurnFlow({ flow, startedAt, endedAt
       ? <TimelineProcess key={group.items[0].key} flow={group.items} partView={partView} />
       : <TurnProcessSummary key={group.items[0].key} items={group.items} lead={index === 0 && recallInline ? recall : undefined}
           durationMs={processGroups.length === 1 ? turnDurationMs(startedAt, endedAt) : undefined}>
-          <TimelineProcess flow={group.items} groupTools={false} />
+          <TimelineProcess flow={group.items} groupTools={false} partView={partView} />
         </TurnProcessSummary>)}
   </>;
 });
@@ -671,13 +781,20 @@ function TimelineRow({ message, lookupMessage, toolResults, onNavigate, onError,
   // 插件认领的文件附件（例如网页）在任何消息里都作为插图展示，插件缺席时退回普通附件卡片。
   const figure = (ref: TimelineAttachment) => !renderAttachment && ref.kind === "file"
     && pluginSlotAccepts("message.attachment", { ...ref, origin });
-  const attachment = (id: string) => {
-    const ref = message.attachments.find(item => item.artifact_id === id)!;
+  const attachment = (id: string, owner?: TimelineMessage) => {
+    const source = owner ?? message;
+    const ref = source.attachments.find(item => item.artifact_id === id)
+      ?? processMessages.flatMap(m => m.attachments).find(item => item.artifact_id === id);
+    if (!ref) return null;
     if (renderAttachment) return renderAttachment(ref);
     if (observation(ref)) return null;
     if (attachmentResult || figure(ref)) return <MessageAttachmentFigure attachment={ref} origin={origin}
-      sessionId={message.session_id} messageId={message.id}
+      sessionId={source.session_id} messageId={source.id}
       fallback={attachmentResult ? fallback : <SentAttachments items={[timelineAttachmentItem(ref)]} />} />;
+    if (source.body.kind === "output" && ref.kind === "image") {
+      const alt = displayArtifactAlts(source.metadata).get(ref.artifact_id);
+      return <InlineMessageImage attachment={ref} alt={alt} />;
+    }
     return <SentAttachments items={[timelineAttachmentItem(ref)]} />;
   };
   // 与实时消息同一个容器；用户输入的附件（含正文里的 artifact_ref）全部收进气泡上方的附件条，发出时与刷新后位置一致。
@@ -879,7 +996,7 @@ function TimelinePartView({ part, origin, toolResult = false, userInput = false,
   part: TimelinePart;
   /** 部件所在的消息；交给插件插槽的会话与消息身份取自这里。 */
   origin?: TimelineMessage;
-  attachment: (id: string) => ReactNode;
+  attachment: (id: string, owner?: TimelineMessage) => ReactNode;
   lookupMessage: (id: string) => TimelineMessage | undefined;
   onNavigate: (id: string, partIndex?: number) => void;
   onError?: (error: unknown) => void;
@@ -896,7 +1013,7 @@ function TimelinePartView({ part, origin, toolResult = false, userInput = false,
     case "text": return toolResult ? <ToolResultContent value={"rendered" in part ? part.rendered : part.value} />
       : userInput && !messageNeedsMarkdown(part.value) ? <UserPlainText text={part.value} />
       : <MessageBody content={part.value} streaming={false} deferRichContent onError={onError} />;
-    case "artifact_ref": return attachment(part.value);
+    case "artifact_ref": return attachment(part.value, origin);
     case "reply_ref": {
       const source = lookupMessage(part.value);
       return <MessageReplyReference author={source?.author ?? "原消息"}
