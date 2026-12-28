@@ -137,6 +137,14 @@ function renderComputer(ctx: WebHostContextV1, host: HTMLElement, rawView: unkno
     display = null;
   }
 
+  function markStale() {
+    events.close();
+    window.clearTimeout(retry);
+    disconnect();
+    link = "stale";
+    update();
+  }
+
   function handlePanelShortcut(event: KeyboardEvent): boolean {
     if (event.type !== "keydown" || event.defaultPrevented || event.isComposing) return false;
     const mod = event.ctrlKey || event.metaKey;
@@ -260,9 +268,7 @@ function renderComputer(ctx: WebHostContextV1, host: HTMLElement, rawView: unkno
       update();
     });
     next.addEventListener("stale", () => {
-      if (attempt !== current) return;
-      link = "stale";
-      update();
+      if (attempt === current) markStale();
     });
     next.addEventListener("disconnect", () => {
       if (attempt !== current) return;
@@ -378,7 +384,7 @@ function renderComputer(ctx: WebHostContextV1, host: HTMLElement, rawView: unkno
     if (id === "reconnect") {
       link = "idle";
       connect();
-    } else if (id === "reload") location.reload();
+    } else if (id === "reload") ctx.navigation.request("catalog", () => location.reload());
     else if (id === "jump-agent") {
       // 单次切过去看，不改写用户本轮的手动切换偏好；优先跳去真正在途操作的标签。
       const op = targets.find(item => item.operating && item.inFlight && item.id !== selected)
@@ -471,11 +477,7 @@ function renderComputer(ctx: WebHostContextV1, host: HTMLElement, rawView: unkno
     statusError = (event as CustomEvent<string>).detail;
     update();
   });
-  events.addEventListener("stale", () => {
-    disconnect();
-    link = "stale";
-    update();
-  });
+  events.addEventListener("stale", markStale);
 
   // 头部工具：都只读当前画面或地址，不改变连接。
   async function tool(id: ToolId) {

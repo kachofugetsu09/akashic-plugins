@@ -49,6 +49,16 @@ function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+// GET 重绑只允许读新目录，不能沿用它建立事件或画面连接。
+export function isStaleResponse(response: Response): boolean {
+  return response.headers.get("X-Akashic-Web-Stale") === "1"
+    || response.headers.get("X-Akashic-Web-Rebound") === "1";
+}
+
+export function isStaleError(error: unknown): boolean {
+  return error instanceof Error && error.name === "WebCatalogStaleError";
+}
+
 /** 事件：state（完整快照）、cursor（光标原始回执）、error（读取失败，自动重试）、stale（页面过期，停止）。 */
 export class ComputerEvents extends EventTarget {
   private latestCursor: object | null = null;
@@ -81,20 +91,24 @@ export class ComputerEvents extends EventTarget {
 
   private async open() {
     // 1. 握手前的 HTTP 读取：WebSocket 被拒时拿不到状态码和过期标记。
-    let response: Response;
+    let socket: WebSocket;
     try {
-      response = await this.ctx.http.request("/api/dashboard/computer/activity", { cache: "no-store" });
+      const response = await this.ctx.http.request("/api/dashboard/computer/activity", { cache: "no-store" });
+      if (this.closed) return;
+      if (isStaleResponse(response)) { this.emit("stale", null); return; }
+      if (!response.ok) { this.retry(`状态接口返回 ${response.status}`); return; }
+      // 读取期间其他请求也可能使目录过期，构造 URL 时宿主会同步拒绝。
+      socket = new WebSocket(this.ctx.http.webSocketUrl("/api/dashboard/computer/events"));
     } catch (error) {
-      this.retry(message(error));
+      if (this.closed) return;
+      if (isStaleError(error)) this.emit("stale", null);
+      else this.retry(message(error));
       return;
     }
-    if (this.closed) return;
-    if (response.headers.get("X-Akashic-Web-Stale") === "1") { this.emit("stale", null); return; }
-    if (!response.ok) { this.retry(`状态接口返回 ${response.status}`); return; }
     // 2. 推送：首条是完整快照，之后只在变化时到达。
-    const socket = new WebSocket(this.ctx.http.webSocketUrl("/api/dashboard/computer/events"));
     this.socket = socket;
     socket.addEventListener("message", event => {
+      if (this.socket !== socket) return;
       try {
         const value = JSON.parse(String(event.data)) as Partial<ComputerState> & { type?: string };
         if (value?.type === "cursor") { this.latestCursor = value; this.emit("cursor", value); }

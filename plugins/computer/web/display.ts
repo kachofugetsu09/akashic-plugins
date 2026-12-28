@@ -1,6 +1,6 @@
 import type { WebHostContextV1 } from "@akashic/web-ui-v1";
 import { AgentCursor } from "./agent-cursor";
-import type { ComputerEvents } from "./computer-events";
+import { type ComputerEvents, isStaleError, isStaleResponse } from "./computer-events";
 
 interface StreamWindow extends Window {
   computerInputHandlers?: InputHandlers & { touch(event: Event): void };
@@ -106,6 +106,7 @@ export class ComputerDisplay extends EventTarget {
     }, 15_000);
     void this.load().catch((error: unknown) => {
       if (this.closed) return;
+      if (isStaleError(error)) { this.dispatchEvent(new Event("stale")); return; }
       this.fail(error instanceof Error ? error.message : String(error));
     });
   }
@@ -130,8 +131,7 @@ export class ComputerDisplay extends EventTarget {
       signal: this.abort.signal,
       cache: "no-store",
     });
-    if (response.headers.get("X-Akashic-Web-Stale") === "1"
-      || response.headers.get("X-Akashic-Web-Rebound") === "1") {
+    if (isStaleResponse(response)) {
       this.dispatchEvent(new Event("stale"));
       return;
     }
@@ -139,6 +139,7 @@ export class ComputerDisplay extends EventTarget {
     const source = await response.text();
     const session = await this.session();
     if (this.closed) return;
+    if (!session) { this.dispatchEvent(new Event("stale")); return; }
     this.mode = session.mode;
     this.granted = session.mode !== "webrtc";
     this.applyInput();
@@ -179,13 +180,14 @@ export class ComputerDisplay extends EventTarget {
   }
 
   // Core 按设置选 WebRTC 或 WebSocket；最近 WebRTC 连不通就直接要 WebSocket。
-  private async session(): Promise<StreamSession> {
+  private async session(): Promise<StreamSession | null> {
     let failedAt = 0;
     try { failedAt = Number(localStorage.getItem(FALLBACK_KEY) ?? 0); } catch { /* 存储不可用时照常尝试 */ }
     // HTTP 没有 WebCodecs，但原生 WebRTC 视频可用；不能沿用 WebSocket 回退记录。
     const prefer = !window.isSecureContext ? "?prefer=lan" : Date.now() - failedAt < FALLBACK_MS ? "?prefer=websockets" : "";
     const response = await this.ctx.http.request(`/api/dashboard/computer/stream-session${prefer}`, {
       method: "POST", signal: this.abort.signal });
+    if (isStaleResponse(response)) return null;
     if (response.status === 409 && !window.isSecureContext) {
       throw new Error("请用宿主的局域网 IP 或 HTTPS 地址打开 Akashic。");
     }
