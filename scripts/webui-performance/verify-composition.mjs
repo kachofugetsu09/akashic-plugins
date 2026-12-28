@@ -167,6 +167,36 @@ async function verifyComputerCatalog(browser, origin) {
   }
 }
 
+/** 同一列跨断点时收放屏外正文，保留阅读锚点、选区和跳转目标。 */
+async function verifyHistoryBuffer(browser, origin) {
+  const page = await browser.newPage({ viewport: { width: 1365, height: 860 }, reducedMotion: "reduce" });
+  page.setDefaultTimeout(8000);
+  try {
+    await page.goto(origin);
+    await page.getByText("纯文本性能会话", { exact: true }).first().click();
+    const row = (seq) => page.locator(`.web-message-anchor[data-message-seq="${seq}"]`);
+    const first = row(0).locator(".user-bubble");
+    await first.waitFor({ state: "attached" });
+    await row(2).locator(".user-bubble").selectText();
+    const selected = () => page.evaluate(() => getSelection()?.toString());
+    const text = await selected();
+    assert.match(text, /纯文本消息 2/);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await first.waitFor({ state: "detached" });
+    assert.equal(await selected(), text);
+    assert(await row(0).evaluate(node => node.getBoundingClientRect().height > 0));
+    await page.evaluate(() => getSelection()?.removeAllRanges());
+    await row(0).evaluate(node => node.scrollIntoView({ block: "center" }));
+    await first.waitFor();
+    await row(99).evaluate(node => node.scrollIntoView({ block: "center" }));
+    await first.waitFor({ state: "detached" });
+    await page.setViewportSize({ width: 760, height: 844 });
+    await first.waitFor({ state: "attached" });
+  } finally {
+    await page.close();
+  }
+}
+
 const webUi = createWebUiBootstrap(process.cwd());
 const probe = descriptor("probe", `
   export function activate(ctx) {
@@ -195,6 +225,7 @@ postcss.parse(readFileSync(resolve(chat, "style.css"))).walkRules((rule) => {
 const server = await startDesktopFixtureServer(chat, { dashboardRoot: resolve("static/dashboard"), chatAppRoot: chat, webUi });
 const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
 try {
+  await verifyHistoryBuffer(browser, server.origin);
   await verifyComputerCatalog(browser, server.origin);
   publish([...base, themes]);
   await verifyHerdrImages(browser, server.origin);
