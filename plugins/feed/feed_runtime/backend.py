@@ -33,6 +33,8 @@ from urllib.parse import unquote, urlparse
 
 import requests
 
+from .events import clean_text
+
 logger = logging.getLogger(__name__)
 
 
@@ -964,12 +966,12 @@ def _ingest_items(
     updated_count = 0
     sample_titles: list[str] = []
     for item in parsed:
-        title = str(item.get("title") or "").strip()
-        content = str(item.get("content") or "").strip()
-        url = _normalize_item_url(item.get("url"))
-        author = str(item.get("author") or "").strip() or None
-        published_at = str(item.get("published_at") or "").strip() or None
-        entry_id = str(item.get("entry_id") or "").strip() or None
+        title = clean_text(str(item.get("title") or "")).strip()
+        content = clean_text(str(item.get("content") or "")).strip()
+        url = _normalize_item_url(clean_text(item.get("url") or ""))
+        author = clean_text(str(item.get("author") or "")).strip() or None
+        published_at = clean_text(str(item.get("published_at") or "")).strip() or None
+        entry_id = clean_text(str(item.get("entry_id") or "")).strip() or None
         if not (title or content):
             skipped_empty_count += 1
             continue
@@ -1071,7 +1073,7 @@ def _record_poll_failure(
             last_status=excluded.last_status,
             last_count=0
         """,
-        (source_id, now.isoformat(), error, status),
+        (source_id, now.isoformat(), clean_text(error), status),
     )
 
 
