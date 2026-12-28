@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from contextlib import nullcontext
 from datetime import UTC, datetime
@@ -415,6 +416,192 @@ async def test_read(fleet: Fleet, monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
     assert clipped["items"][0]["text"].endswith("TAIL_END") and "已截断" in clipped["items"][0]["text"]
 
 
+_TRUST = "Trust this folder?\n› 1. Trust and continue\n  2. Exit\nenter continue · esc back"
+_IDLE = "› Ask Codex to do anything\n\n? for shortcuts"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ready", ["idle", "done"])
+async def test_startup_waits_for_readiness_and_sends_once(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch, ready: str,
+) -> None:
+    await fleet.register()
+    monkeypatch.setattr(fleet.svc, "ensure_machine_mcp_assets", AsyncMock(return_value=""))
+    fleet.agent.update(agent_status="blocked")
+    prompts = []
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    screen = _TRUST
+
+    async def rpc(method: str, params: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        if method == "workspace.create":
+            return {"workspace": {"workspace_id": "w"}, "root_pane": {"pane_id": "p"}}
+        if method == "agent.start":
+            fleet.agent["name"] = params["name"]
+            raise HerdrError("agent_not_ready", "trust")
+        if method == "pane.read":
+            return {"read": {"text": screen}}
+        if method == "pane.send_keys":
+            fleet.agent.update(agent_status="working")
+            entered.set()
+        if method == "agent.prompt":
+            assert screen == _IDLE and not fleet.agent["launch_pending"]
+            prompts.append(params)
+            await release.wait()
+            fleet.agent.update(agent_status="working", state_change_seq=4)
+        return {}
+
+    fleet.client.call.side_effect = rpc
+    created = await fleet.call("spawn", cwd="/test", prompt="run", settle_seconds=0)
+    assert created["blocked_on_start"]
+    async with asyncio.timeout(6):
+        task = asyncio.create_task(fleet.call(
+            "answer", pane_id="p", option=1, expected_fingerprint=created["approval"]["fingerprint"],
+            settle_seconds=0, done_file="/done" if ready == "done" else "",
+        ))
+        await entered.wait()
+        screen = "Starting Codex"
+        if ready == "done":
+            await asyncio.sleep(2)  # Codex startup outlasts the old 1.8 s check.
+        fleet.agent.update(agent_status=ready, launch_pending=True)
+        await fleet.svc.refresh_machine("local")
+        fleet.agent.update(launch_pending=False)
+        screen = "Waiting for startup · esc cancel"
+        await fleet.svc.refresh_machine("local")
+        assert not prompts and not task.done()
+        screen = _IDLE
+        await asyncio.gather(*(fleet.svc.refresh_machine("local") for _ in range(3)))
+        while not prompts:
+            await asyncio.sleep(0.01)
+        await fleet.svc.refresh_machine("local")
+        watch = fleet.svc.watches.active("local", "p")
+        assert watch and not watch.waiting_for_done_file
+        release.set()
+        receipt = await task
+    assert receipt["watching"] and receipt["queued_prompt_sent"] and receipt["status"] == "working"
+    fleet.agent.update(agent_status="done", state_change_seq=5)
+    fleet.client.file_mtime.return_value = 123
+    await fleet.svc.refresh_machine("local")
+    assert watch.state == "settled" and watch.outcome_status == "completed"
+    assert prompts == [{"target": created["agent_name"], "text": "run"}]
+    assert not fleet.svc._queued_prompts
+
+
+@pytest.mark.asyncio
+async def test_second_startup_approval_keeps_prompt_until_answered(fleet: Fleet) -> None:
+    await fleet.register()
+    fleet.agent.update(agent_status="blocked")
+    fleet.svc._queued_prompts["local/p"] = ("run", ["/img"], "agent")
+    screens = iter(["Enable mode?\n› 1. Yes\n  2. No\nenter confirm", _IDLE])
+    screen = _TRUST
+    prompts = []
+
+    async def rpc(method: str, params: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        nonlocal screen
+        if method == "pane.send_keys":
+            screen = next(screens)
+            fleet.agent.update(agent_status="done")  # the second dialog is only visible on screen
+        if method == "agent.prompt":
+            prompts.append(params["text"])
+        return {"read": {"text": screen}}
+
+    fleet.client.call.side_effect = rpc
+    first = await fleet.call("answer", pane_id="p", option=1, done_file="/done")
+    assert not first["queued_prompt_sent"] and first["status"] == "blocked"
+    assert "Enable mode?" in first["approval"]["question"]
+    assert not prompts and fleet.svc._queued_prompts
+    second = await fleet.call("answer", pane_id="p", option=1, expected_fingerprint=first["approval"]["fingerprint"])
+    assert second["queued_prompt_sent"] and len(prompts) == 1
+    assert "run" in prompts[0] and "/img" in prompts[0]
+
+
+@pytest.mark.asyncio
+async def test_startup_timeout_revokes_queue_and_done_file_watch(fleet: Fleet, monkeypatch: pytest.MonkeyPatch) -> None:
+    await fleet.register()
+    monkeypatch.setattr("plugins.herdr.service._STARTUP_TIMEOUT", 0)
+    fleet.agent.update(agent_status="blocked")
+    fleet.svc._queued_prompts["local/p"] = ("run", None, "agent")
+
+    async def rpc(method: str, params: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        if method == "pane.send_keys":
+            fleet.agent.update(agent_status="working")
+        return {"read": {"text": _TRUST if fleet.agent["agent_status"] == "blocked" else ""}}
+
+    fleet.client.call.side_effect = rpc
+    result = await fleet.call("answer", pane_id="p", option=1, done_file="/done", fail=True)
+    assert result["code"] == "startup_timeout" and not result["ok"] and not result["queued_prompt_sent"]
+    assert not result["watching"] and not fleet.svc.watches.active("local")
+    assert not fleet.svc._queued_prompts
+    fleet.agent.update(agent_status="idle")
+    await fleet.svc.refresh_machine("local")
+    assert not fleet.svc._pending_drain_tasks
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["shell", "replaced", "exited", "missing", "rpc_lost", "not_ready", "ready"])
+async def test_refresh_rechecks_original_agent_and_never_pastes_into_shell(fleet: Fleet, change: str) -> None:
+    await fleet.register()
+    fleet.agent.update(agent_status="blocked")
+    await fleet.svc.refresh_machine("local")
+    watch = fleet.svc.watches.start(
+        "session", fleet.svc.pane_meta("local", "p") or {}, done_file="/done", answering=True,
+    )
+    assert watch
+    fleet.agent.update(agent_status="idle")
+    fleet.svc._queued_prompts["local/p"] = ("run", None, "agent")
+    snapshot = fleet.client.snapshot.return_value
+    attempts = 0
+
+    async def rpc(method: str, params: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        nonlocal attempts
+        if method == "agent.prompt":
+            attempts += 1
+            if change == "rpc_lost":
+                raise HerdrError("not_found", "not an active named agent")
+            if change == "not_ready" and attempts == 1:
+                raise HerdrError("agent_not_ready", "still starting")
+        return {"read": {"text": _IDLE}}
+
+    fleet.client.call.side_effect = rpc
+    async with fleet.svc._pane_locks.setdefault("local/p", asyncio.Lock()):
+        await fleet.svc.refresh_machine("local", broadcast=False)
+        drain = fleet.svc._pending_drain_tasks["local/p"]
+        if change == "shell":
+            snapshot["panes"][0]["agent"] = ""
+            snapshot["agents"].clear()
+        elif change == "exited":
+            fleet.agent.update(exited=True)
+        elif change == "replaced":
+            fleet.agent.update(name="other")
+        elif change == "missing":
+            snapshot["panes"].clear()
+    await drain
+    for _ in range(2):
+        await fleet.svc.refresh_machine("local")
+        await asyncio.gather(*fleet.svc._pending_drain_tasks.values())
+    assert attempts == {"ready": 1, "not_ready": 2, "rpc_lost": 1}.get(change, 0)
+    if change in ("ready", "not_ready"):
+        assert watch.state == "watching" and watch.waiting_for_done_file
+    else:
+        assert watch.state == "settled" and watch.outcome_status == "failed"
+    assert not fleet.svc._queued_prompts
+    assert all(c.args[0] in ("pane.read", "agent.prompt") for c in fleet.client.call.await_args_list)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [True, False])
+async def test_already_resolved_startup_sends_no_extra_keys(fleet: Fleet, cancel: bool) -> None:
+    await fleet.register()
+    fleet.agent.update(agent_status="blocked")
+    fleet.svc._queued_prompts["local/p"] = ("run", None, "agent")
+    fleet.client.call.return_value = {"read": {"text": _IDLE}}
+    result = await fleet.svc.answer_blocked("local", "p", cancel=cancel, option=None if cancel else 1)
+    assert result["ok"] and not fleet.svc._queued_prompts
+    assert [c.args[0] for c in fleet.client.call.await_args_list if c.args[0] != "pane.read"] == (
+        [] if cancel else ["agent.prompt"]
+    )
+
+
 @pytest.mark.asyncio
 async def test_answer(fleet: Fleet, monkeypatch: pytest.MonkeyPatch) -> None:
     await fleet.register()
@@ -426,9 +613,10 @@ async def test_answer(fleet: Fleet, monkeypatch: pytest.MonkeyPatch) -> None:
     ):
         await fleet.call("answer", fail=True, pane_id="p", **kwargs)
     fleet.agent["agent_status"] = "blocked"
-    def submit(*_args: Any, **kwargs: Any) -> None:
+    def submit(*_args: Any, **kwargs: Any) -> dict[str, bool]:
         if kwargs["before_answer"]:
             kwargs["before_answer"]()
+        return {"ok": True}
 
     answer = AsyncMock(side_effect=submit)
     monkeypatch.setattr(fleet.svc, "answer_blocked", answer)

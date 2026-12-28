@@ -239,6 +239,19 @@ class WatchManager:
         self._finish(w, "cancelled")
         return True
 
+    def fail_startup(self, machine: str, pane: str, reason: str) -> None:
+        """外部审批后的后台补发失败时，唤醒原委托方，不改变旁听者的监听。"""
+        for w in self.records.values():
+            if w.state == "watching" and not w.following and (w.machine_id, w.pane_id) == (machine, pane):
+                w.state = "settled"
+                w.outcome_status = "failed"
+                w.outcome_detail = f"首条指令未确认送达，请核对现场后再派发。{reason}"
+                try:
+                    self._changed(w)
+                except OSError:
+                    w.state, w.outcome_status, w.outcome_detail = "watching", None, ""
+                    raise
+
     def active(self, machine: str, pane: str = "", *, session_id: str | None = None) -> AgentWatch | None:
         return next(
             (
@@ -332,6 +345,7 @@ class WatchManager:
         sampled_at: int | None = None,
         blockers: dict[str, str] | None = None,
         cursors: dict[str, ChatCursor | None] | None = None,
+        queued: set[str] | None = None,
     ) -> None:
         if mtimes is None:
             mtimes = dict.fromkeys(self.targets(machine))
@@ -344,9 +358,12 @@ class WatchManager:
             w = self.records.get(wid)
             if not w or w.machine_id != machine or w.state != "watching":
                 continue
+            pane = panes.get(w.pane_id)
+            if pane and queued and pane["id"] in queued and not pane["exited"] and pane["agent_status"] != "blocked":
+                continue  # 初始化期间的 working 和 idle 都不属于首条指令。
             before = vars(w).copy()
             blocker_q = (blockers or {}).get(w.pane_id, "")
-            outcome = w.observe(panes.get(w.pane_id), mtime, sampled_at, blocker_question=blocker_q)
+            outcome = w.observe(pane, mtime, sampled_at, blocker_question=blocker_q)
             if outcome:
                 w.state = "settled"
                 w.outcome_status = outcome.status
