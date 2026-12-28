@@ -56,6 +56,8 @@ def rpc_methods(ctx: Context, provider: RuntimeInspectionProvider) -> dict[str, 
             "sources": [dict(row) for row in sources or ()],
         }
 
+    # operations 镜像从子 Fiber 进入，宿主目录核验声明依赖的父 Fiber。
+    @ctx.read_entrypoint
     async def capabilities(params: BaseModel) -> object:
         return await read_capabilities(ctx)
 
