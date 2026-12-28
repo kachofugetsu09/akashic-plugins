@@ -151,3 +151,22 @@ def test_tool_resolver_and_result_are_current(history):
         function = request.messages[-2]["tool_calls"][0]["function"]
         assert function == {"name": name, "arguments": '{"items":[1,"二"]}'}
         assert request.messages[-1]["content"][0]["text"] == "done"
+
+
+def test_inline_replay_keeps_captions_in_order_without_rendering_pixels(history):
+    log, _, append, create = history
+    append(0)
+    messages = list(log.reader("s").committed_snapshot())
+    image = ContentPart("artifact_ref", "image")
+    messages[1] = replace(messages[1], body=Output((*messages[1].body.parts, image, image), "complete"),
+                          metadata={"inline_media": {"display_artifacts": [
+                              {"artifact_id": "image", "alt": "原图"},
+                              {"artifact_id": "image", "alt": "同图对照"},
+                          ]}})
+
+    def render(part):
+        assert part.kind != "artifact_ref"
+        return render_content(part, artifacts={})
+
+    request = create(renderer=render).render(tuple(messages), after_seq=-1)
+    assert "原图、同图对照" in str(request.messages)

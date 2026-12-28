@@ -326,13 +326,14 @@ class MessageConsumer:
             ))
             for sample in samples:
                 inputs = [message for message in sample.messages if isinstance(message.body, Input)]
-                if not any(learning.text(message).strip() for message in inputs) or not learning.text(sample.ending).strip():
+                answer = sample.answer_anchor(learning.text)
+                if not any(learning.text(message).strip() for message in inputs) or not learning.text(answer).strip():
                     continue
                 if not isinstance(sample.ending.body, Output) or sample.ending.body.finish != "complete":
                     continue
                 # 2. 固定消息向量先于学习发布，缺失之外的空间差异直接失败。
                 missing = await run_memory_job(lambda: [
-                    message for message in (*inputs, sample.ending)
+                    message for message in (*inputs, answer)
                     if learning.text(message).strip()
                     and records.read(message, model=rule.embedding_model, dimension=rule.dimension) is None
                 ])
@@ -542,8 +543,10 @@ async def _restore_chunk(
     verified: dict[str, tuple[float, ...]] = {}
     def missing_vectors() -> list[Message]:
         messages = {message.message_id: message for sample in samples
-                    for message in sample.messages
-                    if isinstance(message.body, Input) or message == sample.ending}
+                    for message in sample.messages if isinstance(message.body, Input)}
+        for sample in samples:
+            answer = sample.answer_anchor(learning.text)
+            messages[answer.message_id] = answer
         missing: list[Message] = []
         for message in messages.values():
             if not learning.text(message).strip():

@@ -20,6 +20,7 @@ from plugins.models.contract import (
     SUPPORTED_AUDIO_MIME_TYPES,
     encode_audio_bytes,
     encode_image_bytes,
+    rejected_segments,
 )
 from plugins.channels.contract import (
     AttachmentKind,
@@ -32,6 +33,7 @@ from plugins.ledger.contract import (
     Message,
     Output,
     ToolCall,
+    ToolResult,
     json_value,
 )
 from core.common.frozen_json import freeze_json, frozen_memo
@@ -195,10 +197,13 @@ def filter_replay_attachments(
     by_id: dict[str, AttachmentRef] = {}
     for ref in refs:
         by_id.setdefault(ref.artifact_id, ref)
+    rejected = rejected_segments(messages)
     kept: list[AttachmentRef] = []
     for message in messages:
         body = message.body
-        if isinstance(body, Control):
+        if isinstance(body, Control) or message.message_id in rejected:
+            continue
+        if isinstance(body, ToolResult) and body.call_ref.message_id in rejected:
             continue
         skip = display_artifact_ids(message.metadata) if isinstance(body, Output) else frozenset()
         for part in body.parts:

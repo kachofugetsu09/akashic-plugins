@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, cast
@@ -11,19 +12,24 @@ from typing import Any, cast
 from agent.plugin_composition import Context
 from core.common.file_io import run_file_io
 from plugins.content.contract import CONTENT, DISPLAY_ARTIFACTS_KEY, Reference, TextSource
-from plugins.context.contract import MATERIALS_V4
+from plugins.context.contract import MATERIALS_V4, hidden_indexes
 from plugins.host_execution.contract import FILES, FileError
 from plugins.ledger.contract import (
     ARTIFACT_IMPORT,
+    ARTIFACT_READ,
     MESSAGE_CATALOG,
     AttachmentKind,
+    AttachmentRef,
     ContentPart,
     Input,
     MAX_IMAGE_FILE_BYTES,
+    MAX_IMAGE_PIXELS,
     Message,
     ToolResult,
+    detect_supported_image_mime,
     json_value,
 )
+from plugins.models.contract import rejected_segments
 from plugins.tools.contract import TOOLS, CallSource, Result
 from plugins.working_directory.contract import WORKING_DIRECTORY
 
@@ -31,9 +37,9 @@ api_version = 3
 name = "inline_media"
 version = "1.0.0"
 desc = "正文内联图文混排与高清原图导入"
-inject = (CONTENT, MATERIALS_V4, MESSAGE_CATALOG, TOOLS, FILES, ARTIFACT_IMPORT)
+inject = (CONTENT, MATERIALS_V4, MESSAGE_CATALOG, TOOLS, FILES, ARTIFACT_IMPORT, ARTIFACT_READ)
 
-_INLINE_IMAGE_PATTERN = re.compile(r"!\[([^\]]*)\]\(artifact://(img-\d+-\d+)\)")
+_INLINE_IMAGE_PATTERN = re.compile(r"!\[([^\]\r\n]*)\]\(artifact://(img-[0-9]+-[0-9]+)\)")
 _MAX_REMINDER_IMAGES = 24
 _PROMPT = (
     "当你需要在回复正文中穿插展示图片（如「讲解 A → 图 1 → 讲解 B → 图 2」）时，"
@@ -44,21 +50,35 @@ _PROMPT = (
 )
 
 
+_IMAGE_TYPES = {"image/png", "image/jpeg", "image/webp", "image/gif"}
+
+
 def _detect_image_mime(head: bytes) -> str | None:
-    if head.startswith(b"\x89PNG\r\n\x1a\n"):
-        return "image/png"
-    if head.startswith(b"\xff\xd8\xff"):
-        return "image/jpeg"
-    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
-        return "image/webp"
-    if head.startswith((b"GIF87a", b"GIF89a")):
-        return "image/gif"
-    return None
+    mime = detect_supported_image_mime(head)
+    return mime if mime in _IMAGE_TYPES else None
+
+
+def _check_size(size: int) -> None:
+    if size <= 0:
+        raise ValueError("图片文件为空")
+    if size > MAX_IMAGE_FILE_BYTES:
+        raise ValueError(f"图片超过单张上限（{size} > {MAX_IMAGE_FILE_BYTES} 字节）")
+
+
+def _verify_image(source: Path | BytesIO) -> None:
+    from PIL import Image
+
+    try:
+        with Image.open(source, formats=("PNG", "JPEG", "WEBP", "GIF")) as image:
+            if image.width * image.height > MAX_IMAGE_PIXELS:
+                raise ValueError("图片像素超过上限")
+            image.verify()
+    except (Image.DecompressionBombError, Image.DecompressionBombWarning, SyntaxError, OSError) as error:
+        raise ValueError("图片已损坏或尺寸过大") from error
 
 
 class _ImportImageTool:
     idempotent = True
-    name = "import_image"
     description = (
         "将本地图片（或 HTTP/HTTPS 图片链接）按原字节导入为会话图片附件，"
         "保留高清分辨率、透明 PNG 与动画 GIF，返回后可在正文用 `![说明](artifact://img-...)` 内联展示。"
@@ -87,11 +107,12 @@ class _ImportImageTool:
         if not isinstance(path, str) or not path.strip():
             return "path 必须是非空字符串"
         target = path.strip()
-        if target.startswith(("http://", "https://")):
-            return {"path": target}
+        if target.lower().startswith(("http://", "https://")):
+            scheme, rest = target.split(":", 1)
+            return {"path": f"{scheme.lower()}:{rest}"}
         with self._ctx.borrow(WORKING_DIRECTORY) as directories:
             if directories is not None:
-                session_id = None if source is None else source.messages[-1].session_id
+                session_id = source.messages[-1].session_id if source and source.messages else None
                 try:
                     resolved, _ = await directories.resolve_target(
                         session_id, target, legacy_base=str(self._ctx.runtime.workspace),
@@ -105,65 +126,61 @@ class _ImportImageTool:
         _ = key
         raw = cast(dict[str, Any], json_value(arguments))
         path = str(raw["path"])
-        importer = self._ctx.require(ARTIFACT_IMPORT)
-        if path.startswith(("http://", "https://")):
-            try:
-                ref = await importer.import_source(path, AttachmentKind.IMAGE)
-            except (OSError, ValueError, RuntimeError) as error:
-                return Result("error", (ContentPart("text", f"导入图片失败：{error}"),))
-            label = ref.filename or "image"
-            return Result(
-                "success",
-                (
-                    ContentPart("text", f"[已导入图片 {label}（{ref.size_bytes} 字节），可在正文用 artifact:// 句柄内联展示]"),
-                    ContentPart("artifact_ref", ref.artifact_id),
-                ),
-            )
+        try:
+            remote = path.startswith(("http://", "https://"))
+            if remote:
+                ref = await self._ctx.require(ARTIFACT_IMPORT).import_source(path, AttachmentKind.IMAGE)
+            else:
+                ref = await self._import_local(path)
+            # 远程服务可能以 200 返回错误页；账本会将签名不符的内容降级为普通文件。
+            _check_size(ref.size_bytes)
+            if ref.kind is not AttachmentKind.IMAGE or ref.media_type not in _IMAGE_TYPES:
+                raise ValueError("仅支持 PNG/JPEG/WebP/GIF 图片")
+            if remote:
+                lease = await self._ctx.require(ARTIFACT_READ).acquire(ref)
+                try:
+                    image_bytes = await lease.read_bytes(max_bytes=MAX_IMAGE_FILE_BYTES)
+                    await run_file_io(lambda: _verify_image(BytesIO(image_bytes)))
+                finally:
+                    await lease.aclose()
+        except (OSError, ValueError, RuntimeError) as error:
+            return Result("error", (ContentPart("text", f"导入图片失败：{error}"),))
+        label = ref.filename or "图片"
+        return Result("success", (
+            ContentPart("text", f"[已导入原图 {label}（{ref.size_bytes} 字节，{ref.media_type}），可用本轮图片句柄内联展示]"),
+            ContentPart("artifact_ref", ref.artifact_id),
+        ))
 
+    async def _import_local(self, path: str) -> AttachmentRef:
         async with self._ctx.require(FILES).bytes() as reader:
             chunk = await reader.read(path)
             if isinstance(chunk, FileError):
-                return Result("error", (ContentPart("text", chunk.text),))
-            if chunk.size <= 0:
-                return Result("error", (ContentPart("text", "图片文件为空"),))
-            if chunk.size > MAX_IMAGE_FILE_BYTES:
-                return Result(
-                    "error",
-                    (ContentPart("text", f"图片超过单张上限（{chunk.size} > {MAX_IMAGE_FILE_BYTES} 字节）"),),
-                )
-            mime = _detect_image_mime(chunk.data[:16])
-            if mime is None:
-                return Result(
-                    "error",
-                    (ContentPart("text", f"文件 {chunk.filename} 不是受支持的图片格式（仅支持 PNG/JPEG/WebP/GIF）"),),
-                )
+                raise ValueError(chunk.text)
+            size, version, filename = chunk.size, chunk.version, chunk.filename
+            _check_size(size)
+            if not filename or Path(filename).name != filename or filename in {".", ".."} or "\\" in filename:
+                raise ValueError("图片文件名无效")
+            if _detect_image_mime(chunk.data[:16]) is None:
+                raise ValueError("仅支持 PNG/JPEG/WebP/GIF 图片")
             with TemporaryDirectory(prefix="akashic-inline-image-") as folder:
-                target = Path(folder) / chunk.filename
-                version_id, size = chunk.version, chunk.size
+                target = Path(folder) / filename
                 offset = 0
-                with target.open("wb") as output:
+                with target.open("xb") as output:
                     while True:
-                        if chunk.version != version_id or chunk.size != size or len(chunk.data) > size - offset:
-                            return Result("error", (ContentPart("text", "读取图片期间文件已变化，请重试"),))
+                        if (chunk.version != version or chunk.size != size or chunk.filename != filename
+                                or len(chunk.data) > size - offset):
+                            raise ValueError("读取图片期间文件已变化，请重试")
+                        if not chunk.data:
+                            raise ValueError("图片读取不完整")
                         data = chunk.data
-                        await run_file_io(lambda data=data: output.write(data))
-                        offset += len(data)
-                        if offset >= size or not data:
+                        offset += await run_file_io(lambda data=data: output.write(data))
+                        if offset == size:
                             break
-                        next_chunk = await reader.read(path, offset=offset, version=version_id)
-                        if isinstance(next_chunk, FileError):
-                            return Result("error", (ContentPart("text", next_chunk.text),))
-                        chunk = next_chunk
-                if offset != size:
-                    return Result("error", (ContentPart("text", "图片读取不完整"),))
-                ref = await importer.import_source(str(target), AttachmentKind.IMAGE)
-        return Result(
-            "success",
-            (
-                ContentPart("text", f"[已导入原图 {chunk.filename}（{ref.size_bytes} 字节，{mime}），可在正文用 artifact:// 句柄内联展示]"),
-                ContentPart("artifact_ref", ref.artifact_id),
-            ),
-        )
+                        chunk = await reader.read(path, offset=offset, version=version)
+                        if isinstance(chunk, FileError):
+                            raise ValueError(chunk.text)
+                await run_file_io(lambda: _verify_image(target))
+                return await self._ctx.require(ARTIFACT_IMPORT).import_source(str(target), AttachmentKind.IMAGE)
 
     async def query(self, key: str) -> Result | None:
         _ = key
@@ -184,6 +201,11 @@ async def _decode_inline_media(
     spans: list[dict[str, object]] = []
     display_artifacts: list[dict[str, str]] = []
     for match in matches:
+        start = match.start()
+        while start and source.text[start - 1] == "\\":
+            start -= 1
+        if (match.start() - start) % 2:
+            continue
         alt = match.group(1).strip()
         handle = match.group(2)
         artifact_id = resolved.get(handle)
@@ -213,13 +235,18 @@ async def _decode_inline_media(
 async def apply(ctx: Context) -> None:
     catalog = ctx.require(MESSAGE_CATALOG)
 
-    async def prepare_materials(snapshot: tuple[Message, ...], _source: str) -> dict[str, object]:
+    async def prepare_materials(snapshot: tuple[Message, ...], source: str) -> dict[str, object]:
         if not snapshot:
             return {}
         session_id = snapshot[-1].session_id
+        hidden = hidden_indexes(snapshot, source)
+        rejected = rejected_segments(snapshot)
         candidate_messages = tuple(
-            msg for msg in snapshot
-            if isinstance(msg.body, (ToolResult, Input))
+            msg for index, msg in enumerate(snapshot)
+            if index not in hidden and msg.session_id == session_id
+            and isinstance(msg.body, (ToolResult, Input))
+            and msg.message_id not in rejected
+            and (not isinstance(msg.body, ToolResult) or msg.body.call_ref.message_id not in rejected)
             and any(isinstance(part, ContentPart) and part.kind == "artifact_ref" for part in msg.body.parts)
         )
         if not candidate_messages:
@@ -246,6 +273,7 @@ async def apply(ctx: Context) -> None:
                 handle = f"img-{msg.seq}-{part_index}"
                 references.append({"ref": handle, "resolved_ref": art_id})
                 label = ref.filename or "图片"
+                _ = latest_by_artifact.pop(art_id, None)
                 latest_by_artifact[art_id] = (handle, label)
 
         if not references:
@@ -287,6 +315,7 @@ async def apply(ctx: Context) -> None:
     _ = await tools.register(
         ctx,
         name="import_image",
+        idempotent=_ImportImageTool.idempotent,
         description=_ImportImageTool.description,
         parameters=_ImportImageTool.parameters,
         open=open_import_image,

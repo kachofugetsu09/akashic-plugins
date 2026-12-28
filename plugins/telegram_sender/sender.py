@@ -23,7 +23,9 @@ from plugins.channels.contract import (
 from plugins.ledger.contract import (
     ArtifactRead,
     ContentPart,
-    Control, Output,
+    Control,
+    Output,
+    has_partial_text,
     Input,
     Message,
     MessageCatalog,
@@ -290,17 +292,18 @@ async def read_content(
         if isinstance(part, ContentPart) and part.kind == "artifact_ref"
     }
     if (
-        needed_ids - refs.keys()
+        isinstance(message.body, Output) and message.body.finish == "complete"
+        and needed_ids - refs.keys()
         and hasattr(reader, "latest_input_seq")
         and hasattr(reader, "scan")
         and hasattr(reader, "attachments_for")
     ):
         latest_input = reader.latest_input_seq(message.source, through_seq=message.seq)
         prior_ids = reader.scan(
-            lambda rows: tuple(row.message_id for row in rows if isinstance(row.body, Output)),
+            lambda rows: tuple(row.message_id for row in rows if has_partial_text(row.body)),
             source=message.source,
             after_seq=-1 if latest_input is None else latest_input,
-            through_seq=message.seq,
+            through_seq=message.seq - 1,
         )
         if prior_ids:
             for ref in reader.attachments_for(prior_ids):

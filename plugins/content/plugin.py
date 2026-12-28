@@ -219,8 +219,10 @@ class _ContentView:
         self, text: str, references: Sequence[ReferenceData] = ()
     ) -> tuple[tuple[ContentPart, ...], Mapping[str, object]]:
         self._check_active()
+        # 仅服务自身提供的内置标记固定写入 metadata.content；外部协议仍按真实注册身份隔离。
         protocols = tuple(
-            (ctx.require_runtime_identity(CONTENT, self._content).plugin_id, protocol)
+            (name if ctx is self._content._ctx and protocol.decode is _decode_reply_presentation
+             else ctx.require_runtime_identity(CONTENT, self._content).plugin_id, protocol)
             for ctx, protocol in self._protocols
         )
         parts, metadata = await _decode_text(text, protocols, references)
@@ -353,7 +355,7 @@ class Content:
                     view.close()
 
 
-_PARTIAL_ANSWER_LINE = re.compile(r"(?m)^[ \t]*<partial_answer>[ \t]*(?:\r?\n)?")
+_PARTIAL_ANSWER_LINE = re.compile(r"\A {0,3}<partial_answer>[ \t]*(?:\r?\n|\Z)")
 _PARTIAL_ANSWER_PROMPT = (
     "在长任务或多步骤执行过程中，若某一段阶段性结论或图文讲解已经完整、"
     "希望立刻作为正式正文展示给用户（结束后不被收进过程折叠区）并继续调用后续工具，"

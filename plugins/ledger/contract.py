@@ -1259,7 +1259,9 @@ def has_partial_text(body: Body) -> bool:
     if not isinstance(facts, Mapping) or facts.get("generation_rejection") != "length":
         return False
     text = _body_text(body)
-    return bool(text.strip()) and _LENGTH_REJECTION_HINT.fullmatch(text) is None
+    return _LENGTH_REJECTION_HINT.fullmatch(text) is None and (
+        bool(text.strip()) or any(isinstance(part, ContentPart) and part.kind == "artifact_ref" for part in body.parts)
+    )
 
 
 def _body_text(body: Output) -> str:
@@ -1291,9 +1293,9 @@ def with_truncated_head(reader: MessageReader, message: Message) -> Message:
                         continue
                     if part.kind == "text":
                         text_val = cast(str, part.value)
-                        if parts and parts[-1].kind == "text":
+                        if first_visible and parts and parts[-1].kind == "text":
                             prev = cast(str, parts[-1].value)
-                            prefix = prev + ("\n\n" if gap and first_visible and prev else "")
+                            prefix = prev + ("\n\n" if gap and prev else "")
                             parts[-1] = ContentPart("text", _join_segment(prefix, text_val))
                         else:
                             parts.append(ContentPart("text", text_val))
@@ -1315,27 +1317,17 @@ def with_truncated_head(reader: MessageReader, message: Message) -> Message:
     )
     if not head_parts:
         return message
-    if (
-        head_parts[-1].kind == "text"
-        and len(body.parts) > 0
-        and isinstance(body.parts[0], ContentPart)
-        and body.parts[0].kind == "text"
-    ):
-        prev = cast(str, head_parts[-1].value)
-        prefix = prev + ("\n\n" if trailing_gap and prev else "")
-        tail = cast(str, body.parts[0].value)
-        joined = ContentPart("text", _join_segment(prefix, tail))
-        return replace(message, body=replace(body, parts=(*head_parts[:-1], joined, *body.parts[1:])))
-    if len(head_parts) == 1 and head_parts[0].kind == "text":
-        head_str = cast(str, head_parts[0].value)
-        head_with_gap = head_str + ("\n\n" if trailing_gap and head_str else "")
-        index = next((i for i, part in enumerate(body.parts)
-                      if isinstance(part, ContentPart) and part.kind == "text"), None)
-        if index is None:
-            return replace(message, body=replace(body, parts=(ContentPart("text", head_with_gap.rstrip()), *body.parts)))
-        tail = cast(str, cast(ContentPart, body.parts[index]).value)
-        joined = ContentPart("text", _join_segment(head_with_gap, tail))
-        return replace(message, body=replace(body, parts=(*body.parts[:index], joined, *body.parts[index + 1:])))
+    # 仅合并断点两侧相邻的正文，不能越过图片去找下一段文字。
+    index = next((i for i, part in enumerate(body.parts)
+                  if isinstance(part, ContentPart) and part.kind in {"text", "artifact_ref"}), None)
+    if head_parts[-1].kind == "text" and index is not None:
+        first = cast(ContentPart, body.parts[index])
+        if first.kind == "text":
+            prev = cast(str, head_parts[-1].value)
+            prefix = prev + ("\n\n" if trailing_gap and prev else "")
+            joined = ContentPart("text", _join_segment(prefix, cast(str, first.value)))
+            parts = (*body.parts[:index], *head_parts[:-1], joined, *body.parts[index + 1:])
+            return replace(message, body=replace(body, parts=parts))
     return replace(message, body=replace(body, parts=(*head_parts, *body.parts)))
 
 

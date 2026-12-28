@@ -201,3 +201,56 @@ def test_detect_image_mime() -> None:
     assert _detect_image_mime(b"RIFF\x00\x00\x00\x00WEBP") == "image/webp"
     assert _detect_image_mime(b"GIF89a" + b"\x00" * 8) == "image/gif"
     assert _detect_image_mime(b"not-an-image") is None
+
+
+@pytest.mark.parametrize("image_only", [True, False])
+def test_truncated_head_before_leading_image(image_only):
+    head = ContentPart("artifact_ref", "art-1") if image_only else ContentPart("text", "前文")
+    first = _msg("m1", 1, Output((head, ContentPart("model.facts", {"generation_rejection": "length"})), "continue"),
+                 metadata={"content": {"reply_presentation": {"phase": "partial_answer"}}})
+    tail = (ContentPart("artifact_ref", "art-2"), ContentPart("text", "后文"))
+    final = _msg("m2", 2, Output(tail, "complete"))
+
+    class Reader:
+        def latest_input_seq(self, *args, **kwargs):
+            return 0
+
+        def scan(self, collect, **kwargs):
+            return collect([first])
+
+    assert with_truncated_head(Reader(), final).body.parts == (head, *tail)
+    assert not is_published_output(first)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", ["示例\n<partial_answer>\n正文", "<partial_answer>同一行", "    <partial_answer>\n"])
+async def test_marker_requires_first_standalone_line(text):
+    assert await _decode_reply_presentation(TextSource(text, _literal_ranges(text)), ()) == ((), {})
+
+
+def test_akasha_image_only_ending_uses_last_published_prose():
+    from plugins.akasha.projection import Sample, dialogue_turn
+
+    user = _msg("user", 0, Input((ContentPart("text", "问题"),)), author="user")
+    partial = _msg("partial", 1, Output((ContentPart("text", "正式讲解"),), "continue"),
+                   metadata={"content": {"reply_presentation": {"phase": "partial_answer"}}})
+    work = _msg("work", 2, Output((ContentPart("text", "过程说明"),), "continue"))
+    final = _msg("final", 3, Output((ContentPart("artifact_ref", "img"),), "complete"))
+    sample = Sample(final, (user, partial, work, final), ())
+
+    class Vectors:
+        def read(self, message, **kwargs):
+            assert message in (user, partial)
+            return (1.0, 0.0)
+
+    turn = dialogue_turn(sample, node_id=0, previous=None, embeddings=Vectors(), embedding_model="test",
+                         dimension=2, text=lambda m: "".join(p.value for p in m.body.parts if p.kind == "text"),
+                         terms=lambda _: {})
+    assert turn.assistant_text == "正式讲解"
+    assert turn.assistant_message_id == final.message_id
+
+
+@pytest.mark.asyncio
+async def test_inline_examples_are_literal():
+    text = "\\![示例](artifact://img-1-1)\n\n> ![引用](artifact://img-1-1)\n\n`![代码](artifact://img-1-1)`"
+    assert await _decode_inline_media(TextSource(text, _literal_ranges(text)), (Reference("img-1-1", "a"),)) == ((), {})
