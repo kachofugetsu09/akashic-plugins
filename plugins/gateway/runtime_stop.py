@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import aclosing
+
 from pydantic import BaseModel, ConfigDict, Field
 
 from .protocol.models import StrictModel
 from plugins.ledger.contract import MESSAGE_CATALOG, OWNER_STATE, OwnerTransaction
-from plugins.ledger.contract import CallRef, Input, Message, MessageReader, Output, ToolCall, ToolResult, is_user_input, json_value
+from plugins.ledger.contract import CallRef, Control, Input, Message, MessageReader, Output, ToolCall, ToolResult, is_user_input, json_value
 from plugins.delivery.contract import (
     FINAL_OUTPUT_DELIVERY,
     FinalOutputDelivery,
@@ -71,6 +73,28 @@ async def _reserve_deploy(ctx: Context, reader: MessageReader, call: Message, re
         await store.transact_async(reserve)
 
 
+def _check_open_turn(messages: tuple[Message, ...], call: Message) -> None:
+    """失败和暂停保留可续接的 Turn，但本次部署不能占着准入等待重试。"""
+    boundary = call.seq
+    stopped: Control | None = None
+    for message in messages:
+        if message.seq <= call.seq or message.source != call.source:
+            continue
+        body = message.body
+        if isinstance(body, Input):
+            boundary = message.seq
+            stopped = None
+        elif isinstance(body, Control):
+            if body.action in {"failure", "pause"} and body.through_seq >= boundary:
+                if stopped is None or body.through_seq >= stopped.through_seq:
+                    stopped = body
+            elif body.action == "resume" and stopped is not None and body.through_seq >= stopped.through_seq:
+                stopped = None
+    if stopped is not None:
+        reason = "失败" if stopped.action == "failure" else "暂停"
+        raise RuntimeError(f"发起部署的回合已{reason}，本次部署已取消")
+
+
 async def prepare_stop(ctx: Context, params: StopParams) -> dict[str, object]:
     """固定原 boot/Root，等待真实结束；失败时恢复尚未开始关闭的准入。"""
     gate = ctx.require(RESTART_GATE)
@@ -113,9 +137,9 @@ async def prepare_stop(ctx: Context, params: StopParams) -> dict[str, object]:
     gate.check_open()
     gate.prepare_stop(params.request_id)
     async def wait_completed(projection: TurnProjection, delivery: FinalOutputDelivery) -> dict[str, object]:
-        async with asyncio.timeout(params.timeout_s):
-            # 1. follow 包含当前快照，不需要下一条消息来唤醒已完成的回合。
-            async for _ in reader.follow():
+        async with asyncio.timeout(params.timeout_s), aclosing(reader.follow_heads()) as heads:
+            # 1. 先检查存量快照，之后按提交唤醒，不为每条历史消息重复投影。
+            async for _ in heads:
                 messages = await reader.read_async(lambda snapshot: snapshot.snapshot())
                 turn = next(
                     (
@@ -125,7 +149,10 @@ async def prepare_stop(ctx: Context, params: StopParams) -> dict[str, object]:
                     ),
                     None,
                 )
-                if turn is None or turn.status == "open":
+                if turn is None:
+                    continue
+                if turn.status == "open":
+                    _check_open_turn(messages, call)
                     continue
                 if turn.status != "complete" or turn.ending_message_id is None:
                     raise RuntimeError("发起部署的回合未正常完成")
