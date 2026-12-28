@@ -294,6 +294,8 @@ class HerdrTool:
             data: dict[str, Any] = await self._run(a, session)
         except HerdrError as exc:
             data = {"ok": False, "error": str(exc), "code": exc.code}
+            if exc.code == "startup_timeout":
+                data.update(queued_prompt_sent=False, watching=False)
         except Exception as exc:  # noqa: BLE001 - map provider failures to a tool result
             data = {"ok": False, "error": str(exc) or type(exc).__name__}
         text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
@@ -622,7 +624,7 @@ class HerdrTool:
                         await register(p, answering=True)
                         await svc.send_keys(machine, a.pane_id, a.keys)
                     else:
-                        await svc.answer_blocked(
+                        answer = await svc.answer_blocked(
                             machine,
                             a.pane_id,
                             option=a.option,
@@ -632,6 +634,10 @@ class HerdrTool:
                             expected_fingerprint=a.expected_fingerprint,
                             before_answer=await prepare_watch(p, answering=True),
                         )
+                        receipt.update(answer)
+                        if answer.get("queued_prompt_sent") is False and watch:
+                            svc.watches.cancel(watch)
+                            receipt.update(watching=False, watch_id=None, job_id=None)
         except (Exception, asyncio.CancelledError):
             if watch:
                 svc.watches.cancel(watch)

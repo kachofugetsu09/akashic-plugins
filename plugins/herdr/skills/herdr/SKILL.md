@@ -16,7 +16,7 @@ description: 与本机或 SSH 远端的外部编码 Agent（Codex/Astra、Agy、
 - 用户点名 `@herdr:…` 时，凡是需要 `pane_id` 的工具都可直接接收完整提及，可省略机器。提及只定位收件人，具体动作以用户要求为准。过期时重新核对，不按相同标题猜测替代者。
 - `herdr_list` 和 `herdr_read` 返回的 `watch_id` 属于本会话。用 `herdr_follow(pane_id="…", stop_watch_id="…")` 只取消自己的通知，离线时也可操作。
 - 用 `herdr_read` 收取最新对话。传上次的 `next_offset` 增量读取。没有转写时用 `mode="screen"` 查看终端尾部。
-- 遇到 `blocked` 或 `blocked_on_start`，先看 `approval` 的问题、选项和危险标记。确认授权后用 `herdr_answer(option=…, expected_fingerprint=…)`，自定义选项可附 `text`。指纹变化时重新读取。启动审批通过后会发送排队的首条指令，无需重发。
+- 遇到 `blocked` 或 `blocked_on_start`，先看 `approval` 的问题、选项和危险标记。确认授权后用 `herdr_answer(option=…, expected_fingerprint=…)`，自定义选项可附 `text`。指纹变化时重新读取。启动审批后检查 `queued_prompt_sent`。为 `true` 时无需重发。为 `false` 且仍需审批时，首条指令留在队列里，核对下一题后继续回答。若返回 `startup_timeout`，首条指令未发出且已撤销排队，先用 `herdr_read` 确认现场，等 Agent 就绪后用 `herdr_send` 派发，不要空等回调。
 - 多选题用 `herdr_answer(options=[1, 3], expected_fingerprint=…)` 提交最后希望勾选的所有普通编号。Agy 有 Write-in 时可同时带 `text`，仅需自填时用 `options=[]` 清除原有勾选。不要把自填行当成复选框。跨页问题每页重新读题和指纹。
 
 ## 等待结果
