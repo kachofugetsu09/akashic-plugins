@@ -50,6 +50,7 @@ from .blocked import (
 )
 from .client import LocalHerdrClient
 from .codex_model import _EFFORT, switch_model
+from .delivery import BusyMode, WorkingDelivery
 from .machines import MachineRegistry, default_local_machine
 from .mcp_bridge import (
     MANAGED_SKILL_MARKER,
@@ -1613,9 +1614,10 @@ class HerdrService:
             raise HerdrError("model_switch_unavailable", f"运行器 {runner or '未知'} 暂不支持在线切换模型")
 
     async def delegate_prompt(
-        self, pane: dict[str, Any], text: str, before_send: Callable[[dict[str, Any]], Awaitable[None]],
+        self, pane: dict[str, Any], text: str, prepare: Callable[[dict[str, Any]], Awaitable[Callable[[], None] | None]],
+        *, when_busy: BusyMode = "reject",
     ) -> dict[str, Any]:
-        """模型派发新任务时先检查现场，禁止给工作中的 Agent 排队或向普通 shell 粘贴。"""
+        """在同一窗格锁内核对收件人、挂载监听并投递，运行中必须显式指定模式。"""
         machine, pid = pane["machine_id"], pane["pane_id"]
         async with self._pane_locks.setdefault(f"{machine}/{pid}", asyncio.Lock()):
             # 等锁期间现场可能已经变化。新监听只能在这次确认之后替换旧监听。
@@ -1627,16 +1629,31 @@ class HerdrService:
                 raise HerdrError("no_agent", "目标窗格没有运行中的 Agent，未发送")
             if any(current[k] != pane[k] for k in ("terminal_id", "agent", "agent_name")):
                 raise HerdrError("pane_changed", "窗格已变化，未发送。请用 herdr_list 重新确认")
-            if current["agent_status"] == "working":
-                raise HerdrError("agent_busy", "Agent 正在工作，未发送。用 herdr_follow 等待这轮结束")
-            if current["agent_status"] not in ("idle", "done") or current["launch_pending"]:
-                raise HerdrError("not_ready", "Agent 尚未就绪，未发送。请用 herdr_read 查看现场")
+            if current["agent_status"] == "blocked":
+                raise HerdrError("agent_blocked", "请先用 herdr_answer 处理审批，未发送")
+            if current["launch_pending"] or current["id"] in self._queued_prompts:
+                raise HerdrError("not_ready", "Agent 仍在启动或等待首条指令，未发送")
             client = self._client_for(machine)
+            if current["agent_status"] == "working":
+                if when_busy == "reject":
+                    raise HerdrError("agent_busy", "Agent 正在工作，未发送。用 herdr_follow 等待，或明确指定 when_busy")
+                sender = WorkingDelivery(client, current)
+                result = await sender.send(text, when_busy, await prepare(current))
+                await self.refresh_machine(machine)
+                return {**current, **result}
+            if pane["agent_status"] == "working":
+                raise HerdrError("turn_changed", "等待发送时当前任务已结束，未派发新任务，请先核对结果")
+            if current["agent_status"] not in ("idle", "done"):
+                raise HerdrError("not_ready", "Agent 尚未就绪，未发送。请用 herdr_read 查看现场")
+            register = await prepare(current)
             visible = await client.call("pane.read", {"pane_id": pid, "source": "visible", "format": "ansi"}, timeout=4.0)
             screen = str(visible["read"]["text"])
+            if is_startup_waiting_screen(screen):
+                raise HerdrError("not_ready", "Agent 仍在启动，未发送")
             if not has_empty_composer(current["agent"], screen):
                 raise HerdrError("input_in_use", "无法确认输入框为空，已保留草稿。请用 herdr_read(mode='screen') 查看")
-            await before_send(current)
+            if register:
+                register()
             # 由 Herdr 自己确认提交后的第一次状态变化。超时也不能盲目重发或回退到终端按键。
             params: dict[str, Any] = {
                 "target": pid, "text": text,
@@ -1649,7 +1666,7 @@ class HerdrService:
                     raise
                 raise HerdrError(exc.code, "提交后未确认开始，请先用 herdr_read 检查，避免重复派发") from exc
             _ = await self.refresh_machine(machine)
-            return current
+            return {**current, "delivery": "direct"}
 
     async def send_prompt(
         self,

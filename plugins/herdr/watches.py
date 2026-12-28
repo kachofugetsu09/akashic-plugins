@@ -263,6 +263,19 @@ class WatchManager:
             None,
         )
 
+    def continuing(self, session: str, pane: dict[str, Any], done_file: str) -> AgentWatch | None:
+        """给当前任务补充消息时复用原监听，包括起点、稳定时间和完成文件基线。"""
+        watch = self.active(pane["machine_id"], pane["pane_id"], session_id=session)
+        if watch:
+            if (
+                (watch.baseline_terminal_id and watch.baseline_terminal_id != pane["terminal_id"])
+                or (watch.agent_name and watch.agent_name != pane["agent_name"]) or watch.agent != pane["agent"]
+            ):
+                raise ValueError("目标已变化，请先核对原监听和窗格")
+            if done_file and done_file != watch.done_file:
+                raise ValueError("已有监听的 done_file 不同，未发送。省略 done_file 可沿用原监听")
+        return watch
+
     def start(
         self,
         session_id: str,
