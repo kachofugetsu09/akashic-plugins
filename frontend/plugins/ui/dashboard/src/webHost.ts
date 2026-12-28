@@ -101,6 +101,10 @@ export class WebHostUnauthorizedError extends Error {
   }
 }
 
+class WebCatalogStaleError extends Error {
+  override name = "WebCatalogStaleError";
+}
+
 export function loginRedirectUrl(): string {
   const current = `${window.location.pathname}${window.location.search}${window.location.hash}` || "/";
   return `/_auth/login?next=${encodeURIComponent(current)}`;
@@ -130,6 +134,7 @@ class BrowserCatalogSession implements WebHostSession {
     public bootstrap: WebUiBootstrap,
     private readonly navigation: WebNavigation,
     private readonly branding: BrandingStore,
+    private readonly onStaleResponse: () => void,
   ) {
     this.mounts.set("web.root.v1", {
       id: "web.root.v1",
@@ -490,7 +495,10 @@ class BrowserCatalogSession implements WebHostSession {
     headers.set("X-Akasic-CSRF", "1");
     const response = await fetch(`${url.pathname}${url.search}`, {...init, headers});
     if (!this.closed && response.headers.get("X-Akashic-Web-Stale") === "1") {
-      this.markStale();
+      if (!this.staleCatalog) {
+        this.markStale();
+        this.onStaleResponse();
+      }
       if (readOnly) return this.readCurrent(owner, path, init);
     }
     return response;
@@ -505,7 +513,7 @@ class BrowserCatalogSession implements WebHostSession {
     const next = parseBootstrap(await response.json());
     const module = next.modules.find(item => item.pluginId === owner.module.pluginId);
     if (!module || module.moduleSha256 !== owner.module.moduleSha256 || module.contractSha256 !== owner.module.contractSha256) {
-      throw new Error("此设置界面已撤回或更换，请重新打开当前设置");
+      throw new WebCatalogStaleError("此设置界面已撤回或更换，请重新打开当前设置");
     }
     this.requireOpen();
     if (owner.disposed) throw new Error("设置界面已关闭");
@@ -537,7 +545,7 @@ class BrowserCatalogSession implements WebHostSession {
   private dashboardUrl(owner: ModuleActivation, path: string): URL {
     if (this.closed) throw new Error("web catalog session is closed");
     if (owner.disposed) throw new Error("web module is disposed");
-    if (this.staleCatalog) throw new Error("界面刚更新过，这个操作没有发出。请刷新页面后再试。");
+    if (this.staleCatalog) throw new WebCatalogStaleError("界面刚更新过，这个操作没有发出。请刷新页面后再试。");
     const url = new URL(path, window.location.origin);
     if (url.origin !== window.location.origin || !url.pathname.startsWith("/api/dashboard/")) {
       throw new Error("web modules may only call their own dashboard API");
@@ -861,7 +869,10 @@ export async function startWebHost(host: HTMLElement): Promise<WebHostSession> {
     }
     try { sessionStorage.removeItem("akashic.web-host.protocol-reload"); } catch { /* ignore */ }
     if (applyBranding) branding.set(bootstrap.assistantName);
-    const next = new BrowserCatalogSession(bootstrap, navigation, branding);
+    const next = new BrowserCatalogSession(bootstrap, navigation, branding, () => {
+      // 仅当前目录的首次过期响应触发核对，换代仍由导航守卫决定。
+      if (session === next) void check(true);
+    });
     try {
       await next.activateModules(cached, applyBranding ? undefined : session);
       rememberCatalogDigests(next.bootstrap);

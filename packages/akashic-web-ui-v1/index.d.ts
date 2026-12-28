@@ -245,8 +245,17 @@ export interface WebHostContextV1 {
     resource<T>(key: string, load: (signal: AbortSignal) => Promise<T>, options?: WebResourceOptions): WebResource<T>;
   };
   readonly http: {
+    /**
+     * X-Akashic-Web-Stale: 1 means the request was rejected. Only GET may be retried
+     * against a new catalog (X-Akashic-Web-Rebound: 1), with unchanged code and contract.
+     * This does not rebind writes or sockets. A withdrawn or changed module, or a write
+     * blocked by a stale catalog, rejects with error.name === "WebCatalogStaleError".
+     */
     request(path: string, init?: RequestInit): Promise<Response>;
-    /** Build one exact-generation WebSocket URL for this module's dashboard route. */
+    /**
+     * Build an exact-generation URL. Handle both headers above before connecting and catch
+     * synchronous WebCatalogStaleError even after a successful read (catalog change race).
+     */
     webSocketUrl(path: string): string;
   };
   readonly ui: {

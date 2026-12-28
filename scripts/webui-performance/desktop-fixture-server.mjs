@@ -52,6 +52,11 @@ export async function startDesktopFixtureServer(root, { port = 0, historyCount =
       response.writeHead(204).end();
       return;
     }
+    // Dashboard 启动 3 秒后读取版本，离开时上报本页诊断。
+    if (url.pathname === "/api/client/diagnostics") {
+      if (request.method === "GET") return sendJson(response, { release: "fixture" });
+      if (request.method === "POST") return response.writeHead(204).end();
+    }
     if (request.method === "POST" && url.pathname === "/__fixture/reset") {
       receivedFrames.length = 0;
       receivedRequests.length = 0;

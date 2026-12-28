@@ -78,6 +78,95 @@ async function verifyHerdrImages(browser, origin) {
   await page.close();
 }
 
+/** 守卫保留草稿时，GET 能重绑，写操作和事件连接仍须等待新目录。 */
+async function verifyComputerCatalog(browser, origin) {
+  const computer = descriptor("computer@release", readFileSync("plugins/computer/web_module.js", "utf8"),
+    ["conversation.tools.v2"], readFileSync("plugins/computer/web_module.css", "utf8"));
+  const editor = descriptor("editor", `
+    export function activate(ctx) {
+      window.originalHttp ??= ctx.http;
+      return ctx.navigation.guard(request => {
+        if (request.reason === "catalog" && document.querySelector(".akashic-chat textarea")?.value) {
+          request.hold({ resume: true });
+          window.resumeSwap ??= request.go;
+          window.held = true;
+        }
+      });
+    }`);
+  const modules = [...webUi.bootstrap.modules, editor];
+  for (const scenario of ["rebound", "race", "withdrawn"]) {
+    publish([...modules, computer]);
+    const original = webUi.bootstrap.catalogId;
+    const page = await browser.newPage({ reducedMotion: "reduce" });
+    page.setDefaultTimeout(8000);
+    const errors = [], reads = [], sockets = [];
+    page.on("pageerror", error => errors.push(error.message));
+    const first = Promise.withResolvers();
+    await page.route("**/api/dashboard/computer/activity", async route => {
+      const headers = route.request().headers();
+      reads.push([headers["x-akashic-web-catalog"], headers["x-akashic-web-generation"]]);
+      return route.fulfill(reads.length === 1 ? await first.promise : { json: {} });
+    });
+    await page.routeWebSocket("**/api/dashboard/computer/events?*", socket => {
+      sockets.push(new URL(socket.url()).searchParams);
+      socket.send(JSON.stringify({ type: "state", noticeId: 1, active: false, busy: false, turns: [],
+        browser: { state: "starting", error: "" }, targets: [], control: false }));
+    });
+    await page.goto(origin);
+    const draft = page.locator(".akashic-chat textarea").first();
+    await draft.fill("未提交的编辑");
+    await page.getByRole("button", { name: /工作台/ }).first().click();
+    await page.locator(".conversation-tools-launch-tool").filter({ hasText: "浏览器" }).click();
+    const panel = page.locator(".computer-view");
+    await panel.waitFor();
+    publish(scenario === "withdrawn" ? modules : [...modules, { ...computer, generationId: "next" }]);
+    const current = webUi.bootstrap.catalogId;
+    if (scenario === "race") {
+      // 在途 GET 返回正常，但 focus 核对已经使同步 URL 失效。
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      await page.waitForFunction(() => window.held);
+      first.resolve({ json: {} });
+    } else {
+      first.resolve({ status: 409, headers: { "X-Akashic-Web-Stale": "1" } });
+    }
+    const reload = panel.getByRole("button", { name: "刷新页面" });
+    await reload.waitFor();
+    await page.waitForFunction(() => window.held);
+    // 编辑器仍可读回执；重绑不能把成功的 GET 标成失败，也不能给原页面发放新代连接。
+    const headers = await page.evaluate(async () => {
+      const response = await window.originalHttp.request("/api/dashboard/plugins/install");
+      return [response.status, response.headers.get("X-Akashic-Web-Rebound"), response.headers.get("X-Akashic-Web-Stale")];
+    });
+    assert.deepEqual(headers, [200, "1", null]);
+    await assert.rejects(page.evaluate(() => window.originalHttp.request("/api/dashboard/editor", { method: "POST" })),
+      /WebCatalogStaleError/);
+    await assert.rejects(page.evaluate(() => window.originalHttp.webSocketUrl("/api/dashboard/editor/events")),
+      /WebCatalogStaleError/);
+    await page.evaluate(() => { window.held = false; });
+    await reload.click();
+    assert.equal(await page.evaluate(() => window.held), true);
+    assert.equal(await draft.inputValue(), "未提交的编辑");
+    assert.equal(await page.locator("#root").getAttribute("data-akashic-catalog"), original);
+    const expected = [[original, computer.generationId]];
+    if (scenario === "rebound") expected.push([current, "next"]);
+    assert.deepEqual(reads, expected);
+    assert.equal(sockets.length, 0);
+    if (scenario === "rebound") {
+      await draft.fill("");
+      await page.evaluate(() => window.resumeSwap());
+      await panel.getByText("正在启动浏览器…").waitFor({ state: "attached" });
+      assert.equal(sockets.length, 1);
+      assert.deepEqual(Object.fromEntries(sockets[0]), {
+        __akashic_web_snapshot: webUi.bootstrap.snapshotId, __akashic_web_catalog: current,
+        __akashic_web_module: computer.pluginId, __akashic_web_generation: "next",
+      });
+    }
+    assert.deepEqual(errors, []);
+    await page.close();
+    console.log(`Computer 换代与导航守卫通过 (${scenario})`);
+  }
+}
+
 const webUi = createWebUiBootstrap(process.cwd());
 const probe = descriptor("probe", `
   export function activate(ctx) {
@@ -95,7 +184,6 @@ function publish(modules) {
   Object.assign(webUi.bootstrap, { hostProtocolVersion: 4, modules, catalogId });
   webUi.state.catalogId = catalogId;
 }
-publish([...base, themes]);
 const chat = resolve("static/chat");
 // 共享组件样式跨多个挂载点使用。只允许组件命名空间、公共 token 与宿主投影。
 postcss.parse(readFileSync(resolve(chat, "style.css"))).walkRules((rule) => {
@@ -107,6 +195,8 @@ postcss.parse(readFileSync(resolve(chat, "style.css"))).walkRules((rule) => {
 const server = await startDesktopFixtureServer(chat, { dashboardRoot: resolve("static/dashboard"), chatAppRoot: chat, webUi });
 const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
 try {
+  await verifyComputerCatalog(browser, server.origin);
+  publish([...base, themes]);
   await verifyHerdrImages(browser, server.origin);
   for (const width of [1440, 390]) {
     const page = await browser.newPage({ viewport: { width, height: 844 }, reducedMotion: "reduce" });
