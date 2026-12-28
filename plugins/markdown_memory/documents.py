@@ -167,12 +167,15 @@ class Workspace:
     scope: str | None
     # 重放时前提失效而跳过的操作；与"已应用"区分，写入 applied receipt。
     conflicts: list[str] = field(default_factory=lambda: [])
+    # (专题路径, 条目全文) → 提炼时已核实的用户 Input ID。改写与时间戳继承互相独立。
+    user_evidence: dict[tuple[str, str], str] = field(default_factory=dict)
 
     def folder(self) -> str | None:
         return next((name for name, key in self.folders.items() if key == self.scope), None)
 
     # 叠加操作；strict 校验模型给出的原始目标与前提，否则按已验证的 scope 重放并收敛（供 rebase 与崩溃恢复）。
-    def apply(self, ops: tuple[Op, ...], *, strict: bool) -> None:
+    def apply(self, ops: tuple[Op, ...], *, strict: bool, user_ids: frozenset[str] = frozenset()) -> None:
+        promoted: set[str] = set()
         for index, op in enumerate(ops):
             if op.op == "create_folder":
                 self._create_folder(op, strict)
@@ -183,6 +186,12 @@ class Workspace:
                 continue
             if strict and not writable(doc, self.folder()):
                 raise InvalidDraft(f"不可写入的路径: {op.doc}")
+            if doc == MEMORY and promoted.intersection(op.olds or (op.old,)):
+                if strict:
+                    raise InvalidDraft("不能在同批整理中改写刚上浮的用户条目")
+                self.conflicts.append(f"#{index} {op.op}: 不能改写刚上浮的用户条目")
+                continue
+            previous = self.texts.get(doc, "")
             if op.op == "create" and doc not in self.texts:
                 self.texts[doc] = topic_text(op.description, op.line)
             elif op.op in {"add", "create"}:
@@ -192,9 +201,24 @@ class Workspace:
             elif op.op == "demote":
                 self._demote(doc, op, strict, index)
             elif op.op == "promote":
+                if op.line != op.old or (doc, op.old) not in self.user_evidence:
+                    if strict:
+                        raise InvalidDraft("promote 只能逐字上浮有用户原话证据的主题条目")
+                    self.conflicts.append(f"#{index} promote {doc}: 缺少用户原话证据或改写了原文")
+                    continue
                 self._promote(doc, op, strict, index)
+                promoted.add(op.line)
             else:
                 self._replace(doc, op, strict, index)
+            if doc.startswith(f"{TOPICS}/") and self.texts.get(doc, "") != previous:
+                for old in op.olds or (op.old,):
+                    self.user_evidence.pop((doc, old), None)
+                # 仅真实写入的新条目能获得证据，冲突、去重和维护操作均不能借用。
+                if op.op in {"add", "create", "supersede"} and op.line not in previous.splitlines():
+                    for key in op.message_ids:
+                        if key in user_ids:
+                            self.user_evidence[doc, op.line] = key
+                            break
 
     def _replay_target(self, doc: str) -> str | None:
         # 校验时已确认三段路径只指向本 scope；重放按 scope 找实际文件夹，文件夹名只负责定位。
@@ -523,12 +547,13 @@ def terms(text: str) -> list[str]:
     return result
 
 
-def rank(query: str, docs: Mapping[str, str], *, k1: float = 1.2, b: float = 0.75) -> list[tuple[str, float]]:
+def rank[K: (str, int)](query: str, docs: Mapping[K, str], *,
+                        k1: float = 1.2, b: float = 0.75) -> list[tuple[K, float]]:
     bags = {doc: Counter(terms(text)) for doc, text in docs.items()}
     if not bags:
         return []
     average = sum(sum(bag.values()) for bag in bags.values()) / len(bags) or 1.0
-    scores: dict[str, float] = {}
+    scores: dict[K, float] = {}
     for term in set(terms(query)):
         hits = [doc for doc, bag in bags.items() if term in bag]
         idf = math.log(1 + (len(bags) - len(hits) + 0.5) / (len(hits) + 0.5))

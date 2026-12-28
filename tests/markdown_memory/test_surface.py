@@ -36,7 +36,7 @@ async def test_topic_changes_and_empty_receipts(tmp_path: Path) -> None:
                 return await view.prepare(log.reader("room").snapshot(), "conversation")
 
             first = await ask("u1")
-            (root / "topics/garden.md").write_text("- orchid care\n")
+            (root / "topics/garden.md").write_text("- ordinary note\n" * 400 + "- orchid care\n")
             assistant.append("a1", Output((ContentPart("text", "ok"),), "complete"))
             second = await ask("u2")
             assert first["system_prompt"] == second["system_prompt"]
@@ -64,3 +64,35 @@ def test_coverage_holes_keep_only_uncovered_outputs() -> None:
     )
     coverage = SummaryCoverage(through_seq=3, anchor="m3", count=3, holes=(1,))
     assert _committed_input_ids(messages, coverage, "m4") == {"m0"}
+
+
+def test_ranked_excerpts_and_fallback() -> None:
+    from plugins.markdown_memory.plugin import _surfaced_text
+
+    doc = "topics/notes.md"
+    tail = "- 部署前检查熔断阈值"
+    middle = "- Orchid repotting"
+    rows = ["- unrelated note"] * 400
+    rows[200] = middle
+    rows.append(tail)
+    texts = {doc: "---\ndescription: banana\n---\n" + "\n".join(rows)}
+    dates = {doc: {tail: "2026-12-25"}}
+
+    def excerpt(query: str, limit: int = 40) -> str:
+        text = _surfaced_text([doc], texts, {doc: 2}, limit, dates, query=query)
+        assert "2 天前更新" in text and "description" not in text
+        body, marker = text.split("更新）\n")[1].split("\n（已截断")
+        assert len(body) <= limit and "read_file" in marker
+        return body
+
+    assert tail + " （记录于 2026-12-25）" in excerpt("熔断阈值是什么")
+    assert middle in excerpt("ORCHID repotting")
+    assert excerpt("banana") == excerpt("") == "\n".join(rows)[:40]
+    both = excerpt("orchid 熔断阈值", 60)
+    assert both.index(middle) < both.index(tail)
+    texts[doc] = "- " + "x " * 500 + "needle" + " y" * 500
+    assert "needle" in excerpt("needle")
+    texts[doc] = "- short\n" + tail
+    short = _surfaced_text([doc], texts, {}, 100, dates, query="other")
+    assert short.endswith("- short\n" + tail + " （记录于 2026-12-25）")
+    assert "已截断" not in short
