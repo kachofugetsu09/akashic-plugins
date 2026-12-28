@@ -338,6 +338,7 @@ async def test_send(fleet: Fleet) -> None:
     ready = {"read": {"text": "› \x1b[2mAsk Codex to do anything\x1b[0m\n─────────"}}
     fleet.client.call.return_value = ready
     receipt = await fleet.call("send", pane_id="p", text="first")
+    assert receipt["delivery"] == "direct" and not receipt["watch_reused"]
     assert receipt["baseline_seq"] == 3 and receipt["job_id"] == fleet.jobs[0].job_id
 
     async def broken(method: str, params: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
@@ -378,6 +379,84 @@ async def test_busy_and_draft_rejection_keep_an_existing_watch(fleet: Fleet) -> 
         assert error["code"] == "input_in_use"
     assert (await fleet.call("list"))["panes"][0]["watch_id"] == watch["watch_id"]
     assert all(c.args[0] == "pane.read" for c in fleet.client.call.await_args_list)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("notify", [True, False])
+async def test_working_send_preserves_watch_and_done_file(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch, notify: bool,
+) -> None:
+    await fleet.register()
+    monkeypatch.setattr("plugins.herdr.delivery._SETTLE", 0)
+    fleet.agent.update(agent_status="working", terminal_id="term", agent="codex")
+    fleet.client.file_mtime.return_value = 10
+    peer = await fleet.call("follow", pane_id="p", session="peer", done_file="/other")
+    sent = []
+
+    async def rpc(method: str, params: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        if method == "agent.get":
+            return {"agent": fleet.agent}
+        if method == "pane.read":
+            return {"read": {"text": "› \n\n  ? for shortcuts"}}
+        assert fleet.svc.watches.active("local", "p", session_id="session")
+        sent.append(method)
+        if len(sent) > 2:
+            raise HerdrError("timeout", "timeout")
+        return {}
+
+    fleet.client.call.side_effect = rpc
+    original = await fleet.call("send", pane_id="p", when_busy="queue", text="go", done_file="/done", settle_seconds=0)
+    assert original["watching"] and not original["watch_reused"] and original["delivery"] == "queue"
+    watch = fleet.svc.watches.records[original["watch_id"]]
+    fleet.client.file_mtime.return_value = 20
+    send = {"pane_id": "p", "text": "correction", "when_busy": "steer"}
+    conflict = await fleet.call("send", fail=True, done_file="/new", **send)
+    assert "done_file" in conflict["error"] and sent == ["agent.send_keys"]
+    receipt = await fleet.call("send", notify=notify, **send)
+    assert receipt["delivery"] == "steer" and receipt["watching"] and receipt["watch_reused"]
+    assert receipt["watch_id"] == original["watch_id"] and receipt["job_id"] == original["job_id"]
+    await fleet.call("send", fail=True, **send)
+    assert len(fleet.jobs) == 2 and sent == ["agent.send_keys", "agent.prompt", "agent.prompt"]
+    assert watch.done_file_mtime_ms == 10 and watch.done_file == "/done" and watch.settle_seconds == 0
+    assert watch.state == "watching"
+    fleet.agent.update(agent_status="done", state_change_seq=4)
+    await fleet.svc.refresh_machine("local")
+    assert watch.state == "settled" and await asyncio.wait_for(fleet.jobs[1].settled(), 1)
+    assert fleet.svc.watches.records[peer["watch_id"]].state == "watching"
+
+
+@pytest.mark.asyncio
+async def test_watch_replaced_while_sampling_cannot_be_cancelled_by_a_stale_send(fleet: Fleet) -> None:
+    await fleet.register()
+    fleet.agent.update(agent_status="working", terminal_id="term", agent="codex")
+    await fleet.call("follow", pane_id="p", done_file="/done")
+
+    async def rpc(method: str, params: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        if method == "agent.get":
+            return {"agent": fleet.agent}
+        assert method == "pane.read"
+        fleet.svc.watches.start("session", fleet.svc.pane_meta("local", "p") or {}, done_file="/new")
+        return {"read": {"text": "› \n\n  ? for shortcuts"}}
+
+    fleet.client.call.side_effect = rpc
+    error = await fleet.call("send", fail=True, pane_id="p", text="test", when_busy="steer")
+    assert "原监听已变化" in error["error"]
+    current = fleet.svc.watches.active("local", "p")
+    assert current and current.done_file == "/new"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["steer", "queue"])
+async def test_busy_mode_rejects_blocked_shell_and_unsupported_agent(fleet: Fleet, mode: str) -> None:
+    await fleet.register()
+    send = {"pane_id": "p", "text": "do this", "when_busy": mode}
+    fleet.agent["agent_status"] = "blocked"
+    assert "herdr_answer" in (await fleet.call("send", fail=True, **send))["error"]
+    fleet.agent["agent_status"] = "working"
+    for agent in ("", "opencode"):
+        fleet.client.snapshot.return_value["panes"][0]["agent"] = agent
+        assert (await fleet.call("send", fail=True, **send))["code"] in ("no_agent", "unsupported_agent")
+    assert not fleet.jobs and all(c.args[0] == "pane.read" for c in fleet.client.call.await_args_list)
 
 
 @pytest.mark.asyncio

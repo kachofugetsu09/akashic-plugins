@@ -128,7 +128,7 @@ def _is_idle_prompt_ready(screen_text: str) -> bool:
 
 
 _CODEX_FOOTER_HINT_RE = re.compile(
-    r"(?:←\s*for\s+agents|\?\s*for\s+shortcuts|context\s+left|f2\s+to\s+view|shift\+tab|·)",
+    r"(?:←\s*for\s+agents|\?\s*for\s+shortcuts|context\s+left|f2\s+to\s+view|shift\+tab|tab to queue|·)",
     re.IGNORECASE,
 )
 
@@ -189,7 +189,7 @@ def has_empty_composer(agent: str, screen: str) -> bool:
             return "\x1b[2m" in styled_value and _is_idle_prompt_ready(line)
         if agent == "agy":
             return value.startswith(('Try "', 'Plan mode: research & plan only')) and "\x1b[38;5;8m" in styled_value
-        return value.startswith('Try "') and "\x1b[2m" in styled_value
+        return (value.startswith('Try "') or value == "Press up to edit queued messages") and "\x1b[2m" in styled_value
     return False
 
 
