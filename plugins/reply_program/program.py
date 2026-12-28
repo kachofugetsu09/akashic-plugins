@@ -20,7 +20,7 @@ from plugins.models.contract import (
 )
 from agent.plugin_composition.tasks import Task
 from plugins.context.contract import MaterialView, ReductionStatus, SummaryCoverage, hidden_indexes
-from plugins.models.contract import ContentTransform, PrepareContent, ReadMessage, rejected_segments
+from plugins.models.contract import ContentTransform, PrepareContent, RenderedContent, rejected_segments
 from plugins.ledger.contract import ContentPart, Control, HistoryWindow, Input, Message, MessageSnapshot, Output, ToolResult
 
 from plugins.sources.contract import (
@@ -185,25 +185,48 @@ async def run_reply(
             )
 
         artifacts: Mapping[str, tuple[Mapping[str, Any], ...]] = {}
+        image_refs: dict[str, str] = {}
+
         def render(part: ContentPart):
             return model_content.render(part, artifacts=artifacts, read_message=reader.get)
+
+        renderer = render if render_content is None else render_content
+
+        def prepare(messages: tuple[Message, ...], source: str, tools: frozenset[str],
+                    seen: frozenset[tuple[str, int]]) -> ContentTransform:
+            transform = prepare_content(messages, source, tools, seen, reader.get) if prepare_content is not None else None
+            if not image_refs and transform is not None:
+                return transform
+            return _with_image_handles(transform, renderer, image_refs)
+
+        # 未声明动态范围的贡献者仍要逐轮重算。基础投影本身也始终重查 artifact_ref。
+        kinds = dynamic_content_kinds
+        if prepare_content is None:
+            kinds = frozenset({"artifact_ref"})
+        elif kinds:
+            kinds = kinds | {"artifact_ref"}
         projection = model_projection.create(
-            model, source=source, render_content=render if render_content is None else render_content,
+            model, source=source, render_content=renderer,
             tool_name=menu.name, read_call=read_call, check_summary=context.check_summary, keep_input_ids=keep_input_ids,
-            dynamic_content_kinds=dynamic_content_kinds,
-            **({"prepare_content": partial(_bind_read, prepare_content, reader.get), "tool_names": menu.names}
-               if prepare_content is not None else {}),
+            dynamic_content_kinds=kinds, prepare_content=prepare,
+            tool_names=menu.names if prepare_content is not None else frozenset(),
         )
 
         # 2. 内容协议提示与解码来自同一 view；Context 仍只接收已取得的材料。
         async def build_materials(messages: tuple[Message, ...]) -> MaterialData:
-            nonlocal artifacts
+            nonlocal artifacts, image_refs
             mark("materials.begin")
             if history == "own":
                 messages = own_messages(messages, source)
             result = await material_view.prepare(
                 messages, source, caller=ctx, reminders=tuple(reminders),
             )
+            image_refs = {
+                handle: target
+                for ref in cast(Sequence[Mapping[str, object]], result.get("references", ()))
+                if isinstance(handle := ref.get("ref"), str) and handle.startswith("img-")
+                and isinstance(target := ref.get("resolved_ref"), str)
+            }
             if history == "own":
                 result = {key: value for key, value in result.items() if key != "summary"}
             if render_content is None:
@@ -305,11 +328,23 @@ def _clamp_window(reader: MessageReader, source: str, covered: HistoryWindow, th
     return None if abandoned else HistoryWindow(after, covered.revision)
 
 
-def _bind_read(
-    prepare: PrepareContent, read_message: ReadMessage, messages: tuple[Message, ...], source: str,
-    tools: frozenset[str], seen: frozenset[tuple[str, int]],
+def _with_image_handles(
+    transform: ContentTransform | None, render: ContentRenderer, references: Mapping[str, str],
 ) -> ContentTransform:
-    return prepare(messages, source, tools, seen, read_message)
+    """只标注本次材料授权的精确引用。重复读同一图时，各结果保留各自的句柄。"""
+    def annotate(message: Message, index: int) -> RenderedContent | None:
+        value = transform(message, index) if transform is not None else None
+        if value is not None or not references or not isinstance(message.body, ToolResult):
+            return value
+        part = message.body.parts[index]
+        if part.kind != "artifact_ref":
+            return None
+        handle = f"img-{message.seq}-{index}"
+        if references.get(handle) != part.value:
+            return None
+        return RenderedContent(({"type": "text", "text": f"内联图片句柄 {handle}"}, *render(part)))
+
+    return annotate
 
 
 def own_messages(messages: Sequence[Message], source: str) -> tuple[Message, ...]:

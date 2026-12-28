@@ -1,5 +1,6 @@
 """用真实附件和有序消息关系验证回复材料。"""
 from contextlib import closing
+from datetime import UTC, datetime
 
 import pytest
 
@@ -7,10 +8,26 @@ from plugins.content.api import check_artifact
 from plugins.ledger.artifact_services import ArtifactRead
 from plugins.ledger.artifact_store import ArtifactStore
 from plugins.ledger.attachments import ChannelAttachmentArtifactStore
-from plugins.ledger.contract import AttachmentKind, CallRef, ContentPart, Input, Output, ToolCall, ToolResult
+from plugins.ledger.contract import AttachmentKind, CallRef, ContentPart, Input, Message, Output, ToolCall, ToolResult
 from plugins.ledger.log import MessageLog
 from plugins.models.content import load_artifacts, render_content
-from plugins.reply_program.program import _attachment_candidates
+from plugins.models.contract import RenderedContent
+from plugins.reply_program.program import _attachment_candidates, _with_image_handles
+
+
+def test_handle_requires_matching_reference_and_respects_content_view():
+    body = ToolResult(CallRef("call", 0), "success", (ContentPart("artifact_ref", "image"),))
+    result = Message(message_id="r", session_id="s", seq=3, recorded_at=datetime.now(UTC),
+                     author="tool", source="conversation", body=body, metadata={})
+
+    def unexpected(part):
+        raise AssertionError("未匹配或已由其他视图接管的附件不应重新读取")
+
+    for refs in ({}, {"img-3-0": "other"}, {"img-2-0": "image"}):
+        assert _with_image_handles(None, unexpected, refs)(result, 0) is None
+    replacement = RenderedContent(({"type": "text", "text": "替代内容"},))
+    transform = _with_image_handles(lambda *_: replacement, unexpected, {"img-3-0": "image"})
+    assert transform(result, 0) is replacement
 
 
 @pytest.mark.asyncio

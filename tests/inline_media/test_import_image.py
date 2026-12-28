@@ -19,7 +19,7 @@ from plugins.ledger.attachment_import import ChannelOutboundAttachmentImporter
 from plugins.ledger.attachments import ChannelAttachmentArtifactStore
 from plugins.ledger.bindings import Bindings
 from plugins.ledger.contract import (
-    ARTIFACT_IMPORT, ARTIFACT_READ, MESSAGE_CATALOG, CallRef, ContentPart, Output, ToolCall, ToolResult,
+    ARTIFACT_IMPORT, ARTIFACT_READ, MESSAGE_CATALOG, CallRef, ContentPart, Input, Output, ToolCall, ToolResult,
 )
 from plugins.ledger.log import MessageLog
 from plugins.tools.contract import TOOLS
@@ -109,8 +109,7 @@ async def test_open_invoke_and_replay(tmp_path):
             async with ctx.require(MATERIALS_V4).bind() as materials:
                 prepared = await materials.prepare(reader.snapshot(), "conversation")
             handle = f"img-{message.seq}-1"
-            reminder, = prepared["reminders"]
-            assert handle in reminder["text"] and reminder["replay"] is False
+            assert not prepared["reminders"]
             parts, meta = await view.decode(
                 f"<partial_answer>\n讲解\n![原图](artifact://{handle})", prepared["references"])
             assert parts == (ContentPart("text", "讲解\n"), ContentPart("artifact_ref", ref.artifact_id))
@@ -120,6 +119,12 @@ async def test_open_invoke_and_replay(tmp_path):
                                       metadata=meta)
             assert reader.get("published") == published
             assert reader.attachments("published") == (ref,)
+            inputs = log.writer("s", source="conversation", author="user", body_types=(Input,), content=view.checks)
+            inputs.append("follow-up", Input((ContentPart("text", "再展示一次"),)))
+            async with ctx.require(MATERIALS_V4).bind() as materials:
+                follow_up = await materials.prepare(reader.snapshot(), "conversation")
+            reminder, = follow_up["reminders"]
+            assert handle in reminder["text"] and reminder["replay"] is False
 
 
 @pytest.mark.parametrize("case", ["empty", "over-limit", "version", "filename", "invalid", "short-read", "io"])
