@@ -1,7 +1,7 @@
-import { startTransition, useCallback, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
+import { startTransition, useCallback, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from "react";
 import { flushSync } from "react-dom";
 import { userInput, type TimelineMessage } from "./message-timeline";
-import { chatLayout } from "./chat-layout";
+import { chatLayout, subscribeChatLayout } from "./chat-layout";
 import { useMessageSelectionActive } from "./message-selection";
 
 const reveal = new WeakMap<Element, () => void>();
@@ -12,11 +12,17 @@ export function showHistoryMessage(anchor: HTMLElement) {
   if (show) flushSync(show);
 }
 
-// 近处直接显示。更远的行按每行 160px 的初始估高留出约 160 行（窄屏 96 行）缓冲。
 const ESTIMATED_HEIGHT = 160;
+
+function historyBufferRows() {
+  // 窄阅读列换行多。保留 3000px 近区，限制切会话后继续挂载的屏外正文，给首次点按留出主线程。
+  const { narrow, compact } = chatLayout();
+  return narrow ? 30 : compact ? 96 : 160;
+}
 
 /** 一列共用两个观察器。滚动时优先附近的消息，停下来后再逐帧排版缓冲区。 */
 export function useHistoryRows() {
+  const bufferRows = useSyncExternalStore(subscribeChatLayout, historyBufferRows);
   const [watch] = useState(() => {
     const rows = new Map<Element, (height: number | null) => void>();
     const waiting = new Set<Element>();
@@ -69,11 +75,10 @@ export function useHistoryRows() {
       schedule();
     };
 
-    return (row: HTMLDivElement, setHeight: (height: number | null) => void) => {
+    return (row: HTMLDivElement, setHeight: (height: number | null) => void, distance: number) => {
       const root = row.closest(".conversation-scroll");
       if (!root) return;
       if (!rows.size) {
-        const distance = (chatLayout().compact ? 96 : 160) * ESTIMATED_HEIGHT;
         near = new IntersectionObserver(approach, { root, rootMargin: "3000px 0px" });
         buffer = new IntersectionObserver(bufferChanged, { root, rootMargin: `${distance}px 0px` });
         root.addEventListener("scroll", onScroll, { passive: true });
@@ -94,7 +99,8 @@ export function useHistoryRows() {
       };
     };
   });
-  return watch;
+  return useCallback((row: HTMLDivElement, setHeight: (height: number | null) => void) =>
+    watch(row, setHeight, bufferRows * ESTIMATED_HEIGHT), [watch, bufferRows]);
 }
 
 /** 保留消息顺序和锚点，只有阅读区附近的消息需要创建 Markdown、工具面板和插件。 */
