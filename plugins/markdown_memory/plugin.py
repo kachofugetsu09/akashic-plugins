@@ -8,6 +8,7 @@ import logging
 import hashlib
 from datetime import UTC, datetime
 from contextlib import aclosing, asynccontextmanager
+from itertools import chain
 from pathlib import Path
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, AsyncGenerator, cast
@@ -65,7 +66,7 @@ from plugins.runtime_inspection.contract import DOCUMENTS, Document
 from .documents import (
     MEMORY, SELF, SELF_HEADINGS, MEMORY_HEADINGS, InvalidDraft, Op, Workspace,
     SCOPE_FILE, TOPICS, broken_wiki_links, budget_usage, check_budgets, expand_linked_topics,
-    extract_wiki_links, parse_ops, rank, render_memory, resolve_wiki_link, section_of, split_frontmatter, surfaceable,
+    extract_wiki_links, parse_ops, rank, render_memory, resolve_wiki_link, section_of, split_frontmatter, surfaceable, terms,
 )
 from .store import DEFAULT_SELF_MD, ConcurrentChange, MarkdownProfileStore
 
@@ -210,7 +211,12 @@ async def prepare_profile_draft(
             ops.extend(pruning)
             offset += size
     # 3. 中间结果只在内存；失败重试仍从同一批原文开始。
-    return {"version": 3, "scope": workspace.scope, "ops": [op.to_json() for op in ops]}
+    # 证据只由本次已校验的真实消息生成，模型不能自行声明用户身份。
+    cited = {key for op in ops if op.doc.startswith(f"{TOPICS}/") for key in op.message_ids}
+    user_ids = [item.message_id for group in groups for item in group
+                if item.message_id in cited and is_user_input(item)]
+    return {"version": 3, "scope": workspace.scope, "ops": [op.to_json() for op in ops],
+            "user_message_ids": user_ids}
 
 
 async def _prepare_profile_batch(messages: tuple[Message, ...], source: str, workspace: Workspace,
@@ -366,6 +372,9 @@ async def _consolidate(store: MarkdownProfileStore, models: ChatModels, lock_pat
                     workspace = await run_file_io(lambda: _recover_profile(store, scope))
                 docs = _consolidation_docs(workspace)
                 dates = await run_file_io(lambda: store.entry_dates(list(docs))) if docs else {}
+                if docs:
+                    workspace.user_evidence = await run_file_io(lambda: store.user_evidence(
+                        {doc: workspace.texts[doc] for doc in docs}))
                 prompt = _consolidation_prompt(workspace, docs, dates)
                 window = provider.descriptor.capabilities.context_window or 0
                 if not docs:
@@ -529,7 +538,8 @@ def _check_consolidation(response: LLMResponse, workspace: Workspace, docs: tupl
             raise InvalidDraft("demote 只能从 MEMORY.md 下沉到 topics/")
         if op.op == "promote" and op.doc == MEMORY:
             raise InvalidDraft("promote 只能从 topics/ 上浮到 MEMORY.md")
-    trial = Workspace(dict(workspace.texts), dict(workspace.folders), workspace.scope)
+    trial = Workspace(dict(workspace.texts), dict(workspace.folders), workspace.scope,
+                      user_evidence=dict(workspace.user_evidence))
     trial.apply(ops, strict=True)
     for doc in docs:
         if doc != MEMORY and not any(row.startswith("- ") for row in trial.texts.get(doc, "").splitlines()):
@@ -563,6 +573,14 @@ def _consolidation_prompt(
     if broken:
         extra.append("待修复的失效内联链接（指向不存在的主题，请用 prune/merge 改为已有主题名或去掉方括号）：\n"
                      + json.dumps(broken, ensure_ascii=False))
+    eligible: dict[str, list[int]] = {}
+    for doc in docs:
+        entries = (row for row in workspace.texts[doc].splitlines() if row.startswith("- "))
+        for i, line in enumerate(entries, start=1):
+            if (doc, line) in workspace.user_evidence:
+                eligible.setdefault(doc, []).append(i)
+    extra.append("有用户原话证据、允许上浮的条目编号（各文件从 1 开始数 '- ' 条目，未列出的一律禁止）："
+                 + json.dumps(eligible, ensure_ascii=False))
     if entry_dates:
         compact_dates = {
             doc: {
@@ -586,7 +604,7 @@ def _consolidation_prompt(
 - {{"op":"merge","doc":"文件","olds":["- 旧条目原文","- 另一条旧条目原文"],"line":"- 合并后的一条"}}：合并同一文件中重复或可以合成一句的条目。
 - {{"op":"prune","doc":"文件","old":"- 旧条目原文","line":"- 精简或修正链接后的条目"}}：缩短冗长单条、或修复失效的 [[slug]] 内联链接；主题文件中已被同文件其他条目完全包含的重复单条可省略 line 删除（不能清空主题文件，且 MEMORY.md 不能省略 line）。
 - {{"op":"demote","doc":"MEMORY.md","old":"- 原条目","target":"topics/<名>.md","line":"- 下沉到主题的条目","description":"新建主题时的一句话说明（已有主题可省略）"}}：把 MEMORY.md 中属于具体工具、项目或设备的细碎条目下沉到 topics/。
-- {{"op":"promote","doc":"topics/<名>.md","old":"- 主题原条目","section":"## 用户偏好","line":"- 上浮到 MEMORY.md 的条目"}}：把主题文件中跨对话普遍适用的核心用户偏好或关键原则上浮到 MEMORY.md（section 只能是 {"、".join(MEMORY_HEADINGS[1:])}，且不能超出配额）。
+- {{"op":"promote","doc":"topics/<名>.md","old":"- 主题原条目","section":"## 用户偏好","line":"- 主题原条目"}}：仅限下方列出的有用户原话证据的条目。line 必须与 old 逐字相同，不得改写或在同批继续加工（section 只能是 {"、".join(MEMORY_HEADINGS[1:])}，且不能超出配额）。
 
 整理原则：
 - 同一文件中相互矛盾或存在阶段演进的多条条目：只有一方带有更新的日期（参考文件内日期或下方各文件条目记录日期），或明确写着是更正、改口、已完成/已统一改为新状态时，才用 merge 将新旧条目一起放进 olds 合并为一条较新的终态（不要只对其中一条用带 line 的 prune，否则会残留重复条目），并保留最终事实已有的确认日期（不把整理当天当作确认日期）；不能凭条目在文件中的先后位置判断哪条正确。
@@ -599,26 +617,57 @@ def _consolidation_prompt(
 """
 
 
+def _excerpt(query: str, rows: list[str], lines: list[str], limit: int) -> str:
+    """按原条目打分，日期和换行计入正文配额。仅描述命中或链接带入时保留原前缀。"""
+    body = "\n".join(lines).strip()
+    if len(body) <= limit:
+        return body
+    marker = "\n（已截断，完整内容用 read_file 读取）"
+    hits = rank(query, {i: row for i, row in enumerate(rows) if row.strip()}) if query else []
+    if not hits:
+        return body[:limit] + marker
+    # 先装入最相关的完整条目，再从尾部补充近期上下文，展示时还原文件顺序。
+    selected: set[int] = set()
+    remaining = limit
+    for i in chain((i for i, _ in hits), reversed(range(len(lines)))):
+        if i in selected or not lines[i].strip():
+            continue
+        cost = len(lines[i]) + (1 if selected else 0)
+        if cost <= remaining:
+            selected.add(i)
+            remaining -= cost
+            if remaining <= 1:
+                break
+        elif not selected:
+            # 手写的单行本身就可能超额，窗口围绕命中词展开。
+            lower = rows[i].lower()
+            pos = min(lower.index(term) for term in terms(query) if term in lower)
+            start = max(0, min(pos - limit // 3, len(lines[i]) - limit))
+            return lines[i][start:start + limit] + marker
+    return "\n".join(lines[i] for i in sorted(selected)) + marker
+
+
 def _surfaced_text(
     docs: list[str],
     texts: Mapping[str, str],
     ages: Mapping[str, int],
     limit: int,
     entry_dates: Mapping[str, Mapping[str, str]] = {},
+    *, query: str = "",
 ) -> str:
     parts = ["## 相关记忆（按本条消息自动浮现的 Markdown 主题；可能过时，依赖前先核实）"]
     for doc in docs:
+        rows = split_frontmatter(texts[doc])[1]
         dates = entry_dates.get(doc, {})
         lines = [
             f"{row} （记录于 {dates[row]}）"
             if row.startswith("- ") and row in dates and dates[row] not in row
             else row
-            for row in split_frontmatter(texts[doc])[1]
+            for row in rows
         ]
-        body = "\n".join(lines).strip()
         age = ages.get(doc, 0)
         parts.append(f"### {doc}（{'今天' if age == 0 else f'{age} 天前'}更新）\n"
-                     + (body if len(body) <= limit else body[:limit] + "\n（已截断，完整内容用 read_file 读取）"))
+                     + _excerpt(query, rows, lines, limit))
     return "\n\n".join(parts)
 
 
@@ -983,7 +1032,7 @@ async def apply(ctx: Context) -> None:
         text = ""
         if docs:
             ages, dates = await run_file_io(lambda: (current.ages_days(docs), current.entry_dates(docs)))
-            text = _surfaced_text(docs, workspace.texts, ages, config.surface_chars, dates)
+            text = _surfaced_text(docs, workspace.texts, ages, config.surface_chars, dates, query=query)
         await run_file_io(lambda: current.save_surfaced(user.message_id, docs, text))
         return remember_surfaced(user.message_id, _surfaced_reminders(text))
 

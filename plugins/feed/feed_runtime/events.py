@@ -45,8 +45,17 @@ class ScriptOutcome:
         return self.status in {"ok", "empty"}
 
 
+def clean_text(text: str) -> str:
+    """保留合法字符与成对代理，孤立的 UTF-16 代理替换为 U+FFFD。"""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return text.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+    return text
+
+
 def failed(status: OutcomeStatus, note: str) -> ScriptOutcome:
-    return ScriptOutcome(status, (), note[-2000:], ())
+    return ScriptOutcome(status, (), clean_text(note[-2000:]), ())
 
 
 # 解析一次运行的输出：最后一个非空行是结果 JSON，之前的行都当作诊断日志。
@@ -58,7 +67,7 @@ def parse_output(output: str) -> ScriptOutcome:
     try:
         raw = json.loads(lines[-1])
     except json.JSONDecodeError as error:
-        return ScriptOutcome("invalid", (), lines[-1][:300], (f"最后一行不是 JSON：{error.msg}",))
+        return ScriptOutcome("invalid", (), clean_text(lines[-1][:300]), (f"最后一行不是 JSON：{error.msg}",))
     if not isinstance(raw, dict):
         return ScriptOutcome("invalid", (), "", ("结果必须是 JSON 对象",))
     envelope = cast(dict[str, object], raw)
@@ -70,6 +79,7 @@ def parse_output(output: str) -> ScriptOutcome:
     if not isinstance(note, str):
         issues.append("note 必须是字符串")
         note = ""
+    note = clean_text(note)
     raw_events = envelope.get("events", [])
     if not isinstance(raw_events, list):
         issues.append("events 必须是数组")
@@ -119,7 +129,7 @@ def _event(item: object, index: int, issues: list[str]) -> FeedEvent | None:
         if not isinstance(field, str):
             issues.append(f"{where}.{key} 必须是字符串")
             continue
-        texts[key] = field.strip()
+        texts[key] = clean_text(field).strip()
     event_id, url = texts.get("id", ""), texts.get("url", "")
     if not event_id or len(event_id) > _MAX_ID:
         issues.append(f"{where}.id 必须是 1–{_MAX_ID} 字符的稳定标识")

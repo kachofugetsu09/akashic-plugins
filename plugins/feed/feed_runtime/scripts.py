@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 import uuid
 from dataclasses import dataclass
@@ -13,7 +14,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import backend
-from .events import ScriptOutcome
+from .events import ScriptOutcome, failed
 
 SOURCE_TYPE = "script"
 MIN_INTERVAL_SECONDS = 300
@@ -58,6 +59,15 @@ def due_script_sources(*, data_root: Path, now: datetime) -> list[ScriptSource]:
 
 def record_outcome(*, data_root: Path, source: ScriptSource, outcome: ScriptOutcome, now: datetime) -> None:
     """成功的事件走共用入库路径；失败只记录状态，不动已有条目。"""
+    try:
+        _record(data_root, source, outcome, now)
+    except Exception as error:
+        # 原连接关闭时回滚整批（包括已更新的条目和 ack），新事务重新核对启用状态与版本。
+        logging.getLogger(__name__).exception("Feed 脚本入库失败 source=%s v%d", source.name, source.version)
+        _record(data_root, source, failed("error", f"入库失败：{backend._err_text(error)}"), now)
+
+
+def _record(data_root: Path, source: ScriptSource, outcome: ScriptOutcome, now: datetime) -> None:
     conn = backend._connect(backend.load_config(data_root))
     try:
         # 1. 写锁内核对来源仍启用且仍是这一版脚本；运行期间被暂停或换版的结果直接丢弃

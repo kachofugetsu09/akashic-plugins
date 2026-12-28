@@ -136,6 +136,21 @@ class MarkdownProfileStore:
                 result[doc] = dates
         return result
 
+    def user_evidence(self, texts: Mapping[str, str]) -> dict[tuple[str, str], str]:
+        """旧条目及手写条目默认无证据，不能从时间戳或模型自报的 ID 推断。"""
+        docs = [doc for doc in texts if doc.startswith(f"{TOPICS}/")]
+        if not docs:
+            return {}
+        marks = ",".join("?" for _ in docs)
+        with closing(sqlite3.connect(str(self.receipts_path), timeout=30.0)) as conn:
+            known = {(doc, digest): key for doc, digest, key in conn.execute(
+                f"SELECT doc, line_hash, message_id FROM entry_user_evidence WHERE doc IN ({marks})", docs,
+            )}
+        if not known:
+            return {}
+        return {(doc, line): key for doc in docs for line in texts[doc].splitlines()
+                if line.startswith("- ") and (key := known.get((doc, content_digest(line))))}
+
     # 整理到期时返回本轮要整理的 scope（None 为全局），按上次整理后新应用的提炼 draft 计数。
     def consolidation_scopes(self, hours: int, min_drafts: int) -> tuple[str | None, ...]:
         with closing(sqlite3.connect(str(self.receipts_path), timeout=30.0)) as conn:
@@ -251,6 +266,9 @@ class MarkdownProfileStore:
         if scope is not None and not isinstance(scope, str):
             raise ValueError(f"Markdown draft scope 无效: {source_ref}")
         ops = parse_ops({"ops": draft.get("ops")})
+        ids = draft.get("user_message_ids")
+        user_ids = (frozenset(key for key in ids if isinstance(key, str))
+                    if isinstance(ids, list) and not source_ref.startswith("consolidation:") else frozenset())
         saved_before = self._read_receipt(source_ref, "markdown_before_v1")
         if saved_before is not None and any(not isinstance(text, str) for text in saved_before.values()):
             raise ValueError(f"Markdown 写前副本损坏: {source_ref}")
@@ -277,7 +295,8 @@ class MarkdownProfileStore:
                         else:
                             workspace.folders.pop(folder_name, None)
             before = dict(workspace.texts)
-            workspace.apply(ops, strict=False)
+            workspace.user_evidence = self.user_evidence(before)
+            workspace.apply(ops, strict=False, user_ids=user_ids)
             changed = {doc: text for doc, text in workspace.texts.items() if before.get(doc) != text}
             if saved_before is not None:
                 for doc, text in saved_before.items():
@@ -296,10 +315,19 @@ class MarkdownProfileStore:
             for conflict in workspace.conflicts:
                 logger.warning("Markdown 操作前提失效，已跳过: source_ref=%s %s", source_ref, conflict)
             self._update_entry_timestamps(source_ref, ops, before, changed, workspace.folder())
-            _ = self._write_once(source_ref, "markdown_ops_applied_v1", {
-                "files": {doc: content_digest(text) for doc, text in changed.items()},
-                "conflicts": list(workspace.conflicts),
-            })
+            # 证据与 applied 原子提交；中断重放仍按写前副本及写前证据校验。
+            with closing(sqlite3.connect(str(self.receipts_path), timeout=30.0)) as conn, conn:
+                for doc in changed:
+                    _ = conn.execute("DELETE FROM entry_user_evidence WHERE doc=?", (doc,))
+                _ = conn.executemany(
+                    "INSERT INTO entry_user_evidence (doc, line_hash, message_id) VALUES (?, ?, ?)",
+                    [(doc, content_digest(line), key) for (doc, line), key in workspace.user_evidence.items()
+                     if doc in changed],
+                )
+                self._insert_receipt(conn, source_ref, "markdown_ops_applied_v1", {
+                    "files": {doc: content_digest(text) for doc, text in changed.items()},
+                    "conflicts": list(workspace.conflicts),
+                })
             return
         raise ConcurrentChange(f"Markdown 文件在叠加期间持续变化，保留待处理: {source_ref}")
 
@@ -332,6 +360,12 @@ class MarkdownProfileStore:
                     docs TEXT NOT NULL,
                     text TEXT NOT NULL,
                     updated_at INTEGER NOT NULL
+                )""")
+            _ = conn.execute("""CREATE TABLE IF NOT EXISTS entry_user_evidence (
+                    doc TEXT NOT NULL,
+                    line_hash TEXT NOT NULL,
+                    message_id TEXT NOT NULL,
+                    PRIMARY KEY (doc, line_hash)
                 )""")
             _ = conn.execute("""CREATE TABLE IF NOT EXISTS entry_timestamps (
                     doc TEXT NOT NULL,
@@ -575,23 +609,26 @@ class MarkdownProfileStore:
         with closing(sqlite3.connect(str(self.receipts_path), timeout=30.0)) as conn:
             _ = conn.execute("BEGIN IMMEDIATE")
             for kind, payload in items:
-                encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-                row = conn.execute(
-                    "SELECT payload FROM consolidation_writes WHERE source_ref=? AND kind=?",
-                    (source_ref, kind),
-                ).fetchone()
-                if row is not None:
-                    if row[0] != encoded:
-                        conn.rollback()
-                        raise ValueError(f"Markdown profile receipt 内容冲突: {source_ref}/{kind}")
-                    continue
-                _ = conn.execute(
-                    "INSERT INTO consolidation_writes "
-                    "(source_ref, kind, payload, trailing_blank_line, done_at) "
-                    "VALUES (?, ?, ?, 0, datetime('now'))",
-                    (source_ref, kind, encoded),
-                )
+                self._insert_receipt(conn, source_ref, kind, payload)
             conn.commit()
+
+    @staticmethod
+    def _insert_receipt(conn: sqlite3.Connection, source_ref: str, kind: str, payload: dict[str, object]) -> None:
+        encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        row = conn.execute(
+            "SELECT payload FROM consolidation_writes WHERE source_ref=? AND kind=?",
+            (source_ref, kind),
+        ).fetchone()
+        if row is not None:
+            if row[0] != encoded:
+                raise ValueError(f"Markdown profile receipt 内容冲突: {source_ref}/{kind}")
+            return
+        _ = conn.execute(
+            "INSERT INTO consolidation_writes "
+            "(source_ref, kind, payload, trailing_blank_line, done_at) "
+            "VALUES (?, ?, ?, 0, datetime('now'))",
+            (source_ref, kind, encoded),
+        )
 
     def _write_first(self, source_ref: str, kind: str, payload: dict[str, object]) -> None:
         """保留首次尝试的 before-image；重放时后续尝试不覆盖。"""
