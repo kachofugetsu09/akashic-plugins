@@ -454,16 +454,74 @@ async def _discover(
             str(item).rstrip("/").endswith("/chat/completions") for item in cast(list[object], endpoints)
         ):
             continue
+        capabilities, sources = _provider_capabilities(raw)
         result.append(
             DiscoveredModel(
                 kind=None,
                 model=model,
-                default_reasoning_effort=None,
-                capabilities=ModelCapabilities(),
-                capability_sources=CapabilitySources(),
+                capabilities=capabilities,
+                capability_sources=sources,
             )
         )
     return tuple(result)
+
+
+def _token_limit(*values: object) -> int | None:
+    # 兼容网关返回的十进制字符串；逐个跳过无效别名，避免超出 SQLite INTEGER。
+    for value in values:
+        if isinstance(value, str) and re.fullmatch(r"[0-9]{1,19}", value.strip()):
+            value = int(value)
+        if type(value) is int and 0 < value < 2**63:
+            return value
+    return None
+
+
+def _input_modalities(raw: Mapping[str, Any]) -> tuple[str, ...]:
+    modalities = raw.get("modalities")
+    if isinstance(modalities, Mapping):
+        modalities = modalities.get("input")
+    for values in (modalities, raw.get("input_modalities")):
+        if isinstance(values, list):
+            declared = {item.strip().lower() for item in values if isinstance(item, str)}
+            supported = tuple(name for name in ("text", "image", "audio") if name in declared)
+            if supported:
+                return supported
+    return ()
+
+
+def _reasoning_efforts(raw: Mapping[str, Any]) -> tuple[str, ...]:
+    for key in ("reasoning_levels", "supported_reasoning_levels"):
+        levels = raw.get(key)
+        if not isinstance(levels, list):
+            continue
+        efforts: dict[str, None] = {}
+        for level in levels:
+            if isinstance(level, Mapping):
+                level = level.get("effort") or level.get("level")
+            if isinstance(level, str) and re.fullmatch(r"[a-zA-Z0-9_-]+", level.strip()):
+                efforts[level.strip()] = None
+        if efforts:
+            return tuple(efforts)
+    return ()
+
+
+def _provider_capabilities(raw: Mapping[str, Any]) -> tuple[ModelCapabilities, CapabilitySources]:
+    """兼容接口的能力字段可缺省，只有有效声明才阻止公共目录补全。"""
+    window = _token_limit(raw.get("context_window"), raw.get("context_length"), raw.get("max_input_tokens"))
+    output = _token_limit(raw.get("max_output_tokens"))
+    modalities = _input_modalities(raw)
+    efforts = _reasoning_efforts(raw)
+    return ModelCapabilities(
+        context_window=window,
+        max_output_tokens=output,
+        input_modalities=modalities or ("text",),
+        supported_reasoning_efforts=efforts,
+    ), CapabilitySources(
+        context_window="provider" if window else "unknown",
+        max_output_tokens="provider" if output else "unknown",
+        input_modalities="provider" if modalities else "unknown",
+        reasoning_efforts="provider" if efforts else "unknown",
+    )
 
 
 def _connection_config(descriptor: DriverConnectionDescriptor) -> _ConnectionConfig:

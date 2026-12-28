@@ -1101,11 +1101,11 @@ class ModelsStore:
                         item, kind=model.kind, default_reasoning_effort=model.default_reasoning_effort,
                         driver_config=model.driver_config,
                     )
-            # 用户字段覆盖目录证据，其余能力和可用性继续由目录刷新。
+            # 先逐字段合并，再判断本次同步是否需要写入。
             for key, item in known.items():
                 stored = existing.get(key)
                 if item.kind == 'chat' and stored is not None:
-                    known[key] = _keep_user_capabilities(item, current.models[stored[0]])
+                    known[key] = _merge_catalog_capabilities(item, current.models[stored[0]])
             items = tuple(known.values())
             # 2. 可用性和能力只更新已选行，仍保护手工配置。
             legacy_keys = frozenset(
@@ -1437,20 +1437,31 @@ def _existing_model_ids(
     return result
 
 
-def _keep_user_capabilities(item: DiscoveredModel, stored: StoredModel) -> DiscoveredModel:
-    """目录同步保留逐字段的用户声明，包括明确声明为未知的值。"""
+def _keep_stored_source(previous: str, incoming: str) -> bool:
+    """用户声明含显式未知；服务商漏报时不让公共目录覆盖上次实报值。"""
+    return (
+        previous == "user"
+        or (incoming == "unknown" and previous != "unknown")
+        or (previous == "provider" and incoming.startswith("models.dev"))
+    )
+
+
+def _merge_catalog_capabilities(item: DiscoveredModel, stored: StoredModel) -> DiscoveredModel:
     caps = item.capabilities
     sources = item.capability_sources
-    # 三项覆盖独立保留，不把整行变成手工模型而停掉其余目录更新。
-    if stored.capability_sources.context_window == "user":
+    previous = stored.capability_sources
+    if _keep_stored_source(previous.context_window, sources.context_window):
         caps = replace(caps, context_window=stored.capabilities.context_window)
-        sources = replace(sources, context_window="user")
-    if stored.capability_sources.max_output_tokens == "user":
+        sources = replace(sources, context_window=previous.context_window)
+    if _keep_stored_source(previous.max_output_tokens, sources.max_output_tokens):
         caps = replace(caps, max_output_tokens=stored.capabilities.max_output_tokens)
-        sources = replace(sources, max_output_tokens="user")
-    if stored.capability_sources.input_modalities == "user":
+        sources = replace(sources, max_output_tokens=previous.max_output_tokens)
+    if _keep_stored_source(previous.input_modalities, sources.input_modalities):
         caps = replace(caps, input_modalities=stored.capabilities.input_modalities)
-        sources = replace(sources, input_modalities="user")
+        sources = replace(sources, input_modalities=previous.input_modalities)
+    if _keep_stored_source(previous.reasoning_efforts, sources.reasoning_efforts):
+        caps = replace(caps, supported_reasoning_efforts=stored.capabilities.supported_reasoning_efforts)
+        sources = replace(sources, reasoning_efforts=previous.reasoning_efforts)
     return replace(item, capabilities=caps, capability_sources=sources)
 
 
