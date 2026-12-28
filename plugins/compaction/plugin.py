@@ -1195,9 +1195,12 @@ async def apply(ctx: Context) -> None:
                     read_call = ctx.require(MODEL_CALLS)
                     tool_display = ctx.require(TOOL_DISPLAY)
                     artifact_reader = ctx.require(ARTIFACT_READ)
-                    identities = tuple(message.message_id for message in snapshot)
+                    # 与回复投影一致，摘要已覆盖的消息不再占用附件预算。
+                    coverage = None if parent is None else parent.coverage
+                    uncovered = tuple(m for m in snapshot if coverage is None or not coverage.covers(m))
+                    identities = tuple(message.message_id for message in uncovered)
                     raw_refs = await run_file_io(lambda: reader.attachments_for(identities))
-                    refs = model_content.filter_replay_attachments(snapshot, raw_refs)
+                    refs = model_content.filter_replay_attachments(uncovered, raw_refs)
                     artifacts = await model_content.load_artifacts(
                         artifact_reader, refs,
                         accepts_images="image" in business.descriptor.capabilities.input_modalities,

@@ -4,7 +4,7 @@ import hashlib
 import json
 import re
 import threading
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping, Sequence
 from copy import copy
 from dataclasses import dataclass
@@ -23,7 +23,7 @@ from plugins.models.contract import (
 )
 from plugins.models.contract import BoundChatModel, BoundModelDescriptor
 from plugins.ledger.contract import has_partial_text
-from plugins.content.contract import display_artifact_alts, display_artifact_ids
+from plugins.content.contract import display_artifact_entries
 from plugins.ledger.contract import (
     CallRef,
     ContentPart,
@@ -647,8 +647,12 @@ class MessageProjection:
         observations: list[Mapping[str, Any]] = []
         attached: list[Mapping[str, Any]] = []
         display_notes: list[str] = []
-        display_ids = display_artifact_ids(message.metadata) if isinstance(body, Output) else frozenset()
-        display_alts = display_artifact_alts(message.metadata) if isinstance(body, Output) else {}
+        display_alts: dict[str, deque[str]] = {}
+        if isinstance(body, Output):
+            for entry in display_artifact_entries(message.metadata):
+                alt = entry.get("alt")
+                label = alt.strip() if isinstance(alt, str) else ""
+                display_alts.setdefault(str(entry["artifact_id"]), deque()).append(label or "图片")
         unsent: list[Mapping[str, Any]] = []
         spans: list[tuple[int, ContentPart, int]] = []
         if reminder is not None:
@@ -692,8 +696,9 @@ class MessageProjection:
                 elif part.kind == "artifact_ref" and isinstance(body, Output):
                     # 正文展示引用默认不重复注入像素，只留轻量文字记录；其他协议附件沿用原有回放。
                     art_id = str(part.value)
-                    if art_id in display_ids:
-                        display_notes.append(display_alts.get(art_id, "图片"))
+                    if art_id in display_alts:
+                        labels = display_alts[art_id]
+                        display_notes.append(labels.popleft() if labels else "图片")
                     else:
                         # 回复里的附件由内容协议解出，不是模型写的字；标签留在 assistant 正文里，
                         # 模型下一轮会照抄成一段假附件 JSON，所以移到随后的 user 行。

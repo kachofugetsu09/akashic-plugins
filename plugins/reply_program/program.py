@@ -209,12 +209,15 @@ async def run_reply(
             if render_content is None:
                 coverage = _coverage(result)
                 covered = set() if coverage is None else {message.message_id for message in messages if coverage.covers(message)}
-                identities = _attachment_candidates(messages, covered, keep_input_ids)
+                visible = visible_messages(messages, source, coverage)
+                identities = _attachment_candidates(visible, covered, keep_input_ids)
                 raw_refs = await run_file_io(lambda: reader.attachments_for(identities)) if identities else ()
                 id_set = frozenset(identities)
                 visible_msgs = tuple(m for m in messages if m.message_id in id_set)
                 refs = model_content.filter_replay_attachments(visible_msgs, raw_refs) if raw_refs else ()
-                if refs:
+                if not refs:
+                    artifacts = {}
+                else:
                     current = await run_file_io(lambda: reader.attachments_for(keep_input_ids))
                     artifacts = await model_content.load_artifacts(
                         artifact_reader, refs,

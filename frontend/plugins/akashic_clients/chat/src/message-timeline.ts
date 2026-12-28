@@ -486,11 +486,9 @@ export function timelineSourceRefreshTokens(messages: TimelineMessage[], activit
     [key, JSON.stringify([heads.get(key) ?? -1, previews.get(key) ?? [], refresh])]));
 }
 
-/** 完成或停止展示时，把同来源的过程归到末条输出；不改变 Turn。 */
-
 /** 检查消息是否为已提交给用户的中间正式正文（partial_answer）。 */
 export function isPartialAnswerMessage(message: TimelineMessage): boolean {
-  if (message.body.kind !== "output" || message.body.finish !== "continue") return false;
+  if (message.body.kind !== "output" || message.body.finish !== "continue" || timelineTruncated(message)) return false;
   const meta = message.metadata;
   if (!meta || typeof meta !== "object") return false;
   const check = (value: unknown): boolean => {
@@ -508,23 +506,24 @@ export function isPublishedBody(message: TimelineMessage): boolean {
   return message.body.finish === "complete" || isPartialAnswerMessage(message);
 }
 
-/** 从消息 metadata 中读取正文展示图片的 artifact_id -> alt 映射。 */
-export function displayArtifactAlts(metadata: Record<string, unknown> | undefined): Map<string, string> {
-  const alts = new Map<string, string>();
-  if (!metadata || typeof metadata !== "object") return alts;
-  for (const value of Object.values(metadata)) {
-    if (!value || typeof value !== "object") continue;
-    const list = (value as Record<string, unknown>).display_artifacts;
+/** 同一张图可以出现多次，按正文中的出现顺序取各自的图注。 */
+export function displayArtifactAlt(message: TimelineMessage, part: TimelinePart): string | undefined {
+  if (message.body.kind !== "output" || "display" in part || part.kind !== "artifact_ref") return;
+  let occurrence = 0;
+  for (const candidate of message.body.parts) {
+    if (candidate === part) break;
+    if (!("display" in candidate) && candidate.kind === "artifact_ref" && candidate.value === part.value) occurrence++;
+  }
+  for (const value of Object.values(message.metadata ?? {})) {
+    const list = object(value)?.display_artifacts;
     if (!Array.isArray(list)) continue;
     for (const item of list) {
-      if (!item || typeof item !== "object") continue;
-      const rec = item as Record<string, unknown>;
-      const id = typeof rec.artifact_id === "string" ? rec.artifact_id : "";
-      const alt = typeof rec.alt === "string" ? rec.alt.trim() : "";
-      if (id && alt && !alts.has(id)) alts.set(id, alt);
+      const entry = object(item);
+      if (entry?.artifact_id !== part.value || occurrence-- > 0) continue;
+      return typeof entry.alt === "string" ? entry.alt.trim() : "";
     }
   }
-  return alts;
+  return undefined;
 }
 
 /** 从当前会话消息重建 img-<seq>-<partIndex> 短句柄到图片附件的映射，供流式预览使用。 */
@@ -548,6 +547,7 @@ export function collectInlineImageHandles(messages: readonly TimelineMessage[]):
   return map;
 }
 
+/** 完成或停止展示时，把同来源的过程归到末条输出；不改变 Turn。 */
 export function timelineReplyGroups(messages: TimelineMessage[], activities: ReplyActivity[] = [], replySynced = true) {
   const pending = new Map<string, TimelineMessage[]>();
   const completed = new Map<string, TimelineMessage[]>();

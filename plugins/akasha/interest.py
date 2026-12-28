@@ -8,6 +8,7 @@ import threading
 from typing import TYPE_CHECKING, Literal
 
 
+from plugins.content.contract import is_published_output
 from plugins.ledger.contract import EmbeddingRecords, MessageCatalog, MessageEmbeddings
 from plugins.ledger.contract import Input, Output
 from plugins.akasha.contract import SEMANTIC_INTEREST as SEMANTIC_INTEREST
@@ -146,7 +147,7 @@ class SemanticInterest:
     def _prototype(
         self, sample: Sample, rule: LearningConfig, records: EmbeddingRecords,
     ) -> np.ndarray | Literal["skip", "missing"]:
-        ending = sample.ending
+        ending = sample.answer_anchor(self._learning.text)
         users = [message for message in sample.messages
                  if isinstance(message.body, Input) and self._learning.text(message).strip()]
         if not users or not self._learning.text(ending).strip():
@@ -197,5 +198,5 @@ def _complete(sample: Sample) -> bool:
 # 等待向量或晚于 cutoff 的样本只留计算原型要读的输入与回复，不持有工具输出等成员正文。
 def _compact(sample: Sample) -> Sample:
     kept = tuple(message for message in sample.messages
-                 if isinstance(message.body, Input) or message == sample.ending)
+                 if isinstance(message.body, Input) or is_published_output(message))
     return Sample(ending=sample.ending, messages=kept, observations=())

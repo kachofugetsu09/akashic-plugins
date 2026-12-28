@@ -1,7 +1,8 @@
+import { parse, postprocess, preprocess } from "micromark";
 import {
   historyTranscript,
   collectInlineImageHandles,
-  displayArtifactAlts,
+  displayArtifactAlt,
   isPartOnlyMessage,
   isTimelinePartVisible,
   needsBeforeReasoningFallback,
@@ -70,53 +71,56 @@ type StreamingInlineSegment =
   | { kind: "image"; key: string; attachment: TimelineAttachment; alt: string }
   | { kind: "pending-image"; key: string };
 
-const STREAMING_PARTIAL_TAG = /^[ \t]*<partial_answer>[ \t]*(?:\r?\n)?/;
-const STREAMING_PARTIAL_PREFIX = /^[ \t]*<(?:p(?:a(?:r(?:t(?:i(?:a(?:l(?:_(?:a(?:n(?:s(?:w(?:e(?:r)?)?)?)?)?)?)?)?)?)?)?)?)?)?$/;
-const STREAMING_INLINE_IMAGE_RE = /!\[([^\]]*)\]\(artifact:\/\/(img-\d+-\d+)\)/g;
-const MAX_PENDING_IMAGE_BUFFER = 160;
+const STREAMING_PARTIAL_TAG = /^ {0,3}<partial_answer>[ \t]*(?:\r?\n|$)/;
+const STREAMING_INLINE_IMAGE_RE = /!\[([^\]\r\n]*)\]\(artifact:\/\/(img-\d+-\d+)\)/g;
+
+// 与落库解码一样，代码、引用和转义示例保留为原文。普通增量无图片时跳过 Markdown 解析。
+function streamingLiterals(text: string) {
+  const events = postprocess(parse().document().write(preprocess()(text, undefined, true)));
+  return events.flatMap(([action, token]) => action === "enter"
+    && ["codeFenced", "codeIndented", "codeText", "blockQuote", "characterEscape"].includes(token.type)
+    ? [token] : []);
+}
+
+function pendingImageTail(tail: string): boolean {
+  if (/[\r\n]/.test(tail)) return false;
+  const end = tail.indexOf("]");
+  if (end < 0) return tail.length <= 160;
+  const url = tail.slice(end + 1);
+  return "(artifact://img-".startsWith(url) || /^\(artifact:\/\/img-\d+(?:-\d*)?$/.test(url);
+}
 
 function parseStreamingInlineSegments(
   rawText: string,
   knownImages: ReadonlyMap<string, TimelineAttachment>,
   streaming: boolean,
 ): StreamingInlineSegment[] {
+  if (streaming && "<partial_answer>".startsWith(rawText.replace(/^ {0,3}/, ""))) return [];
   let text = rawText.replace(STREAMING_PARTIAL_TAG, "");
-  if (streaming && STREAMING_PARTIAL_PREFIX.test(text)) return [];
-  let pendingImage = false;
-  if (streaming) {
-    const tailIdx = text.lastIndexOf("![");
-    if (tailIdx >= 0) {
-      const tail = text.slice(tailIdx);
-      if (tail.length <= MAX_PENDING_IMAGE_BUFFER && !tail.includes("\n\n") && !tail.includes(")")) {
-        text = text.slice(0, tailIdx);
-        pendingImage = true;
-      }
-    }
-  }
+  const tailIdx = text.lastIndexOf("![");
+  if (tailIdx < 0) return text ? [{ kind: "text", key: "t:0", content: text }] : [];
+  const literals = streamingLiterals(text);
+  const protectedRange = (start: number, end: number) =>
+    literals.some((token) => token.start.offset < end && token.end.offset > start);
+  const pending = streaming && pendingImageTail(text.slice(tailIdx)) && !protectedRange(tailIdx, text.length);
+  if (pending) text = text.slice(0, tailIdx);
   const segments: StreamingInlineSegment[] = [];
   let cursor = 0;
-  let imageCount = 0;
-  STREAMING_INLINE_IMAGE_RE.lastIndex = 0;
-  for (let match = STREAMING_INLINE_IMAGE_RE.exec(text); match !== null; match = STREAMING_INLINE_IMAGE_RE.exec(text)) {
+  for (const match of text.matchAll(STREAMING_INLINE_IMAGE_RE)) {
     const start = match.index;
     const end = start + match[0].length;
+    if (protectedRange(start, end)) continue;
     const alt = match[1].trim();
     const handle = match[2];
     const attachment = knownImages.get(handle);
-    if (!attachment) continue;
-    if (start > cursor) {
-      const chunk = text.slice(cursor, start);
-      if (chunk) segments.push({ kind: "text", key: `t:${cursor}`, content: chunk });
-    }
-    segments.push({ kind: "image", key: `img:${attachment.artifact_id}:${imageCount++}`, attachment, alt });
+    if (start > cursor) segments.push({ kind: "text", key: `t:${cursor}`, content: text.slice(cursor, start) });
+    segments.push(attachment
+      ? { kind: "image", key: `img:${attachment.artifact_id}:${start}`, attachment, alt }
+      : { kind: "text", key: `missing:${start}`, content: `[图片不可用：${alt || handle}]` });
     cursor = end;
   }
-  if (cursor < text.length) {
-    segments.push({ kind: "text", key: `t:${cursor}`, content: text.slice(cursor) });
-  }
-  if (pendingImage) {
-    segments.push({ kind: "pending-image", key: "pending-image" });
-  }
+  if (cursor < text.length) segments.push({ kind: "text", key: `t:${cursor}`, content: text.slice(cursor) });
+  if (pending) segments.push({ kind: "pending-image", key: "pending-image" });
   return segments;
 }
 
@@ -185,13 +189,11 @@ export function ReplyActivityView({ activity, committed, onError, onStop, proces
       <TimelineProcess flow={flow} draftThinking={draft?.thinking} draftThinkingActive={activity.active && !text}
         draftLead={attemptLine} beforeReasoning={beforeReasoning}
         partView={flow.some((item) => item.kind === "part") ? {
-          attachment: (id, owner) => {
+          attachment: (id, owner, part) => {
             const ref = (owner?.attachments ?? processMessages.flatMap((m) => m.attachments)).find((item) => item.artifact_id === id);
             if (!ref) return null;
-            if (ref.kind === "image") {
-              const alt = owner ? displayArtifactAlts(owner.metadata).get(ref.artifact_id) : undefined;
-              return <InlineMessageImage attachment={ref} alt={alt} />;
-            }
+            const alt = owner && part && ref.kind === "image" ? displayArtifactAlt(owner, part) : undefined;
+            if (alt !== undefined) return <InlineMessageImage key={id} attachment={ref} alt={alt} />;
             return <SentAttachments items={[timelineAttachmentItem(ref)]} />;
           },
           lookupMessage: (id) => processMessages.find((m) => m.id === id),
@@ -333,7 +335,7 @@ function ContextNoticeRow({ text }: { text: string }) {
 }
 
 interface FlowPartViewProps {
-  attachment: (id: string, owner?: TimelineMessage) => ReactNode;
+  attachment: (id: string, owner?: TimelineMessage, part?: TimelinePart) => ReactNode;
   lookupMessage: (id: string) => TimelineMessage | undefined;
   onNavigate: (id: string, partIndex?: number) => void;
   onError?: (error: unknown) => void;
@@ -781,7 +783,7 @@ function TimelineRow({ message, lookupMessage, toolResults, onNavigate, onError,
   // 插件认领的文件附件（例如网页）在任何消息里都作为插图展示，插件缺席时退回普通附件卡片。
   const figure = (ref: TimelineAttachment) => !renderAttachment && ref.kind === "file"
     && pluginSlotAccepts("message.attachment", { ...ref, origin });
-  const attachment = (id: string, owner?: TimelineMessage) => {
+  const attachment = (id: string, owner?: TimelineMessage, part?: TimelinePart) => {
     const source = owner ?? message;
     const ref = source.attachments.find(item => item.artifact_id === id)
       ?? processMessages.flatMap(m => m.attachments).find(item => item.artifact_id === id);
@@ -791,10 +793,8 @@ function TimelineRow({ message, lookupMessage, toolResults, onNavigate, onError,
     if (attachmentResult || figure(ref)) return <MessageAttachmentFigure attachment={ref} origin={origin}
       sessionId={source.session_id} messageId={source.id}
       fallback={attachmentResult ? fallback : <SentAttachments items={[timelineAttachmentItem(ref)]} />} />;
-    if (source.body.kind === "output" && ref.kind === "image") {
-      const alt = displayArtifactAlts(source.metadata).get(ref.artifact_id);
-      return <InlineMessageImage attachment={ref} alt={alt} />;
-    }
+    const alt = part && ref.kind === "image" ? displayArtifactAlt(source, part) : undefined;
+    if (alt !== undefined) return <InlineMessageImage key={id} attachment={ref} alt={alt} />;
     return <SentAttachments items={[timelineAttachmentItem(ref)]} />;
   };
   // 与实时消息同一个容器；用户输入的附件（含正文里的 artifact_ref）全部收进气泡上方的附件条，发出时与刷新后位置一致。
@@ -996,7 +996,7 @@ function TimelinePartView({ part, origin, toolResult = false, userInput = false,
   part: TimelinePart;
   /** 部件所在的消息；交给插件插槽的会话与消息身份取自这里。 */
   origin?: TimelineMessage;
-  attachment: (id: string, owner?: TimelineMessage) => ReactNode;
+  attachment: (id: string, owner?: TimelineMessage, part?: TimelinePart) => ReactNode;
   lookupMessage: (id: string) => TimelineMessage | undefined;
   onNavigate: (id: string, partIndex?: number) => void;
   onError?: (error: unknown) => void;
@@ -1013,7 +1013,7 @@ function TimelinePartView({ part, origin, toolResult = false, userInput = false,
     case "text": return toolResult ? <ToolResultContent value={"rendered" in part ? part.rendered : part.value} />
       : userInput && !messageNeedsMarkdown(part.value) ? <UserPlainText text={part.value} />
       : <MessageBody content={part.value} streaming={false} deferRichContent onError={onError} />;
-    case "artifact_ref": return attachment(part.value, origin);
+    case "artifact_ref": return attachment(part.value, origin, part);
     case "reply_ref": {
       const source = lookupMessage(part.value);
       return <MessageReplyReference author={source?.author ?? "原消息"}

@@ -34,6 +34,13 @@ class Sample:
     messages: tuple[Message, ...]
     observations: tuple[Message, ...]
 
+    def answer_anchor(self, text: Callable[[Message], str]) -> Message:
+        """保持历史向量身份；纯图片结尾时取最后一段已发表的正文。"""
+        if text(self.ending).strip():
+            return self.ending
+        return next((m for m in reversed(self.messages)
+                     if m != self.ending and is_published_output(m) and text(m).strip()), self.ending)
+
     @property
     def key(self) -> CausalKey:
         return (
@@ -191,7 +198,7 @@ def dialogue_turn(
     # 2. 在线 query 与完整学习使用同一种多输入文本和向量聚合。
     joined, user_dense = input_features(users, text=text, embeddings=embeddings,
                                         embedding_model=embedding_model, dimension=dimension)
-    assistant_dense = fixed_vector(ending, embeddings, embedding_model, dimension)
+    assistant_dense = fixed_vector(sample.answer_anchor(text), embeddings, embedding_model, dimension)
     committed = ending.recorded_at.astimezone(UTC)
     gap = None if previous is None else (committed - previous).total_seconds()
     if gap is not None and gap < 0:

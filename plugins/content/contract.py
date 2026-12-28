@@ -10,7 +10,7 @@ from typing import Protocol, TypedDict
 
 from agent.plugin_composition import Context, Effect, ServiceKey
 from plugins.ledger.contract import Bindings
-from plugins.ledger.contract import ContentPart, ContentReferences, Message, Output
+from plugins.ledger.contract import ContentPart, ContentReferences, Message, Output, has_partial_text
 
 ContentCheck = Callable[[ContentPart], ContentReferences]
 
@@ -129,7 +129,7 @@ def display_artifact_alts(metadata: Mapping[str, object]) -> dict[str, str]:
 
 def is_partial_answer(message: Message) -> bool:
     """判断消息是否为已提交给用户、结束后保持展开的中间正文（partial_answer）。"""
-    if not isinstance(message.body, Output) or message.body.finish != "continue":
+    if not isinstance(message.body, Output) or message.body.finish != "continue" or has_partial_text(message.body):
         return False
     for value in message.metadata.values():
         if not isinstance(value, Mapping):
