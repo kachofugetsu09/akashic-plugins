@@ -44,7 +44,7 @@ _MAX_REMINDER_IMAGES = 24
 _PROMPT = (
     "当你需要在回复正文中穿插展示图片（如「讲解 A → 图 1 → 讲解 B → 图 2」）时，"
     "请在段落之间单独一行写 `![简要说明](artifact://<句柄>)`，"
-    "句柄取自本轮可用图片列表（格式 `img-<序号>-<下标>`）。"
+    "句柄取自工具结果或本轮可用图片列表（格式 `img-<序号>-<下标>`）。"
     "若要展示本地磁盘图片且保留高清原图、透明背景或动画 GIF，先调用 `import_image` 导入后再引用；"
     "不要在正文里直接写本地文件路径作为图片地址。"
 )
@@ -261,6 +261,12 @@ async def apply(ctx: Context) -> None:
             return {}
 
         references: list[dict[str, str]] = []
+        # 实时提醒附在已有 user 行。只列出最近一次输入时已有的图片，
+        # 后续工具的新句柄随结果投影，不能让每次读图都改写之前的请求。
+        last_input = next((
+            snapshot[i].seq for i in range(len(snapshot) - 1, -1, -1)
+            if i not in hidden and isinstance(snapshot[i].body, Input) and snapshot[i].message_id not in rejected
+        ), -1)
         latest_by_artifact: dict[str, tuple[str, str]] = {}
         for msg in candidate_messages:
             for part_index, part in enumerate(msg.body.parts):
@@ -272,12 +278,14 @@ async def apply(ctx: Context) -> None:
                     continue
                 handle = f"img-{msg.seq}-{part_index}"
                 references.append({"ref": handle, "resolved_ref": art_id})
+                if msg.seq > last_input:
+                    continue
                 label = ref.filename or "图片"
                 _ = latest_by_artifact.pop(art_id, None)
                 latest_by_artifact[art_id] = (handle, label)
 
-        if not references:
-            return {}
+        if not latest_by_artifact:
+            return {"references": tuple(references)}
         recent = list(latest_by_artifact.values())[-_MAX_REMINDER_IMAGES:]
         lines = [
             "当前对话中可内联展示的图片句柄（在正文段落间写 `![说明](artifact://<句柄>)` 即可展示）：",
