@@ -33,6 +33,14 @@ from urllib.parse import unquote, urlparse
 
 import requests
 
+# content_source 通过 `python -I .../feed_runtime/backend.py` 直接运行脚本；
+# 孤立模式不带父包上下文，需把插件根目录挂回 sys.path 并补全 __package__。
+if not __package__:
+    _pkg_root = str(Path(__file__).resolve().parent.parent)
+    if _pkg_root not in sys.path:
+        sys.path.insert(0, _pkg_root)
+    __package__ = Path(__file__).resolve().parent.name
+
 from .events import clean_text
 
 logger = logging.getLogger(__name__)
