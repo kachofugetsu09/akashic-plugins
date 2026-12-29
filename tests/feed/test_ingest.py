@@ -1,9 +1,13 @@
 """Exercise script polling against a real, isolated Feed database."""
+import asyncio
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 import json
 from pathlib import Path
+import subprocess
+import sys
 
+from plugins.feed.content_source import _prepare_content_items
 from plugins.feed.feed_runtime import backend, scripts
 from plugins.feed.feed_runtime.events import parse_output
 
@@ -80,3 +84,33 @@ def test_failed_batch_rolls_back_and_recovers(tmp_path: Path) -> None:
         assert _source(tmp_path, retry).version == 2
         scripts.record_outcome(data_root=tmp_path, source=source, outcome=ok, now=retry)
         assert conn.execute("SELECT last_polled_at FROM poll_state").fetchone()[0] is None
+
+
+def test_prepare_content_items_subprocess_isolated(tmp_path: Path) -> None:
+    now = datetime.now(UTC)
+    source = _source(tmp_path, now)
+    outcome = parse_output(json.dumps({
+        "status": "ok",
+        "events": [{
+            "id": "iso-1",
+            "url": "https://example.org/iso-1",
+            "title": "isolated mode",
+            "published_at": now.isoformat(),
+        }],
+    }))
+    scripts.record_outcome(data_root=tmp_path, source=source, outcome=outcome, now=now)
+
+    # 模拟 FeedContentRuntime._prepare_content_items：以 -I 孤立模式按文件路径直接执行 backend.py。
+    proc = subprocess.run(
+        [sys.executable, "-I", str(Path(backend.__file__)), "prepare-content-items", str(tmp_path), now.isoformat()],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    cli_items = json.loads(proc.stdout)
+    assert len(cli_items) == 1
+    assert cli_items[0]["payload"]["title"] == "isolated mode"
+
+    prepared = asyncio.run(_prepare_content_items(tmp_path, now))
+    assert len(prepared) == 1
+    assert prepared[0]["item_id"] == cli_items[0]["item_id"]
