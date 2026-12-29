@@ -17,7 +17,7 @@ description: 管理手机原始交互流的流式过滤管线（Filter/Adapter�
 核心保证：
 - **原始流永不丢失**：任何过滤错误都不会阻断或回滚原始入库；随时可以按 `source_event_ids` 回查原始流。
 - **未过滤自动回退原始事件**：如果没有启用任何 Filter（或过滤库尚未覆盖最新尾部事件），读取 `curated` 会自动回退/拼接原始 `events` 表，不会漏数据。
-- **绝不默认刷进 Watch**：交互流只进原始库与过滤库；`watch_event` Adapter 默认 `emit_to_watch=false`，仅在明确需要时按需预览或开启。
+- **绝不默认刷进 Watch**：交互流只进原始库与过滤库；`watch_event` Adapter 默认 `emit_to_watch=false`，显式开启才自动投递增量。
 
 ## 一、日常阅读与回查
 
@@ -41,7 +41,7 @@ phone_pipeline(action="storage")
 管线分两层，均可自由增删、排序、版本回滚：
 
 - **Filter（`role="filter"`）**：`Raw -> Raw'`。按 `order` 从小到大串行执行，负责去噪、合并、剔除 UI 壳子。**只要启用，手机新事件入库就会自动流式增量落盘到 `curated_events`（`view_id="filtered"`）。**
-- **Adapter（`role="adapter"`）**：`Raw' -> Typed Items`。基于过滤后的流投影出面向消费方的结构，支持：
+- **Adapter（`role="adapter"`）**：`Raw' -> Typed Items`。默认基于过滤后的流，可选 `raw_input=true` 绕过所有阅读 Filter，投影出面向消费方的结构，支持：
   - `session_digest`：面向 Agent 的会话摘要（内置 `builtin.session_digest`）
   - `watch_event`：Watch 宽类型事件（内置 `builtin.watch_sessions`，默认不投递）
   - 任意自定义 `output_kind`（如 `reading_log`、`habit_trace`、`app_focus`）
@@ -96,7 +96,15 @@ PY
 - `context` 包含 `tz`、`raw_count`、`window_hours`、`db_path`（可 `sqlite3.connect(f"file:{context['db_path']}?mode=ro", uri=True)` 只读跨表查询）。
 - 合并多条原始事件时，保留 `_merged_ids` 或 `source_event_ids`（原始 `id` 列表），方便后续 `raw_range` 回查。
 
-## 四、迭代与维护流程
+## 四、向 Watch 投递语义事件
+
+交互流默认只留在原始库和过滤库；只有当某类行为变化值得让 Watch 及时知道时，才编写自定义 `watch_event` Adapter 并显式启用。阅读 Filter 为了压缩上下文可能会合并或丢弃状态细节，语义 Adapter 可设 `raw_input=true` 直接读取原始流。
+
+- `adapt(events, context)` 返回列表，每条含非空 `source`、稳定 `key`、`title` 或 `text`、`source_event_ids`（原始整数 ID 列表，触发项放最后），建议附含时区的 ISO `at`。正文客观陈述观察到的事实与依据，不下指令；同一事实保持稳定 `key` 去重，相反变化不要共用 `key`。
+- 先用 `phone_pipeline(action="test", role="adapter", output_kind="watch_event", raw_input=true, code=..., start_ms=..., end_ms=...)` 做多日回放。窗口为毫秒时间戳，按入库 ID 分批、批内按时间（`batch_size` 默认 5000）；跨批上下文可按需只读查原库且只使用当前时刻之前的历史。核对 `coverage`、`daily`、`stats.output_per_day`、`stats.size_ratio_pct` 与 `sample`，并用 `raw_range` 核实命中与漏报（`unknown` 表示缺少可定位日期的血缘或时间）。
+- 确认有效且安静后，用相同参数 `action="save", module_id=...` 保存，可用 `dispatch_watch`（默认 `dry_run=true`）预览，再用 `configure(enabled=true, emit_to_watch=true)` 开启在线增量投递（无需 `auto_materialize`）。历史试跑和视图重建不移动投递水位，重新启用从最新尾部开始；噪音大时先关闭投递再改。
+
+## 五、迭代与维护流程
 
 1. **先看现状**：`phone_pipeline(action="list")` 查看已启用的 Filter/Adapter 与顺序。
 2. **用真实历史流试跑**：

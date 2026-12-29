@@ -321,7 +321,7 @@ def seed(root: Path, visits: Mapping[str, tuple[int, str, str]], today: date) ->
 # 各处它自己定过怎么看的，接在足迹后面给每一轮看：还开着的行是它的打算，归档里的是已经了结的。
 def marks(root: Path) -> str:
     plans = {item.stem: item.text.split("：", 1)[-1] + (f"（{item.day} 再议）" if item.day else "") for item in parse(_read(root / "questions.md")) if item.kind == CHECK and item.looks}
-    done = {text.split("：", 1)[0]: "已接成来源，变了会自己进事件流" if result == VERDICTS["接"] else "已放下" for _, text, result in _done(root, CHECK, date.min)}
+    done = {text.split("：", 1)[0]: "已接成来源，变了会自己进事件流" for _, text, result in _done(root, CHECK, date.min) if result == VERDICTS["接"]}
     both = {**done, **plans}
     tries = [item.text + (f"（{item.day} 回来看这条线）" if item.day else "") for item in parse(_read(root / "questions.md")) if item.kind == TRY]
     return "\n".join(filter(None, (

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, cast
@@ -31,7 +31,7 @@ from plugins.turn_projection.contract import TURN_PROJECTION, TurnProjection
 from .bridge import PhoneBridge, PhoneNodeError
 from .contract import PHONE_BRIDGE, PhoneDisplayTarget, PhoneScreenSnapshot
 from .events import PhoneEventStore, PhoneInformationProvider, StoredPhoneEvent
-from .pipeline import StreamPipeline
+from .pipeline import StreamPipeline, WatchEmit
 from .server import device_views, start_phone_listener
 from plugins.operations.contract import OPERATIONS_V1, OperationRequest, OperationResult, OperationSpec
 from .tools import (
@@ -539,7 +539,7 @@ async def apply(ctx: Context) -> None:
 
     _ = await ctx.inject((OPERATIONS_V1,), lambda child: _register_operations(child, bridge), name="operations")
 
-    def _get_watch_emit():
+    def _get_watch_emit() -> WatchEmit | None:
         if not watch_port:
             return None
         w_ctx, watch = watch_port[0]
@@ -625,7 +625,7 @@ async def apply(ctx: Context) -> None:
         description=(
             "管理手机原始交互流的流式 Filter（降噪/合并，入库自动增量落盘到 curated_events）与 Adapter（投影为 Agent 专用视图或 Watch 宽类型事件）责任链："
             "支持 python 与 shell（类似 feed 脚本）两种运行时，提供 list / test / save / show / history / configure / remove / materialize / storage / dispatch_watch。"
-            "首次自定义前建议先阅读 phone-stream 技能。"
+            "语义 Adapter 可选 raw_input=true，按时间窗分批回放验证。emit_to_watch=true 从开启时起自动增量投递。详见 phone-stream 技能。"
         ),
         parameters=PhonePipelineInput.model_json_schema(),
         open=_open_pipeline,
@@ -702,7 +702,7 @@ async def apply(ctx: Context) -> None:
             name="phone-turn-follower",
         )
         _ = await ctx.spawn(
-            _run_stream_worker(ctx, event_store, stream_pipeline, wake_stream),
+            _run_stream_worker(ctx, event_store, stream_pipeline, wake_stream, _get_watch_emit),
             name="phone-stream-filter",
         )
 
@@ -713,6 +713,7 @@ async def apply(ctx: Context) -> None:
         async def attach_watch(child: Context) -> None:
             entry = (child, child.require(watch_key))
             watch_port.append(entry)
+            wake_stream.set()
 
             def detach() -> None:
                 if entry in watch_port:
@@ -1010,20 +1011,28 @@ async def _run_stream_worker(
     event_store: PhoneEventStore,
     stream_pipeline: StreamPipeline,
     wake_stream: asyncio.Event,
+    get_emit: Callable[[], WatchEmit | None],
 ) -> None:
-    """后台流式过滤循环：手机原始交互事件 append-only 入库后，合并突发批次并增量落盘到 curated_events。"""
-
-    async def _run_once() -> None:
+    """交互入库与 Watch 重挂触发，投递和阅读视图各自推进。"""
+    while True:
+        wake_stream.clear()
+        retry = False
+        try:
+            failures = await stream_pipeline.deliver_pending(event_store, get_emit())
+            if failures:
+                retry = True
+                _ = ctx.report_incident("phone-stream-watch", str(failures)[:500])
+        except Exception as error:
+            retry = True
+            _ = ctx.report_incident("phone-stream-watch", str(error))
         try:
             res = await run_file_io(lambda: stream_pipeline.materialize_streaming(event_store))
             if res.get("ok") is False:
-                ctx.report_incident("phone-stream-filter", f"流式过滤落盘存在失败视图: {res.get('views')}")
-        except Exception as error:  # noqa: BLE001 — 过滤失败不得中断后台循环或影响原始流
-            ctx.report_incident("phone-stream-filter", str(error))
-
-    await _run_once()
-    while True:
-        _ = await wake_stream.wait()
-        await asyncio.sleep(0.3)
-        wake_stream.clear()
-        await _run_once()
+                _ = ctx.report_incident("phone-stream-filter", f"流式过滤落盘存在失败视图: {res.get('views')}")
+        except Exception as error:
+            _ = ctx.report_incident("phone-stream-filter", str(error))
+        try:
+            _ = await asyncio.wait_for(wake_stream.wait(), timeout=30 if retry else None)
+            await asyncio.sleep(0.3)
+        except TimeoutError:
+            pass

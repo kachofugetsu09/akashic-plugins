@@ -342,7 +342,10 @@ class PhoneEventStore:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_curated_view_src ON curated_events(view_id, source_end_id DESC)"
             )
-            conn.execute(
+            _ = conn.execute(
+                "CREATE TABLE IF NOT EXISTS watch_delivery (adapter TEXT PRIMARY KEY, last_raw_id INTEGER NOT NULL)"
+            )
+            _ = conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS pipeline_watermarks (
                     view_id TEXT PRIMARY KEY,
@@ -645,6 +648,10 @@ class PhoneEventStore:
             "events": items,
         }
 
+    def stream_tail(self) -> int:
+        with self._connect() as conn:
+            return int(conn.execute("SELECT COALESCE(MAX(id), 0) FROM events").fetchone()[0])
+
     def query_stream_events(
         self,
         *,
@@ -653,6 +660,8 @@ class PhoneEventStore:
         device_id: str | None = None,
         since_hours: float = 6.0,
         until_ms: int | None = None,
+        since_ms: int | None = None,
+        through_id: int | None = None,
         after_id: int | None = None,
         max_events: int = 15_000,
         order_by_id: bool = False,
@@ -666,7 +675,10 @@ class PhoneEventStore:
         self._expire_interactions()
         cutoff_ms = int((time.time() - since_hours * 3600.0) * 1000)
         clauses = ["ts_ms >= ?"]
-        args: list[Any] = [cutoff_ms]
+        args: list[Any] = [cutoff_ms if since_ms is None else since_ms]
+        if through_id is not None:
+            clauses.append("id <= ?")
+            args.append(through_id)
         if until_ms is not None:
             clauses.append("ts_ms <= ?")
             args.append(int(until_ms))
@@ -692,10 +704,12 @@ class PhoneEventStore:
             order_sql = "ORDER BY ts_ms DESC, id DESC"
         else:
             order_sql = "ORDER BY ts_ms ASC, id ASC"
+        # 续页沿 INTEGER PRIMARY KEY 前进，避免每批都走时间索引再对整窗排序。
+        source = "events NOT INDEXED" if order_by_id and after_id else "events"
         sql = (
             "SELECT id, device_id, event_id, ts_ms, adapter, event_type, rule_id, "
             "package_name, title, summary, payload_json, received_at_ms "
-            f"FROM events WHERE {' AND '.join(clauses)} "
+            f"FROM {source} WHERE {' AND '.join(clauses)} "
             f"{order_sql} LIMIT ?"
         )
         with self._connect() as conn:

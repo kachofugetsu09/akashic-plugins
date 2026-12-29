@@ -18,17 +18,24 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
 from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, cast
+from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from .events import PhoneEventStore
+
+WatchEmit = Callable[..., Awaitable[str]]
 
 ModuleRole = Literal["filter", "adapter"]
 ModuleRuntime = Literal["python", "shell"]
@@ -105,6 +112,7 @@ class PipelineModuleMeta(BaseModel):
         max_length=64,
         description="Filter 固定为 raw_events；Adapter 可为 session_digest / watch_event / 任意自定义类型。",
     )
+    raw_input: bool = Field(default=False, description="Adapter 直接消费原始交互，跳过阅读 Filter")
     auto_materialize: bool = Field(
         default=False,
         description="仅 adapter 生效：手机事件入库时是否自动增量落盘到 curated_events（filtered 过滤流默认自动流式落盘）。",
@@ -187,7 +195,7 @@ def builtin_default_denoise(
 
     out: list[dict[str, Any]] = []
     pending_edit: dict[str, Any] | None = None
-    last_click_key: tuple[str, str, str] | None = None
+    last_click_key: tuple[str, str, str, object] | None = None
     last_click_ts: int = 0
 
     def flush_edit() -> None:
@@ -202,7 +210,7 @@ def builtin_default_denoise(
         pkg = str(ev.get("package_name") or "")
         ts_ms = int(ev.get("ts_ms") or 0)
         payload_raw = ev.get("payload")
-        payload = dict(payload_raw) if isinstance(payload_raw, Mapping) else {}
+        payload: dict[str, Any] = dict(cast(Mapping[str, Any], payload_raw)) if isinstance(payload_raw, Mapping) else {}
 
         # 1. 过滤纯进度条 / 加载态 state 噪音，仅保留真正的勾选/选中状态翻转或非进度语义状态
         if et == "state":
@@ -252,7 +260,7 @@ def builtin_default_denoise(
             ctrl = str(payload.get("control") or "").strip()
             if ctrl and _is_noise_text(pkg, ctrl, chrome) and not payload.get("timer_action"):
                 continue
-            click_key = (pkg, et, ctrl)
+            click_key = (pkg, et, ctrl, payload.get("checked"))
             if ctrl and click_key == last_click_key and (ts_ms - last_click_ts) <= 2000:
                 continue
             last_click_key = click_key
@@ -321,6 +329,7 @@ def builtin_session_digest(
             "timers": [],
             "state_changes": [],
             "novel_texts": [],
+            "changes": [],
             "_seen_texts": set(),
             "first_id": eid,
             "last_id": eid,
@@ -342,7 +351,7 @@ def builtin_session_digest(
         ] if isinstance(merged_raw, list) else []
         all_eids = [x for x in (*merged_ids, eid) if x is not None]
         payload_raw = ev.get("payload")
-        payload = payload_raw if isinstance(payload_raw, Mapping) else {}
+        payload = cast(Mapping[str, Any], payload_raw) if isinstance(payload_raw, Mapping) else {}
 
         if cur is None or cur["device_id"] != dev or cur["pkg"] != pkg or (ts_ms - cur["end_ms"]) > 180_000:
             if cur is not None:
@@ -360,6 +369,15 @@ def builtin_session_digest(
             if cur["last_id"] is None or hi > cur["last_id"]:
                 cur["last_id"] = hi
 
+        if et == "state" or isinstance(payload.get("checked"), bool):
+            cur["state_changes"].append(
+                {
+                    "control": payload.get("control") or payload.get("control_id"),
+                    "checked": payload.get("checked"),
+                    "selected": payload.get("selected"),
+                    "state": payload.get("state"),
+                }
+            )
         if et == "scroll":
             cur["scrolls"] += 1
             continue
@@ -383,17 +401,7 @@ def builtin_session_digest(
                     }
                 )
             continue
-        if et == "state":
-            cur["state_changes"].append(
-                {
-                    "control": payload.get("control") or payload.get("control_id"),
-                    "checked": payload.get("checked"),
-                    "selected": payload.get("selected"),
-                    "state": payload.get("state"),
-                }
-            )
-            continue
-        if et == "context":
+        if et in ("context", "state"):
             if (
                 payload.get("timer_surface")
                 or payload.get("remaining_seconds") is not None
@@ -414,6 +422,8 @@ def builtin_session_digest(
                     if not isinstance(raw_t, str):
                         continue
                     t = raw_t.strip()
+                    if key == "added_texts" and t:
+                        cur["changes"].append(t[:140])
                     if len(t) < 6:
                         continue
                     if _A11Y_UI_RE.search(t) and len(t) < 30:
@@ -433,7 +443,7 @@ def builtin_session_digest(
     result: list[dict[str, Any]] = []
     for s in sessions:
         dur_s = round(max(0.0, (s["end_ms"] - s["start_ms"]) / 1000.0), 1)
-        if dur_s < 3.0 and not s["edits"] and not s["clicks"] and not s["timers"] and len(s["novel_texts"]) < 2:
+        if dur_s < 3.0 and not s["edits"] and not s["clicks"] and not s["timers"] and not s["state_changes"] and not s["changes"] and len(s["novel_texts"]) < 2:
             continue
         source_ids = [x for x in (s["first_id"], s["last_id"]) if x is not None]
         item: dict[str, Any] = {
@@ -455,10 +465,12 @@ def builtin_session_digest(
         if s["timers"]:
             item["timers"] = s["timers"][:10]
         if s["state_changes"]:
-            item["state_changes"] = s["state_changes"][:10]
+            item["state_changes"] = s["state_changes"][-10:]
+        if s["changes"]:
+            item["added_texts"] = s["changes"][-12:]
         if s["novel_texts"]:
             item["novel_texts_total"] = len(s["novel_texts"])
-            item["novel_texts"] = s["novel_texts"][:12]
+            item["novel_texts"] = s["novel_texts"][-12:]
         result.append(item)
     return result
 
@@ -478,20 +490,29 @@ def builtin_watch_sessions(
         timers = cast(list[dict[str, Any]], d.get("timers") or [])
         novel = cast(list[str], d.get("novel_texts") or [])
         # 只把有实质行为的会话投影成 Watch 事件，避免短切屏噪音
-        if dur_s < 20.0 and not edits and not timers and len(clicks) < 2:
+        changes = d.get("state_changes", [])
+        if dur_s < 20.0 and not changes and not edits and not timers and len(clicks) < 2:
             continue
         app = str(d["app"])
         src_ids = cast(list[int], d.get("source_event_ids") or [])
         id_span = f"{src_ids[0]}-{src_ids[-1]}" if src_ids else str(d.get("start_iso") or "")
-        parts: list[str] = [f"停留 {int(dur_s)}s（滚动 {d.get('scrolls', 0)} 次）"]
+        parts: list[str] = []
+        if changes:
+            parts.append("状态变化：" + " / ".join(
+                f"{str(v['control'] or '')[:70]} {str(v['state'] or '')[:40]} checked={v['checked']} selected={v['selected']}"
+                for v in changes[-4:]
+            ))
+        if d.get("added_texts"):
+            parts.append("页面增量：" + " | ".join(d["added_texts"][-3:]))
+        parts.append(f"停留 {int(dur_s)}s（滚动 {d.get('scrolls', 0)} 次）")
         if edits:
             parts.append("输入：" + " / ".join(edits[:4]))
         if clicks:
             parts.append("点击：" + " / ".join(clicks[:4]))
         if timers:
             parts.append(f"定时线索：{len(timers)} 条")
-        if novel:
-            parts.append("页面要点：" + " | ".join(novel[:4]))
+        if novel and not d.get("added_texts"):
+            parts.append("页面摘录：" + " | ".join(novel[-4:]))
         items.append(
             {
                 "kind": "watch_event",
@@ -558,7 +579,7 @@ def _default_builtins() -> list[PipelineModuleMeta]:
 def validate_watch_events(items: Sequence[Mapping[str, Any]]) -> list[str]:
     """校验 output_kind=watch_event 的输出是否满足 Watch 宽类型契约。"""
     errors: list[str] = []
-    for idx, item in enumerate(items[:200]):
+    for idx, item in enumerate(items):
         source = str(item.get("source") or "").strip()
         title = str(item.get("title") or "").strip()
         text = str(item.get("text") or "").strip()
@@ -572,6 +593,31 @@ def validate_watch_events(items: Sequence[Mapping[str, Any]]) -> list[str]:
         if len(errors) >= 5:
             break
     return errors
+
+
+def _parse_iso_ms(val: object) -> int:
+    if not isinstance(val, str) or not val.strip():
+        return 0
+    try:
+        return int(datetime.fromisoformat(val.strip()).timestamp() * 1000)
+    except ValueError:
+        return 0
+
+
+def _daily(items: Sequence[Mapping[str, Any]], raw: Sequence[Mapping[str, Any]], tz_name: str) -> dict[str, int]:
+    zone = ZoneInfo(tz_name)
+    timestamps = {row.get("id"): row.get("ts_ms") for row in raw}
+    counts: Counter[str] = Counter()
+    for item in items:
+        ids: object = item.get("source_event_ids")
+        stamp = timestamps.get(ids[-1]) if isinstance(ids, list) and ids and isinstance(ids[-1], int) else None
+        stamp = stamp or item.get("ts_ms") or _parse_iso_ms(item.get("at") or item.get("end_iso"))
+        try:
+            day = datetime.fromtimestamp(stamp / 1000, zone).date().isoformat() if isinstance(stamp, int) and stamp > 0 else "unknown"
+        except (OverflowError, OSError, ValueError):
+            day = "unknown"
+        counts[day] += 1
+    return dict(counts)
 
 
 class StreamPipeline:
@@ -909,7 +955,7 @@ class StreamPipeline:
 
         raw_bytes = len(json.dumps(list(raw_events), ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         filtered, context, filter_trace = self.run_filters(
-            raw_events, tz_name=tz_name, window_hours=window_hours, filter_ids=filter_ids
+            raw_events, tz_name=tz_name, window_hours=window_hours, filter_ids=[] if meta.raw_input else filter_ids
         )
         context["view_id"] = meta.id
         if meta.watch_source:
@@ -1002,7 +1048,7 @@ class StreamPipeline:
                         first_iso = first_item.get("start_iso") or first_item.get("ts_iso") or first_item.get("at")
                         if isinstance(first_iso, str) and first_iso:
                             cov["covered_start_iso"] = first_iso
-                            first_ms = self._parse_iso_ms(first_iso)
+                            first_ms = _parse_iso_ms(first_iso)
                             if first_ms > 1:
                                 cov["next_before_ts_ms"] = first_ms - 1
                                 cov["next_before_id"] = None
@@ -1032,6 +1078,7 @@ class StreamPipeline:
         role: ModuleRole,
         code: str,
         raw_events: Sequence[Mapping[str, Any]],
+        raw_input: bool = False,
         runtime: ModuleRuntime = "python",
         output_kind: str = "custom",
         watch_source: str | None = None,
@@ -1050,11 +1097,13 @@ class StreamPipeline:
             filter_trace: list[dict[str, object]] = []
         else:
             base_events, context, filter_trace = self.run_filters(
-                raw_events, tz_name=tz_name, window_hours=window_hours
+                raw_events, tz_name=tz_name, window_hours=window_hours, filter_ids=[] if raw_input else None
             )
             if watch_source:
                 context["watch_source"] = watch_source
 
+        if any(t["status"] == "error" for t in filter_trace):
+            return {"ok": False, "error": "前置 Filter 执行失败", "filter_trace": filter_trace}
         ok, items, err, elapsed_ms = self._run_custom_code(
             role=role, code=code, events=base_events, context=context, runtime=runtime
         )
@@ -1091,6 +1140,7 @@ class StreamPipeline:
             },
             "filter_trace": filter_trace,
             "sample": items[:5],
+            "daily": _daily(items, raw_events, tz_name),
         }
 
     def save_module(
@@ -1100,11 +1150,13 @@ class StreamPipeline:
         role: ModuleRole,
         code: str,
         raw_events: Sequence[Mapping[str, Any]],
+        raw_input: bool = False,
         runtime: ModuleRuntime = "python",
         order: int = 200,
         output_kind: str = "custom",
         auto_materialize: bool = False,
         emit_to_watch: bool = False,
+        test_report: dict[str, object] | None = None,
         watch_source: str | None = None,
         description: str = "",
         note: str = "",
@@ -1120,7 +1172,8 @@ class StreamPipeline:
         effective_emit = bool(emit_to_watch) if (role == "adapter" and effective_kind == "watch_event") else False
         effective_auto_mat = bool(auto_materialize) if role == "adapter" else False
 
-        report = self.test_code(
+        report = test_report or self.test_code(
+            raw_input=raw_input,
             role=role,
             code=code,
             raw_events=raw_events,
@@ -1158,6 +1211,7 @@ class StreamPipeline:
                 effective_auto_mat or existing.auto_materialize
             ),
             emit_to_watch=effective_emit,
+            raw_input=role == "adapter" and raw_input,
             watch_source=watch_source,
             description=description or (existing.description if existing else ""),
             builtin=False,
@@ -1167,6 +1221,7 @@ class StreamPipeline:
         )
         updated = [m for m in modules if m.id != module_id]
         updated.append(new_meta)
+        self._activate(existing, new_meta)
         self._write_modules(updated)
         return {
             "ok": True,
@@ -1180,6 +1235,7 @@ class StreamPipeline:
         *,
         enabled: bool | None = None,
         order: int | None = None,
+        raw_input: bool | None = None,
         auto_materialize: bool | None = None,
         emit_to_watch: bool | None = None,
         watch_source: str | None = None,
@@ -1195,6 +1251,10 @@ class StreamPipeline:
             updates["enabled"] = enabled
         if order is not None:
             updates["order"] = order
+        if raw_input is not None:
+            if target.role != "adapter":
+                return {"ok": False, "error": "raw_input 只适用于 Adapter"}
+            updates["raw_input"] = raw_input
         if auto_materialize is not None:
             if auto_materialize and target.role != "adapter":
                 return {"ok": False, "error": "仅 adapter 允许配置 auto_materialize（filter 启用即自动流式落盘）"}
@@ -1215,6 +1275,7 @@ class StreamPipeline:
             updates["runtime"] = ver_rt
 
         new_meta = target.model_copy(update=updates)
+        self._activate(target, new_meta)
         updated = [new_meta if m.id == module_id else m for m in modules]
         self._write_modules(updated)
         return {"ok": True, "module": new_meta.model_dump(mode="json")}
@@ -1229,6 +1290,52 @@ class StreamPipeline:
         updated = [m for m in modules if m.id != module_id]
         self._write_modules(updated)
         return {"ok": True, "removed": module_id}
+
+    def _activate(self, old: PipelineModuleMeta | None, new: PipelineModuleMeta) -> None:
+        # 只在从关闭转为开启时冻结起点。改代码、重建视图和端口重连都不能推进投递游标。
+        if new.enabled and new.emit_to_watch and not (old and old.enabled and old.emit_to_watch):
+            _ = self._delivery_offset(new.id, reset=True)
+
+    def _delivery_offset(self, adapter: str, *, reset: bool = False, ack: int | None = None) -> int:
+        with closing(sqlite3.connect(self._db_path, timeout=10)) as conn, conn:
+            if ack is not None:
+                _ = conn.execute("UPDATE watch_delivery SET last_raw_id=max(last_raw_id, ?) WHERE adapter=?", (ack, adapter))
+                return ack
+            if not reset:
+                row = conn.execute("SELECT last_raw_id FROM watch_delivery WHERE adapter=?", (adapter,)).fetchone()
+                if row:
+                    return int(row[0])
+            # 兼容升级前已经开启的模块，首次接入不发历史。
+            _ = conn.execute("INSERT OR REPLACE INTO watch_delivery SELECT ?, COALESCE(MAX(id), 0) FROM events", (adapter,))
+            return int(conn.execute("SELECT last_raw_id FROM watch_delivery WHERE adapter=?", (adapter,)).fetchone()[0])
+
+    async def deliver_pending(self, store: PhoneEventStore, emit: WatchEmit | None) -> list[str]:
+        errors: list[str] = []
+        modules = await asyncio.to_thread(self._read_modules)
+        active = [m for m in modules if m.enabled and m.role == "adapter" and m.output_kind == "watch_event" and m.emit_to_watch]
+        if not active:
+            return errors
+        tail = await asyncio.to_thread(store.stream_tail)
+        for module in active:
+            cursor = await asyncio.to_thread(self._delivery_offset, module.id)
+            while emit is not None and cursor < tail:
+                batch = await asyncio.to_thread(
+                    store.query_stream_events, since_ms=0, through_id=tail, after_id=cursor,
+                    order_by_id=True, max_events=self.materialize_batch_size,
+                )
+                if not batch:
+                    break
+                high = cast(int, batch[-1]["id"])
+                batch.sort(key=lambda row: (cast(int, row["ts_ms"]), cast(int, row["id"])))
+                result = await self.dispatch_watch_events(
+                    adapter_id=module.id, raw_events=batch, watch_emit=emit, tz_name=store.tz.key,
+                )
+                if not result.get("ok"):
+                    errors.append(f"{module.id}: {result.get('error') or result.get('failed')}")
+                    break
+                # 整批成功才确认。中途失败的重试由 Watch 用 (source, key) 去重。
+                cursor = await asyncio.to_thread(self._delivery_offset, module.id, ack=high)
+        return errors
 
     async def dispatch_watch_events(
         self,
@@ -1284,6 +1391,7 @@ class StreamPipeline:
                 "dry_run": True,
                 "adapter": adapter_id,
                 "would_emit": len(items),
+                "daily": _daily(items, raw_events, tz_name),
                 "stats": view.get("stats"),
                 "items": items[:20],
             }
@@ -1291,7 +1399,7 @@ class StreamPipeline:
         if watch_emit is None:
             return {"ok": False, "error": "当前实例未连接 Watch 事件入口（WATCH_EVENTS 不可用）"}
 
-        emitted_ids: list[str] = []
+        emitted = 0
         failed: list[str] = []
         for item in items:
             at_dt: datetime | None = None
@@ -1302,7 +1410,7 @@ class StreamPipeline:
                 except ValueError:
                     at_dt = None
             try:
-                ev_id = await watch_emit(
+                _ = await watch_emit(
                     str(item["source"]),
                     title=str(item.get("title") or ""),
                     text=str(item.get("text") or ""),
@@ -1311,7 +1419,7 @@ class StreamPipeline:
                     state=bool(item.get("state", False)),
                     key=str(item.get("key") or ""),
                 )
-                emitted_ids.append(str(ev_id))
+                emitted += 1
             except Exception as exc:  # noqa: BLE001 — Watch 投递异常隔离到单条失败列表
                 failed.append(f"{item.get('key')}: {exc}")
 
@@ -1319,7 +1427,9 @@ class StreamPipeline:
             "ok": not failed,
             "dry_run": False,
             "adapter": adapter_id,
-            "emitted": len(emitted_ids),
+            "emitted": emitted,
+            "daily": _daily(items, raw_events, tz_name),
+            "items": items[:5],
             "failed": failed[:10],
             "stats": view.get("stats"),
         }
@@ -1346,6 +1456,8 @@ class StreamPipeline:
         if view_id != FILTERED_VIEW_ID:
             adp = next((m for m in modules if m.id == view_id and m.role == "adapter"), None)
             if adp is not None:
+                if adp.raw_input:
+                    active_filters = []
                 adapter_sig = {
                     "id": adp.id,
                     "version": adp.version,
@@ -1353,6 +1465,7 @@ class StreamPipeline:
                     "builtin": adp.builtin,
                     "output_kind": adp.output_kind,
                     "watch_source": adp.watch_source,
+                    "raw_input": adp.raw_input,
                 }
         blob = json.dumps(
             {"view_id": view_id, "filters": active_filters, "adapter": adapter_sig},
@@ -1361,15 +1474,6 @@ class StreamPipeline:
             separators=(",", ":"),
         )
         return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
-
-    @staticmethod
-    def _parse_iso_ms(val: object) -> int:
-        if not isinstance(val, str) or not val.strip():
-            return 0
-        try:
-            return int(datetime.fromisoformat(val.strip()).timestamp() * 1000)
-        except ValueError:
-            return 0
 
     @classmethod
     def _normalize_curated_row(
@@ -1404,7 +1508,7 @@ class StreamPipeline:
                 ts_ms = v
                 break
         if ts_ms == 0:
-            ts_ms = cls._parse_iso_ms(
+            ts_ms = _parse_iso_ms(
                 item.get("start_iso") or item.get("start") or item.get("at") or item.get("ts_iso")
             )
         if ts_ms == 0 and raw_ts_by_id and source_start_id > 0:
@@ -1419,7 +1523,7 @@ class StreamPipeline:
                 end_ts_ms = v
                 break
         if end_ts_ms == 0:
-            end_ts_ms = cls._parse_iso_ms(item.get("end_iso") or item.get("end"))
+            end_ts_ms = _parse_iso_ms(item.get("end_iso") or item.get("end"))
         if end_ts_ms == 0 and raw_ts_by_id and source_end_id > 0:
             end_ts_ms = raw_ts_by_id.get(source_end_id, 0)
         if end_ts_ms == 0:
@@ -1580,6 +1684,7 @@ class StreamPipeline:
                 raw_events,
                 tz_name=store.tz.key,
                 window_hours=since_hours,
+                filter_ids=[] if adapter_meta and adapter_meta.raw_input else None,
             )
             last_filter_trace = filter_trace
             failed_filters = [t for t in filter_trace if t.get("status") == "error"]
