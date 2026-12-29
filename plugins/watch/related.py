@@ -14,11 +14,10 @@ from urllib.parse import unquote
 
 from plugins.ledger.contract import MessageCatalog, is_user_input
 
-from .events import clip, read_day
+from .events import clip, read_day, read_routes
 from .sessions import _derive_title, _is_internal_session, _message_text, _scope_value
 
 _URL = re.compile(r"(?:https?://|www\.)([a-z0-9.-]+)(/[^\s?#]*)?", re.IGNORECASE)
-_ROUTE = re.compile(r"^- (\d\d:\d\d) #(e\d+) .*? → (log|inbox|wake)(?:[｜（]|$)")
 _POINT = re.compile(r"(?:这|那|刚才|刚刚|昨天|昨晚|上次|之前|前面|刚看)")
 
 
@@ -209,15 +208,9 @@ class Evidence:
                 context = " ".join(t[:160] for t in [v for v in previous if v != query][-2:])
             context += f" {reader.title or ''} {_scope_value(reader.attributes, 'project')}"
         rows: list[Hit] = []
-        routes: dict[str, tuple[datetime, str]] = {}
+        routes = read_routes(self.root, now, days + 1)
         for i in range(days + 1):
             day = now.date() - timedelta(days=i)
-            log = self.root / "log" / f"{day}.md"
-            if log.is_file():
-                for line in log.read_text(encoding="utf8", errors="replace").splitlines():
-                    if m := _ROUTE.match(line):
-                        at = datetime.fromisoformat(f"{day}T{m[1]}").replace(tzinfo=now.tzinfo)
-                        routes[m[2]] = at, m[3]
             for e in read_day(self.root, day):
                 if e.id not in routes:
                     continue

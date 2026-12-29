@@ -144,13 +144,15 @@ class EventLog:
                 path.unlink()
 
 
-def _read(path: Path) -> list[Event]:
+def _read(path: Path, *, strict: bool = False) -> list[Event]:
     events: list[Event] = []
     bad = 0
     for raw in path.read_text(encoding="utf-8").splitlines():
         try:
             events.append(Event(**json.loads(raw)))
         except (ValueError, TypeError):
+            if strict:
+                raise ValueError(f"事件记录不完整：{path.name}") from None
             bad += 1
     if bad and _corrupt_reported.get(path.name) != bad:
         _corrupt_reported[path.name] = bad
@@ -159,9 +161,28 @@ def _read(path: Path) -> list[Event]:
 
 
 # 某一天的全部事件，按写入顺序。
-def read_day(root: Path, day: date) -> list[Event]:
+def read_day(root: Path, day: date, *, strict: bool = False) -> list[Event]:
     path = root / "events" / f"{day:%Y-%m-%d}.jsonl"
-    return _read(path) if path.exists() else []
+    return _read(path, strict=strict) if path.exists() else []
+
+
+_ROUTE = re.compile(r"^- ((?:[01]\d|2[0-3]):[0-5]\d) #(e\d+) .*? → (log|inbox|wake)(?:[｜（]|$)")
+
+
+def read_routes(root: Path, now: datetime, dates: int) -> dict[str, tuple[datetime, str]]:
+    """按事件编号关联最后一次值班判决。跨日积压、重判都只计一次。"""
+    routes: dict[str, tuple[datetime, str]] = {}
+    for offset in reversed(range(dates)):
+        day = now.date() - timedelta(days=offset)
+        path = root / "log" / f"{day}.md"
+        if not path.is_file():
+            continue
+        for line in path.read_text(encoding="utf8", errors="replace").splitlines():
+            if m := _ROUTE.match(line):
+                at = datetime.fromisoformat(f"{day}T{m[1]}").replace(tzinfo=now.tzinfo)
+                if at <= now:
+                    routes[m[2]] = at, m[3]
+    return routes
 
 
 _PLACE = re.compile(r"^- (.+?)[:：]\s*(-?\d{1,3}\.\d+)\s*[,，]\s*(-?\d{1,3}\.\d+)")
