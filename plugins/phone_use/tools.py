@@ -4,10 +4,11 @@ from __future__ import annotations
 import difflib
 import json
 import time
+from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Literal, cast
+from typing import Any, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
@@ -697,13 +698,21 @@ class PhonePipelineInput(BaseModel):
     version: int | None = Field(default=None, ge=1, description="show/configure：指定查看或回滚的版本号")
     description: str | None = Field(default=None, max_length=400, description="save：模块用途说明")
     note: str | None = Field(default=None, max_length=200, description="save：本版本变更备注")
-    since_hours: float = Field(default=6.0, gt=0, le=168.0, description="test/save/dispatch_watch 回放原始流的时间窗（小时）")
+    raw_input: bool | None = Field(default=None, description="Adapter 直接处理原始交互，绕过阅读 Filter")
+    since_hours: float = Field(default=6.0, gt=0, le=720.0, description="回放窗口小时数，指定 start_ms 时忽略")
+    start_ms: int | None = Field(default=None, ge=0, description="回放开始时间，Unix 毫秒，含")
+    end_ms: int | None = Field(default=None, ge=0, description="回放结束时间，Unix 毫秒，含")
+    batch_size: int = Field(default=5000, ge=1, le=5000, description="test/save/dispatch_watch 按入库顺序分批执行")
     package_name: str | None = Field(default=None, min_length=1, max_length=256)
     device_id: str | None = Field(default=None, min_length=1, max_length=128)
     dry_run: bool = Field(default=True, description="dispatch_watch：默认 true 仅预览，设 false 才真正写入 Watch")
 
     @model_validator(mode="after")
     def _validate_pipeline(self) -> PhonePipelineInput:
+        if self.start_ms is not None and self.end_ms is not None and self.start_ms > self.end_ms:
+            raise ValueError("start_ms 不能晚于 end_ms")
+        if self.role == "filter" and self.raw_input:
+            raise ValueError("raw_input 只适用于 Adapter")
         if self.action in ("test", "save"):
             if self.role is None:
                 raise ValueError(f"{self.action} 必须提供 role（filter 或 adapter）")
@@ -767,6 +776,7 @@ class PhonePipelineTool:
                     enabled=params.enabled,
                     order=params.order,
                     auto_materialize=params.auto_materialize,
+                    raw_input=params.raw_input,
                     emit_to_watch=params.emit_to_watch,
                     watch_source=params.watch_source,
                     version=params.version,
@@ -821,71 +831,92 @@ class PhonePipelineTool:
                 (ContentPart("text", json.dumps(res, ensure_ascii=False, indent=2)),),
             )
 
-        raw_events = await run_file_io(
-            lambda: self._store.query_stream_events(
-                adapter="interaction",
-                package_name=params.package_name,
-                device_id=params.device_id,
-                since_hours=params.since_hours,
-            )
-        )
-
-        if action == "test":
-            res = await run_file_io(
-                lambda: self._pipeline.test_code(
-                    role=cast(ModuleRole, params.role),
-                    code=cast(str, params.code),
-                    raw_events=raw_events,
-                    runtime=params.runtime,
-                    output_kind=params.output_kind or "custom",
-                    watch_source=params.watch_source,
-                    tz_name=self._store.tz.key,
-                    window_hours=params.since_hours,
-                )
-            )
-            return Result(
-                "success" if res.get("ok") else "error",
-                (ContentPart("text", json.dumps(res, ensure_ascii=False, indent=2)),),
-            )
-
-        if action == "save":
+        res = await self._replay(params)
+        if action == "save" and res.get("ok"):
+            report = res
             res = await run_file_io(
                 lambda: self._pipeline.save_module(
-                    module_id=cast(str, params.module_id),
-                    role=cast(ModuleRole, params.role),
-                    code=cast(str, params.code),
-                    raw_events=raw_events,
-                    runtime=params.runtime,
+                    module_id=cast(str, params.module_id), role=cast(ModuleRole, params.role),
+                    code=cast(str, params.code), raw_events=[], test_report=report,
+                    raw_input=bool(params.raw_input), runtime=params.runtime,
                     order=params.order if params.order is not None else 200,
-                    output_kind=params.output_kind or "custom",
-                    auto_materialize=bool(params.auto_materialize),
-                    emit_to_watch=bool(params.emit_to_watch),
-                    watch_source=params.watch_source,
-                    description=params.description or "",
-                    note=params.note or "",
-                    tz_name=self._store.tz.key,
-                    window_hours=params.since_hours,
+                    output_kind=params.output_kind or "custom", auto_materialize=bool(params.auto_materialize),
+                    emit_to_watch=bool(params.emit_to_watch), watch_source=params.watch_source,
+                    description=params.description or "", note=params.note or "",
                 )
             )
-            return Result(
-                "success" if res.get("ok") else "error",
-                (ContentPart("text", json.dumps(res, ensure_ascii=False, indent=2)),),
-            )
-
-        # dispatch_watch
-        watch_emit = self._watch_emit_getter() if self._watch_emit_getter is not None else None
-        res = await self._pipeline.dispatch_watch_events(
-            adapter_id=cast(str, params.module_id),
-            raw_events=raw_events,
-            watch_emit=watch_emit,
-            dry_run=params.dry_run,
-            tz_name=self._store.tz.key,
-            window_hours=params.since_hours,
-        )
         return Result(
             "success" if res.get("ok") else "error",
             (ContentPart("text", json.dumps(res, ensure_ascii=False, indent=2)),),
         )
+
+    async def _replay(self, params: PhonePipelineInput) -> dict[str, object]:
+        # 冻结尾部，自增 ID 分页避免同毫秒及补传漏读，批内按事件时间运行，历史回放不碰在线进度。
+        tail = await run_file_io(self._store.stream_tail)
+        end = params.end_ms if params.end_ms is not None else int(time.time() * 1000)
+        start = params.start_ms if params.start_ms is not None else end - int(params.since_hours * 3_600_000)
+        if start > end:
+            return {"ok": False, "error": "start_ms 不能晚于回放终点"}
+        hours = (end - start) / 3_600_000
+        cursor = batches = emitted = 0
+        lo: int | None = None
+        hi: int | None = None
+        daily: Counter[str] = Counter()
+        totals: Counter[str] = Counter()
+        sample: list[dict[str, Any]] = []
+        dispatch = params.action == "dispatch_watch"
+        while True:
+            batch = await run_file_io(lambda: self._store.query_stream_events(
+                package_name=params.package_name, device_id=params.device_id,
+                since_ms=start, until_ms=end, after_id=cursor, through_id=tail,
+                max_events=params.batch_size, order_by_id=True,
+            ))
+            if not batch and batches:
+                break
+            if batch:
+                cursor = cast(int, batch[-1]["id"])
+                batch.sort(key=lambda r: (cast(int, r["ts_ms"]), cast(int, r["id"])))
+                low, high = cast(int, batch[0]["ts_ms"]), cast(int, batch[-1]["ts_ms"])
+                lo = low if lo is None else min(lo, low)
+                hi = high if hi is None else max(hi, high)
+                batches += 1
+            if dispatch:
+                result = await self._pipeline.dispatch_watch_events(
+                    adapter_id=cast(str, params.module_id), raw_events=batch,
+                    watch_emit=self._watch_emit_getter() if self._watch_emit_getter else None,
+                    dry_run=params.dry_run, tz_name=self._store.tz.key, window_hours=hours,
+                )
+            else:
+                result = await run_file_io(lambda: self._pipeline.test_code(
+                    role=cast(ModuleRole, params.role), code=cast(str, params.code), raw_events=batch,
+                    raw_input=bool(params.raw_input), runtime=params.runtime, output_kind=params.output_kind or "custom",
+                    watch_source=params.watch_source, tz_name=self._store.tz.key, window_hours=hours,
+                ))
+            if not result.get("ok"):
+                return {**result, "batch": batches, "through_id": cursor, "previously_emitted": emitted}
+            for key, value in cast(dict[str, Any], result["stats"]).items():
+                if key != "size_ratio_pct":
+                    totals[key] += value
+            daily.update(cast(dict[str, int], result["daily"]))
+            emitted += cast(int, result.get("emitted", 0))
+            sample.extend(cast(list[dict[str, Any]], result["items" if dispatch else "sample"])[:max(0, 5 - len(sample))])
+            if len(batch) < params.batch_size or cursor >= tail:
+                break
+
+        stats: dict[str, float] = dict(totals)
+        stats["size_ratio_pct"] = round(100 * totals["output_bytes"] / max(1, totals["raw_bytes"]), 2)
+        stats["output_per_day"] = round(totals["output_count"] / max(1, hours / 24), 2)
+        report: dict[str, object] = {
+            **result, "stats": stats, "sample": sample, "daily": dict(sorted(daily.items())),
+            "coverage": {
+                "start_ms": start, "end_ms": end, "first_ts_ms": lo, "last_ts_ms": hi,
+                "through_id": cursor, "batches": batches, "raw_truncated": False,
+            },
+        }
+        if dispatch:
+            report["items"] = sample
+            report["would_emit" if params.dry_run else "emitted"] = totals["output_count"] if params.dry_run else emitted
+        return report
 
     async def query(self, key: str) -> Result | None:
         _ = key
