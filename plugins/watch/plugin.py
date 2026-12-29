@@ -4,14 +4,19 @@ import asyncio
 from collections.abc import Mapping
 from datetime import datetime
 
-from agent.plugin_composition import RUNTIME_STARTED, RUNTIME_STOPPING, Context, stop_spawned
+from agent.plugin_composition import (
+    RUNTIME_STARTED,
+    RUNTIME_STOPPING,
+    Context,
+    stop_spawned,
+)
 from agent.plugin_composition.plugin_config import PLUGIN_CONFIG
 from core.common.file_io import run_file_io
+
 from plugins.assets.contract import INSTALLED_ASSETS
 from plugins.context.contract import MATERIALS_V4
 from plugins.host_execution.contract import PROCESSES
-from plugins.ledger.contract import Message
-from plugins.ledger.contract import MESSAGE_CATALOG
+from plugins.ledger.contract import MESSAGE_CATALOG, Message
 from plugins.models.contract import CHAT_MODELS, MODEL_CALL_STATS, MODEL_CATALOG
 from plugins.onboarding.contract import ONBOARDING
 from plugins.plugin_settings.contract import SETTINGS_FORMS
@@ -20,7 +25,8 @@ from plugins.tools.contract import TOOL_DISPLAY, TOOLS
 from plugins.ui.contract import UI_SLOTS, PluginUiDefinition, PluginUiRpcInvalidRequest
 from plugins.userinformation.contract import USER_INFORMATION
 
-from . import panel, patterns as watch_patterns
+from . import panel
+from . import patterns as watch_patterns
 from .contract import WATCH_EVENTS
 from .runtime import Runtime, count_items, count_notes
 from .sessions import SessionExplorer
@@ -42,7 +48,7 @@ POINTER = (
 
 api_version = 3
 name = "watch"
-version = "1.26.0"
+version = "1.27.0"
 desc = "值班（默认关闭）：便宜的模型看着事件流，只在该叫的时候叫醒主 Agent；找不到低价或免费 token 时不建议开启"
 inject = (PLUGIN_CONFIG, CHAT_MODELS, MODEL_CATALOG, MESSAGE_CATALOG, PROGRAMMATIC, PROCESSES)
 workspace_roots = ("watch",)
@@ -94,7 +100,8 @@ async def apply(ctx: Context) -> None:
         if not active or not snapshot or snapshot[-1].session_id != config.target:
             return {}
         notes, inbox = count_notes(runtime.root / "notes.md"), count_items(runtime.root / "inbox.md")
-        return {"reminders": ({"name": "watch", "priority": 300, "replay": False, "text": POINTER.format(notes=notes, inbox=inbox)},)}
+        text = POINTER.format(notes=notes, inbox=inbox) + " 需要核对跨会话原话或历史观察时，按需加载 watch 的 watch_related。"
+        return {"reminders": ({"name": "watch", "priority": 300, "replay": False, "text": text},)}
 
     _ = await ctx.inject((MATERIALS_V4,), lambda child: child.require(MATERIALS_V4).register(
         child, name="watch", kind="context", prepare=pointer), name="pointer")

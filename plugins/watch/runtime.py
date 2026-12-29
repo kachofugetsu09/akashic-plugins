@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
+import re
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta
-import hashlib
-import re
-import time
+from functools import cached_property
 from pathlib import Path
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -16,17 +17,44 @@ from zoneinfo import ZoneInfo
 from agent.plugin_composition import Context
 from core.common.file_io import run_file_io
 from infra.persistence.json_store import atomic_save_json, load_json
+
 from plugins.ledger.contract import MESSAGE_CATALOG
-from plugins.models.contract import CHAT_MODELS, MODEL_CATALOG, ChatModelSelection, ModelError, ModelRequest
+from plugins.models.contract import (
+    CHAT_MODELS,
+    MODEL_CATALOG,
+    ChatModelSelection,
+    ModelError,
+    ModelRequest,
+)
 from plugins.programmatic.contract import PROGRAMMATIC
 
 from . import loops as watch_loops
 from . import orders as watch_orders
 from . import panel, questions, recent, scripts, timeline, trail, wake
 from . import patterns as watch_patterns
-from .events import Event, EventLog, clip, load_places, name_places, normalize, parse_line, read_day, read_sources
+from .events import (
+    Event,
+    EventLog,
+    clip,
+    load_places,
+    name_places,
+    normalize,
+    parse_line,
+    read_day,
+    read_sources,
+)
+from .related import Evidence
 from .settings import WAKE_MODEL, Config
-from .watcher import Call, Files, ModelFailure, ModelStats, Outcome, Reply, Verdict, judge
+from .watcher import (
+    Call,
+    Files,
+    ModelFailure,
+    ModelStats,
+    Outcome,
+    Reply,
+    Verdict,
+    judge,
+)
 from .watcher import standing as watch_standing
 
 logger = logging.getLogger(__name__)
@@ -112,6 +140,10 @@ class Runtime:
         self._session_edits: dict[str, tuple[set[str], set[str], list[str]]] = {}
         self._retired_once_fallback: dict[str, str] = {}
         self._last_judge_failed = False
+
+    @cached_property
+    def evidence(self) -> Evidence:
+        return Evidence(self.ctx.require(MESSAGE_CATALOG), self.config.target, self.root)
 
     def _sync_keys(self, log_keys: dict[tuple[str, str], str], live_ids: set[str]) -> None:
         cleaned_aliases: dict[str, dict[str, str]] = {}
@@ -363,15 +395,12 @@ class Runtime:
         checks = [Event(f"t{now:%Y%m%d%H%M}_{index}", "到点查看", now.isoformat(timespec="seconds"), order.text, "", "") for index, order in enumerate(timed, 1)]
         by_check = {event.id: order for event, order in zip(checks, timed, strict=False)}
         batch = checks + pending
-        chain: tuple[str | None, ...] = self.config.watch_models or (None,)
         fired: dict[str, str] = {}
         wakes: list[Verdict] = []
         self._last_judge_failed = False
         for start in range(0, len(batch), CHUNK):
             chunk = batch[start:start + CHUNK]
-            lookup = {event.id: event for event in chunk}
-            outcome = await judge(self._complete, chain, standing, live, chunk, self.files,
-                                  lambda event_id: lookup.get(event_id) or self.log.get(event_id, now))
+            outcome = await self.route(now, standing, live, chunk)
             # 一次性定点只有一次机会。若此刻条件不合适，留给主 Agent 决定续约或撤销。
             for index, verdict in enumerate(outcome.verdicts):
                 check = by_check.get(verdict.event.id)
@@ -407,6 +436,31 @@ class Runtime:
 
     # 值班员每次看到的现场，分成两段各占一条消息：前一段是很少变的（长期记忆、嘱托、判例），后一段每次都变（最近对话、用户状态、时间）。
     # 有的模型只在"最后一条消息之前的内容和上次完全一样"时才命中缓存，会变的东西混进前一段，整段就白算了。
+    async def route(self, now: datetime, standing: str, live: str, batch: list[Event]) -> Outcome:
+        """真实判定与影子验收共用此入口。所有交接、记账、状态更新都在调用方。"""
+        lookup = {event.id: event for event in batch}
+        async def search(query: str, days: int) -> str:
+            try:
+                rows = await run_file_io(lambda: self.evidence.related_talks(query, now, days=days))
+            except Exception:
+                logger.warning("查询原话失败", exc_info=True)
+                return "原话暂不可用，不据此推断。"
+            return "\n".join(row.line for row in rows) or "没有找到相关原话"
+
+        return await judge(self._complete, self.config.watch_models or (None,), standing, live,
+                           batch, self.files, lambda key: lookup.get(key) or self.log.get(key, now), 6, search)
+
+    async def verify_rules(self, now: datetime, batch: list[Event]) -> list[Verdict]:
+        raw = self.files.read_bounded("watch/WATCH.md")
+        if raw is None:
+            raise ValueError("无法读取 WATCH.md")
+        text, _ = watch_orders.render(watch_orders.parse(raw))
+        standing, live = await self._context(now, text)
+        result = await self.route(now, standing, live, batch)
+        if not result.model:
+            raise ValueError("未取得有效判决：" + "；".join(result.failures)[:400])
+        return result.verdicts
+
     async def _context(self, now: datetime, order_text: str) -> tuple[str, str]:
         turns = await self._turns(now)
         memory = self.files.text(self.config.memory_file) or ""
