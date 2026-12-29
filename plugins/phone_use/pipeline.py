@@ -31,9 +31,9 @@ from pathlib import Path
 from typing import Any, Literal, cast
 from zoneinfo import ZoneInfo
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
-from .events import PhoneEventStore
+from .events import PhoneEventStore, QueryAdapter
 
 WatchEmit = Callable[..., Awaitable[str]]
 
@@ -95,6 +95,34 @@ sys.stdout.write(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
 """
 
 
+def normalize_input_adapters(value: Sequence[QueryAdapter] | None) -> list[QueryAdapter] | None:
+    """规范化 input_adapters：去重保序；空列表或仅 ['interaction'] 归约为 None（默认仅 interaction）。"""
+    if value is None:
+        return None
+    deduped: list[QueryAdapter] = []
+    for item in value:
+        if item not in deduped:
+            deduped.append(item)
+    if not deduped or deduped == ["interaction"]:
+        return None
+    return deduped
+
+
+def _safe_int(val: object) -> int:
+    if isinstance(val, bool):
+        return 0
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        return int(val)
+    if isinstance(val, str):
+        try:
+            return int(val)
+        except ValueError:
+            return 0
+    return 0
+
+
 class PipelineModuleMeta(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -113,6 +141,13 @@ class PipelineModuleMeta(BaseModel):
         description="Filter 固定为 raw_events；Adapter 可为 session_digest / watch_event / 任意自定义类型。",
     )
     raw_input: bool = Field(default=False, description="Adapter 直接消费原始交互，跳过阅读 Filter")
+    input_adapters: list[QueryAdapter] | None = Field(
+        default=None,
+        description=(
+            "仅 adapter 生效：消费的原始手机事件类型列表（interaction / notification / media / foreground / appops / device）；"
+            "省略时默认仅消费 interaction。"
+        ),
+    )
     auto_materialize: bool = Field(
         default=False,
         description="仅 adapter 生效：手机事件入库时是否自动增量落盘到 curated_events（filtered 过滤流默认自动流式落盘）。",
@@ -131,6 +166,22 @@ class PipelineModuleMeta(BaseModel):
     version: int = Field(default=1, ge=1)
     updated_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
     notes: list[dict[str, object]] = Field(default_factory=list)
+
+    @field_validator("input_adapters")
+    @classmethod
+    def _normalize_input_adapters(cls, value: list[QueryAdapter] | None) -> list[QueryAdapter] | None:
+        return normalize_input_adapters(value)
+
+    @model_validator(mode="after")
+    def _validate_meta(self) -> PipelineModuleMeta:
+        if self.role == "filter" and self.input_adapters is not None:
+            raise ValueError("input_adapters 只适用于 Adapter（Filter 仅处理 interaction 流）")
+        if self.builtin and self.input_adapters is not None:
+            raise ValueError("内置会话模块仅支持 interaction 输入，跨源投影请使用自定义 Adapter")
+        return self
+
+    def resolved_input_adapters(self) -> tuple[QueryAdapter, ...]:
+        return tuple(self.input_adapters) if self.input_adapters else ("interaction",)
 
 
 def _has_control_chars(text: str) -> bool:
@@ -631,20 +682,25 @@ class StreamPipeline:
         self._modules_dir = self._root / "modules"
         self._modules_dir.mkdir(parents=True, exist_ok=True)
         self._registry_path = self._root / "registry.json"
+        self._registry_lock = threading.RLock()
         self._materialize_lock = threading.Lock()
+        self._module_epochs: dict[str, int] = {}
+        self._filter_chain_epoch: int = 0
         self._ensure_registry()
 
     def _ensure_registry(self) -> None:
-        if self._registry_path.exists():
-            return
-        self._write_modules(_default_builtins())
+        with self._registry_lock:
+            if self._registry_path.exists():
+                return
+            self._write_modules(_default_builtins())
 
     def _read_modules(self) -> list[PipelineModuleMeta]:
-        if not self._registry_path.exists():
-            modules = _default_builtins()
-            self._write_modules(modules)
-            return modules
-        raw = json.loads(self._registry_path.read_text(encoding="utf-8"))
+        with self._registry_lock:
+            if not self._registry_path.exists():
+                modules = _default_builtins()
+                self._write_modules(modules)
+                return modules
+            raw = json.loads(self._registry_path.read_text(encoding="utf-8"))
         modules: list[PipelineModuleMeta] = []
         seen: set[str] = set()
         for entry in raw.get("modules") or []:
@@ -661,15 +717,24 @@ class StreamPipeline:
         modules.sort(key=lambda m: (0 if m.role == "filter" else 1, m.order, m.id))
         return modules
 
+    @staticmethod
+    def _serialize_module(meta: PipelineModuleMeta) -> dict[str, object]:
+        data = meta.model_dump(mode="json")
+        # 默认仅 interaction 的模块省略 input_adapters，保持与旧版注册表向后兼容。
+        if data.get("input_adapters") is None:
+            data.pop("input_adapters", None)
+        return data
+
     def _write_modules(self, modules: Sequence[PipelineModuleMeta]) -> None:
-        payload = {
-            "schema_version": 1,
-            "updated_at": datetime.now(UTC).isoformat(),
-            "modules": [m.model_dump(mode="json") for m in modules],
-        }
-        tmp = self._registry_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, self._registry_path)
+        with self._registry_lock:
+            payload = {
+                "schema_version": 1,
+                "updated_at": datetime.now(UTC).isoformat(),
+                "modules": [self._serialize_module(m) for m in modules],
+            }
+            tmp = self._registry_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, self._registry_path)
 
     def list_modules(self) -> dict[str, object]:
         modules = self._read_modules()
@@ -896,15 +961,18 @@ class StreamPipeline:
         tz_name: str = "Asia/Shanghai",
         window_hours: float = 6.0,
         filter_ids: Sequence[str] | None = None,
+        filter_modules: Sequence[PipelineModuleMeta] | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, Any], list[dict[str, object]]]:
-        modules = self._read_modules()
-        if filter_ids is not None:
-            by_id = {m.id: m for m in modules if m.role == "filter"}
-            selected = [by_id[fid] for fid in filter_ids if fid in by_id]
+        if filter_modules is not None:
+            selected = list(filter_modules)
         else:
-            selected = [m for m in modules if m.role == "filter" and m.enabled]
+            modules = self._read_modules()
+            if filter_ids is not None:
+                by_id = {m.id: m for m in modules if m.role == "filter"}
+                selected = [by_id[fid] for fid in filter_ids if fid in by_id]
+            else:
+                selected = [m for m in modules if m.role == "filter" and m.enabled]
 
-        current: list[dict[str, Any]] = [dict(e) for e in raw_events]
         context: dict[str, Any] = {
             "tz": tz_name,
             "raw_count": len(raw_events),
@@ -912,6 +980,30 @@ class StreamPipeline:
             "db_path": str(self._db_path),
         }
         trace: list[dict[str, object]] = []
+        if not selected:
+            current: list[dict[str, Any]] = [dict(e) for e in raw_events]
+            context["filtered_count"] = len(current)
+            return current, context, trace
+
+        # Filter 责任链面向 interaction 降噪；混入的 notification/media/foreground 等事件原样保留并按时间归并。
+        interactions: list[dict[str, Any]] = []
+        passthrough: list[dict[str, Any]] = []
+        for raw in raw_events:
+            ev = dict(raw)
+            if str(ev.get("adapter") or "interaction") == "interaction":
+                interactions.append(ev)
+            else:
+                passthrough.append(ev)
+
+        if not interactions:
+            context["filtered_count"] = len(passthrough)
+            return passthrough, context, trace
+
+        if passthrough:
+            context["batch_raw_count"] = len(raw_events)
+            context["raw_count"] = len(interactions)
+
+        current = interactions
         for meta in selected:
             before = len(current)
             ok, next_events, err, elapsed_ms = self._run_module(meta, current, context)
@@ -935,6 +1027,11 @@ class StreamPipeline:
                     "elapsed_ms": elapsed_ms,
                 }
             )
+        if passthrough:
+            current = sorted(
+                current + passthrough,
+                key=lambda e: (_safe_int(e.get("ts_ms")), _safe_int(e.get("id"))),
+            )
         context["filtered_count"] = len(current)
         return current, context, trace
 
@@ -943,19 +1040,25 @@ class StreamPipeline:
         raw_events: Sequence[Mapping[str, Any]],
         *,
         adapter_id: str = BUILTIN_DIGEST_ID,
+        adapter_meta: PipelineModuleMeta | None = None,
         filter_ids: Sequence[str] | None = None,
+        filter_modules: Sequence[PipelineModuleMeta] | None = None,
         tz_name: str = "Asia/Shanghai",
         window_hours: float = 6.0,
         coverage: Mapping[str, object] | None = None,
         max_output_bytes: int | None = None,
     ) -> dict[str, object]:
-        meta = self.get_module(adapter_id)
+        meta = adapter_meta if adapter_meta is not None else self.get_module(adapter_id)
         if meta is None or meta.role != "adapter":
             return {"ok": False, "error": f"未找到 adapter {adapter_id!r}"}
 
         raw_bytes = len(json.dumps(list(raw_events), ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         filtered, context, filter_trace = self.run_filters(
-            raw_events, tz_name=tz_name, window_hours=window_hours, filter_ids=[] if meta.raw_input else filter_ids
+            raw_events,
+            tz_name=tz_name,
+            window_hours=window_hours,
+            filter_ids=[] if meta.raw_input else filter_ids,
+            filter_modules=[] if meta.raw_input else filter_modules,
         )
         context["view_id"] = meta.id
         if meta.watch_source:
@@ -1082,6 +1185,7 @@ class StreamPipeline:
         runtime: ModuleRuntime = "python",
         output_kind: str = "custom",
         watch_source: str | None = None,
+        filter_modules: Sequence[PipelineModuleMeta] | None = None,
         tz_name: str = "Asia/Shanghai",
         window_hours: float = 6.0,
     ) -> dict[str, object]:
@@ -1097,7 +1201,11 @@ class StreamPipeline:
             filter_trace: list[dict[str, object]] = []
         else:
             base_events, context, filter_trace = self.run_filters(
-                raw_events, tz_name=tz_name, window_hours=window_hours, filter_ids=[] if raw_input else None
+                raw_events,
+                tz_name=tz_name,
+                window_hours=window_hours,
+                filter_ids=[] if raw_input else None,
+                filter_modules=[] if raw_input else filter_modules,
             )
             if watch_source:
                 context["watch_source"] = watch_source
@@ -1150,13 +1258,17 @@ class StreamPipeline:
         role: ModuleRole,
         code: str,
         raw_events: Sequence[Mapping[str, Any]],
-        raw_input: bool = False,
-        runtime: ModuleRuntime = "python",
-        order: int = 200,
-        output_kind: str = "custom",
-        auto_materialize: bool = False,
-        emit_to_watch: bool = False,
+        raw_input: bool | None = None,
+        input_adapters: Sequence[QueryAdapter] | None = None,
+        runtime: ModuleRuntime | None = None,
+        order: int | None = None,
+        output_kind: str | None = None,
+        auto_materialize: bool | None = None,
+        emit_to_watch: bool | None = None,
         test_report: dict[str, object] | None = None,
+        expected_updated_at: str | None = None,
+        expected_revision: tuple[object, ...] | None = None,
+        expected_filter_revision: tuple[object, ...] | None = None,
         watch_source: str | None = None,
         description: str = "",
         note: str = "",
@@ -1168,61 +1280,166 @@ class StreamPipeline:
                 "ok": False,
                 "error": "module_id 必须匹配 ^[a-z0-9][a-z0-9._-]{1,63}$ 且不能以 builtin. 开头",
             }
-        effective_kind = "raw_events" if role == "filter" else output_kind
-        effective_emit = bool(emit_to_watch) if (role == "adapter" and effective_kind == "watch_event") else False
-        effective_auto_mat = bool(auto_materialize) if role == "adapter" else False
+        norm_input_adapters = normalize_input_adapters(input_adapters)
+        if role == "filter" and norm_input_adapters is not None:
+            return {"ok": False, "error": "input_adapters 只适用于 Adapter（Filter 仅处理 interaction 流）"}
+
+        with self._registry_lock:
+            modules_pre = self._read_modules()
+            existing_pre = next((m for m in modules_pre if m.id == module_id), None)
+            pre_revision = self._module_revision(module_id, existing_pre)
+            pre_filter_modules = tuple(m for m in modules_pre if m.role == "filter" and m.enabled)
+            pre_filter_revision = self._filter_chain_revision(modules_pre)
+        if existing_pre is not None and existing_pre.role != role:
+            return {"ok": False, "error": f"已存在同 ID 但不同 role（{existing_pre.role}）的模块"}
+
+        effective_runtime: ModuleRuntime = (
+            runtime if runtime is not None else (existing_pre.runtime if existing_pre else "python")
+        )
+        effective_kind = (
+            "raw_events"
+            if role == "filter"
+            else (output_kind if output_kind is not None else (existing_pre.output_kind if existing_pre else "custom"))
+        )
+        effective_raw_input = (
+            False
+            if role == "filter"
+            else (raw_input if raw_input is not None else (existing_pre.raw_input if existing_pre else False))
+        )
+        effective_order = order if order is not None else (existing_pre.order if existing_pre else 200)
+        effective_watch_source = watch_source if watch_source is not None else (existing_pre.watch_source if existing_pre else None)
+        if role == "adapter" and effective_kind == "watch_event":
+            effective_emit = emit_to_watch if emit_to_watch is not None else (existing_pre.emit_to_watch if existing_pre else False)
+        else:
+            effective_emit = False
+        effective_auto_mat = (
+            False
+            if role == "filter"
+            else (
+                auto_materialize
+                if auto_materialize is not None
+                else (existing_pre.auto_materialize if existing_pre else False)
+            )
+        )
+        effective_input_adapters: list[QueryAdapter] | None = None
+        if role == "adapter":
+            if input_adapters is not None:
+                effective_input_adapters = norm_input_adapters
+            elif existing_pre is not None:
+                effective_input_adapters = existing_pre.input_adapters
 
         report = test_report or self.test_code(
-            raw_input=raw_input,
+            raw_input=effective_raw_input,
             role=role,
             code=code,
             raw_events=raw_events,
-            runtime=runtime,
+            runtime=effective_runtime,
             output_kind=effective_kind,
-            watch_source=watch_source,
+            watch_source=effective_watch_source,
+            filter_modules=pre_filter_modules,
             tz_name=tz_name,
             window_hours=window_hours,
         )
         if not report.get("ok"):
             return {"ok": False, "error": "试跑未通过，未保存", "test_report": report}
 
-        modules = self._read_modules()
-        existing = next((m for m in modules if m.id == module_id), None)
-        if existing is not None and existing.role != role:
-            return {"ok": False, "error": f"已存在同 ID 但不同 role（{existing.role}）的模块"}
+        with self._registry_lock:
+            modules = self._read_modules()
+            existing = next((m for m in modules if m.id == module_id), None)
+            if existing is not None and existing.role != role:
+                return {"ok": False, "error": f"已存在同 ID 但不同 role（{existing.role}）的模块"}
+            if expected_revision is not None:
+                if self._module_revision(module_id, existing) != expected_revision:
+                    return {
+                        "ok": False,
+                        "error": f"保存被中止：模块 {module_id!r} 在回放校验期间已被并发修改，请重新保存。",
+                    }
+            elif expected_updated_at is not None:
+                cur_updated = existing.updated_at if existing is not None else ""
+                if cur_updated != expected_updated_at:
+                    return {
+                        "ok": False,
+                        "error": f"保存被中止：模块 {module_id!r} 在回放校验期间已被并发修改，请重新保存。",
+                    }
+            elif test_report is None and self._module_revision(module_id, existing) != pre_revision:
+                return {
+                    "ok": False,
+                    "error": f"保存被中止：模块 {module_id!r} 在试跑期间已被并发修改，请重新保存。",
+                }
 
-        next_version = 1 if existing is None else existing.version + 1
-        mod_dir = self._modules_dir / module_id
-        mod_dir.mkdir(parents=True, exist_ok=True)
-        self._module_file(module_id, next_version, runtime).write_text(code, encoding="utf-8")
+            old_adapters = existing.resolved_input_adapters() if existing is not None else ("interaction",)
+            new_adapters = tuple(effective_input_adapters) if effective_input_adapters else ("interaction",)
+            uses_filters = self._uses_interaction_filters(role, effective_raw_input, new_adapters)
+            cur_filter_revision = self._filter_chain_revision(modules) if uses_filters else None
+            if expected_filter_revision is not None:
+                if cur_filter_revision != expected_filter_revision:
+                    return {
+                        "ok": False,
+                        "error": "保存被中止：前置 Filter 链在回放校验期间已被并发修改，请重新保存。",
+                    }
+            elif test_report is None and uses_filters and cur_filter_revision != pre_filter_revision:
+                return {
+                    "ok": False,
+                    "error": "保存被中止：前置 Filter 链在试跑期间已被并发修改，请重新保存。",
+                }
+            if (
+                existing is not None
+                and existing.enabled
+                and existing.emit_to_watch
+                and effective_emit
+                and set(new_adapters) != set(old_adapters)
+            ):
+                return {
+                    "ok": False,
+                    "error": (
+                        f"adapter {module_id!r} 正在向 Watch 增量投递，禁止原地变更 input_adapters；"
+                        "请先关闭 emit_to_watch=false，修改后再重新开启（将从最新尾部起算，避免漏投或误确认）。"
+                    ),
+                }
+            # 若调用方自带回放报告，确保并发更新没有让报告的输入集合与将写入的配置脱节
+            report_adapters = report.get("input_adapters")
+            if isinstance(report_adapters, list) and role == "adapter":
+                if set(report_adapters) != set(new_adapters):
+                    return {
+                        "ok": False,
+                        "error": (
+                            f"保存被中止：回放校验使用的 input_adapters={report_adapters} 与当前目标配置 "
+                            f"{list(new_adapters)} 不一致（可能发生并发修改），请重新保存。"
+                        ),
+                    }
 
-        now_iso = datetime.now(UTC).isoformat()
-        notes = list(existing.notes) if existing is not None else []
-        notes.append({"version": next_version, "runtime": runtime, "at": now_iso, "note": note or "save"})
+            next_version = 1 if existing is None else existing.version + 1
+            mod_dir = self._modules_dir / module_id
+            mod_dir.mkdir(parents=True, exist_ok=True)
+            self._module_file(module_id, next_version, effective_runtime).write_text(code, encoding="utf-8")
 
-        new_meta = PipelineModuleMeta(
-            id=module_id,
-            role=role,
-            runtime=runtime,
-            enabled=True if existing is None else existing.enabled,
-            order=order,
-            output_kind=effective_kind,
-            auto_materialize=effective_auto_mat if existing is None else (
-                effective_auto_mat or existing.auto_materialize
-            ),
-            emit_to_watch=effective_emit,
-            raw_input=role == "adapter" and raw_input,
-            watch_source=watch_source,
-            description=description or (existing.description if existing else ""),
-            builtin=False,
-            version=next_version,
-            updated_at=now_iso,
-            notes=notes[-30:],
-        )
-        updated = [m for m in modules if m.id != module_id]
-        updated.append(new_meta)
-        self._activate(existing, new_meta)
-        self._write_modules(updated)
+            now_iso = datetime.now(UTC).isoformat()
+            notes = list(existing.notes) if existing is not None else []
+            notes.append({"version": next_version, "runtime": effective_runtime, "at": now_iso, "note": note or "save"})
+
+            new_meta = PipelineModuleMeta(
+                id=module_id,
+                role=role,
+                runtime=effective_runtime,
+                enabled=True if existing is None else existing.enabled,
+                order=effective_order,
+                output_kind=effective_kind,
+                auto_materialize=effective_auto_mat,
+                emit_to_watch=effective_emit,
+                raw_input=effective_raw_input,
+                input_adapters=effective_input_adapters,
+                watch_source=effective_watch_source,
+                description=description or (existing.description if existing else ""),
+                builtin=False,
+                version=next_version,
+                updated_at=now_iso,
+                notes=notes[-30:],
+            )
+            updated = [m for m in modules if m.id != module_id]
+            updated.append(new_meta)
+            self._activate(existing, new_meta)
+            self._write_modules(updated)
+            self._bump_module_epoch(module_id, role=role)
         return {
             "ok": True,
             "saved": new_meta.model_dump(mode="json"),
@@ -1236,65 +1453,202 @@ class StreamPipeline:
         enabled: bool | None = None,
         order: int | None = None,
         raw_input: bool | None = None,
+        input_adapters: Sequence[QueryAdapter] | None = None,
         auto_materialize: bool | None = None,
         emit_to_watch: bool | None = None,
         watch_source: str | None = None,
         version: int | None = None,
     ) -> dict[str, object]:
-        modules = self._read_modules()
-        target = next((m for m in modules if m.id == module_id), None)
-        if target is None:
-            return {"ok": False, "error": f"未找到模块 {module_id!r}"}
+        with self._registry_lock:
+            modules = self._read_modules()
+            target = next((m for m in modules if m.id == module_id), None)
+            if target is None:
+                return {"ok": False, "error": f"未找到模块 {module_id!r}"}
 
-        updates: dict[str, Any] = {"updated_at": datetime.now(UTC).isoformat()}
-        if enabled is not None:
-            updates["enabled"] = enabled
-        if order is not None:
-            updates["order"] = order
-        if raw_input is not None:
-            if target.role != "adapter":
-                return {"ok": False, "error": "raw_input 只适用于 Adapter"}
-            updates["raw_input"] = raw_input
-        if auto_materialize is not None:
-            if auto_materialize and target.role != "adapter":
-                return {"ok": False, "error": "仅 adapter 允许配置 auto_materialize（filter 启用即自动流式落盘）"}
-            updates["auto_materialize"] = auto_materialize
-        if emit_to_watch is not None:
-            if emit_to_watch and (target.role != "adapter" or target.output_kind != "watch_event"):
-                return {"ok": False, "error": "仅 output_kind='watch_event' 的 adapter 允许开启 emit_to_watch"}
-            updates["emit_to_watch"] = emit_to_watch
-        if watch_source is not None:
-            updates["watch_source"] = watch_source
-        if version is not None:
-            if target.builtin:
-                return {"ok": False, "error": "内置模块不支持版本回滚"}
-            ver_path, ver_rt = self._find_module_file(module_id, version, target.runtime)
-            if ver_path is None:
-                return {"ok": False, "error": f"未找到 v{version} 源码文件"}
-            updates["version"] = version
-            updates["runtime"] = ver_rt
+            updates: dict[str, Any] = {"updated_at": datetime.now(UTC).isoformat()}
+            if enabled is not None:
+                updates["enabled"] = enabled
+            if order is not None:
+                updates["order"] = order
+            if raw_input is not None:
+                if target.role != "adapter":
+                    return {"ok": False, "error": "raw_input 只适用于 Adapter"}
+                updates["raw_input"] = raw_input
+            if input_adapters is not None:
+                if target.role != "adapter":
+                    return {"ok": False, "error": "input_adapters 只适用于 Adapter"}
+                norm = normalize_input_adapters(input_adapters)
+                if target.builtin and norm is not None:
+                    return {"ok": False, "error": "内置会话模块仅支持 interaction 输入，跨源投影请使用自定义 Adapter"}
+                updates["input_adapters"] = norm
+            if auto_materialize is not None:
+                if auto_materialize and target.role != "adapter":
+                    return {"ok": False, "error": "仅 adapter 允许配置 auto_materialize（filter 启用即自动流式落盘）"}
+                updates["auto_materialize"] = auto_materialize
+            if emit_to_watch is not None:
+                if emit_to_watch and (target.role != "adapter" or target.output_kind != "watch_event"):
+                    return {"ok": False, "error": "仅 output_kind='watch_event' 的 adapter 允许开启 emit_to_watch"}
+                updates["emit_to_watch"] = emit_to_watch
+            if watch_source is not None:
+                updates["watch_source"] = watch_source
+            if version is not None:
+                if target.builtin:
+                    return {"ok": False, "error": "内置模块不支持版本回滚"}
+                ver_path, ver_rt = self._find_module_file(module_id, version, target.runtime)
+                if ver_path is None:
+                    return {"ok": False, "error": f"未找到 v{version} 源码文件"}
+                updates["version"] = version
+                updates["runtime"] = ver_rt
 
-        new_meta = target.model_copy(update=updates)
-        self._activate(target, new_meta)
-        updated = [new_meta if m.id == module_id else m for m in modules]
-        self._write_modules(updated)
+            try:
+                new_meta = PipelineModuleMeta.model_validate({**target.model_dump(), **updates})
+            except ValidationError as exc:
+                return {"ok": False, "error": str(exc)}
+
+            if (
+                target.enabled
+                and target.emit_to_watch
+                and new_meta.enabled
+                and new_meta.emit_to_watch
+                and set(new_meta.resolved_input_adapters()) != set(target.resolved_input_adapters())
+            ):
+                return {
+                    "ok": False,
+                    "error": (
+                        f"adapter {module_id!r} 正在向 Watch 增量投递，禁止原地变更 input_adapters；"
+                        "请先关闭 emit_to_watch=false，修改后再重新开启（将从最新尾部起算，避免漏投或误确认）。"
+                    ),
+                }
+
+            self._activate(target, new_meta)
+            updated = [new_meta if m.id == module_id else m for m in modules]
+            self._write_modules(updated)
+            self._bump_module_epoch(module_id, role=target.role)
         return {"ok": True, "module": new_meta.model_dump(mode="json")}
 
     def remove_module(self, module_id: str) -> dict[str, object]:
-        modules = self._read_modules()
-        target = next((m for m in modules if m.id == module_id), None)
-        if target is None:
-            return {"ok": False, "error": f"未找到模块 {module_id!r}"}
-        if target.builtin:
-            return {"ok": False, "error": "内置模块不可删除，如需关闭请使用 disable"}
-        updated = [m for m in modules if m.id != module_id]
-        self._write_modules(updated)
+        with self._registry_lock:
+            modules = self._read_modules()
+            target = next((m for m in modules if m.id == module_id), None)
+            if target is None:
+                return {"ok": False, "error": f"未找到模块 {module_id!r}"}
+            if target.builtin:
+                return {"ok": False, "error": "内置模块不可删除，如需关闭请使用 disable"}
+            updated = [m for m in modules if m.id != module_id]
+            self._write_modules(updated)
+            self._bump_module_epoch(module_id, role=target.role)
         return {"ok": True, "removed": module_id}
 
     def _activate(self, old: PipelineModuleMeta | None, new: PipelineModuleMeta) -> None:
         # 只在从关闭转为开启时冻结起点。改代码、重建视图和端口重连都不能推进投递游标。
         if new.enabled and new.emit_to_watch and not (old and old.enabled and old.emit_to_watch):
             _ = self._delivery_offset(new.id, reset=True)
+
+    def _bump_module_epoch(self, module_id: str, *, role: ModuleRole | None = None) -> None:
+        self._module_epochs[module_id] = self._module_epochs.get(module_id, 0) + 1
+        if role == "filter":
+            self._filter_chain_epoch += 1
+
+    @staticmethod
+    def _uses_interaction_filters(role: ModuleRole, raw_input: bool, adapters: Sequence[str]) -> bool:
+        return role == "adapter" and not raw_input and "interaction" in adapters
+
+    def _filter_chain_revision(self, modules: Sequence[PipelineModuleMeta]) -> tuple[object, ...]:
+        """提取 Filter 链完整修订号（含单调 _filter_chain_epoch，防止禁用->启用->禁用 ABA 变更漏检）。"""
+        active = tuple(
+            (m.id, m.version, m.order, m.updated_at, self._module_epochs.get(m.id, 0))
+            for m in modules
+            if m.role == "filter" and m.enabled
+        )
+        return (self._filter_chain_epoch, active)
+
+    def _module_revision(self, module_id: str, meta: PipelineModuleMeta | None) -> tuple[object, ...]:
+        """提取模块完整配置修订号（含进程内单调 epoch，防止同微秒 ABA 变更漏检）。"""
+        epoch = self._module_epochs.get(module_id, 0)
+        if meta is None:
+            return (None, epoch)
+        return (
+            meta.enabled,
+            meta.emit_to_watch,
+            meta.version,
+            meta.runtime,
+            meta.raw_input,
+            meta.watch_source,
+            meta.output_kind,
+            meta.order,
+            meta.auto_materialize,
+            frozenset(meta.resolved_input_adapters()),
+            meta.updated_at,
+            epoch,
+        )
+
+    def get_module_with_revision(self, module_id: str) -> tuple[PipelineModuleMeta | None, tuple[object, ...]]:
+        with self._registry_lock:
+            meta = self.get_module(module_id)
+            return meta, self._module_revision(module_id, meta)
+
+    def _delivery_revision(
+        self,
+        meta: PipelineModuleMeta,
+        *,
+        modules: Sequence[PipelineModuleMeta] | None = None,
+    ) -> tuple[object, ...]:
+        """提取影响投递语义的完整修订签名（含模块自身配置、单调 epoch，以及消费过滤交互流时的 Filter 链修订号）。"""
+        filter_sig: tuple[object, ...] = ()
+        if self._uses_interaction_filters(meta.role, meta.raw_input, meta.resolved_input_adapters()):
+            all_mods = modules if modules is not None else self._read_modules()
+            filter_sig = self._filter_chain_revision(all_mods)
+        return (self._module_revision(meta.id, meta), filter_sig)
+
+    def _is_delivery_unchanged(
+        self,
+        snapshot: PipelineModuleMeta,
+        *,
+        expected_rev: tuple[object, ...] | None = None,
+    ) -> bool:
+        with self._registry_lock:
+            modules = self._read_modules()
+            current = next((m for m in modules if m.id == snapshot.id), None)
+            if current is None:
+                return False
+            target_rev = expected_rev if expected_rev is not None else self._delivery_revision(snapshot, modules=modules)
+            return self._delivery_revision(current, modules=modules) == target_rev
+
+    def _snapshot_delivery_targets(
+        self, store: PhoneEventStore
+    ) -> tuple[list[tuple[PipelineModuleMeta, int, tuple[object, ...], tuple[PipelineModuleMeta, ...]]], int]:
+        """在同一注册表锁内取得活跃 Watch Adapter、各自投递游标、修订签名、冻结的 Filter 列表与全局尾部边界。"""
+        with self._registry_lock:
+            modules = self._read_modules()
+            active = [
+                m for m in modules
+                if m.enabled and m.role == "adapter" and m.output_kind == "watch_event" and m.emit_to_watch
+            ]
+            active_filters = tuple(m for m in modules if m.role == "filter" and m.enabled)
+            tail = store.stream_tail()
+            targets = [
+                (m, self._delivery_offset(m.id), self._delivery_revision(m, modules=modules), active_filters)
+                for m in active
+            ]
+            return targets, tail
+
+    def _ack_delivery_if_unchanged(
+        self,
+        snapshot: PipelineModuleMeta,
+        ack_id: int,
+        *,
+        expected_rev: tuple[object, ...] | None = None,
+    ) -> int | None:
+        """在注册表锁下确认模块修订号完全未变更后再推进水位线，避免在线改配置时误确认。"""
+        with self._registry_lock:
+            modules = self._read_modules()
+            current = next((m for m in modules if m.id == snapshot.id), None)
+            if current is None:
+                return None
+            target_rev = expected_rev if expected_rev is not None else self._delivery_revision(snapshot, modules=modules)
+            if self._delivery_revision(current, modules=modules) != target_rev:
+                return None
+            return self._delivery_offset(snapshot.id, ack=ack_id)
 
     def _delivery_offset(self, adapter: str, *, reset: bool = False, ack: int | None = None) -> int:
         with closing(sqlite3.connect(self._db_path, timeout=10)) as conn, conn:
@@ -1311,43 +1665,91 @@ class StreamPipeline:
 
     async def deliver_pending(self, store: PhoneEventStore, emit: WatchEmit | None) -> list[str]:
         errors: list[str] = []
-        modules = await asyncio.to_thread(self._read_modules)
-        active = [m for m in modules if m.enabled and m.role == "adapter" and m.output_kind == "watch_event" and m.emit_to_watch]
-        if not active:
-            return errors
-        tail = await asyncio.to_thread(store.stream_tail)
-        for module in active:
-            cursor = await asyncio.to_thread(self._delivery_offset, module.id)
-            while emit is not None and cursor < tail:
-                batch = await asyncio.to_thread(
-                    store.query_stream_events, since_ms=0, through_id=tail, after_id=cursor,
-                    order_by_id=True, max_events=self.materialize_batch_size,
-                )
-                if not batch:
-                    break
-                high = cast(int, batch[-1]["id"])
-                batch.sort(key=lambda row: (cast(int, row["ts_ms"]), cast(int, row["id"])))
-                result = await self.dispatch_watch_events(
-                    adapter_id=module.id, raw_events=batch, watch_emit=emit, tz_name=store.tz.key,
-                )
-                if not result.get("ok"):
-                    errors.append(f"{module.id}: {result.get('error') or result.get('failed')}")
-                    break
-                # 整批成功才确认。中途失败的重试由 Watch 用 (source, key) 去重。
-                cursor = await asyncio.to_thread(self._delivery_offset, module.id, ack=high)
+        effective_batch_size = max(1, min(int(self.materialize_batch_size), 50_000))
+        rescan_needed = False
+        for _attempt in range(3):
+            targets, tail = await asyncio.to_thread(self._snapshot_delivery_targets, store)
+            if not targets:
+                return errors
+            rescan_needed = False
+            for module, cursor, snap_rev, snap_filters in targets:
+                try:
+                    input_adapters = module.resolved_input_adapters()
+                    while emit is not None and cursor < tail:
+                        batch = await asyncio.to_thread(
+                            store.query_stream_events,
+                            adapters=input_adapters,
+                            since_ms=0,
+                            through_id=tail,
+                            after_id=cursor,
+                            order_by_id=True,
+                            max_events=effective_batch_size,
+                        )
+                        if not batch:
+                            # (cursor, tail] 之间无匹配本 adapter 的事件，校验配置未变后推进游标至 tail。
+                            acked = await asyncio.to_thread(
+                                self._ack_delivery_if_unchanged, module, tail, expected_rev=snap_rev
+                            )
+                            if acked is None:
+                                rescan_needed = True
+                                break
+                            cursor = acked
+                            break
+                        high = cast(int, batch[-1]["id"])
+                        batch_full = len(batch) >= effective_batch_size
+                        batch.sort(key=lambda row: (_safe_int(row.get("ts_ms")), _safe_int(row.get("id"))))
+                        # 投递前校验修订号，配置已变则立即中止旧批并触发重扫，避免错发
+                        if not await asyncio.to_thread(self._is_delivery_unchanged, module, expected_rev=snap_rev):
+                            rescan_needed = True
+                            break
+                        result = await self.dispatch_watch_events(
+                            adapter_id=module.id,
+                            adapter_meta=module,
+                            filter_modules=snap_filters,
+                            raw_events=batch,
+                            watch_emit=emit,
+                            tz_name=store.tz.key,
+                            still_valid=lambda snap=module, rev=snap_rev: self._is_delivery_unchanged(
+                                snap, expected_rev=rev
+                            ),
+                        )
+                        if result.get("stale_config"):
+                            rescan_needed = True
+                            break
+                        if not result.get("ok"):
+                            errors.append(f"{module.id}: {result.get('error') or result.get('failed')}")
+                            break
+                        # 整批成功且配置未变才确认；不满一批说明 (cursor, tail] 已扫尽，直接推进到 tail。
+                        ack_id = high if batch_full else tail
+                        acked = await asyncio.to_thread(
+                            self._ack_delivery_if_unchanged, module, ack_id, expected_rev=snap_rev
+                        )
+                        if acked is None:
+                            rescan_needed = True
+                            break
+                        cursor = acked
+                except Exception as exc:  # noqa: BLE001 — 单模块异常隔离，不阻断后续独立模块
+                    errors.append(f"{module.id}: {exc}")
+            if not rescan_needed or emit is None:
+                break
+        if rescan_needed and emit is not None:
+            errors.append("stream_delivery: 模块配置连续变更导致重扫次数达上限，稍后重试")
         return errors
 
     async def dispatch_watch_events(
         self,
         *,
         adapter_id: str,
+        adapter_meta: PipelineModuleMeta | None = None,
+        filter_modules: Sequence[PipelineModuleMeta] | None = None,
         raw_events: Sequence[Mapping[str, Any]],
         watch_emit: Callable[..., Awaitable[str]] | None,
         dry_run: bool = False,
         tz_name: str = "Asia/Shanghai",
         window_hours: float = 6.0,
+        still_valid: Callable[[], bool] | None = None,
     ) -> dict[str, object]:
-        meta = self.get_module(adapter_id)
+        meta = adapter_meta if adapter_meta is not None else self.get_module(adapter_id)
         if meta is None or meta.role != "adapter":
             return {"ok": False, "error": f"未找到 adapter {adapter_id!r}"}
         if not meta.enabled:
@@ -1363,10 +1765,22 @@ class StreamPipeline:
                 ),
             }
 
+        if still_valid is not None and not await asyncio.to_thread(still_valid):
+            return {
+                "ok": False,
+                "stale_config": True,
+                "dry_run": dry_run,
+                "adapter": adapter_id,
+                "emitted": 0,
+                "error": f"adapter {adapter_id!r} 配置在投递前已发生变化，已中止旧批投递",
+            }
+
         view = await asyncio.to_thread(
             self.run_view,
             raw_events,
             adapter_id=adapter_id,
+            adapter_meta=meta,
+            filter_modules=filter_modules,
             tz_name=tz_name,
             window_hours=window_hours,
         )
@@ -1402,6 +1816,15 @@ class StreamPipeline:
         emitted = 0
         failed: list[str] = []
         for item in items:
+            if still_valid is not None and not await asyncio.to_thread(still_valid):
+                return {
+                    "ok": False,
+                    "stale_config": True,
+                    "dry_run": False,
+                    "adapter": adapter_id,
+                    "emitted": emitted,
+                    "error": f"adapter {adapter_id!r} 配置在投递期间发生变化，已中止剩余旧批投递",
+                }
             at_dt: datetime | None = None
             raw_at = str(item.get("at") or "").strip()
             if raw_at:
@@ -1439,8 +1862,10 @@ class StreamPipeline:
     def has_active_filters(self) -> bool:
         return any(m.role == "filter" and m.enabled for m in self._read_modules())
 
-    def pipeline_hash(self, view_id: str = FILTERED_VIEW_ID) -> str:
-        modules = self._read_modules()
+    @staticmethod
+    def _pipeline_hash_from_modules(
+        modules: Sequence[PipelineModuleMeta], view_id: str = FILTERED_VIEW_ID
+    ) -> str:
         active_filters = [
             {
                 "id": m.id,
@@ -1456,7 +1881,8 @@ class StreamPipeline:
         if view_id != FILTERED_VIEW_ID:
             adp = next((m for m in modules if m.id == view_id and m.role == "adapter"), None)
             if adp is not None:
-                if adp.raw_input:
+                resolved = adp.resolved_input_adapters()
+                if adp.raw_input or "interaction" not in resolved:
                     active_filters = []
                 adapter_sig = {
                     "id": adp.id,
@@ -1467,6 +1893,11 @@ class StreamPipeline:
                     "watch_source": adp.watch_source,
                     "raw_input": adp.raw_input,
                 }
+                if adp.input_adapters is not None:
+                    adapter_sig["input_adapters"] = sorted(adp.input_adapters)
+                if adp.output_kind == "watch_event":
+                    # watch_event 落库键按 (source, key) 编码，升级后定向触发旧 watch_event 视图重建，不影响其他视图
+                    adapter_sig["item_key_v"] = 2
         blob = json.dumps(
             {"view_id": view_id, "filters": active_filters, "adapter": adapter_sig},
             ensure_ascii=False,
@@ -1474,6 +1905,9 @@ class StreamPipeline:
             separators=(",", ":"),
         )
         return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+
+    def pipeline_hash(self, view_id: str = FILTERED_VIEW_ID) -> str:
+        return self._pipeline_hash_from_modules(self._read_modules(), view_id)
 
     @classmethod
     def _normalize_curated_row(
@@ -1539,7 +1973,9 @@ class StreamPipeline:
         if view_id == FILTERED_VIEW_ID and isinstance(raw_id, int):
             item_key = f"raw:{raw_id}"
         elif isinstance(item.get("key"), str) and str(item["key"]).strip():
-            item_key = str(item["key"]).strip()
+            raw_key = str(item["key"]).strip()
+            src_str = str(item.get("source") or "").strip()
+            item_key = f"{src_str}\x1f{raw_key}" if (output_kind == "watch_event" and src_str) else raw_key
         elif source_start_id > 0:
             item_key = f"{output_kind}:{pkg}:{source_start_id}:{source_end_id}:{ts_ms}"
         else:
@@ -1633,13 +2069,15 @@ class StreamPipeline:
                 ),
             }
 
+        modules = self._read_modules()
         adapter_meta: PipelineModuleMeta | None = None
         if view_id != FILTERED_VIEW_ID:
-            adapter_meta = self.get_module(view_id)
-            if adapter_meta is None or adapter_meta.role != "adapter":
+            adapter_meta = next((m for m in modules if m.id == view_id and m.role == "adapter"), None)
+            if adapter_meta is None:
                 return {"ok": False, "error": f"未找到 adapter {view_id!r}"}
 
-        if view_id == FILTERED_VIEW_ID and not self.has_active_filters():
+        active_filters = [m for m in modules if m.role == "filter" and m.enabled]
+        if view_id == FILTERED_VIEW_ID and not active_filters:
             cleared = store.clear_curated_view(FILTERED_VIEW_ID)
             return {
                 "ok": True,
@@ -1649,11 +2087,11 @@ class StreamPipeline:
                 "note": "当前没有启用的 Filter，读取 curated 时会直接回退使用原始 events 表，无需重复落库。",
             }
 
-        p_hash = self.pipeline_hash(view_id)
+        p_hash = self._pipeline_hash_from_modules(modules, view_id)
         wm = store.get_pipeline_watermark(view_id)
         need_reset = rebuild or wm is None or str(wm.get("pipeline_hash") or "") != p_hash
         cursor_id: int | None = None if (need_reset or wm is None) else int(wm["last_raw_id"])
-        batch_size = max(1, int(self.materialize_batch_size))
+        batch_size = max(1, min(int(self.materialize_batch_size), 50_000))
 
         total_raw = 0
         total_filtered = 0
@@ -1664,10 +2102,15 @@ class StreamPipeline:
         last_filter_trace: list[dict[str, object]] = []
         output_kind = "filtered_event" if adapter_meta is None else adapter_meta.output_kind
 
+        target_adapters = adapter_meta.resolved_input_adapters() if adapter_meta is not None else ("interaction",)
+        batch_filters: Sequence[PipelineModuleMeta] = (
+            [] if (adapter_meta is not None and (adapter_meta.raw_input or "interaction" not in target_adapters)) else active_filters
+        )
+
         while True:
             # 严格按原始自增 id ASC 分页扫描，避免乱序补传超过单批上限时跳过事件
             raw_batch = store.query_stream_events(
-                adapter="interaction",
+                adapters=target_adapters,
                 since_hours=since_hours,
                 after_id=cursor_id,
                 max_events=batch_size,
@@ -1678,13 +2121,13 @@ class StreamPipeline:
 
             batch_max_id = max(int(e["id"]) for e in raw_batch)
             # 批内按事件时间正序排齐后再喂给 Filter / Adapter
-            raw_events = sorted(raw_batch, key=lambda e: (int(e.get("ts_ms") or 0), int(e.get("id") or 0)))
+            raw_events = sorted(raw_batch, key=lambda e: (_safe_int(e.get("ts_ms")), _safe_int(e.get("id"))))
 
             filtered, context, filter_trace = self.run_filters(
                 raw_events,
                 tz_name=store.tz.key,
                 window_hours=since_hours,
-                filter_ids=[] if adapter_meta and adapter_meta.raw_input else None,
+                filter_modules=batch_filters,
             )
             last_filter_trace = filter_trace
             failed_filters = [t for t in filter_trace if t.get("status") == "error"]
@@ -1721,6 +2164,13 @@ class StreamPipeline:
                 )
                 for i, item in enumerate(output_items)
             ]
+            # 提交前核对配置未在物化期间变化，避免把旧配置产出写入新哈希下
+            if self.pipeline_hash(view_id) != p_hash:
+                return {
+                    "ok": False,
+                    "view_id": view_id,
+                    "error": "管线配置在物化期间发生变化，已中止落盘以防脏写，请重试。",
+                }
             counts = store.upsert_curated_events(
                 view_id,
                 normalized,
@@ -1740,7 +2190,9 @@ class StreamPipeline:
                 break
 
         if batches == 0:
-            return {
+            if need_reset:
+                store.clear_curated_view(view_id)
+            out: dict[str, object] = {
                 "ok": True,
                 "view_id": view_id,
                 "rebuilt": need_reset,
@@ -1749,8 +2201,11 @@ class StreamPipeline:
                 "pipeline_hash": p_hash,
                 "watermark": store.get_pipeline_watermark(view_id),
             }
+            if not need_reset:
+                out["incremental_note"] = "增量物化仅扫描 last_raw_id 之后的新事件；如需扩大更早历史时间窗，请传 rebuild=true。"
+            return out
 
-        return {
+        out = {
             "ok": True,
             "view_id": view_id,
             "output_kind": output_kind,
@@ -1764,6 +2219,9 @@ class StreamPipeline:
             "pipeline_hash": p_hash,
             "filter_trace": last_filter_trace,
         }
+        if not need_reset:
+            out["incremental_note"] = "增量物化仅扫描 last_raw_id 之后的新事件；如需扩大更早历史时间窗，请传 rebuild=true。"
+        return out
 
     @staticmethod
     def _wrap_raw_fallback(ev: Mapping[str, Any]) -> dict[str, object]:
@@ -1797,49 +2255,76 @@ class StreamPipeline:
         auto_materialize: bool = False,
     ) -> dict[str, object]:
         """读取已落库的过滤/投影事件；未做过滤、未落库或尚未同步的尾部事件自动回退使用原始 event。"""
-        # 1. 非 interaction 适配器（如 notification / foreground / media / device）未经过滤链，直接回退原始 event
-        if adapter is not None and adapter != "interaction":
-            raw = store.query_stream_events(
-                adapter=adapter,
-                package_name=package_name,
-                device_id=device_id,
-                since_hours=since_hours,
-                max_events=limit,
-                newest_first=True,
-            )
-            items = [self._wrap_raw_fallback(e) for e in raw]
-            return {
-                "ok": True,
-                "view_id": view_id,
-                "adapter": adapter,
-                "mode": "raw_fallback",
-                "fallback_reason": "unfiltered_adapter",
-                "curated_count": 0,
-                "raw_fallback_count": len(items),
-                "items": items,
-            }
+        def _validate_view_adapter(vid: str, adapters: tuple[str, ...], req_adapter: str | None) -> dict[str, object] | None:
+            if req_adapter is None:
+                return None
+            if req_adapter not in adapters:
+                return {
+                    "ok": False,
+                    "error": f"视图 {vid!r} 订阅的是 {list(adapters)}，不包含 adapter={req_adapter!r}",
+                }
+            if len(adapters) > 1:
+                return {
+                    "ok": False,
+                    "error": f"视图 {vid!r} 为跨源视图（{list(adapters)}），不支持按单一 adapter={req_adapter!r} 拆分读取",
+                }
+            return None
 
-        # 2. 若请求默认 filtered 视图且当前没有启用任何 Filter，直接回退原始 interaction event
-        if view_id == FILTERED_VIEW_ID and not self.has_active_filters():
-            raw = store.query_stream_events(
-                adapter="interaction",
-                package_name=package_name,
-                device_id=device_id,
-                since_hours=since_hours,
-                max_events=limit,
-                newest_first=True,
-            )
-            items = [self._wrap_raw_fallback(e) for e in raw]
-            return {
-                "ok": True,
-                "view_id": view_id,
-                "adapter": "interaction",
-                "mode": "raw_fallback",
-                "fallback_reason": "no_active_filters",
-                "curated_count": 0,
-                "raw_fallback_count": len(items),
-                "items": items,
-            }
+        modules = self._read_modules()
+        if view_id == FILTERED_VIEW_ID:
+            # 1. 默认 filtered 视图仅过滤 interaction；显式查询其他 adapter 直接回退原始流
+            if adapter is not None and adapter != "interaction":
+                raw = store.query_stream_events(
+                    adapter=adapter,
+                    package_name=package_name,
+                    device_id=device_id,
+                    since_hours=since_hours,
+                    max_events=limit,
+                    newest_first=True,
+                )
+                items = [self._wrap_raw_fallback(e) for e in raw]
+                return {
+                    "ok": True,
+                    "view_id": view_id,
+                    "adapter": adapter,
+                    "input_adapters": [adapter],
+                    "mode": "raw_fallback",
+                    "fallback_reason": "unfiltered_adapter",
+                    "curated_count": 0,
+                    "raw_fallback_count": len(items),
+                    "items": items,
+                }
+            # 2. 若请求默认 filtered 视图且当前没有启用任何 Filter，直接回退原始 interaction event
+            if not any(m.role == "filter" and m.enabled for m in modules):
+                raw = store.query_stream_events(
+                    adapter="interaction",
+                    package_name=package_name,
+                    device_id=device_id,
+                    since_hours=since_hours,
+                    max_events=limit,
+                    newest_first=True,
+                )
+                items = [self._wrap_raw_fallback(e) for e in raw]
+                return {
+                    "ok": True,
+                    "view_id": view_id,
+                    "adapter": "interaction",
+                    "input_adapters": ["interaction"],
+                    "mode": "raw_fallback",
+                    "fallback_reason": "no_active_filters",
+                    "curated_count": 0,
+                    "raw_fallback_count": len(items),
+                    "items": items,
+                }
+            view_adapters: tuple[str, ...] = ("interaction",)
+        else:
+            view_meta = next((m for m in modules if m.id == view_id and m.role == "adapter"), None)
+            if view_meta is None:
+                return {"ok": False, "error": f"未找到 adapter {view_id!r}"}
+            view_adapters = view_meta.resolved_input_adapters()
+            err = _validate_view_adapter(view_id, view_adapters, adapter)
+            if err is not None:
+                return err
 
         if auto_materialize:
             mat = self.materialize(
@@ -1849,11 +2334,22 @@ class StreamPipeline:
             )
             if not mat.get("ok"):
                 return mat
+            modules = self._read_modules()
+            if view_id != FILTERED_VIEW_ID:
+                refreshed = next((m for m in modules if m.id == view_id and m.role == "adapter"), None)
+                if refreshed is None:
+                    return {"ok": False, "error": f"未找到 adapter {view_id!r}"}
+                view_adapters = refreshed.resolved_input_adapters()
+                err = _validate_view_adapter(view_id, view_adapters, adapter)
+                if err is not None:
+                    return err
 
-        p_hash = self.pipeline_hash(view_id)
+        adapter_label = view_adapters[0] if len(view_adapters) == 1 else "multi"
+        p_hash = self._pipeline_hash_from_modules(modules, view_id)
         wm, curated, tail_raw = store.read_curated_snapshot(
             view_id=view_id,
             expected_pipeline_hash=p_hash,
+            adapters=view_adapters,
             package_name=package_name,
             device_id=device_id,
             since_hours=since_hours,
@@ -1865,7 +2361,8 @@ class StreamPipeline:
             return {
                 "ok": True,
                 "view_id": view_id,
-                "adapter": "interaction",
+                "adapter": adapter_label,
+                "input_adapters": list(view_adapters),
                 "mode": "raw_fallback",
                 "fallback_reason": reason,
                 "curated_count": 0,
@@ -1891,7 +2388,8 @@ class StreamPipeline:
         return {
             "ok": True,
             "view_id": view_id,
-            "adapter": "interaction",
+            "adapter": adapter_label,
+            "input_adapters": list(view_adapters),
             "mode": mode,
             "curated_count": cur_cnt,
             "raw_fallback_count": raw_cnt,

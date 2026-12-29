@@ -427,7 +427,7 @@ class _PhoneActionTool:
 
 api_version = 3
 name = "phone-use"
-version = "0.9.1"
+version = "0.10.0"
 desc = "连接并操控在线的 Android 手机端侧设备（支持后台虚拟屏与亮屏前台主屏双模、多适配器低功耗事件订阅、可编程降噪 Filter/Adapter 与双形态读视图）"
 author = "Akashic"
 inject = (
@@ -488,7 +488,13 @@ async def apply(ctx: Context) -> None:
     stream_pipeline = await run_file_io(lambda: StreamPipeline(ctx.data_root))
     watch_port: list[tuple[Context, WatchEvents]] = []
 
+    wake_reconcile = asyncio.Event()
+    pending_reconcile: dict[str, str] = {}
+    wake_stream = asyncio.Event()
+
     async def on_events_ingested(accepted: list[StoredPhoneEvent]) -> None:
+        if accepted:
+            wake_stream.set()
         if not watch_port:
             return
         w_ctx, watch = watch_port[0]
@@ -511,10 +517,6 @@ async def apply(ctx: Context) -> None:
                     _ = await watch.emit(source, title=title, text=text, at=at, state=is_state, key=key)
             except Exception as error:
                 ctx.report_incident("phone-watch-emit", f"{source}/{key}: {error}")
-
-    wake_reconcile = asyncio.Event()
-    pending_reconcile: dict[str, str] = {}
-    wake_stream = asyncio.Event()
 
     async def on_interactions_ingested(_accepted: list[StoredPhoneEvent]) -> None:
         wake_stream.set()
@@ -623,9 +625,9 @@ async def apply(ctx: Context) -> None:
         ctx,
         name="phone_pipeline",
         description=(
-            "管理手机原始交互流的流式 Filter（降噪/合并，入库自动增量落盘到 curated_events）与 Adapter（投影为 Agent 专用视图或 Watch 宽类型事件）责任链："
+            "统一管理手机全类型事件流（interaction / notification / media / foreground / appops / device）的 Filter（交互流降噪/合并，入库自动增量落盘到 curated_events）与 Adapter（投影为 Agent 专用视图或 Watch 事件）责任链："
             "支持 python 与 shell（类似 feed 脚本）两种运行时，提供 list / test / save / show / history / configure / remove / materialize / storage / dispatch_watch。"
-            "语义 Adapter 可选 raw_input=true，按时间窗分批回放验证。emit_to_watch=true 从开启时起自动增量投递。详见 phone-stream 技能。"
+            "Adapter 可通过 input_adapters 订阅一种或多种原始手机事件类型、按需设 raw_input=true，按时间窗分批回放验证；emit_to_watch=true 从开启时起自动增量投递。详见 phone-stream 技能。"
         ),
         parameters=PhonePipelineInput.model_json_schema(),
         open=_open_pipeline,
@@ -636,8 +638,9 @@ async def apply(ctx: Context) -> None:
         ctx,
         name="device_subscribe",
         description=(
-            "动态查看、新增、修改、启停或删除手机端侧声明式事件订阅规则（支持 notification / foreground / "
-            "appops / media / device 五类适配器，变更后立即持久化并实时推送到在线手机）。"
+            "动态查看、新增、修改、启停或删除手机端侧采集与本地动作规则（支持 notification / foreground / "
+            "appops / media / device 五类适配器，负责黑名单、省电上报、auto_cancel 与 shell-health 等保活兜底；"
+            "手机事件进 Watch 的自定义过滤与语义转换推荐关闭规则 emit_watch，统一改走 phone_pipeline）。变更后立即持久化并实时推送到在线手机。"
         ),
         parameters=DeviceSubscribeInput.model_json_schema(),
         open=_open_subscribe,
@@ -1013,7 +1016,7 @@ async def _run_stream_worker(
     wake_stream: asyncio.Event,
     get_emit: Callable[[], WatchEmit | None],
 ) -> None:
-    """交互入库与 Watch 重挂触发，投递和阅读视图各自推进。"""
+    """任意手机事件入库与 Watch 重挂触发，投递和阅读视图各自推进。"""
     while True:
         wake_stream.clear()
         retry = False

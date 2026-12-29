@@ -37,7 +37,10 @@ class RuleActionsConfig(BaseModel):
     model_config = ConfigDict(extra="allow", strict=False)
     auto_cancel: bool = False
     redact: RedactKind = "full"
-    emit_watch: bool = True
+    emit_watch: bool = Field(
+        default=True,
+        description="是否由该规则直接推送 Watch（保留用于兼容与 shell-health 等保活兜底；推荐设 false 并改由 phone_pipeline 的 watch_event Adapter 统一过滤投递）。",
+    )
     watch_source: str | None = None
     watch_state: bool = False
     cooldown_s: int = Field(default=0, ge=0, le=86_400)
@@ -652,10 +655,38 @@ class PhoneEventStore:
         with self._connect() as conn:
             return int(conn.execute("SELECT COALESCE(MAX(id), 0) FROM events").fetchone()[0])
 
+    @staticmethod
+    def _append_adapter_clause(
+        clauses: list[str],
+        args: list[Any],
+        *,
+        adapter: str | None,
+        adapters: Sequence[str] | None,
+    ) -> None:
+        if adapters is not None:
+            cleaned = [a for a in adapters if a]
+            if "*" in cleaned:
+                return
+            if not cleaned:
+                clauses.append("1 = 0")
+                return
+            if len(cleaned) == 1:
+                clauses.append("adapter = ?")
+                args.append(cleaned[0])
+            else:
+                placeholders = ",".join("?" for _ in cleaned)
+                clauses.append(f"adapter IN ({placeholders})")
+                args.extend(cleaned)
+            return
+        if adapter and adapter != "*":
+            clauses.append("adapter = ?")
+            args.append(adapter)
+
     def query_stream_events(
         self,
         *,
         adapter: str | None = "interaction",
+        adapters: Sequence[str] | None = None,
         package_name: str | None = None,
         device_id: str | None = None,
         since_hours: float = 6.0,
@@ -669,6 +700,7 @@ class PhoneEventStore:
     ) -> list[dict[str, object]]:
         """读取原始事件流，供 Filter / Adapter 管线消费（保留自增 id 血缘）。
 
+        - ``adapters``：显式指定多个采集适配器（如 ``["notification", "media"]`` 或 ``["*"]`` 全量）；传入时优先于 ``adapter``。
         - ``order_by_id=True``：严格按 ``id ASC`` 分页，供增量水位线扫描使用，避免乱序补传漏读。
         - ``newest_first=True``：取时间窗内最新的 ``max_events`` 条，返回时仍保持正序。
         """
@@ -684,9 +716,7 @@ class PhoneEventStore:
             args.append(int(until_ms))
         clauses.append("(adapter != 'interaction' OR event_id NOT GLOB 'ui2:*' OR received_at_ms > ?)")
         args.append(int((time.time() - INTERACTION_DAYS * 86400) * 1000))
-        if adapter:
-            clauses.append("adapter = ?")
-            args.append(adapter)
+        self._append_adapter_clause(clauses, args, adapter=adapter, adapters=adapters)
         if package_name:
             clauses.append("package_name = ?")
             args.append(package_name)
@@ -722,6 +752,7 @@ class PhoneEventStore:
         self,
         *,
         adapter: str | None = "interaction",
+        adapters: Sequence[str] | None = None,
         package_name: str | None = None,
         device_id: str | None = None,
         since_hours: float = 6.0,
@@ -744,9 +775,7 @@ class PhoneEventStore:
             args.append(end_ms)
         clauses.append("(adapter != 'interaction' OR event_id NOT GLOB 'ui2:*' OR received_at_ms > ?)")
         args.append(int((time.time() - INTERACTION_DAYS * 86400) * 1000))
-        if adapter:
-            clauses.append("adapter = ?")
-            args.append(adapter)
+        self._append_adapter_clause(clauses, args, adapter=adapter, adapters=adapters)
         if package_name:
             clauses.append("package_name = ?")
             args.append(package_name)
@@ -820,22 +849,29 @@ class PhoneEventStore:
         start_id: int | None = None,
         end_id: int | None = None,
         event_ids: Sequence[int] | None = None,
-        adapter: str | None = "interaction",
+        adapter: str | None = None,
         package_name: str | None = None,
         device_id: str | None = None,
         limit: int = 100,
     ) -> dict[str, object]:
         """按自增 id 区间或显式 id 列表回溯原始事件原文。"""
         self._expire_interactions()
+        if event_ids is not None and len(event_ids) == 0:
+            return {
+                "queried_at": datetime.now(UTC).isoformat(),
+                "count": 0,
+                "events": [],
+            }
         clauses: list[str] = [
             "(adapter != 'interaction' OR event_id NOT GLOB 'ui2:*' OR received_at_ms > ?)"
         ]
         args: list[Any] = [int((time.time() - INTERACTION_DAYS * 86400) * 1000)]
-        if event_ids:
+        if event_ids is not None:
             bounded_ids = [int(x) for x in event_ids[:200]]
             placeholders = ",".join("?" for _ in bounded_ids)
             clauses.append(f"id IN ({placeholders})")
             args.extend(bounded_ids)
+            effective_adapter = adapter
         else:
             if start_id is not None:
                 clauses.append("id >= ?")
@@ -843,9 +879,11 @@ class PhoneEventStore:
             if end_id is not None:
                 clauses.append("id <= ?")
                 args.append(int(end_id))
-        if adapter:
+            # 区间回查默认维持 interaction 兼容语义；显式传 adapter 或 event_ids 时按指定/跨源查询。
+            effective_adapter = adapter if adapter is not None else "interaction"
+        if effective_adapter and effective_adapter != "*":
             clauses.append("adapter = ?")
-            args.append(adapter)
+            args.append(effective_adapter)
         if package_name:
             clauses.append("package_name = ?")
             args.append(package_name)
@@ -871,6 +909,7 @@ class PhoneEventStore:
                 "ts_iso": self._iso(int(row["ts_ms"])),
                 "adapter": row["adapter"],
                 "event_type": row["event_type"],
+                "rule_id": row["rule_id"],
                 "package_name": row["package_name"],
                 "title": row["title"],
                 "summary": row["summary"],
@@ -1117,6 +1156,7 @@ class PhoneEventStore:
         *,
         view_id: str,
         expected_pipeline_hash: str,
+        adapters: Sequence[str] | None = None,
         package_name: str | None = None,
         device_id: str | None = None,
         since_hours: float = 24.0,
@@ -1128,6 +1168,7 @@ class PhoneEventStore:
         cutoff_ms = int((now_s - since_hours * 3600.0) * 1000)
         expire_ms = int((now_s - INTERACTION_DAYS * 86400) * 1000)
         bounded = max(1, min(limit, _MAX_QUERY_LIMIT))
+        effective_adapters: Sequence[str] = adapters if adapters is not None else ("interaction",)
 
         with self._connect() as conn:
             conn.execute("BEGIN")
@@ -1153,9 +1194,9 @@ class PhoneEventStore:
                     raw_clauses = [
                         "ts_ms >= ?",
                         "(adapter != 'interaction' OR event_id NOT GLOB 'ui2:*' OR received_at_ms > ?)",
-                        "adapter = 'interaction'",
                     ]
                     raw_args: list[Any] = [cutoff_ms, expire_ms]
+                    self._append_adapter_clause(raw_clauses, raw_args, adapter=None, adapters=effective_adapters)
                     if package_name:
                         raw_clauses.append("package_name = ?")
                         raw_args.append(package_name)
@@ -1193,10 +1234,10 @@ class PhoneEventStore:
                 tail_clauses = [
                     "ts_ms >= ?",
                     "(adapter != 'interaction' OR event_id NOT GLOB 'ui2:*' OR received_at_ms > ?)",
-                    "adapter = 'interaction'",
                     "id > ?",
                 ]
                 tail_args: list[Any] = [cutoff_ms, expire_ms, int(cast(int, wm["last_raw_id"]))]
+                self._append_adapter_clause(tail_clauses, tail_args, adapter=None, adapters=effective_adapters)
                 if package_name:
                     tail_clauses.append("package_name = ?")
                     tail_args.append(package_name)
@@ -1219,26 +1260,46 @@ class PhoneEventStore:
             finally:
                 conn.rollback()
 
-    def curated_storage_stats(self) -> dict[str, object]:
+    def curated_storage_stats(
+        self,
+        *,
+        view_adapters: Mapping[str, Sequence[str]] | None = None,
+    ) -> dict[str, object]:
+        self._expire_interactions()
+        expire_ms = int((time.time() - INTERACTION_DAYS * 86400) * 1000)
         with self._connect() as conn:
-            raw_row = conn.execute(
-                "SELECT COUNT(*) AS cnt, COALESCE(MAX(id), 0) AS max_id "
-                "FROM events WHERE adapter = 'interaction'"
-            ).fetchone()
+            adapter_rows = conn.execute(
+                "SELECT adapter, COUNT(*) AS cnt, COALESCE(MAX(id), 0) AS max_id, MIN(ts_ms) AS min_ts_ms "
+                "FROM events WHERE (adapter != 'interaction' OR event_id NOT GLOB 'ui2:*' OR received_at_ms > ?) "
+                "GROUP BY adapter",
+                (expire_ms,),
+            ).fetchall()
             wm_rows = conn.execute(
                 "SELECT view_id, last_raw_id, pipeline_hash, raw_count, stored_count, updated_at_ms "
                 "FROM pipeline_watermarks ORDER BY view_id ASC"
             ).fetchall()
             cur_rows = conn.execute(
-                "SELECT view_id, COUNT(*) AS cnt, SUM(LENGTH(payload_json)) AS payload_bytes "
+                "SELECT view_id, COUNT(*) AS cnt, SUM(LENGTH(payload_json)) AS payload_bytes, "
+                "MIN(ts_ms) AS min_ts_ms, MAX(ts_ms) AS max_ts_ms "
                 "FROM curated_events GROUP BY view_id"
             ).fetchall()
-        raw_total = int(raw_row["cnt"]) if raw_row is not None else 0
-        raw_max_id = int(raw_row["max_id"]) if raw_row is not None else 0
+        counts_by_adapter: dict[str, int] = {}
+        max_id_by_adapter: dict[str, int] = {}
+        min_ts_by_adapter: dict[str, int] = {}
+        for r in adapter_rows:
+            adp = str(r["adapter"])
+            counts_by_adapter[adp] = int(r["cnt"])
+            max_id_by_adapter[adp] = int(r["max_id"])
+            if r["min_ts_ms"] is not None:
+                min_ts_by_adapter[adp] = int(r["min_ts_ms"])
+        raw_total = counts_by_adapter.get("interaction", 0)
+        raw_max_id = max_id_by_adapter.get("interaction", 0)
         by_view = {
             str(r["view_id"]): {
                 "stored_rows": int(r["cnt"]),
                 "payload_bytes": int(r["payload_bytes"] or 0),
+                "min_ts_ms": int(r["min_ts_ms"]) if r["min_ts_ms"] is not None else None,
+                "max_ts_ms": int(r["max_ts_ms"]) if r["max_ts_ms"] is not None else None,
             }
             for r in cur_rows
         }
@@ -1246,23 +1307,40 @@ class PhoneEventStore:
         for wm in wm_rows:
             vid = str(wm["view_id"])
             last_id = int(wm["last_raw_id"])
-            stats = by_view.get(vid, {"stored_rows": 0, "payload_bytes": 0})
-            views.append(
-                {
-                    "view_id": vid,
-                    "last_raw_id": last_id,
-                    "pending_raw_id_gap": max(0, raw_max_id - last_id),
-                    "pipeline_hash": str(wm["pipeline_hash"]),
-                    "raw_processed": int(wm["raw_count"]),
-                    "stored_rows": stats["stored_rows"],
-                    "payload_bytes": stats["payload_bytes"],
-                    "updated_at_iso": self._iso(int(wm["updated_at_ms"])),
-                }
-            )
+            adapters = tuple(view_adapters[vid]) if (view_adapters and vid in view_adapters) else ("interaction",)
+            latest_src_id = max((max_id_by_adapter.get(a, 0) for a in adapters), default=0)
+            gap = max(0, latest_src_id - last_id)
+            raw_min_candidates = [min_ts_by_adapter[a] for a in adapters if a in min_ts_by_adapter]
+            oldest_raw_ts_ms = min(raw_min_candidates) if raw_min_candidates else None
+            stats = by_view.get(vid, {"stored_rows": 0, "payload_bytes": 0, "min_ts_ms": None, "max_ts_ms": None})
+            oldest_stored_ts_ms = stats["min_ts_ms"]
+            entry: dict[str, object] = {
+                "view_id": vid,
+                "input_adapters": list(adapters),
+                "last_raw_id": last_id,
+                "latest_source_raw_id": latest_src_id,
+                "pending_raw_id_gap": gap,
+                "tail_caught_up": gap == 0,
+                "pipeline_hash": str(wm["pipeline_hash"]),
+                "raw_processed": int(wm["raw_count"]),
+                "stored_rows": stats["stored_rows"],
+                "payload_bytes": stats["payload_bytes"],
+                "oldest_stored_ts_ms": oldest_stored_ts_ms,
+                "oldest_raw_ts_ms": oldest_raw_ts_ms,
+                "updated_at_iso": self._iso(int(wm["updated_at_ms"])),
+                "history_note": "增量物化仅按 last_raw_id 向后追尾；如需扩大更早历史时间窗覆盖，请使用 materialize(..., rebuild=true)。",
+            }
+            if isinstance(oldest_stored_ts_ms, int):
+                entry["oldest_stored_at_iso"] = self._iso(oldest_stored_ts_ms)
+            if isinstance(oldest_raw_ts_ms, int):
+                entry["oldest_raw_at_iso"] = self._iso(oldest_raw_ts_ms)
+            views.append(entry)
         return {
             "db_path": str(self._db_path),
             "raw_interaction_count": raw_total,
             "latest_raw_interaction_id": raw_max_id,
+            "raw_count_by_adapter": counts_by_adapter,
+            "latest_raw_id_by_adapter": max_id_by_adapter,
             "materialized_views": views,
         }
 
@@ -1334,8 +1412,14 @@ class PhoneInformationProvider:
                 return self._store.list_rules()
             if query == "interaction_digest" and self._pipeline is not None:
                 p = InteractionDigestParams.model_validate(dict(arguments))
+                target_meta = self._pipeline.get_module(p.view_adapter)
+                view_adapters: tuple[str, ...] = (
+                    target_meta.resolved_input_adapters()
+                    if target_meta is not None and target_meta.role == "adapter"
+                    else ("interaction",)
+                )
                 raw, coverage = self._store.query_stream_window(
-                    adapter="interaction",
+                    adapters=view_adapters,
                     package_name=p.package_name,
                     device_id=p.device_id,
                     since_hours=p.since_hours,
@@ -1347,6 +1431,7 @@ class PhoneInformationProvider:
                     self._pipeline.run_view(
                         raw,
                         adapter_id=p.view_adapter,
+                        adapter_meta=target_meta,
                         tz_name=self._store.tz.key,
                         window_hours=p.since_hours,
                         coverage=coverage,
