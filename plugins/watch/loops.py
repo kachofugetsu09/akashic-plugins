@@ -11,7 +11,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Literal
 
-from .events import read_day
+from .events import read_day, read_routes
 
 logger = logging.getLogger(__name__)
 
@@ -741,20 +741,46 @@ def record_loop_run(
 
 
 def build_stream_stats(root: Path, now: datetime) -> str:
-    """纯代码统计近 24 小时各来源事件分布，帮助 curate / meta 发现刷屏或寂静来源。"""
-    today_events = read_day(root, now.date())
-    yesterday_events = read_day(root, (now - timedelta(days=1)).date())
+    """长窗按到达日统计，避免来源自报的发布时间把新到事件移出窗口。"""
     cutoff = (now - timedelta(hours=24)).isoformat(timespec="seconds")
     now_iso = now.isoformat(timespec="seconds")
-    recent = [event for event in (*yesterday_events, *today_events) if cutoff <= event.at <= now_iso]
-    if not recent:
-        return "近 24 小时事件流：0 条。"
-    counts = Counter(event.source for event in recent)
-    total = len(recent)
-    lines = [f"近 24 小时事件流共 {total} 条（按来源降序）："]
-    for source, count in counts.most_common(15):
-        pct = count * 100.0 / total
-        lines.append(f"- `{source}`：{count} 条（{pct:.1f}%）")
+    recent: Counter[str] = Counter()
+    counts: dict[str, Counter[str]] = {}
+    dates = 14
+    files = 0
+    try:
+        routes = read_routes(root, now, dates)
+        for offset in range(dates):
+            day = now.date() - timedelta(days=offset)
+            files += int((root / "events" / f"{day}.jsonl").is_file())
+            for event in read_day(root, day, strict=True):
+                if not all(isinstance(v, str) for v in (event.id, event.source, event.at)):
+                    raise ValueError("事件字段损坏")
+                if offset <= 1 and cutoff <= event.at <= now_iso:
+                    recent[event.source] += 1
+                route = routes[event.id][1] if event.id in routes else "?"
+                counts.setdefault(event.source, Counter())[route] += 1
+    except (OSError, ValueError) as exc:
+        logger.warning("读取事件分布失败：%s", exc)
+        return "事件统计不可用，不能据此认定来源无事件。"
+
+    # 不解析嘱托。末尾标记让看不到完整清单的读者知道需要回查原始记录。
+    lines = [f"近 14 天到达记录（有文件 {files}/14 天，{len(counts)} 源），总数/log/inbox/wake，差额为去向未知。"
+             "仅见「来源列完」且记录齐全时，未列来源才可按窗内无记录核查。"]
+    size = 0
+    for source, c in sorted(counts.items()):
+        row = f"{' '.join(source.split())} {sum(c.values())}/{c['log']}/{c['inbox']}/{c['wake']}"
+        size += len(row) + 1
+        if size > 2000:
+            lines.append("来源未列完，请查 watch/events/、watch/log/。")
+            break
+        lines.append(row)
+    else:
+        lines.append("来源列完")
+    total = sum(recent.values())
+    lines.append(f"近 24 小时事件流共 {total} 条（按来源降序）：" if total else "近 24 小时事件流：0 条。")
+    for source, count in recent.most_common(15):
+        lines.append(f"- `{source}`：{count} 条（{count * 100.0 / total:.1f}%）")
     return "\n".join(lines)
 
 

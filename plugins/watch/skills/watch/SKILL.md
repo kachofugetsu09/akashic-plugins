@@ -192,4 +192,4 @@ description: 你在后台的主动能力。用户说到"以后"的事时先读�
   - `context`：按需声明上下文切片（`talk`、`state`、`trail`、`inbox`、`notes`、`orders`、`questions`、`patterns`、`ledger`、`stream_stats`、`expiring`、`side`、`journal`）。
   - `expires`：可选 `YYYY-MM-DD`，省略即永久 Loop；短期专项/验证 Loop 建议标明到期日与退出条件。
 - **涌现式专注 Loop 与 `WATCH.md` 分工**：依赖实时事件/状态触发的规则留在 `watch/WATCH.md` 并保持精简（只留触发条件、动作、例外）；独立阶段性定时巡检、规则短期验证或需要零杂活上下文啃透的一次性跨源深挖，可直接在 `watch/loops/<名称>.md` 创建 `schedule: once` 或带 `expires` 的自建 Loop，结题即撤。所有后台 Loop 均可在查实偏差时对 `WATCH.md` 做最小可逆修正（改动「开口时机：」仍受 `[改]` 回验契约保护）。
-- **客观运行账本**：`watch/loop_ledger.md` 由系统纯代码维护各 Loop 近 14 次运行成功率、改动/动作、连续空转、主动推送与耗时，并结合 `watch/timeline/` 自动汇总推送推后发声对照（替代失真的客户端空回执），供 `meta` 复核剪枝。
+- **客观运行账本**：`watch/loop_ledger.md` 由系统纯代码维护各 Loop 近 14 次运行成功率、改动/动作、连续空转、主动推送与耗时，并汇总近 14 天逐源到达/去向分布（含完整度标记）、近 24 小时事件流分布与基于 `watch/timeline/` 的推送推后发声对照（替代失真的客户端空回执），供 `meta` 复核剪枝与存量压制审计。
