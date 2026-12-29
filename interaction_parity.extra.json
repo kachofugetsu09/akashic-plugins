@@ -84,6 +84,8 @@
     "tool:vision/read_image_vision": {"reason": "主模型看不了图时转给看图模型，属于模型执行机制"},
     "tool:visuals/render_visual": {"reason": "在对话里生成可交互附件，产物是本轮回复的一部分；用户在消息里直接打开附件"},
     "tool:watch/watch_loop": {"reason": "按名称直接列出、查询状态或后台触发指定值班 Loop，并依赖调用所在会话拦截后台值班回合内的递归自触发；界面侧由 watch 面板的 loops/run RPC 与逐 Loop 按钮触发"},
+    "tool:watch/watch_related": {"reason": "按需关联真实对话和历史观察供主 Agent 或后台查证，界面可查看会话和事件原文，无独立写操作"},
+    "tool:watch/watch_verify_rules": {"reason": "供后台改规时只读回放真实值班模型，不提交操作、不触发派送，无对应用户动作"},
     "tool:watch/watch_sessions": {"reason": "供值班与主 Agent 按需只读列出近期 Akashic 其他可学习会话标题目录，并按需读单个会话的去噪人话骨架（硬过滤无记忆与内部会话）；界面侧用户直接切会话列表查看"}
   }
 }
