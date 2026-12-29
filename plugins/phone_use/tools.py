@@ -40,6 +40,7 @@ from .pipeline import (
     ModuleRole,
     ModuleRuntime,
     StreamPipeline,
+    normalize_input_adapters,
 )
 from .safety import format_screen_snapshot
 
@@ -411,7 +412,10 @@ class PhoneEventsInput(BaseModel):
             "raw_range（按 start_id/end_id 或 event_ids 回查原始流原文）"
         ),
     )
-    adapter: QueryAdapter | None = Field(default=None, description="按采集适配器过滤：notification / foreground / appops / media / device / interaction（仅归档）")
+    adapter: QueryAdapter | None = Field(
+        default=None,
+        description="按采集适配器过滤：notification / foreground / appops / media / device / interaction（交互流）",
+    )
     package_name: str | None = Field(default=None, min_length=1, max_length=256)
     device_id: str | None = Field(default=None, min_length=1, max_length=128)
     since_hours: float = Field(default=24.0, gt=0, le=720.0)
@@ -546,7 +550,7 @@ class PhoneEventsTool:
                     start_id=start_id,
                     end_id=end_id,
                     event_ids=event_ids,
-                    adapter=adapter or "interaction",
+                    adapter=adapter,
                     package_name=package_name,
                     device_id=device_id,
                     limit=limit,
@@ -587,8 +591,24 @@ class PhoneEventsTool:
             max_events = raw_max if isinstance(raw_max, int) and not isinstance(raw_max, bool) else 15_000
 
             def _run_view() -> dict[str, object]:
+                target_meta = pipeline.get_module(target_adapter)
+                if target_meta is None or target_meta.role != "adapter":
+                    return {"ok": False, "error": f"未找到 adapter {target_adapter!r}"}
+                subscribed = target_meta.resolved_input_adapters()
+                if adapter is not None:
+                    if adapter not in subscribed:
+                        return {
+                            "ok": False,
+                            "error": (
+                                f"adapter {target_adapter!r} 订阅的是 {list(subscribed)}，"
+                                f"不支持传入未订阅的 adapter={adapter!r}"
+                            ),
+                        }
+                    view_adapters: tuple[str, ...] = (adapter,)
+                else:
+                    view_adapters = subscribed
                 raw, coverage = self._store.query_stream_window(
-                    adapter=adapter or "interaction",
+                    adapters=view_adapters,
                     package_name=package_name,
                     device_id=device_id,
                     since_hours=since_hours,
@@ -599,6 +619,7 @@ class PhoneEventsTool:
                 return pipeline.run_view(
                     raw,
                     adapter_id=target_adapter,
+                    adapter_meta=target_meta,
                     filter_ids=filter_ids,
                     tz_name=self._store.tz.key,
                     window_hours=since_hours,
@@ -670,9 +691,9 @@ class PhonePipelineInput(BaseModel):
         default=None,
         description="test/save 必填：filter（Raw->Raw'）或 adapter（Raw'->Typed）",
     )
-    runtime: ModuleRuntime = Field(
-        default="python",
-        description="test/save 可选：python（定义 transform/adapt 函数）或 shell（类似 feed 脚本，最后一行打印 JSON，可用 $PHONE_EVENTS_INPUT / $PHONE_EVENTS_DB）",
+    runtime: ModuleRuntime | None = Field(
+        default=None,
+        description="test/save 可选：python（默认；更新已有模块省略时沿用原 runtime）或 shell（类似 feed 脚本，最后一行打印 JSON，可用 $PHONE_EVENTS_INPUT / $PHONE_EVENTS_DB）",
     )
     code: str | None = Field(
         default=None,
@@ -699,6 +720,13 @@ class PhonePipelineInput(BaseModel):
     description: str | None = Field(default=None, max_length=400, description="save：模块用途说明")
     note: str | None = Field(default=None, max_length=200, description="save：本版本变更备注")
     raw_input: bool | None = Field(default=None, description="Adapter 直接处理原始交互，绕过阅读 Filter")
+    input_adapters: list[QueryAdapter] | None = Field(
+        default=None,
+        description=(
+            "仅 Adapter：消费的原始手机事件类型列表（interaction / notification / media / foreground / appops / device）；"
+            "省略时默认仅 interaction（更新已有 Adapter 时沿用原配置，传 ['interaction'] 可改回）。"
+        ),
+    )
     since_hours: float = Field(default=6.0, gt=0, le=720.0, description="回放窗口小时数，指定 start_ms 时忽略")
     start_ms: int | None = Field(default=None, ge=0, description="回放开始时间，Unix 毫秒，含")
     end_ms: int | None = Field(default=None, ge=0, description="回放结束时间，Unix 毫秒，含")
@@ -713,6 +741,8 @@ class PhonePipelineInput(BaseModel):
             raise ValueError("start_ms 不能晚于 end_ms")
         if self.role == "filter" and self.raw_input:
             raise ValueError("raw_input 只适用于 Adapter")
+        if self.role == "filter" and normalize_input_adapters(self.input_adapters) is not None:
+            raise ValueError("input_adapters 只适用于 Adapter（Filter 仅处理 interaction 流）")
         if self.action in ("test", "save"):
             if self.role is None:
                 raise ValueError(f"{self.action} 必须提供 role（filter 或 adapter）")
@@ -777,6 +807,7 @@ class PhonePipelineTool:
                     order=params.order,
                     auto_materialize=params.auto_materialize,
                     raw_input=params.raw_input,
+                    input_adapters=params.input_adapters,
                     emit_to_watch=params.emit_to_watch,
                     watch_source=params.watch_source,
                     version=params.version,
@@ -796,7 +827,11 @@ class PhonePipelineTool:
 
         if action == "storage":
             def _storage_report() -> dict[str, object]:
-                stats = self._store.curated_storage_stats()
+                view_adapters_map: dict[str, Sequence[str]] = {FILTERED_VIEW_ID: ("interaction",)}
+                for mod in self._pipeline._read_modules():
+                    if mod.role == "adapter":
+                        view_adapters_map[mod.id] = mod.resolved_input_adapters()
+                stats = self._store.curated_storage_stats(view_adapters=view_adapters_map)
                 views = stats.get("materialized_views")
                 if isinstance(views, list):
                     for item in views:
@@ -804,9 +839,8 @@ class PhonePipelineTool:
                             vid = str(item.get("view_id") or "")
                             cur_hash = self._pipeline.pipeline_hash(vid)
                             item["current_pipeline_hash"] = cur_hash
-                            item["up_to_date"] = (
-                                str(item.get("pipeline_hash") or "") == cur_hash
-                                and int(item.get("pending_raw_id_gap") or 0) == 0
+                            item["up_to_date"] = str(item.get("pipeline_hash") or "") == cur_hash and bool(
+                                item.get("tail_caught_up")
                             )
                 stats["has_active_filters"] = self._pipeline.has_active_filters()
                 return stats
@@ -833,25 +867,181 @@ class PhonePipelineTool:
 
         res = await self._replay(params)
         if action == "save" and res.get("ok"):
+            expected_rev = cast(tuple[object, ...] | None, res.pop("_expected_revision", None))
+            expected_filter_rev = cast(tuple[object, ...] | None, res.pop("_expected_filter_revision", None))
             report = res
             res = await run_file_io(
                 lambda: self._pipeline.save_module(
                     module_id=cast(str, params.module_id), role=cast(ModuleRole, params.role),
                     code=cast(str, params.code), raw_events=[], test_report=report,
-                    raw_input=bool(params.raw_input), runtime=params.runtime,
-                    order=params.order if params.order is not None else 200,
-                    output_kind=params.output_kind or "custom", auto_materialize=bool(params.auto_materialize),
-                    emit_to_watch=bool(params.emit_to_watch), watch_source=params.watch_source,
+                    expected_revision=expected_rev,
+                    expected_filter_revision=expected_filter_rev,
+                    raw_input=params.raw_input, input_adapters=params.input_adapters,
+                    runtime=params.runtime,
+                    order=params.order,
+                    output_kind=params.output_kind, auto_materialize=params.auto_materialize,
+                    emit_to_watch=params.emit_to_watch, watch_source=params.watch_source,
                     description=params.description or "", note=params.note or "",
                 )
             )
+        else:
+            res.pop("_expected_revision", None)
+            res.pop("_expected_filter_revision", None)
         return Result(
             "success" if res.get("ok") else "error",
             (ContentPart("text", json.dumps(res, ensure_ascii=False, indent=2)),),
         )
 
+    def _prepare_replay_plan(
+        self, params: PhonePipelineInput
+    ) -> tuple[
+        dict[str, object] | None,
+        tuple[str, ...],
+        bool,
+        str,
+        str | None,
+        ModuleRuntime,
+        Any,
+        tuple[object, ...] | None,
+        tuple[object, ...] | None,
+        tuple[object, ...] | None,
+        tuple[Any, ...],
+    ]:
+        """解析本次 test/save/dispatch_watch 的一致配置，在读库与写入前先做参数与角色校验。"""
+        with self._pipeline._registry_lock:
+            modules = self._pipeline._read_modules()
+            active_filters = tuple(m for m in modules if m.role == "filter" and m.enabled)
+            filter_chain_rev = self._pipeline._filter_chain_revision(modules)
+            if params.action == "dispatch_watch":
+                meta = next((m for m in modules if m.id == cast(str, params.module_id)), None)
+                mod_rev = self._pipeline._module_revision(cast(str, params.module_id), meta)
+                delivery_rev = self._pipeline._delivery_revision(meta, modules=modules) if meta is not None else None
+            else:
+                meta = next((m for m in modules if m.id == params.module_id), None) if params.module_id else None
+                mod_rev = self._pipeline._module_revision(params.module_id, meta) if params.module_id else None
+                delivery_rev = None
+
+        if params.action == "dispatch_watch":
+            if meta is None or meta.role != "adapter":
+                return (
+                    {"ok": False, "error": f"未找到 adapter {params.module_id!r}"},
+                    ("interaction",),
+                    False,
+                    "watch_event",
+                    None,
+                    "python",
+                    None,
+                    None,
+                    None,
+                    None,
+                    (),
+                )
+            subscribed = meta.resolved_input_adapters()
+            if params.input_adapters is not None:
+                norm_req = normalize_input_adapters(params.input_adapters)
+                req_tuple = tuple(norm_req) if norm_req else ("interaction",)
+                if set(req_tuple) != set(subscribed):
+                    return (
+                        {
+                            "ok": False,
+                            "error": (
+                                f"dispatch_watch 传入的 input_adapters={list(req_tuple)} 与模块 {meta.id!r} "
+                                f"已保存的订阅 {list(subscribed)} 不一致；请省略 input_adapters 或先修改模块配置。"
+                            ),
+                        },
+                        subscribed,
+                        meta.raw_input,
+                        meta.output_kind,
+                        meta.watch_source,
+                        meta.runtime,
+                        meta,
+                        mod_rev,
+                        delivery_rev,
+                        None,
+                        active_filters,
+                    )
+            return (
+                None,
+                subscribed,
+                meta.raw_input,
+                meta.output_kind,
+                meta.watch_source,
+                meta.runtime,
+                meta,
+                mod_rev,
+                delivery_rev,
+                None,
+                active_filters,
+            )
+
+        existing = meta
+        if existing is not None and params.role is not None and existing.role != params.role:
+            return (
+                {"ok": False, "error": f"已存在同 ID 但不同 role（{existing.role}）的模块"},
+                ("interaction",),
+                False,
+                "custom",
+                None,
+                "python",
+                None,
+                None,
+                None,
+                None,
+                (),
+            )
+        eff_runtime: ModuleRuntime = (
+            params.runtime if params.runtime is not None else (existing.runtime if existing else "python")
+        )
+        if params.role == "filter":
+            return None, ("interaction",), False, "raw_events", None, eff_runtime, existing, mod_rev, None, None, ()
+
+        if params.input_adapters is not None:
+            norm = normalize_input_adapters(params.input_adapters)
+            adapters: tuple[str, ...] = tuple(norm) if norm else ("interaction",)
+        elif existing is not None:
+            adapters = existing.resolved_input_adapters()
+        else:
+            adapters = ("interaction",)
+
+        raw_input = params.raw_input if params.raw_input is not None else (existing.raw_input if existing else False)
+        output_kind = params.output_kind if params.output_kind is not None else (existing.output_kind if existing else "custom")
+        watch_source = params.watch_source if params.watch_source is not None else (existing.watch_source if existing else None)
+        expected_filter_rev = (
+            filter_chain_rev
+            if self._pipeline._uses_interaction_filters("adapter", raw_input, adapters)
+            else None
+        )
+        return (
+            None,
+            adapters,
+            raw_input,
+            output_kind,
+            watch_source,
+            eff_runtime,
+            existing,
+            mod_rev,
+            None,
+            expected_filter_rev,
+            active_filters,
+        )
+
     async def _replay(self, params: PhonePipelineInput) -> dict[str, object]:
         # 冻结尾部，自增 ID 分页避免同毫秒及补传漏读，批内按事件时间运行，历史回放不碰在线进度。
+        (
+            plan_err,
+            adapters,
+            eff_raw_input,
+            eff_output_kind,
+            eff_watch_source,
+            eff_runtime,
+            target_meta,
+            expected_rev,
+            delivery_rev,
+            expected_filter_rev,
+            frozen_filters,
+        ) = await run_file_io(lambda: self._prepare_replay_plan(params))
+        if plan_err is not None:
+            return plan_err
         tail = await run_file_io(self._store.stream_tail)
         end = params.end_ms if params.end_ms is not None else int(time.time() * 1000)
         start = params.start_ms if params.start_ms is not None else end - int(params.since_hours * 3_600_000)
@@ -864,10 +1054,11 @@ class PhonePipelineTool:
         daily: Counter[str] = Counter()
         totals: Counter[str] = Counter()
         sample: list[dict[str, Any]] = []
+        result: dict[str, object] = {}
         dispatch = params.action == "dispatch_watch"
         while True:
             batch = await run_file_io(lambda: self._store.query_stream_events(
-                package_name=params.package_name, device_id=params.device_id,
+                adapters=adapters, package_name=params.package_name, device_id=params.device_id,
                 since_ms=start, until_ms=end, after_id=cursor, through_id=tail,
                 max_events=params.batch_size, order_by_id=True,
             ))
@@ -882,15 +1073,30 @@ class PhonePipelineTool:
                 batches += 1
             if dispatch:
                 result = await self._pipeline.dispatch_watch_events(
-                    adapter_id=cast(str, params.module_id), raw_events=batch,
+                    adapter_id=cast(str, params.module_id),
+                    adapter_meta=target_meta,
+                    filter_modules=frozen_filters,
+                    raw_events=batch,
                     watch_emit=self._watch_emit_getter() if self._watch_emit_getter else None,
-                    dry_run=params.dry_run, tz_name=self._store.tz.key, window_hours=hours,
+                    dry_run=params.dry_run,
+                    tz_name=self._store.tz.key,
+                    window_hours=hours,
+                    still_valid=(
+                        (
+                            lambda snap=target_meta, rev=delivery_rev: self._pipeline._is_delivery_unchanged(
+                                snap, expected_rev=rev
+                            )
+                        )
+                        if (not params.dry_run and target_meta is not None and delivery_rev is not None)
+                        else None
+                    ),
                 )
             else:
                 result = await run_file_io(lambda: self._pipeline.test_code(
                     role=cast(ModuleRole, params.role), code=cast(str, params.code), raw_events=batch,
-                    raw_input=bool(params.raw_input), runtime=params.runtime, output_kind=params.output_kind or "custom",
-                    watch_source=params.watch_source, tz_name=self._store.tz.key, window_hours=hours,
+                    raw_input=eff_raw_input, runtime=eff_runtime, output_kind=eff_output_kind,
+                    watch_source=eff_watch_source, filter_modules=frozen_filters,
+                    tz_name=self._store.tz.key, window_hours=hours,
                 ))
             if not result.get("ok"):
                 return {**result, "batch": batches, "through_id": cursor, "previously_emitted": emitted}
@@ -907,7 +1113,13 @@ class PhonePipelineTool:
         stats["size_ratio_pct"] = round(100 * totals["output_bytes"] / max(1, totals["raw_bytes"]), 2)
         stats["output_per_day"] = round(totals["output_count"] / max(1, hours / 24), 2)
         report: dict[str, object] = {
-            **result, "stats": stats, "sample": sample, "daily": dict(sorted(daily.items())),
+            **result,
+            "_expected_revision": expected_rev,
+            "_expected_filter_revision": expected_filter_rev,
+            "input_adapters": list(adapters),
+            "stats": stats,
+            "sample": sample,
+            "daily": dict(sorted(daily.items())),
             "coverage": {
                 "start_ms": start, "end_ms": end, "first_ts_ms": lo, "last_ts_ms": hi,
                 "through_id": cursor, "batches": batches, "raw_truncated": False,
