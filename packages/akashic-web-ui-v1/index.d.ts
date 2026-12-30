@@ -223,7 +223,22 @@ export interface WebFactoryRegistry extends WebFactoryReader {
   provide<K extends keyof WebFactories>(name: K, value: WebFactories[K], priority?: number): void;
 }
 
+/** Performance diagnostics only. Use stable labels, never message text or request bodies. */
+export type WebDimensions = Record<string, string | number | boolean | undefined>;
+export interface WebOperation {
+  readonly id: string;
+  mark(stage: string, extra?: WebDimensions): void;
+  end(outcome?: string, extra?: WebDimensions): void;
+}
+export interface WebTelemetry {
+  begin(action: string, dims?: WebDimensions): WebOperation;
+  track(name: string, props?: WebDimensions): void;
+  captureError(error: unknown, ctx?: WebDimensions): void;
+  flushNow(): void;
+}
+
 export interface WebHostContextV1 {
+  readonly telemetry?: WebTelemetry;
   readonly factories: WebFactoryRegistry;
   readonly branding: WebBranding;
   readonly themes: WebThemeRegistry;

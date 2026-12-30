@@ -1,3 +1,4 @@
+import { hostLink } from "./chat-host";
 import React from "react";
 
 interface State { error: Error | null }
@@ -11,6 +12,7 @@ export class WebUiErrorBoundary extends React.Component<React.PropsWithChildren,
   }
 
   componentDidCatch(error: Error, info: React.ErrorInfo) {
+    hostLink()?.telemetry?.captureError(error, { action: "chat.render" });
     console.error("WebUI 界面加载失败", error, info.componentStack);
   }
 

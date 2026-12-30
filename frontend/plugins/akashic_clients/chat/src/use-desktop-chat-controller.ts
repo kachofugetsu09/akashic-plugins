@@ -1,3 +1,5 @@
+import { hostLink } from "./chat-host";
+import { SessionSwitchTrace } from "./session-switch-trace";
 import { useMissingRenderer } from "./render-assets";
 import { chatLayout } from "./chat-layout";
 import { createUuid, createUuidV7 } from "./browser-uuid.ts";
@@ -56,7 +58,7 @@ const SEND_ATTEMPTS = 3;
 // 服务端明确拒绝的发送不重试，直接把原因交给用户。
 class SendRejected extends Error {}
 
-function followSession(socket: WebSocket | null, sessionId: string, afterSeq: number): string | null {
+function followSession(socket: WebSocket | null, sessionId: string, afterSeq: number, switching?: SessionSwitchTrace): string | null {
   if (!sessionId || socket?.readyState !== WebSocket.OPEN) return null;
   const requestId = createUuid();
   socket.send(JSON.stringify({
@@ -64,6 +66,7 @@ function followSession(socket: WebSocket | null, sessionId: string, afterSeq: nu
     request_id: requestId,
     session_id: sessionId,
   }));
+  switching?.follow(sessionId, requestId);
   return requestId;
 }
 
@@ -207,6 +210,7 @@ export function useDesktopChatController() {
   const sendRequestRef = useRef<AbortController | null>(null);
   const stopRequestRef = useRef<AbortController | null>(null);
   const ackWaitersRef = useRef(new Map<string, (error?: Error) => void>());
+  const switching = useRef<SessionSwitchTrace | undefined>(undefined);
   const followRequestsRef = useRef(new Map<string, string>());
   const steerResultRef = useRef<(requestId: string, result: SteerResult) => void>(() => undefined);
   const probeRef = useRef<(() => void) | null>(null);
@@ -370,6 +374,7 @@ export function useDesktopChatController() {
   }, []);
 
   const loadMessages = useCallback(async (sessionId: string) => {
+    const trace = switching.current?.sessionId === sessionId ? switching.current : undefined;
     const request = readSessionTail(sessionId);
     const { controller } = request;
     if (messagesRequestRef.current !== controller) messagesRequestRef.current?.abort();
@@ -394,9 +399,11 @@ export function useDesktopChatController() {
       setHistoryThroughSeq(page.throughSeq);
       setHistoryBeforeSeq(page.beforeSeq);
       setHistoryHasMore(page.hasMore);
-      followSession(socketRef.current ?? connectRef.current?.() ?? null, sessionId, page.throughSeq);
+      trace?.history();
+      followSession(socketRef.current ?? connectRef.current?.() ?? null, sessionId, page.throughSeq, trace);
     } catch (error) {
       if (!current()) return;
+      trace?.end("failed");
       // 会话已不存在（404）时重试没有意义，照旧回到首页版式开新对话。
       if (isAbortError(error) || (error instanceof ChatRequestError && error.status === 404)) throw error;
       console.error("[chat] history request failed", error);
@@ -588,6 +595,7 @@ export function useDesktopChatController() {
           if (frame) {
             if (frame.session_id !== activeSessionRef.current) return;
             if (frame.type === "session.following") {
+              switching.current?.following(frame.session_id, frame.request_id);
               followRequestsRef.current.delete(frame.request_id);
               if (typeof frame.deleted === "boolean") {
                 setActiveSessionDeleted(frame.deleted);
@@ -604,8 +612,14 @@ export function useDesktopChatController() {
               if (cursor === null || frame.after_seq < cursor) return;
               if (frame.after_seq > cursor) {
                 console.warn("[chat-ui] follow cursor gap", { after: frame.after_seq, cursor });
-                followSession(current, frame.session_id, cursor);
+                followSession(current, frame.session_id, cursor, switching.current);
                 return;
+              }
+              for (const item of frame.items) {
+                if (item.body.kind === "output") webTurnTrace.output(frame.session_id, item.id, item.body.finish);
+                if (item.body.kind === "control" && ["abandon", "failure"].includes(item.body.action)) {
+                  webTurnTrace.leave(item.body.action, frame.session_id);
+                }
               }
               const merged = mergeTimelineMessages(timelineRef.current, frame.items);
               setTimelineMessages(merged);
@@ -623,6 +637,7 @@ export function useDesktopChatController() {
             } else if (frame.type === "reply.status") {
               // 这一轮可能装了带界面的插件：回复结束时核对目录，附件随后换成插件卡片。
               const settled = replyActivitiesRef.current.length > 0 && frame.items.length === 0;
+              for (const activity of frame.items) webTurnTrace.preview(activity);
               replyActivitiesRef.current = frame.items;
               cacheReplySnapshot(frame.session_id, frame.items, frame.available);
               if (settled) recheckWebPluginCatalog();
@@ -646,6 +661,9 @@ export function useDesktopChatController() {
           } else if (other.type === "message.steer.result") {
             steerResultRef.current(other.request_id, other);
           } else if (other.type === "error") {
+            if (other.request_id && switching.current?.requestId === other.request_id) {
+              switching.current.end("failed");
+            }
             const rejectedFollowSession = other.request_id ? followRequestsRef.current.get(other.request_id) : undefined;
             if (rejectedFollowSession && other.request_id) {
               followRequestsRef.current.delete(other.request_id);
@@ -663,6 +681,7 @@ export function useDesktopChatController() {
               return;
             }
             setMessages((currentMessages) => currentMessages.filter((item) => item.id !== other.request_id));
+            if (!other.request_id) webTurnTrace.leave("failed", activeSessionRef.current);
             reportError(new Error(other.message), "error");
           }
         } catch (error) {
@@ -694,7 +713,7 @@ export function useDesktopChatController() {
         if (sessionId) {
           if (followAfterRef.current === null) void loadMessagesSafely(sessionId);
           else {
-            const requestId = followSession(current, sessionId, followAfterRef.current);
+            const requestId = followSession(current, sessionId, followAfterRef.current, switching.current);
             if (requestId) followRequestsRef.current.set(requestId, sessionId);
           }
         }
@@ -707,6 +726,8 @@ export function useDesktopChatController() {
         if (event.code !== 1000 && event.code !== 1013) setConnectionError(RECONNECTING_NOTICE);
       },
       exhausted() {
+        switching.current?.end("failed");
+        webTurnTrace.leave("failed");
         // 对应原 Effect.catchAll：退避预算耗尽后退出陈旧的活动态，不再长期保留失效的停止按钮与草稿。
         replyActivitiesRef.current = [];
         setReplyActivities([]);
@@ -714,7 +735,13 @@ export function useDesktopChatController() {
         setStatusLive(replyChatStatus([], messagesRef.current.length, timelineRef.current, false));
         setConnectionError("暂时无法连接，请重试");
       },
-    }).catch((error) => console.error("[chat-ui] connection loop escaped", error));
+    }).catch((error) => {
+      if (!controller.signal.aborted) {
+        switching.current?.end("failed");
+        webTurnTrace.leave("failed");
+      }
+      console.error("[chat-ui] connection loop escaped", error);
+    });
     return first;
   }, [cacheReplySnapshot, cacheSessionTail, closeConnection, disconnectSessionActivity, loadMessagesSafely, scheduleSessionsRefresh,
     receiveSessionActivity, reportError, setFollowAfter, setMessages, setReplyAvailable, setStatusLive, setTimelineMessages]);
@@ -794,7 +821,10 @@ export function useDesktopChatController() {
     if (!socketRef.current && !connectionTaskRef.current) connect();
   }, [closeConnection, connect, pluginCatalog.catalogRevision]);
 
-  useEffect(() => () => closeConnection(), [closeConnection]);
+  useEffect(() => () => {
+    switching.current?.end("disposed");
+    closeConnection();
+  }, [closeConnection]);
 
   // 就绪后继续等待在途请求；只有旧请求失败才补发一次，成功结果直接复用。
   const startupRequestsRef = useRef<Partial<Record<"sessions", Promise<void>>>>({});
@@ -910,6 +940,11 @@ export function useDesktopChatController() {
     const controller = new AbortController();
     sendRequestRef.current = controller;
     const clientMessageId = createUuidV7();
+    const telemetry = hostLink()?.telemetry;
+    const op = telemetry?.begin("chat.message.send");
+    const submission = { submit: performance.now(), op_id: op?.id, ack: undefined as number | undefined };
+    op?.mark("submit");
+    telemetry?.flushNow();
     const reply = replyTarget;
     // 本地预览先进入消息区；上传完成后换成服务端附件身份。
     setMessages((current) => [...current, {
@@ -950,8 +985,13 @@ export function useDesktopChatController() {
       const allParts = [...parts, ...(extraParts ?? [])];
       if (allParts.length) payload.parts = allParts;
       const markDelivery = (delivery: ChatMessage["delivery"]) => setMessages((current) => current.map((item) => item.id === clientMessageId ? { ...item, delivery } : item));
+      webTurnTrace.submitted(sessionId, submission);
+      op?.mark("ws_send");
       await deliverMessage(clientMessageId, payload, controller.signal, () => markDelivery("retrying"));
       controller.signal.throwIfAborted();
+      submission.ack = performance.now();
+      op?.mark("ack");
+      op?.end();
       markDelivery(undefined);
       setActiveSessionId(sessionId);
       // 已接纳输入才交回会话；上传或发送失败时仍保留空位与本次采用意图。
@@ -967,6 +1007,8 @@ export function useDesktopChatController() {
       setReplyTarget(null);
       return sessionId;
     } catch (error) {
+      webTurnTrace.cancelSubmission(submission);
+      op?.end(isAbortError(error) ? "cancelled" : "failed");
       setMessages((current) => current.filter((message) => message.id !== clientMessageId));
       if (isAbortError(error)) {
         if (sendRequestRef.current === controller) setStatusLive("idle");
@@ -1074,6 +1116,9 @@ export function useDesktopChatController() {
   }, [stopPending]);
 
   const startNewChat = useCallback(() => {
+    webTurnTrace.leave("switched");
+    switching.current?.end("cancelled");
+    switching.current = undefined;
     adoptRef.current = null;
     setSurface("chat");
     clearChatRoute();
@@ -1125,6 +1170,11 @@ export function useDesktopChatController() {
 
   const activateSession = useCallback((sessionId: string) => {
     if (surface === "chat" && activeSessionRef.current === sessionId) return;
+    webTurnTrace.leave("switched");
+    switching.current?.end("cancelled");
+    const op = hostLink()?.telemetry?.begin("chat.session.switch");
+    const trace = op && new SessionSwitchTrace(sessionId, op);
+    switching.current = trace;
     const row = sessions.find((session) => session.key === sessionId)
       ?? navigationPins.sessions.find((session) => session.key === sessionId);
     if (row) sessionScopesRef.current.set(sessionId, row.scope ?? {});
@@ -1154,6 +1204,7 @@ export function useDesktopChatController() {
     const cachedFollowable = cached !== undefined
       && cached.fetchedAt > 0
       && (knownHead === undefined || knownHead - cached.throughSeq <= 50);
+    op?.mark(cached ? "cache_ready" : "cache_empty");
     const cachedReply = replyCacheRef.current.get(sessionId);
     const replyFresh = cachedReply !== undefined && Date.now() - cachedReply.savedAt < SESSION_TAIL_FRESH_MS * 2;
     const knownRunning = sessionStatusesRef.current.get(sessionId) === "running";
@@ -1188,13 +1239,14 @@ export function useDesktopChatController() {
     if (previous) startTransition(showSession);
     else showSession();
     void (cachedFollowable ? Promise.resolve() : loadMessages(sessionId))
-      .catch(reportHistoryError)
+      .catch((error) => { trace?.end("failed"); reportHistoryError(error); })
       .finally(() => {
         if (activeSessionRef.current === sessionId) setPendingSessionId("");
       });
     // 命中可续读缓存时跳过了整页 HTTP 拉取，立刻恢复 WebSocket 增量跟随与回复状态同步。
     if (cachedFollowable) {
-      const requestId = followSession(socketRef.current ?? connectRef.current?.() ?? null, sessionId, cached.throughSeq);
+      trace?.history();
+      const requestId = followSession(socketRef.current ?? connectRef.current?.() ?? null, sessionId, cached.throughSeq, trace);
       if (requestId) followRequestsRef.current.set(requestId, sessionId);
     }
   }, [closeConnection, loadMessages, reportError, reportHistoryError, setFollowAfter, setMessages, setTimelineMessages, setReplyAvailable, setStatusLive, surface, sessions, navigationPins.sessions]);

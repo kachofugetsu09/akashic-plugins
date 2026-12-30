@@ -490,7 +490,7 @@ export function GroupNavigationRow({
         aria-current={session.active ? "true" : undefined}
         aria-busy={pendingSessionId === session.id || undefined}
         title={session.title}
-        onClick={() => onSelectSession(session.id)}
+        data-perf="chat.session.switch" onClick={() => onSelectSession(session.id)}
         onPointerEnter={() => onPrefetchSession?.(session.id)}
         onFocus={() => onPrefetchSession?.(session.id)}>
         <span className="group-session__title" data-akashic-private="title"><MarqueeText>{session.title}</MarqueeText></span>

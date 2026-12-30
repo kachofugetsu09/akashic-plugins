@@ -777,6 +777,9 @@ async function measureDesktopStream(browserInstance, origin, intervalMs, delta =
       events: records.map((record) => `${record.event}:${record.kind}`),
     };
   });
+  if (metric.trace.frameToCommitMs === null || metric.trace.frameToNextFrameMs === null) {
+    throw new Error(`缺少流式绘制里程碑: ${JSON.stringify(metric.trace)}`);
+  }
   if (browserErrors.length > 0) throw new Error(`桌面流式场景出现浏览器异常:\n${browserErrors.join("\n")}`);
   if (metric.streamPreservedScrollEscape !== 1 || metric.scrollReturnAvailable !== 1 || metric.scrollReturnAdvanced !== 1) {
     throw new Error(`desktop stream scroll contract failed: ${JSON.stringify(metric)}`);

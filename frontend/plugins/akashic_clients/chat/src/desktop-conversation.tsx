@@ -44,9 +44,7 @@ function ProjectedChatMessageView({
   );
   const message = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
   useLayoutEffect(() => {
-    const kinds = webTurnTrace.markReactCommit(message.id);
-    if (kinds.length === 0) return;
-    window.requestAnimationFrame(() => webTurnTrace.markNextFrame(message.id, kinds));
+    webTurnTrace.committed(message.id);
   }, [message]);
   return <ChatMessageView {...props} message={message} />;
 }
@@ -358,6 +356,12 @@ interface TimelineProps {
 /** 贴底状态随滚动变化。消息列表只依赖稳定的滚动容器和停止跟随动作。 */
 export function DesktopTimelineMessages(props: TimelineProps) {
   const { stopScroll, scrollRef } = useStickToBottomContext();
+  useLayoutEffect(() => {
+    if (props.standalone) return;
+    for (const row of props.messages.slice(-LIVE_TAIL_MESSAGES)) {
+      if (row.body.kind === "output") webTurnTrace.committed(row.id);
+    }
+  }, [props.messages, props.standalone]);
   // Standalone surfaces have no HistoryBoundary to track row spacing.
   useEffect(() => {
     if (!props.standalone) return;

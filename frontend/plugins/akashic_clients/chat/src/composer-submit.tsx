@@ -14,6 +14,7 @@ export function ComposerSubmit({ input, status, stopPending, steerable, hasRefer
   // 正在停止时用 aria-disabled 而非 disabled：禁用按钮会被浏览器夺走键盘焦点，状态只剩读屏文本。
   const stopping = generating && stopPending;
   return <ComposerActionButton
+    data-perf={stopMode ? undefined : "chat.message.send"}
     mode={stopMode ? "stop" : "send"}
     label={stopPending ? "正在停止" : status === "uploading" ? "取消上传" : steering ? "插到下一步" : generating ? "中止回答" : "发送消息"}
     type={stopMode ? "button" : "submit"}

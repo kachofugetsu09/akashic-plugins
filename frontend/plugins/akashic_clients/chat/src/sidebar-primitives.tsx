@@ -66,7 +66,7 @@ export function SidebarSpaceDock({
         <button
           key={item.id}
           type="button"
-          className="chat-space-dock__tile"
+          data-perf="chat.space.switch" className="chat-space-dock__tile"
           data-space-id={item.id}
           data-alert={item.alert || undefined}
           data-live={item.live || undefined}

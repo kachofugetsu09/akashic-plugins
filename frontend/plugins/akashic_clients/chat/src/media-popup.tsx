@@ -1,3 +1,4 @@
+import { measureClick } from "./chat-host";
 import { useEffect } from "react";
 import { claimActiveMedia, releaseActiveMedia } from "./audio-attachment";
 import { chatPortalRoot } from "./chat-layout";
@@ -97,6 +98,7 @@ export function useReplyImagePopup(): void {
       const node = event.target;
       if (!(node instanceof HTMLImageElement) || !node.closest(REPLY_IMAGE_SCOPE) || node.closest("a, button, dialog")) return;
       event.preventDefault();
+      if (!node.closest("[data-perf]")) measureClick("chat.attachment.open");
       openMediaPopup({ url: node.currentSrc || node.src, kind: "image", label: node.alt || "图片" });
     };
     document.addEventListener("click", onClick);

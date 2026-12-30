@@ -1,3 +1,4 @@
+import { registerAsset } from "./performance-observers";
 import type { WebHostContextV1 } from "@akashic/web-ui-v1";
 import { once, type Disposer } from "./webDisposal";
 import { isRecord, type WebModulePayload, type WebUiBootstrap, verifyAssetAsync } from "./webBootstrap";
@@ -36,6 +37,7 @@ async function importModuleFromBytes(module: WebModulePayload): Promise<WebModul
   // 只有真正执行内联字节时才支付整模块哈希;URL import 的字节由服务端按摘要围栏。
   await verifyAssetAsync(module.module, module.moduleBytes, module.moduleSha256);
   const url = URL.createObjectURL(new Blob([module.module], { type: "text/javascript" }));
+  registerAsset(url, module);
   try {
     return await import(/* @vite-ignore */ url) as WebModuleExports;
   } finally {
@@ -97,6 +99,7 @@ export async function importModule(
 ): Promise<WebModuleExports> {
   if (module.bundleSha256) {
     const url = `/dashboard/modules/${module.bundleSha256}/web_module.js`;
+    registerAsset(url, module);
     return import(/* @vite-ignore */ url) as Promise<WebModuleExports>;
   }
   const url = moduleUrl(module.pluginId, module.moduleSha256);
@@ -120,6 +123,7 @@ export async function importModule(
     // 2. 当前目录已批准该模块；跨页面复用编译缓存，同一页面换目录仍创建新模块实例。
     if (importedModuleUrls.has(url)) return importModuleFromBytes(module);
     importedModuleUrls.add(url);
+    registerAsset(url, module);
     return (import(/* @vite-ignore */ url) as Promise<WebModuleExports>)
       .catch(() => importModuleFromBytes(module));
   }

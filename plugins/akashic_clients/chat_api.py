@@ -218,7 +218,10 @@ def create_chat_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
-        yield
+        try:
+            yield
+        finally:
+            await diagnostics.close()
 
     app = FastAPI(title="Akashic Chat API", lifespan=lifespan)
     app.state.workspace = workspace
@@ -293,7 +296,7 @@ def create_chat_app(
     static_dir = Path(__file__).resolve().parent / "static/chat"
     register_chat_assets(app, static_dir)
     register_basic_page(app)
-    register_client_diagnostics(app, workspace)
+    diagnostics = register_client_diagnostics(app, workspace)
 
     async def current_assistant_name() -> str:
         if web_ui_provider is None:

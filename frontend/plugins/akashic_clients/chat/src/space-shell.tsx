@@ -128,7 +128,7 @@ export function ChatSpaceShell({
       compact ? (
         <button
           type="button"
-          className="compact-navigation-trigger"
+          data-perf="chat.nav.toggle" className="compact-navigation-trigger"
           aria-label="打开导航"
           onClick={openDrawer}
         >
@@ -206,7 +206,7 @@ export function ChatSpaceShell({
           {compact && drawer.present ? (
             <>
               <div
-                className="compact-navigation-overlay"
+                data-perf="chat.nav.toggle" className="compact-navigation-overlay"
                 data-chat-modal=""
                 data-state={drawerOpen ? "open" : "closed"}
                 aria-hidden="true"

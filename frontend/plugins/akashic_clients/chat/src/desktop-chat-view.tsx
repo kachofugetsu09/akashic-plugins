@@ -1,3 +1,4 @@
+import { hostLink } from "./chat-host";
 import type { DesktopChatController } from "./use-desktop-chat-controller";
 import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef } from "react";
 import { DesktopComposer, type ComposerApi } from "./desktop-composer";
@@ -354,6 +355,7 @@ class MessageRendererErrorBoundary extends React.Component<
   }
 
   componentDidCatch(error: Error, info: React.ErrorInfo) {
+    hostLink()?.telemetry?.captureError(error, { action: "chat.message.render" });
     console.error("消息渲染器加载失败", error, info.componentStack);
   }
 

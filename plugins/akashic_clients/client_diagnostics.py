@@ -1,14 +1,17 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
+import sqlite3
+import time
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Self
 
-from fastapi import FastAPI, Request, Response
-from pydantic import BaseModel, Field
+from fastapi import FastAPI, HTTPException, Request, Response
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from core.common.file_io import run_file_io
 
@@ -56,15 +59,16 @@ class ErrorRecord(BaseModel):
 
 
 class DiagnosticsBatch(BaseModel):
+    v: Literal[1] = 1
     records: list[Annotated[InteractionRecord | ErrorRecord, Field(discriminator="kind")]] = Field(max_length=200)
 
 
 # 识别客户端：Android 壳在 UA 末尾带 AkashicShell/<版本>，其余按浏览器网页算。
 def client_label(user_agent: str) -> str:
     shell = _SHELL_UA.search(user_agent)
-    if shell is not None:
-        return f"shell/{shell.group(1)}"
     chrome = _CHROME_UA.search(user_agent)
+    if shell is not None:
+        return f"shell/{shell.group(1)}" + (f"+chrome{chrome.group(1)}" if chrome else "")
     form = "mobile" if "Mobile" in user_agent else "desktop"
     return f"web-{form}/chrome{chrome.group(1)}" if chrome else f"web-{form}"
 
@@ -98,20 +102,241 @@ class InteractionLog:
                 path.unlink(missing_ok=True)
 
 
-def register_client_diagnostics(app: FastAPI, workspace: Path) -> None:
+MAX_BYTES = 128 * 1024 * 1024
+FLUSH_ROWS = 256
+RETRY_ROWS = 512
+CHECK_ROWS = 2000
+FLUSH_SECONDS = 1.5
+Identifier = Annotated[str, Field(min_length=1, max_length=160)]
+
+
+class PageContext(BaseModel):
+    host_build: Identifier | None = None
+    chat_build: Identifier | None = None
+    catalog_id: Identifier | None = None
+    epoch: int | Identifier | None = None
+
+
+class Health(BaseModel):
+    dropped: int = Field(ge=0)
+    send_failed: int = Field(ge=0)
+    queue_len: int = Field(ge=0)
+
+
+class Event(BaseModel):
+    # 只索引通用维度。直方图、帧、阶段等随前端演进，保留在 payload。
+    model_config = ConfigDict(extra="allow", allow_inf_nan=False)
+    kind: Identifier | None = None
+    at: int | None = Field(default=None, ge=0, le=253402300799999)
+    event_id: Identifier | None = None
+    action: Identifier | None = None
+    plugin_id: Identifier | None = None
+    op_id: Identifier | None = None
+    duration: float | None = Field(default=None, ge=0, le=86_400_000)
+    buckets: list[Annotated[int, Field(ge=0, le=10_000_000)]] | None = Field(default=None, max_length=10)
+    message: str = Field(default="", max_length=1000)
+    stack: str = Field(default="", max_length=6000)
+    source: str = Field(default="", max_length=240)
+    count: int = Field(default=1, ge=1)
+
+
+class BatchV2(BaseModel):
+    v: Literal[2]
+    channel: Literal["diag", "usage"]
+    page_id: Identifier
+    context: PageContext = Field(default_factory=PageContext)
+    sent_wall_ms: int | None = Field(default=None, ge=0, le=253402300799999)
+    health: Health | None = None
+    records: list[Event] = Field(max_length=200)
+
+    @model_validator(mode="after")
+    def validate_batch(self) -> Self:
+        for item in self.records:
+            if self.channel == "usage":
+                if not item.event_id:
+                    raise ValueError("usage requires event_id")
+            elif not item.kind or (item.kind == "input_hist" and not any(item.buckets or [])):
+                raise ValueError("invalid diagnostic event")
+        return self
+
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS perf_events (
+    received_ms INTEGER NOT NULL, at INTEGER NOT NULL, client TEXT, release TEXT,
+    page_id TEXT, context TEXT, sent_wall_ms INTEGER,
+    health TEXT, kind TEXT, action TEXT, plugin_id TEXT, op_id TEXT, duration REAL, payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS perf_received ON perf_events(received_ms);
+CREATE INDEX IF NOT EXISTS perf_time ON perf_events(at);
+CREATE INDEX IF NOT EXISTS perf_op ON perf_events(op_id) WHERE op_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS usage_events (
+    event_id TEXT PRIMARY KEY, received_ms INTEGER NOT NULL, page_id TEXT, payload TEXT NOT NULL
+);
+"""
+
+
+class TelemetryStore:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._perf: list[tuple[object, ...]] = []
+        self._usage: list[tuple[object, ...]] = []
+        self._timer: asyncio.Task[None] | None = None
+        self._lock = asyncio.Lock()
+        self._pruned: date | None = None
+        self._db: sqlite3.Connection | None = None
+        self._closed = False
+        self._since_check = 0
+        self.write_failed = 0
+        self.dropped = 0
+
+    async def append(self, batch: BatchV2, client: str, release: str) -> None:
+        now = time.time_ns() // 1_000_000
+        context = batch.context.model_dump_json(exclude_none=True)
+        health = batch.health.model_dump_json() if batch.health else None
+        async with self._lock:
+            if self._closed:
+                self.dropped += len(batch.records)
+                return
+            for item in batch.records:
+                payload = item.model_dump_json(exclude_unset=True)
+                if batch.channel == "usage":
+                    self._usage.append((item.event_id, now, batch.page_id, payload))
+                else:
+                    self._perf.append((
+                        now, item.at if item.at is not None else now, client, release, batch.page_id,
+                        context, batch.sent_wall_ms, health, item.kind, item.action,
+                        item.plugin_id, item.op_id, item.duration, payload,
+                    ))
+                    health = None  # 每个信封只计一次
+            if len(self._perf) + len(self._usage) >= FLUSH_ROWS:
+                await self._flush_locked()
+            elif batch.records and not self._timer:
+                self._timer = asyncio.create_task(self._delayed_flush())
+
+    async def _delayed_flush(self) -> None:
+        await asyncio.sleep(FLUSH_SECONDS)
+        await self.flush()
+
+    async def flush(self) -> None:
+        async with self._lock:
+            await self._flush_locked()
+
+    async def _flush_locked(self) -> None:
+        if self._timer and self._timer is not asyncio.current_task():
+            _ = self._timer.cancel()
+        self._timer = None
+        if not self._perf and not self._usage:
+            return
+        # 持锁到事务结束，只有写成功才清队列。写锁竞争时保留有界重试批次。
+        try:
+            await run_file_io(lambda: self._write(self._perf, self._usage))
+        except (OSError, sqlite3.Error):
+            self.write_failed += 1
+            limit = 0 if self._closed else RETRY_ROWS
+            self.dropped += max(0, len(self._perf) + len(self._usage) - limit)
+            del self._perf[limit:]
+            del self._usage[limit - len(self._perf):]
+            logger.exception("telemetry write_failed=%d dropped=%d", self.write_failed, self.dropped)
+            if not self._closed:
+                self._timer = asyncio.create_task(self._delayed_flush())
+        else:
+            self._perf.clear()
+            self._usage.clear()
+
+    async def close(self) -> None:
+        async with self._lock:
+            self._closed = True
+            try:
+                await self._flush_locked()
+            finally:
+                if self._db is not None:
+                    await run_file_io(self._db.close)
+                    self._db = None
+
+    def _write(self, perf: list[tuple[object, ...]], usage: list[tuple[object, ...]]) -> None:
+        # run_file_io 不固定工作线程，连接始终由同一把异步锁串行使用。
+        if self._db is None:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            db = sqlite3.connect(self.path, check_same_thread=False)
+            try:
+                _ = db.executescript("PRAGMA busy_timeout=2000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;" + _SCHEMA)
+            except sqlite3.Error:
+                db.close()
+                raise
+            self._db = db
+        db = self._db
+        today = datetime.now(UTC).date()
+        written = self._since_check + len(perf)
+        check_size = self._pruned != today or written >= CHECK_ROWS
+        with db:
+            _ = db.executemany("""
+                INSERT INTO perf_events (received_ms, at, client, release, page_id, context, sent_wall_ms,
+                    health, kind, action, plugin_id, op_id, duration, payload)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """, perf)
+            _ = db.executemany("INSERT OR IGNORE INTO usage_events VALUES (?,?,?,?)", usage)
+            if self._pruned != today:
+                cutoff = int(time.time() - RETAIN_DAYS * 86400) * 1000
+                _ = db.execute("DELETE FROM perf_events WHERE received_ms < ?", (cutoff,))
+            if check_size:
+                self._trim(db)
+        self._since_check = 0 if check_size else written
+        self._pruned = today
+
+    @staticmethod
+    def _trim(db: sqlite3.Connection) -> None:
+        # 通常只读页计数。接近上限才扣除其他表及其索引，删除时复用空闲页。
+        used = "SELECT (page_count-freelist_count)*page_size FROM pragma_page_count, pragma_freelist_count, pragma_page_size"
+        if db.execute(used).fetchone()[0] <= MAX_BYTES:
+            return
+        other = db.execute("""
+            SELECT coalesce(sum(pgsize),0) FROM dbstat
+            WHERE name IN ('sqlite_schema', 'usage_events', 'sqlite_autoindex_usage_events_1')
+        """).fetchone()[0]
+        while db.execute(used).fetchone()[0] - other > MAX_BYTES:
+            if not db.execute("""
+                DELETE FROM perf_events WHERE rowid IN (
+                    SELECT rowid FROM perf_events ORDER BY received_ms LIMIT 512
+                )
+            """).rowcount:
+                break
+
+
+def register_client_diagnostics(app: FastAPI, workspace: Path) -> TelemetryStore:
+    store = TelemetryStore(workspace / "diagnostics" / "telemetry.sqlite3")
     log = InteractionLog(workspace / "diagnostics" / "client")
 
     # 页面打开时取一次：记录里带的是页面代码的版本，部署后还开着的旧页面不会算到新版本头上。
     @app.get("/api/client/diagnostics")
-    async def client_diagnostics_info() -> dict[str, str]:
-        return {"release": await current_runtime_commit() or ""}
+    async def client_diagnostics_info() -> dict[str, object]:
+        return {
+            "schema_versions": [1, 2], "release": await current_runtime_commit() or "",
+            "server_health": {"write_failed": store.write_failed, "dropped": store.dropped},
+        }
 
     @app.post("/api/client/diagnostics", status_code=204)
-    async def client_diagnostics(batch: DiagnosticsBatch, request: Request) -> Response:
+    async def client_diagnostics(batch: BatchV2 | DiagnosticsBatch, request: Request) -> Response:
         # 1. 交互落盘，附服务端时间、客户端与服务端版本
         # 2. 前端报错按 error 写运行日志，夜间报错巡检照常按指纹聚合
-        client = client_label(request.headers.get("user-agent", ""))
+        if isinstance(batch, BatchV2) and len(await request.body()) > 49152:
+            raise HTTPException(413, "telemetry batch exceeds 48 KiB")
+        ua = request.headers.get("user-agent", "")
+        client = client_label(ua)
         release = await current_runtime_commit() or ""
+        if isinstance(batch, BatchV2):
+            for item in batch.records:
+                if item.kind == "error" and batch.channel == "diag":
+                    logger.error(
+                        "web.client_error client=%s release=%s plugin=%s action=%s op=%s count=%d source=%s: %s\n%s",
+                        client, batch.context.host_build or release, item.plugin_id, item.action, item.op_id,
+                        item.count, item.source, item.message, item.stack,
+                    )
+            await store.append(batch, client, release)
+            return Response(status_code=204)
+
+        shell = _SHELL_UA.search(ua)
+        if shell:
+            client = f"shell/{shell.group(1)}"
         received = datetime.now(UTC).isoformat(timespec="milliseconds")
         lines: list[str] = []
         for record in batch.records:
@@ -127,3 +352,5 @@ def register_client_diagnostics(app: FastAPI, workspace: Path) -> None:
         if lines:
             await run_file_io(lambda: log.append(lines))
         return Response(status_code=204)
+
+    return store
