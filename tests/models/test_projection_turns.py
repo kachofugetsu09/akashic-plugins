@@ -44,10 +44,13 @@ def history(tmp_path):
         outputs = log.writer("s", author="assistant", source="chat", body_types=(Output,),
                              content={"text": check_text, "model.facts": check_facts})
 
-        def append(i):
-            inputs.append(f"i{i}", Input((ContentPart("text", f"input {i}"),)))
+        def append(i, *, text=None, usage=None, estimated_input_tokens=None):
+            inputs.append(f"i{i}", Input((ContentPart("text", text or f"input {i}"),)))
             call = store.start_call(descriptor, contract.ModelRequest(messages=()))
-            store.finish_call(call, usage=None, failure=None)
+            store.finish_call(
+                call, usage=usage, failure=None,
+                estimated_input_tokens=estimated_input_tokens,
+            )
             facts = ContentPart("model.facts", {
                 "call_record_id": call, "tool_ids": {}, "thinking": "trace", "continuation": None,
             })
@@ -170,3 +173,32 @@ def test_inline_replay_keeps_captions_in_order_without_rendering_pixels(history)
 
     request = create(renderer=render).render(tuple(messages), after_seq=-1)
     assert "原图、同图对照" in str(request.messages)
+
+
+def test_usage_calibration_rejects_oversized_ratio_and_recovers(history):
+    log, _, append, create = history
+    reader = log.reader("s")
+
+    # 1. Normal ratio (2x <= _MAX_USAGE_RATIO=4) calibrates upward.
+    append(0, text="a" * 300, estimated_input_tokens=100,
+           usage=contract.ModelUsage(input_tokens=200, output_tokens=10, coverage="exact"))
+    projection = create()
+    request = projection.render(reader.committed_snapshot(), after_seq=-1)
+    raw = contract.estimate_tokens(request.messages, request.tools, chars_per_token=3)
+    assert projection.estimate(request) == raw * 2
+
+    # 2. Disproportionate usage (e.g. 5x > 4, stale stateful runner history) resets calibration.
+    append(1, text="b" * 300, estimated_input_tokens=100,
+           usage=contract.ModelUsage(input_tokens=500, output_tokens=10, coverage="exact"))
+    projection = create()
+    request = projection.render(reader.committed_snapshot(), after_seq=-1)
+    raw = contract.estimate_tokens(request.messages, request.tools, chars_per_token=3)
+    assert projection.estimate(request) == raw
+
+    # 3. Subsequent normal usage (3x <= 4) re-enables calibration, capped at 3/4 window.
+    append(2, text="c" * 300, estimated_input_tokens=100,
+           usage=contract.ModelUsage(input_tokens=300, output_tokens=10, coverage="exact"))
+    projection = create()
+    request = projection.render(reader.committed_snapshot(), after_seq=-1)
+    raw = contract.estimate_tokens(request.messages, request.tools, chars_per_token=3)
+    assert projection.estimate(request) == min(raw * 3, 10000 - 10000 // 4)
