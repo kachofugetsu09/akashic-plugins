@@ -14,6 +14,7 @@ function answerChanges(host, context) {
   let visible = typeof IntersectionObserver === "undefined";
   let loading = false;
   let attempt = 0;
+  let nextRetryAt = 0;
   let observer;
 
   function render() {
@@ -34,6 +35,11 @@ function answerChanges(host, context) {
 
   function load() {
     if (!active || !visible || loading) return;
+    const remaining = nextRetryAt - Date.now();
+    if (remaining > 0) {
+      timer = window.setTimeout(load, remaining);
+      return;
+    }
     loading = true;
     context.query("turn.message", { message_id: context.messageId }, { cache: "none" }).then((result) => {
       if (!active) return;
@@ -43,8 +49,15 @@ function answerChanges(host, context) {
       render();
       if (result.phase !== "pending") { observer?.disconnect(); return; }
       // 重试用完仍在统计（例如收尾卡住）：撤掉占位，不让“统计改动中…”一直挂着。
-      if (attempt < RETRY_MS.length) timer = window.setTimeout(load, RETRY_MS[attempt++]);
-      else { observer?.disconnect(); summary = null; host.replaceChildren(); }
+      if (attempt === RETRY_MS.length) {
+        observer?.disconnect();
+        summary = null;
+        host.replaceChildren();
+        return;
+      }
+      const delay = RETRY_MS[attempt++];
+      nextRetryAt = Date.now() + delay;
+      if (visible) timer = window.setTimeout(load, delay);
     }).catch((error) => {
       observer?.disconnect();
       if (active) context.reportError(error instanceof Error ? error.message : String(error));

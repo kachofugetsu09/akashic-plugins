@@ -16,6 +16,7 @@ function HostBridgeNotice({ context }: { context: PluginUiContext<"chat.notice">
     // 连续失败从第一次失败请求发出时起算；任何一次确认到状态都清零。
     let failingSince: number | null = null;
     let inflight = false;
+    let stale = false;
     // 计时链因隐藏而停下的时刻；隐藏超过宽限期，回来时失败重新起算。
     let pausedAt: number | null = null;
     async function refresh() {
@@ -24,24 +25,30 @@ function HostBridgeNotice({ context }: { context: PluginUiContext<"chat.notice">
       let delay = RETRY_INTERVAL_MS;
       const startedAt = Date.now();
       inflight = true;
+      stale = false;
       try {
         const next = noticeFor(await context.query("bridge.state", {}, { cache: "none" }));
-        if (active) setNotice(next);
+        if (!active || stale) return;
+        setNotice(next);
         if (!next) delay = POLL_INTERVAL_MS;
         failingSince = null;
       } catch {
-        if (!active) return;
+        if (!active || stale) return;
         failingSince ??= startedAt;
         // 宽限期内保留上一次确认到的提示，避免共享事件循环偶发停顿造成闪烁。
         if (Date.now() - failingSince >= UNCONFIRMED_GRACE_MS) setNotice(UNCONFIRMED_NOTICE);
       } finally {
         inflight = false;
+        if (active && !document.hidden) {
+          if (stale) void refresh();
+          else timer = setTimeout(refresh, delay);
+        }
       }
-      if (active && !document.hidden) timer = setTimeout(refresh, delay);
     }
     function onVisibility() {
       if (document.hidden) {
         clearTimeout(timer);
+        if (inflight) stale = true;
         pausedAt ??= Date.now();
         return;
       }

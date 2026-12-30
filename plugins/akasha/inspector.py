@@ -210,9 +210,13 @@ class RecallInspector:
         ordered = sorted(records.items(), key=lambda item: (item[1].timestamp, item[0]))
         items: list[dict[str, object]] = []
         # 本轮成员让同一轮的其他展示（例如回答的工具栏）认领这份召回，不必再查一次。
-        payload = {"items": items, "pending": pending, "legacy_pending": False,
-                   "input_message_id": target.identity, "message_ids": sorted(members),
-                   "next_offset": len(ordered)}
+        payload: dict[str, object] = {
+            "items": items, "pending": pending, "legacy_pending": False,
+            # abandon 后工具仍可能落盘。pending 只表示轮次是否开放，另行标记可复用的快照。
+            "cacheable": turn.status in {"complete", "quiet"},
+            "input_message_id": target.identity, "message_ids": sorted(members),
+            "next_offset": len(ordered),
+        }
         size = len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()) + 4
         for identity, recall in ordered[offset:]:
             detail = self._detail(identity, recall)

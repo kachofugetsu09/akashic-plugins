@@ -108,7 +108,8 @@ class StatusBus {
   private listeners = new Set<(s: SpaceStatus) => void>();
 
   private inflight: Promise<void> | null = null;
-  private queued: "normal" | "force" | null = null;
+  private queued: { force: boolean; done: Promise<void> } | null = null;
+  private request?: AbortController;
   private disposed = false;
   onFleet?: (snap: FleetSnapshot) => void;
 
@@ -120,10 +121,22 @@ class StatusBus {
   };
 
   refresh = (force = false): Promise<void> => {
-    if (this.disposed) return Promise.resolve();
+    if (this.disposed || document.hidden) return Promise.resolve();
+    // 在途期间到达的调用只等待下一轮。再晚到的事件不能延长这批调用的等待时间。
+    if (this.queued) {
+      this.queued.force ||= force;
+      return this.queued.done;
+    }
     if (this.inflight) {
-      this.queued = force || this.queued === "force" ? "force" : "normal";
-      return this.inflight;
+      const next = {
+        force,
+        done: this.inflight.then((): Promise<void> => {
+          this.queued = null;
+          return this.refresh(next.force);
+        }),
+      };
+      this.queued = next;
+      return next.done;
     }
     this.inflight = this.read(force).finally(() => { this.inflight = null; });
     return this.inflight;
@@ -131,27 +144,30 @@ class StatusBus {
 
   dispose() {
     this.disposed = true;
+    this.request?.abort();
     this.listeners.clear();
   }
 
   private async read(force: boolean) {
-    do {
-      this.queued = null;
-      try {
-        const snap = await this.api.fleet(force);
-        if (this.disposed || document.hidden) return;
-        this.publish({
-          alert: snap.blocked_count > 0,
-          live: snap.working_count > 0,
-          summary: snap.blocked_count > 0 ? `${snap.blocked_count} 待确认`
-            : snap.working_count > 0 ? `${snap.working_count} 运行中` : undefined,
-        });
-        this.onFleet?.(snap);
-      } catch {
-        // 离线时维持现有视图，由下次事件/刷新恢复。
-      }
-      force = this.queued === "force";
-    } while (this.queued && !this.disposed && !document.hidden);
+    const request = new AbortController();
+    this.request = request;
+    const timeout = window.setTimeout(() => request.abort(), 15_000);
+    try {
+      const snap = await this.api.fleet(force, request.signal);
+      if (request.signal.aborted || document.hidden) return;
+      this.publish({
+        alert: snap.blocked_count > 0,
+        live: snap.working_count > 0,
+        summary: snap.blocked_count > 0 ? `${snap.blocked_count} 待确认`
+          : snap.working_count > 0 ? `${snap.working_count} 运行中` : undefined,
+      });
+      this.onFleet?.(snap);
+    } catch {
+      // 离线或超时维持现有视图，由下次事件/刷新恢复。
+    } finally {
+      window.clearTimeout(timeout);
+      this.request = undefined;
+    }
   }
 
   publish(next: SpaceStatus) {
@@ -663,10 +679,14 @@ function HerdrSpaceApp({
         void loadFleet(false);
       }, 180);
     };
-    const connect = () => {
+    const connect = (reconnecting = false) => {
       if (closed) return;
       try {
         ws = new WebSocket(api.eventsUrl());
+        // 首次进入空间已有首读，重连时补齐断线期间错过的变更。
+        ws.onopen = () => {
+          if (reconnecting && !closed && !document.hidden) void loadFleet(false);
+        };
         ws.onmessage = (ev) => {
           try {
             const msg = JSON.parse(String(ev.data)) as { type?: string };
@@ -681,10 +701,10 @@ function HerdrSpaceApp({
           }
         };
         ws.onclose = () => {
-          if (!closed) timer = window.setTimeout(connect, 2500);
+          if (!closed) timer = window.setTimeout(() => connect(true), 2500);
         };
       } catch {
-        if (!closed) timer = window.setTimeout(connect, 3000);
+        if (!closed) timer = window.setTimeout(() => connect(true), 3000);
       }
     };
     connect();
@@ -1839,7 +1859,7 @@ export function activate(ctx: WebHostContextV1): WebUiDisposer {
   const onVisibility = () => {
     window.clearInterval(statusTimer);
     if (document.hidden) return;
-    statusBus.poll();
+    void statusBus.refresh(false);
     statusTimer = window.setInterval(statusBus.poll, 60_000);
   };
   document.addEventListener("visibilitychange", onVisibility);

@@ -71,7 +71,10 @@ function SessionDirectory({ context }: { context: PluginUiContext<"header.meta">
     }
     // 切会话、显示和聚焦共用一个去抖窗口。读取中若目录真的失效，只追读一次。
     const invalidate = () => { dirty = true; schedule(); };
-    const onVisible = () => schedule();
+    const onVisible = () => {
+      if (document.hidden && loading) dirty = true;
+      schedule();
+    };
     retry.current = invalidate;
     const stopShown = context.onShown(onVisible);
     const unsubscribe = context.onInvalidate(invalidate);

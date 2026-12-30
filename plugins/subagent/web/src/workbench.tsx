@@ -403,7 +403,7 @@ function ToolCallRail({ entries, live }: { entries: ToolEntry[]; live: boolean }
 }
 
 // 切换会话、收起工作台或隐藏页面时撤销旧读取。发送和停止后可主动替换在途快照。
-function useVisiblePoll(read: (signal: AbortSignal) => Promise<void>, interval: number | null, immediate = true) {
+function useVisiblePoll(read: (signal: AbortSignal) => Promise<void>, interval: number | null, initialDelay = 0) {
   const refresh = useRef<() => Promise<void>>(undefined);
   useEffect(() => {
     if (interval === null) return;
@@ -412,25 +412,35 @@ function useVisiblePoll(read: (signal: AbortSignal) => Promise<void>, interval: 
     function stop() {
       window.clearTimeout(timer);
       request?.abort();
+      request = undefined;
     }
     async function run() {
       stop();
       if (document.hidden) return;
-      request = new AbortController();
-      const { signal } = request;
-      await read(signal);
-      if (!signal.aborted && interval) timer = window.setTimeout(run, interval);
+      const current = new AbortController();
+      request = current;
+      timer = window.setTimeout(() => current.abort(), 15_000);
+      try {
+        await read(current.signal);
+      } finally {
+        // 超时的读取仍要续排；切会话、隐藏或卸载已经替换了 request。
+        if (request === current) {
+          request = undefined;
+          window.clearTimeout(timer);
+          if (interval && !document.hidden) timer = window.setTimeout(run, interval);
+        }
+      }
     }
     refresh.current = run;
     document.addEventListener("visibilitychange", run);
-    if (immediate) void run();
-    else if (!document.hidden && interval) timer = window.setTimeout(run, interval);
+    if (!initialDelay) void run();
+    else if (!document.hidden) timer = window.setTimeout(run, initialDelay);
     return () => {
       refresh.current = undefined;
       document.removeEventListener("visibilitychange", run);
       stop();
     };
-  }, [read, interval, immediate]);
+  }, [read, interval, initialDelay]);
   return useCallback(() => refresh.current?.(), []);
 }
 
@@ -614,7 +624,7 @@ export function SubagentWorkbench({ ctx, view }: { ctx: WebHostContextV1; view: 
   };
 
   // 后台标签只维护运行徽标，切会话时让首屏先加载。
-  const refreshTree = useVisiblePoll(readTree, !sessionId ? null : active ? 1500 : 60_000, active);
+  const refreshTree = useVisiblePoll(readTree, !sessionId ? null : active ? 1500 : 60_000, active ? 0 : 1500);
   const currentSub = selected?.kind === "subagent" ? subagents.find((s) => s.job_id === selected.id) : undefined;
   const childLive = Boolean(currentSub?.active || childMeta?.active);
   const refreshMessages = useVisiblePoll(readMessages,

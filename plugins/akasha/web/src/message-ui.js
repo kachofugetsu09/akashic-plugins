@@ -35,14 +35,16 @@ async function readRecall(context, isActive) {
   const result = await query(context.messageId, 0);
   const items = [...result.items];
   let pending = result.pending;
+  let cacheable = result.cacheable;
   let offset = result.next_offset;
   while (offset != null) {
     const page = await query(result.input_message_id, offset);
     items.push(...page.items);
     pending ||= page.pending;
+    cacheable &&= page.cacheable;
     offset = page.next_offset;
   }
-  return { ...result, items, pending };
+  return { ...result, items, pending, cacheable };
 }
 
 const BRAIN = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 18V5"/><path d="M15 13a4.17 4.17 0 0 1-3-4 4.17 4.17 0 0 1-3 4"/><path d="M17.598 6.5A3 3 0 1 0 12 5a3 3 0 1 0-5.598 1.5"/><path d="M17.997 5.125a4 4 0 0 1 2.526 5.77"/><path d="M18 18a4 4 0 0 0 2-7.464"/><path d="M19.967 17.483A4 4 0 1 1 12 18a4 4 0 1 1-7.967-.517"/><path d="M6 18a4 4 0 0 1-2-7.464"/><path d="M6.003 5.125a4 4 0 0 0-2.526 5.77"/></svg>';
@@ -211,6 +213,7 @@ export function mountRecall(host, context) {
     loading = true;
     dirty = false;
     let settled = false;
+    let cacheable = false;
     // 2. 读取期间不写占位：回想是回答的旁注，等的是查询而不是召回本身；
     //    打开历史会话时逐轮闪「回想中…」只是噪声，结果到了再出现那一行。
     try {
@@ -220,7 +223,9 @@ export function mountRecall(host, context) {
       view = cached ?? recallView(result);
       show(view);
       status.hidden = true;
-      settled = !!cached || result.pending === false;
+      // 旧后端无法区分正常结束与放弃，沿用其订阅生命周期，跨挂载缓存需后端明确许可。
+      settled = !!cached || (result.pending === false && result.cacheable !== false);
+      cacheable = !!cached || result.cacheable === true;
     } catch (error) {
       // 3. 失败只更新局部状态，重试沿同一查询入口走，不销毁已有的回想。
       if (active) {
@@ -239,9 +244,11 @@ export function mountRecall(host, context) {
         closedViews.delete(key);
         schedule();
       } else if (active && settled) {
-        closedViews.delete(key);
-        closedViews.set(key, view);
-        if (closedViews.size > 64) closedViews.delete(closedViews.keys().next().value);
+        if (cacheable) {
+          closedViews.delete(key);
+          closedViews.set(key, view);
+          if (closedViews.size > 64) closedViews.delete(closedViews.keys().next().value);
+        }
         observer?.disconnect();
         unsubscribe?.();
         unsubscribe = undefined;

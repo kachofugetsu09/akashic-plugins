@@ -69,10 +69,14 @@ function markSeen(): void {
 }
 
 async function readCatalog(ctx: WebHostContextV1, signal: AbortSignal): Promise<Snapshot> {
-  try {
-    return await request<Snapshot>(ctx, "/api/dashboard/onboarding/status", {signal, priority: "low"});
-  } catch (error) {
-    if (!(error instanceof RequestError && error.status === 404)) throw error;
+  const response = await ctx.http.request("/api/dashboard/onboarding/status", {signal, priority: "low"});
+  if (response.ok) return response.json();
+  // 带模块身份访问旧版未登记的路由时，LiveDashboardMiddleware 返回 403 和专用错误码。
+  if (response.status !== 404) {
+    const error = await response.json().catch(() => null);
+    if (response.status !== 403 || error?.code !== "forbidden_contract") {
+      throw new RequestError(error?.detail ?? error?.message ?? `请求失败（${response.status}）`, response.status);
+    }
   }
   // 热更遇到旧后端时逐项读取，保留路径分隔符，避免代理拒绝编码后的斜杠。
   const catalog = await request<Catalog>(ctx, "/api/dashboard/onboarding/catalog", {signal});
