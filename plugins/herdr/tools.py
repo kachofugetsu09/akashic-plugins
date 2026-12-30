@@ -418,13 +418,14 @@ class HerdrTool:
         snaps = await asyncio.gather(*(self.service.machine_snapshot(cfg.id, a.refresh) for cfg in cfgs))
         stats_list = await asyncio.gather(*(
             self.service.proc_stats(cfg.id) if snap.get("online") else asyncio.sleep(0, result={})
-            for cfg, snap in zip(cfgs, snaps)
+            for cfg, snap in zip(cfgs, snaps, strict=True)
         ))
 
-        for cfg, snap, pstats in zip(cfgs, snaps, stats_list):
+        for cfg, snap, pstats in zip(cfgs, snaps, stats_list, strict=True):
             m_row: dict[str, Any] = {k: snap.get(k) for k in ("id", "label", "transport", "online", "error")}
             proc_panes = pstats.get("panes") if isinstance(pstats.get("panes"), dict) else {}
-            mem_info = pstats.get("memory") if isinstance(pstats.get("memory"), dict) else {}
+            memory = pstats.get("memory")
+            mem_info = memory if isinstance(memory, dict) else {}
 
             by_status: dict[str, int] = {}
             total_panes = 0

@@ -140,7 +140,7 @@ def collect_proc_stats() -> dict[str, Any]:
 
     # 若子进程清除了环境变量，沿 ppid 向上归属到带 HERDR_PANE_ID 的祖先窗格
     resolved_pane: dict[int, str] = {}
-    for pid, info in procs.items():
+    for pid in procs:
         cur = pid
         seen: set[int] = set()
         found = ""
