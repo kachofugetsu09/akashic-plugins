@@ -899,3 +899,98 @@ async def test_configure_rechecks_agent_and_busy_state_inside_pane_lock(fleet: F
         assert result["code"] == code
     fleet.client.call.assert_not_awaited()
     assert not fleet.svc._pending_model_switches
+
+
+@pytest.mark.asyncio
+async def test_list_includes_resource_summary_and_cleanup_hints(fleet: Fleet, monkeypatch: pytest.MonkeyPatch) -> None:
+    await fleet.register()
+    fleet.client.snapshot.return_value = {
+        "workspaces": [{"workspace_id": "w1", "label": "demo", "cwd": "/tmp/demo"}],
+        "tabs": [{"tab_id": "t1", "workspace_id": "w1", "label": "tab"}],
+        "panes": [
+            {"pane_id": "p_done_old", "tab_id": "t1", "agent": "codex", "agent_status": "done", "cwd": "/tmp/demo", "terminal_id": "t1"},
+            {"pane_id": "p_deleted", "tab_id": "t1", "agent": "codex", "agent_status": "idle", "cwd": "/tmp/gone (deleted)", "terminal_id": "t2"},
+            {"pane_id": "p_idle_bg", "tab_id": "t1", "agent": "codex", "agent_status": "idle", "cwd": "/tmp/demo", "terminal_id": "t3"},
+            {"pane_id": "p_idle_quiet", "tab_id": "t1", "agent": "codex", "agent_status": "idle", "cwd": "/tmp/demo", "terminal_id": "t4"},
+        ],
+        "agents": [
+            {"pane_id": "p_done_old", "agent": "codex", "name": "c1", "agent_status": "done", "terminal_id": "t1"},
+            {"pane_id": "p_deleted", "agent": "codex", "name": "c2", "agent_status": "idle", "terminal_id": "t2"},
+            {"pane_id": "p_idle_bg", "agent": "codex", "name": "c3", "agent_status": "idle", "terminal_id": "t3"},
+            {"pane_id": "p_idle_quiet", "agent": "codex", "name": "c4", "agent_status": "idle", "terminal_id": "t4"},
+        ],
+    }
+    monkeypatch.setattr(
+        fleet.svc,
+        "proc_stats",
+        AsyncMock(
+            return_value={
+                "memory": {"mem_total_gib": 31.0, "mem_avail_gib": 2.5},
+                "panes": {
+                    "p_done_old": {"rss_mb": 300.0, "swap_mb": 100.0, "proc_count": 2, "age_hours": 10.0},
+                    "p_deleted": {"rss_mb": 200.0, "swap_mb": 0.0, "proc_count": 2, "age_hours": 1.0},
+                    "p_idle_bg": {"rss_mb": 500.0, "swap_mb": 0.0, "proc_count": 3, "age_hours": 12.0, "bg_children": ["python3"]},
+                    "p_idle_quiet": {"rss_mb": 150.0, "swap_mb": 0.0, "proc_count": 2, "age_hours": 8.0},
+                },
+            }
+        ),
+    )
+
+    res = await fleet.call("list", refresh=True)
+    m = res["machines"][0]
+    assert m["resources"]["panes_total"] == 4
+    assert m["resources"]["stale_count"] == 2
+    assert m["resources"]["idle_bg_count"] == 1
+    assert m["resources"]["idle_quiet_count"] == 1
+    assert m["resources"]["mem_avail_gib"] == 2.5
+    assert "stale 2" in res["cleanup_note"]
+
+    by_id = {p["pane_id"]: p for p in res["panes"]}
+    assert by_id["p_done_old"]["cleanup_hint"] == "stale"
+    assert by_id["p_deleted"]["cleanup_hint"] == "stale"
+    assert by_id["p_idle_bg"]["cleanup_hint"] == "idle(bg)"
+    assert by_id["p_idle_quiet"]["cleanup_hint"] == "idle(quiet)"
+
+
+@pytest.mark.asyncio
+async def test_close_skips_busy_watching_and_bg_children_unless_forced(fleet: Fleet, monkeypatch: pytest.MonkeyPatch) -> None:
+    await fleet.register()
+    fleet.client.snapshot.return_value = {
+        "workspaces": [{"workspace_id": "w1", "label": "demo", "cwd": "/tmp/demo"}],
+        "tabs": [{"tab_id": "t1", "workspace_id": "w1", "label": "tab"}],
+        "panes": [
+            {"pane_id": "p_done", "tab_id": "t1", "agent": "codex", "agent_status": "done", "cwd": "/tmp/demo", "terminal_id": "t1"},
+            {"pane_id": "p_work", "tab_id": "t1", "agent": "codex", "agent_status": "working", "cwd": "/tmp/demo", "terminal_id": "t2"},
+            {"pane_id": "p_bg", "tab_id": "t1", "agent": "codex", "agent_status": "idle", "cwd": "/tmp/demo", "terminal_id": "t3"},
+        ],
+        "agents": [
+            {"pane_id": "p_done", "agent": "codex", "name": "c1", "agent_status": "done", "terminal_id": "t1"},
+            {"pane_id": "p_work", "agent": "codex", "name": "c2", "agent_status": "working", "terminal_id": "t2"},
+            {"pane_id": "p_bg", "agent": "codex", "name": "c3", "agent_status": "idle", "terminal_id": "t3"},
+        ],
+    }
+    monkeypatch.setattr(
+        fleet.svc,
+        "proc_stats",
+        AsyncMock(
+            return_value={
+                "memory": {},
+                "panes": {
+                    "p_bg": {"rss_mb": 400.0, "swap_mb": 0.0, "proc_count": 3, "age_hours": 1.0, "bg_children": ["python3"]},
+                },
+            }
+        ),
+    )
+
+    res = await fleet.call("close", machine_id="local", pane_ids=["p_done", "p_work", "p_bg", "p_missing"])
+    assert res["closed"] == ["p_done"]
+    skipped = {item["pane_id"]: item["reason"] for item in res["skipped"]}
+    assert "working" in skipped["p_work"]
+    assert "python3" in skipped["p_bg"]
+    assert "未找到" in skipped["p_missing"]
+    fleet.client.call.assert_any_await("pane.close", {"pane_id": "p_done"}, timeout=8.0)
+
+    fleet.client.call.reset_mock()
+    res_forced = await fleet.call("close", machine_id="local", pane_ids=["p_bg"], force=True)
+    assert res_forced["closed"] == ["p_bg"]
+    fleet.client.call.assert_any_await("pane.close", {"pane_id": "p_bg"}, timeout=8.0)

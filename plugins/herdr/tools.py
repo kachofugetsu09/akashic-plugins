@@ -112,6 +112,14 @@ class Answer(Action):
     notify: bool | None = Field(None, description="回答默认继续监听，取消或按键默认不监听。")
 
 
+class Close(Args):
+    pane_ids: list[str] = Field(min_length=1, max_length=50, description="要关闭的 pane_id 或 @herdr 提及列表。")
+    force: bool = Field(
+        default=False,
+        description="是否强制关闭正在工作、等待输入、被监听或带活跃后台子进程的窗格。默认跳过以防误杀。",
+    )
+
+
 @runtime_checkable
 class PaneTarget(Protocol):
     machine_id: str
@@ -165,6 +173,23 @@ def _validate(a: Args) -> None:
             a.notify = not a.cancel and a.keys is None
     if isinstance(a, (Spawn, Send, Answer)) and a.done_file and (not a.notify or not Path(a.done_file).is_absolute()):
         raise ValueError("done_file 需要 notify=true 和目标机器上的绝对路径")
+    if isinstance(a, Close):
+        cleaned: list[str] = []
+        for raw in a.pane_ids:
+            item = raw.strip()
+            if not item:
+                continue
+            if item.startswith("@herdr:"):
+                parts = item.split(":", 2)
+                if len(parts) != 3 or not parts[1] or not parts[2]:
+                    raise ValueError("请传入完整的 @herdr 提及")
+                if "machine_id" in a.model_fields_set and a.machine_id != parts[1]:
+                    raise ValueError("machine_id 与提及中的机器不一致")
+                a.machine_id = parts[1]
+            cleaned.append(item)
+        if not cleaned:
+            raise ValueError("请提供至少一个有效的 pane_id")
+        a.pane_ids = list(dict.fromkeys(cleaned))
 
 
 def _approval(prompt: dict[str, Any]) -> dict[str, Any]:
@@ -356,36 +381,141 @@ class HerdrTool:
                     latest.update(done=bool(tool.get("done")), failed=bool(tool.get("is_error")))
                 row["latest"] = latest
 
+    def _any_watching(self, machine_id: str, pane_id: str) -> bool:
+        return any(
+            w.state == "watching" and w.machine_id == machine_id and w.pane_id == pane_id
+            for w in self.service.watches.records.values()
+        )
+
+    def _classify_cleanup(self, row: dict[str, Any], proc_info: dict[str, Any], *, any_watching: bool) -> tuple[str, str]:
+        status = str(row.get("status") or "")
+        cwd = str(row.get("cwd") or "")
+        bg_children = list(proc_info.get("bg_children") or [])
+        age_hours = proc_info.get("age_hours")
+        if status == "idle" and bg_children:
+            return "idle(bg)", f"bg: {', '.join(bg_children)}"
+        if any_watching or row.get("watching"):
+            return "", ""
+        if row.get("exited"):
+            return "stale", "exited"
+        if cwd.endswith(" (deleted)") and status not in ("working", "blocked"):
+            return "stale", "cwd deleted"
+        if status == "done" and isinstance(age_hours, (int, float)) and age_hours >= 2.0 and not bg_children:
+            return "stale", f"done {age_hours}h, no bg"
+        if status == "idle" and isinstance(age_hours, (int, float)) and age_hours >= 6.0 and not bg_children:
+            return "idle(quiet)", f"idle {age_hours}h, no bg"
+        return "", ""
+
     async def _list(self, a: ListArgs, session: str) -> dict[str, Any]:
         machines: list[dict[str, Any]] = []
         panes: list[dict[str, Any]] = []
+        cleanup_notes: list[str] = []
         query = a.query.strip().casefold()
-        for cfg in self.service.registry.list():
-            if a.machine_id and cfg.id != a.machine_id:
-                continue
-            snap = await self.service.machine_snapshot(cfg.id, a.refresh)
-            machines.append({k: snap.get(k) for k in ("id", "label", "transport", "online", "error")})
+        cfgs = [cfg for cfg in self.service.registry.list() if not a.machine_id or cfg.id == a.machine_id]
+        if a.machine_id and not cfgs:
+            raise ValueError(f"未知机器 {a.machine_id}，请用 herdr_list 查看机器")
+
+        snaps = await asyncio.gather(*(self.service.machine_snapshot(cfg.id, a.refresh) for cfg in cfgs))
+        stats_list = await asyncio.gather(*(
+            self.service.proc_stats(cfg.id) if snap.get("online") else asyncio.sleep(0, result={})
+            for cfg, snap in zip(cfgs, snaps)
+        ))
+
+        for cfg, snap, pstats in zip(cfgs, snaps, stats_list):
+            m_row: dict[str, Any] = {k: snap.get(k) for k in ("id", "label", "transport", "online", "error")}
+            proc_panes = pstats.get("panes") if isinstance(pstats.get("panes"), dict) else {}
+            mem_info = pstats.get("memory") if isinstance(pstats.get("memory"), dict) else {}
+
+            by_status: dict[str, int] = {}
+            total_panes = 0
+            total_rss_mb = 0.0
+            total_swap_mb = 0.0
+            stale_count = 0
+            stale_rss_mb = 0.0
+            idle_quiet_count = 0
+            idle_bg_count = 0
+
             for project in snap["projects"]:
                 for p in project["sessions"]:
+                    total_panes += 1
                     row = self._meta(p, session)
-                    if (a.status and row["status"] != a.status) or (a.watching_only and not row["watching"]):
-                        continue
+                    st = str(row["status"])
+                    by_status[st] = by_status.get(st, 0) + 1
                     row.update(
                         workspace=project["label"], branch=project["branch"], title=self.service.pane_title(cfg.id, p),
-                        has_approval=row["status"] == "blocked",
+                        has_approval=st == "blocked",
                     )
                     row.update({k: p[k] for k in (
                         "workspace_id", "cwd", "exited", "last_active_ms", "launch_pending",
                     ) if k in p})
                     row.update(_profile(p))
+
+                    pinfo = proc_panes.get(p["pane_id"]) if isinstance(proc_panes, dict) else None
+                    if isinstance(pinfo, dict):
+                        rss_mb = float(pinfo.get("rss_mb") or 0.0)
+                        swap_mb = float(pinfo.get("swap_mb") or 0.0)
+                        total_rss_mb += rss_mb
+                        total_swap_mb += swap_mb
+                        row["rss_mb"] = rss_mb
+                        if swap_mb > 0:
+                            row["swap_mb"] = swap_mb
+                        if "age_hours" in pinfo:
+                            row["age_hours"] = pinfo["age_hours"]
+                        if pinfo.get("bg_children"):
+                            row["bg_children"] = pinfo["bg_children"]
+                    else:
+                        pinfo = {}
+
+                    hint, reason = self._classify_cleanup(
+                        row, pinfo, any_watching=self._any_watching(cfg.id, p["pane_id"]),
+                    )
+                    if hint:
+                        row["cleanup_hint"] = hint
+                        row["cleanup_reason"] = reason
+                        if hint == "stale":
+                            stale_count += 1
+                            stale_rss_mb += float(row.get("rss_mb") or 0.0)
+                        elif hint == "idle(quiet)":
+                            idle_quiet_count += 1
+                        elif hint == "idle(bg)":
+                            idle_bg_count += 1
+
+                    if (a.status and row["status"] != a.status) or (a.watching_only and not row["watching"]):
+                        continue
                     if query and not any(query in str(row[k]).casefold() for k in (
                         "pane_id", "workspace_id", "workspace", "branch", "title", "cwd", "agent", "agent_name",
                     )):
                         continue
                     panes.append(row)
-        if a.machine_id and not machines:
-            raise ValueError(f"未知机器 {a.machine_id}，请用 herdr_list 查看机器")
+
+            if snap.get("online"):
+                resources: dict[str, Any] = {
+                    "panes_total": total_panes,
+                    "by_status": by_status,
+                    "total_rss_gib": round(total_rss_mb / 1024, 2),
+                    "total_swap_gib": round(total_swap_mb / 1024, 2),
+                    "stale_count": stale_count,
+                    "idle_quiet_count": idle_quiet_count,
+                    "idle_bg_count": idle_bg_count,
+                    **mem_info,
+                }
+                m_row["resources"] = resources
+                avail_gib = mem_info.get("mem_avail_gib")
+                if stale_count > 0 or idle_quiet_count > 0 or (isinstance(avail_gib, (int, float)) and avail_gib < 4.0):
+                    parts = [f"{cfg.id} 共 {total_panes} 个窗格（占 {resources['total_rss_gib']} GiB"]
+                    if isinstance(avail_gib, (int, float)):
+                        parts[0] += f"，机器剩 {avail_gib} GiB"
+                    parts[0] += "）"
+                    if stale_count:
+                        parts.append(f"可安全清理 stale {stale_count} 个（约 {round(stale_rss_mb / 1024, 2)} GiB），可用 herdr_close 收掉")
+                    if idle_quiet_count:
+                        parts.append(f"另有 idle(quiet) {idle_quiet_count} 个长时间空闲无后台任务，请先确认")
+                    cleanup_notes.append("；".join(parts))
+            machines.append(m_row)
+
         data: dict[str, Any] = {"machines": machines, "panes": panes}
+        if cleanup_notes:
+            data["cleanup_note"] = " | ".join(cleanup_notes)
         if a.preview:
             targets = [p for p in panes if p["agent"] and not p["exited"]]
             await asyncio.gather(*(self._preview(row) for row in targets[:12]))
@@ -415,6 +545,8 @@ class HerdrTool:
             return data
         if isinstance(a, ListArgs):
             return await self._list(a, session)
+        if isinstance(a, Close):
+            return await self._close(a)
         machine = a.machine_id
         if isinstance(a, Follow) and a.stop_watch_id:
             # 离线、退出和窗格已关闭时也可以取消。旧回执不能取消新任务。
@@ -449,6 +581,61 @@ class HerdrTool:
                 }
         assert isinstance(a, (Spawn, Send, Answer))
         return await self._act(a, pane, session)
+
+    async def _close(self, a: Close) -> dict[str, Any]:
+        snap = await self.service.refresh_machine(a.machine_id, broadcast=False)
+        if not snap.get("online"):
+            raise ValueError(snap.get("error") or "机器离线")
+        pstats = await self.service.proc_stats(a.machine_id)
+        proc_panes = pstats.get("panes") if isinstance(pstats.get("panes"), dict) else {}
+
+        by_pane: dict[str, dict[str, Any]] = {}
+        by_mention: dict[str, dict[str, Any]] = {}
+        for project in snap.get("projects") or []:
+            for p in project.get("sessions") or []:
+                by_pane[p["pane_id"]] = p
+                m = pane_mention(p)
+                if m:
+                    by_mention[m] = p
+
+        closed: list[str] = []
+        skipped: list[dict[str, str]] = []
+        errors: list[dict[str, str]] = []
+
+        for target in a.pane_ids:
+            pane = by_mention.get(target) if target.startswith("@herdr:") else by_pane.get(target)
+            if not pane:
+                skipped.append({"pane_id": target, "reason": "未找到窗格"})
+                continue
+            pid = pane["pane_id"]
+            status = "exited" if pane.get("exited") else str(pane.get("agent_status") or "")
+            pinfo = proc_panes.get(pid) if isinstance(proc_panes, dict) else {}
+            bg_children = list(pinfo.get("bg_children") or []) if isinstance(pinfo, dict) else []
+            if not a.force:
+                if status in ("working", "blocked"):
+                    skipped.append({"pane_id": pid, "reason": f"状态为 {status}"})
+                    continue
+                if self._any_watching(a.machine_id, pid):
+                    skipped.append({"pane_id": pid, "reason": "有会话正在监听等待回调"})
+                    continue
+                if bg_children:
+                    skipped.append({"pane_id": pid, "reason": f"存在活跃后台子进程: {', '.join(bg_children)}"})
+                    continue
+            try:
+                await self.service.close_session(a.machine_id, pid, refresh=False)
+                closed.append(pid)
+            except Exception as exc:  # noqa: BLE001
+                errors.append({"pane_id": pid, "error": str(exc) or type(exc).__name__})
+
+        if closed:
+            await self.service.refresh_machine(a.machine_id)
+        return {
+            "ok": not errors,
+            "machine_id": a.machine_id,
+            "closed": closed,
+            "skipped": skipped,
+            "errors": errors,
+        }
 
     async def _follow(self, a: Follow, pane: dict[str, Any], session: str) -> dict[str, Any]:
         """在已有 Agent 上旁听一次停顿，不发消息也不抢别的会话的通知。"""
@@ -716,3 +903,4 @@ async def register_tools(ctx: Context, service: HerdrService) -> None:
     await add("herdr_answer", Answer, "按指纹回答审批、取消或发送原始按键。回答后默认继续监听。")
     await add("herdr_models", Models, "查询目标机实时可用模型 ID、推理强度 efforts 和加速档 speeds。讨论或派发前先查此工具确认最新可用型号，不依赖记忆里的旧版本号。")
     await add("herdr_configure", Configure, "调整空闲 Codex 的模型、推理强度或速度，或续接 Agy 更换型号。只作用于指定会话，忙时不排队。")
+    await add("herdr_close", Close, "关闭已结束或不再需要的 Herdr 窗格释放内存。默认跳过 working、blocked、被监听或带活跃后台子进程的窗格。")
