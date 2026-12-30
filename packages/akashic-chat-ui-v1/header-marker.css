@@ -2,7 +2,7 @@
    紧凑外壳（data-chat-width~="820" 或 data-chat-short）里只留图标，面板相对标题栏左右各留 16px 铺开。 */
 .header-marker { position: relative; display: flex; min-width: 4.5rem; max-width: calc(14rem + 12px); flex: 0 0 auto; padding-inline-start: 12px; font-size: var(--chat-type-caption, 0.75rem); }
 .header-marker__trigger { display: inline-flex; max-width: 100%; min-height: 32px; align-items: center; gap: 6px; padding-inline: 8px; border: 0; border-radius: var(--ak-radius-sm); background: transparent; color: var(--chat-faint); font: inherit; cursor: pointer; transition: color var(--ak-sys-duration-short) var(--ak-sys-motion-standard); }
-.header-marker__trigger > span { min-width: 0; overflow: hidden; white-space: nowrap; }
+.header-marker__trigger > span { display: var(--header-marker-label-display, revert); min-width: 0; overflow: hidden; white-space: nowrap; }
 .header-marker__trigger svg { flex: 0 0 auto; }
 
 .header-marker__trigger[aria-expanded="true"] { color: var(--chat-ink); }
@@ -24,8 +24,7 @@
 
 :where([data-chat-width~="820"], [data-chat-short]) {
   .header-marker { min-width: 0; flex: 0 0 auto; padding-inline-start: 0; }
-  .header-marker__trigger { width: 44px; height: 44px; justify-content: center; padding: 0; }
-  .header-marker__trigger > span { display: none; }
+  .header-marker__trigger { --header-marker-label-display: none; width: 44px; height: 44px; justify-content: center; padding: 0; }
   .header-marker__trigger svg { width: 18px; height: 18px; }
   .header-marker { position: static; }
   .header-marker__panel { inset-inline: 16px; inline-size: auto; }

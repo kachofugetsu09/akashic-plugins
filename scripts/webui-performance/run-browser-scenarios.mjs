@@ -371,14 +371,24 @@ async function measureDesktopSessionSwitch(browserInstance, origin) {
   metric.resourceTimeline = await page.evaluate(() => performance.getEntriesByType("resource")
     .filter((entry) => entry.name.includes("/messages?") || entry.name.includes(".woff2"))
     .map((entry) => ({ name: entry.name.split("/").at(-1), startTime: entry.startTime, responseEnd: entry.responseEnd, duration: entry.duration })));
-  metric.messageRequests = requests.filter((request) => request.includes("/messages")).length;
-  metric.modelRequests = requests.filter((request) => request === "chat.models").length;
-  requests.length = 0;
+  // 100 条夹具首屏后自动预读一页。保留整个窗口的请求，按游标区分预读和重复取尾页。
+  await page.locator('[data-message-id="desktop-plain-0"]').waitFor({ state: "attached" });
+  const pages = requests.filter(request => request.includes("/messages")).map(request => new URL(request, origin));
+  const older = pages.filter(url => url.searchParams.has("before_seq"));
+  metric.messageRequests = pages.length;
+  metric.preloadRequests = older.length;
+  metric.modelRequests = requests.filter(request => request === "chat.models").length;
+  if (pages.length - older.length !== 1 || older.length !== 1 || older[0].searchParams.get("before_seq") !== "50"
+    || metric.modelRequests > 1) {
+    throw new Error(`unexpected session switch requests: ${JSON.stringify(requests)}`);
+  }
+  const repeatStart = requests.length;
   const activeSession = page.getByRole("button", { name: "纯文本性能会话", exact: true });
   await activeSession.click();
   await page.waitForTimeout(100);
-  metric.repeatMessageRequests = requests.filter((request) => request.includes("/messages")).length;
-  metric.repeatModelRequests = requests.filter((request) => request === "chat.models").length;
+  const repeated = requests.slice(repeatStart);
+  metric.repeatMessageRequests = repeated.filter((request) => request.includes("/messages")).length;
+  metric.repeatModelRequests = repeated.filter((request) => request === "chat.models").length;
   metric.sessionRows = await page.locator(".conversation-session").count();
   if (metric.repeatMessageRequests !== 0 || metric.repeatModelRequests !== 0) {
     throw new Error(`active session repeated requests: messages=${metric.repeatMessageRequests}, models=${metric.repeatModelRequests}`);
@@ -548,11 +558,23 @@ async function measureDesktopResponsive(browserInstance, origin) {
 
   await page.goto(`${origin}/chat?akashic_perf=1`, { waitUntil: "networkidle" });
   const navigationTrigger = page.getByRole("button", { name: "打开导航" });
+  // CompactNavigation 低优先级挂载、下一帧移入焦点。等焦点进出抽屉，再验证恢复和第二次打开。
+  const drawer = page.getByRole("dialog", { name: "Akashic 导航" });
   await navigationTrigger.click();
+  await drawer.locator(":focus").waitFor();
   await page.keyboard.press("Escape");
+  await drawer.waitFor({ state: "detached" });
+  await page.locator(".compact-navigation-trigger:focus").waitFor();
   const metric = { navigationFocusRestored: await navigationTrigger.evaluate((element) => document.activeElement === element ? 1 : 0) };
+  // 再打开后只等 aria-expanded 提交，不等下一帧焦点移入就立刻 Escape。
   await navigationTrigger.click();
-  await page.getByRole("dialog", { name: "Akashic 导航" }).getByRole("button", { name: "性能基线会话", exact: true }).click();
+  await page.locator('.compact-navigation-trigger[aria-expanded="true"]').waitFor({ state: "attached" });
+  await page.keyboard.press("Escape");
+  await page.locator('.compact-navigation-trigger[aria-expanded="false"]:focus').waitFor();
+  await drawer.waitFor({ state: "detached" });
+  metric.quickEscapeRestored = 1;
+  await navigationTrigger.click();
+  await drawer.getByRole("button", { name: "性能基线会话", exact: true }).click();
   await page.locator(".web-message-anchor").last().waitFor();
   metric.chatOverflowPx = await horizontalOverflow(page);
   metric.composerVisible = await page.locator(".composer__textarea").isVisible() ? 1 : 0;

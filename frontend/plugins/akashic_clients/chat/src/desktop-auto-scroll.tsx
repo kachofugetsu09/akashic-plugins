@@ -603,7 +603,7 @@ export function ReadingReturnButton({ generating, inHistory = false, onReturn }:
       else jump();
     }}>
     {shown.generating ? <i className="reading-return__live" aria-hidden="true" /> : null}
-    {shown.label ? <span>{shown.label}</span> : null}
+    {shown.label ? <span className="reading-return__label">{shown.label}</span> : null}
     <ArrowDown size={16} aria-hidden="true" />
   </button>;
 }
@@ -649,14 +649,18 @@ export function NarrowReadingChrome() {
     main.dataset.readingChrome = "core";
 
     const heading = main.querySelector<HTMLElement>(":scope > .conversation-heading");
-    const syncHeadingHeight = () => {
-      if (!heading) return;
-      const h = Math.round(heading.getBoundingClientRect().height);
-      if (h > 0) main.style.setProperty("--heading-measured-height", `${h}px`);
+    const syncHeadingHeight = (height: number) => {
+      // 只有窄阅读列的浮动标题和吸顶行消费这个继承值。
+      if (!isNarrowSurface(main)) return;
+      const h = Math.round(height);
+      if (h > 0 && main.style.getPropertyValue("--heading-measured-height") !== `${h}px`) {
+        main.style.setProperty("--heading-measured-height", `${h}px`);
+      }
     };
-    syncHeadingHeight();
-    const ro = heading && typeof ResizeObserver === "function" ? new ResizeObserver(syncHeadingHeight) : null;
-    if (heading) ro?.observe(heading);
+    const ro = heading && typeof ResizeObserver === "function"
+      ? new ResizeObserver(([entry]) => syncHeadingHeight(entry.borderBoxSize[0].blockSize)) : null;
+    if (heading && ro) ro.observe(heading, { box: "border-box" });
+    else if (heading) syncHeadingHeight(heading.getBoundingClientRect().height);
 
     let last = scroller.scrollTop;
     let touchedAt = Number.NEGATIVE_INFINITY;
@@ -933,6 +937,7 @@ export function SessionReadingMemory({ sessionId, ready, loading = false }: { se
     let cancelled = false;
     const inputs = ["wheel", "touchmove", "keydown", "pointerdown"] as const;
     let located = false;
+    let previousTop: number | undefined;
     let frame = 0;
     const finish = (done: boolean) => {
       cancelled = true;
@@ -959,7 +964,12 @@ export function SessionReadingMemory({ sessionId, ready, loading = false }: { se
         const delta = target.kind === "saved"
           ? found.anchor.getBoundingClientRect().top - found.scroller.getBoundingClientRect().top - target.position.offset
           : offsetToReadingTop(found.scroller, found.anchor);
-        if (Math.abs(delta) > 1) found.scroller.scrollTop = Math.max(0, found.scroller.scrollTop + delta);
+        // 上方的历史 Markdown 分批提交，长代码可能在首轮定位之后才挂上。
+        // 从锚点在内容中的位置稳定时计帧。到底后无法消除的偏差不应一直重试。
+        const top = found.scroller.scrollTop + delta;
+        if (previousTop !== undefined && Math.abs(top - previousTop) > 1) frames = 0;
+        previousTop = top;
+        if (Math.abs(delta) > 1) found.scroller.scrollTop = Math.max(0, top);
       }
       // 4. 本机快照先定位。若尾页还没到，只监听用户操作。未接管滚动时再按新内容校正。
       if (++frames < 20) frame = window.requestAnimationFrame(step);

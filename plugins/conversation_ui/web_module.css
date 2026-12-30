@@ -36,6 +36,11 @@
   block-size: 100%;
 }
 
+/* 只有外层网格使用列宽。拖动每帧更新它时不让聊天和工具的后代继承。 */
+.conversation-page > * {
+  --conversation-tools-width: initial;
+}
+
 .conversation-page {
   --conversation-tools-width: 42vw;
   position: relative;
@@ -128,21 +133,21 @@
 
 .conversation-tools-splitter:hover,
 .conversation-tools-splitter:focus-visible,
-.conversation-page.is-resizing .conversation-tools-splitter {
+.conversation-tools-splitter.is-resizing {
   width: 2px;
   margin-inline-start: -1px;
   background: var(--ak-color-action-primary);
   outline: 0;
 }
 
-.conversation-page.is-resizing,
-.conversation-page.is-resizing * {
-  cursor: col-resize !important;
-  user-select: none !important;
-}
-
-.conversation-page.is-resizing iframe {
-  pointer-events: none;
+/* 分隔条已捕获指针。覆盖层统一光标并隔开 iframe，不改每条消息的选区和光标样式。 */
+.conversation-tools-splitter.is-resizing::before {
+  position: fixed;
+  z-index: 5;
+  inset: 0;
+  cursor: col-resize;
+  user-select: none;
+  content: "";
 }
 
 /* 分组：一组时铺满；上下分屏时上方一组按比例，分隔条可拖。没聚焦的那组，当前标签不再加阴影。 */

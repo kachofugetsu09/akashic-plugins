@@ -76,7 +76,14 @@ export function focusMessagePart(element: HTMLElement, messageId: string, partIn
         ?? element.querySelector<HTMLElement>(`[data-process-message-id="${CSS.escape(messageId)}"]`)
     : element.querySelector<HTMLElement>(`[data-process-message-id="${CSS.escape(messageId)}"][data-part-index="${partIndex}"]`)
       ?? (element.dataset.messageId === messageId ? element.querySelector<HTMLElement>(`[data-part-index="${partIndex}"]`) : null);
+  // 离屏行恢复换行和实际高度可能跨多帧。只校正位置，不重复展开或抢回焦点。
+  const input = new AbortController();
+  const stop = () => input.abort();
+  for (const type of ["wheel", "touchmove", "keydown", "pointerdown"]) {
+    window.addEventListener(type, stop, { signal: input.signal, capture: true, passive: true });
+  }
   const focus = () => {
+    if (input.signal.aborted || !element.isConnected) return stop();
     const target = find() ?? element;
     const disclosure = target.closest("details");
     if (disclosure) disclosure.open = true;
@@ -84,7 +91,20 @@ export function focusMessagePart(element: HTMLElement, messageId: string, partIn
     const customDisclosure = target.closest("[data-disclosure-root]") ?? target.querySelector("[data-disclosure-root]");
     customDisclosure?.querySelector<HTMLButtonElement>('[data-disclosure-trigger][aria-expanded="false"]')?.click();
     target.focus({ preventScroll: true });
-    target.scrollIntoView({ block: "center", behavior: "instant" });
+    let frames = 0;
+    let lastTop: number | undefined;
+    const settle = () => {
+      if (input.signal.aborted || !element.isConnected) return stop();
+      const current = target.isConnected ? target : find() ?? element;
+      const top = current.getBoundingClientRect().top;
+      if (lastTop === undefined || Math.abs(top - lastTop) > 1) {
+        current.scrollIntoView({ block: "center", behavior: "instant" });
+        lastTop = current.getBoundingClientRect().top;
+      }
+      if (++frames < 20) requestAnimationFrame(settle);
+      else stop();
+    };
+    settle();
   };
   const found = find();
   // 目标还收在过程里（未挂载，或挂载着但轮次摘要收起）：先展开轮次摘要（点击同步提交挂载），再展开其中的折叠组。
