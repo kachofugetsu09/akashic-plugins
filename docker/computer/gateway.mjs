@@ -64,6 +64,7 @@ const computer = new ComputerLifecycle({
     if (failure) throw failure;
     // 重启后旧一代可能还有迟到的事件；只转发当前这一代的。
     const owner = new ComputerDriver({
+      sessionCookiePath: "/data/state/session-cookies.json",
       anonymousIdleMs: duration("COMPUTER_ANONYMOUS_IDLE_MS", 600000),
       sessionIdleMs: duration("COMPUTER_SESSION_IDLE_MS", 600000),
       maxSpaceConcurrency: Number(process.env.COMPUTER_SPACE_CONCURRENCY) || 4,
