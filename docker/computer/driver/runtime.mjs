@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { EventEmitter } from "node:events";
 import { BrowserBackend, SPACE_SENTINEL_URL } from "./cdp.mjs";
 import { AnonymousBrowsers } from "./anonymous.mjs";
+import { restoreSessionCookies, saveSessionCookies } from "./session-cookies.mjs";
 import { BackgroundSpaces } from "./spaces.mjs";
 import { TabLifecycleManager, policyFromEnv } from "./tab-manager.mjs";
 
@@ -24,6 +25,7 @@ export class ComputerDriver extends EventEmitter {
     isExternalBusy = null,
     tabPolicy = null,
     sessionIdleMs = DEFAULT_SESSION_IDLE_MS,
+    sessionCookiePath = null,
   } = {}) {
     super();
     this.anonymous = new AnonymousBrowsers(anonymousIdleMs);
@@ -31,6 +33,7 @@ export class ComputerDriver extends EventEmitter {
     this.spaces = new BackgroundSpaces({ browser: this.browser, maxConcurrency: maxSpaceConcurrency });
     this.shouldAllowExternalFocus = shouldAllowExternalFocus;
     this.sessionIdleMs = sessionIdleMs;
+    this.sessionCookiePath = sessionCookiePath;
     const resolvedPolicy = tabPolicy ? policyFromEnv(process.env, tabPolicy) : policyFromEnv();
     this.browser.keptGraceMs = resolvedPolicy.keptGraceMs;
     this.tabManager = new TabLifecycleManager({
@@ -492,6 +495,8 @@ export class ComputerDriver extends EventEmitter {
     this.browser.on("cursor", (state) => this.emit("cursor", state));
     this.browser.on("tabActivity", () => this.emit("targets"));
     await this.browser.start();
+    if (this.sessionCookiePath)
+      await restoreSessionCookies(this.browser.browser, this.sessionCookiePath);
     this.anonymous.main = this.browser;
     // 1. 页面增删、换标题都要刷新目录；最前的页面关闭时补一个。
     this.browser.browser.on("event", ({ method, params }) => {
@@ -600,7 +605,14 @@ export class ComputerDriver extends EventEmitter {
   startSessionReaper() {
     if (this.sessionReapTimer || !Number.isFinite(this.sessionIdleMs) || this.sessionIdleMs <= 0) return;
     const interval = Math.min(this.sessionIdleMs, 60_000);
+    let nextCookieSave = 0;
     this.sessionReapTimer = setInterval(() => {
+      // 借现有清理周期给意外退出留一份快照；即使 Session 回收很频繁，也至多每分钟一次。
+      if (this.sessionCookiePath && !this.cookieSave && Date.now() >= nextCookieSave) {
+        nextCookieSave = Date.now() + 60_000;
+        this.cookieSave = saveSessionCookies(this.browser.browser, this.sessionCookiePath)
+          .finally(() => { this.cookieSave = null; });
+      }
       void this.reapIdleSessions().catch((error) => {
         console.error("Computer idle session cleanup failed:", error?.message ?? error);
       });
@@ -972,6 +984,11 @@ export class ComputerDriver extends EventEmitter {
       await session.worker.terminate();
     await this.anonymous.cleanup(() => true);
     await deadline(this.browser.releaseInputs(), 11000, "Browser release");
+    if (this.sessionCookiePath) {
+      // 先等周期快照写完，再取关闭前的最新值，避免旧快照覆盖退出登录等变更。
+      await this.cookieSave;
+      await saveSessionCookies(this.browser.browser, this.sessionCookiePath);
+    }
     await this.browser.browser.send("Browser.close");
     this.browser.close();
     for (const session of this.sessions.values())
