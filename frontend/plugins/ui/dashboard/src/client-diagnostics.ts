@@ -36,8 +36,9 @@ function push(record: Sample) {
   queue.push(record);
   if (size >= 24576 || queue.length >= 32) return flushNow();
   if (!timer) timer = window.setTimeout(flushNow, 15000);
-  const urgent = record.kind === "error" || record.kind === "turn_stall" || Number(record.duration) >= 250
-    || Number(record.load_ms) >= 250 || Number(record.icp_ms) >= 250;
+  const urgent = record.kind === "error" || record.kind === "turn_stall"
+    || (Number(record.duration) >= 250 && (record.kind === "interaction" || record.kind === "loaf"
+      || (record.kind === "op" && String(record.action).startsWith("chat."))));
   if (urgent && !fast) fast = window.setTimeout(flushNow, 2000);
 }
 
@@ -64,7 +65,6 @@ function record(sample: Sample) {
     const target = queue.find((item) => item.interaction_id === sample.interaction_id);
     if (target) {
       Object.assign(target, { icp_ms: sample.icp_ms, icp_target: sample.icp_target });
-      if (!fast && Number(sample.icp_ms) >= 250) fast = window.setTimeout(flushNow, 2000);
       return;
     }
   }
@@ -163,7 +163,9 @@ export function telemetryFor(plugin_id: string): WebTelemetry & { dispose(): voi
         end(outcome = "ok", extra) {
           if (!open.delete(op)) return;
           const duration = Math.round(performance.now() - start);
-          if (outcome === "ok" && (action === "plugin.activate" || action === "plugin.render")
+          if (action === "plugin.activate" && ["ok", "disposed", "cancelled"].includes(outcome)
+            && duration < 100 && Number(extra?.load_ms ?? info.load_ms ?? 0) < 500) return;
+          if (outcome === "ok" && action === "plugin.render"
             && duration < 50 && Number(info.load_ms ?? 0) < 50) return;
           push({ ...info, ...extra, kind: "op", at, action, op_id: id, plugin_id, duration, outcome, marks });
         },
@@ -201,7 +203,7 @@ export function startClientDiagnostics() {
   window.addEventListener("pagehide", leave);
   const timeout = window.setTimeout(() => {
     supported = true;
-    flushNow();
+    if (requested) flushNow();
   }, 2000);
   void fetch(ENDPOINT, { priority: "low" })
     .then((response) => response.ok ? response.json() as Promise<{ release?: string; schema_versions?: number[] }> : null)

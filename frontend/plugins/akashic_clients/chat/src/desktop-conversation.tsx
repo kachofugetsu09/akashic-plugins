@@ -4,7 +4,7 @@ import { HistoryRow, showHistoryMessage, useHistoryRows } from "./history-row";
 import { registerFindNavigation } from "./thread-find";
 import { copyText } from "./copy-text";
 import { timelineDeliversAttachment, timelineVisibleMessages, timelineFailureRetries, timelineToolResults, timelineReplyGroups, timelineAnchorIndexes, timelineInputStarts, timelineSourceKey, timelineSourceRefreshTokens, needsBeforeReasoningFallback, isPartOnlyMessage, type ReplyActivity } from "./message-timeline";
-import { userInput, timelineReply, timelineReplyText, timelineText, type TimelineMessage, type TimelineReply } from "./message-timeline";
+import { userInput, toolPreview, timelineReply, timelineReplyText, timelineText, type TimelineMessage, type TimelineReply } from "./message-timeline";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { type StickToBottomContext, useStickToBottomContext } from "use-stick-to-bottom";
 
@@ -487,7 +487,7 @@ const TimelineRows = React.memo(function TimelineRows({
             onReply={!standalone && actionsEnabled && (message.body.kind === "input" || message.body.kind === "output") ? () => onReply(timelineReply(message)) : undefined}
             onEdit={!standalone && userInput(message) && timelineText(message) ? () => onEditInput(timelineText(message)) : undefined}
             hideMoreMenu={Boolean(standalone)}
-            onCopy={timelineText(message) ? () => { void copyText(timelineReplyText(messages, message)).then(() => onCopied(message.id)).catch(onError); } : undefined} /> : null}
+            onCopy={!toolPreview(message) && timelineText(message) ? () => { void copyText(timelineReplyText(messages, message)).then(() => onCopied(message.id)).catch(onError); } : undefined} /> : null}
           {!standalone && userInput(message) && !hostedInputs.has(message.id) ? <div className="message-row agent-row">
             <div className="agent-content">{recallSlot(message)}</div>
           </div> : null}

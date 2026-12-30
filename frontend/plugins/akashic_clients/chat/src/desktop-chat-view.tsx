@@ -1,3 +1,4 @@
+import { ToolMessageContext } from "./tool-preview";
 import { hostLink } from "./chat-host";
 import type { DesktopChatController } from "./use-desktop-chat-controller";
 import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef } from "react";
@@ -207,23 +208,25 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
                   edgeId={shownTimeline[0]?.id} hasMore={shownHasMore}
                   loading={historyWindow ? historyWindow.loadingOlder : historyLoadingOlder}
                   onLoad={historyWindow ? controller.historyWindow.loadOlder : loadOlderMessages} />
-                <DesktopTimelineMessages messages={pagedTimeline} activities={shownActivities} replySynced={replyAvailable !== null} refresh={controller.timelineRefresh} actionsEnabled={timelineActionsEnabled}
-                  hasMore={shownHasMore} findMessageId={find.snapshot.hits[find.snapshot.active]?.messageId}
-                  messageElementsRef={messageElementsRef} copiedMessageId={copiedMessageId}
-                  onReply={replyTo} onEditInput={editInput} onRetry={retryTurn} onAbandon={abandonTurn} onCopied={handleCopiedMessage} onError={reportError} />
-                {historyWindow ? <HistoryBoundary direction="newer" edgeId={shownTimeline.at(-1)?.id}
-                  hasMore loading={historyWindow.loadingNewer} onLoad={controller.historyWindow.loadNewer} /> : <>
-                <DesktopConversationMessages
-                  messages={messages} status={status}
-                  carryDayKey={timelineMessages.length
-                    ? messageDayKey(timelineMessages[timelineMessages.length - 1].timestamp)
-                    : undefined}
-                  copiedMessageId={copiedMessageId} streamStore={streamStore}
-                  messageElementsRef={messageElementsRef}
-                  onCopied={handleCopiedMessage} onError={reportError}
-                />
-                {replyActivities.map((activity) => <ReplyActivityView key={activity.handle}
-                  activity={activity} committed={committed} inputStarts={inputStarts} refreshToken={refreshTokens.get(timelineSourceKey(activity))} processMessages={replyGroups.active.get(activity.handle)} toolResults={toolResults} inlineImages={inlineImages} onError={reportError} onStop={stopTurn} />)}</>}
+                <ToolMessageContext.Provider value={controller.replaceToolMessage}>
+                  <DesktopTimelineMessages messages={pagedTimeline} activities={shownActivities} replySynced={replyAvailable !== null} refresh={controller.timelineRefresh} actionsEnabled={timelineActionsEnabled}
+                    hasMore={shownHasMore} findMessageId={find.snapshot.hits[find.snapshot.active]?.messageId}
+                    messageElementsRef={messageElementsRef} copiedMessageId={copiedMessageId}
+                    onReply={replyTo} onEditInput={editInput} onRetry={retryTurn} onAbandon={abandonTurn} onCopied={handleCopiedMessage} onError={reportError} />
+                  {historyWindow ? <HistoryBoundary direction="newer" edgeId={shownTimeline.at(-1)?.id}
+                    hasMore loading={historyWindow.loadingNewer} onLoad={controller.historyWindow.loadNewer} /> : <>
+                  <DesktopConversationMessages
+                    messages={messages} status={status}
+                    carryDayKey={timelineMessages.length
+                      ? messageDayKey(timelineMessages[timelineMessages.length - 1].timestamp)
+                      : undefined}
+                    copiedMessageId={copiedMessageId} streamStore={streamStore}
+                    messageElementsRef={messageElementsRef}
+                    onCopied={handleCopiedMessage} onError={reportError}
+                  />
+                  {replyActivities.map((activity) => <ReplyActivityView key={activity.handle}
+                    activity={activity} committed={committed} inputStarts={inputStarts} refreshToken={refreshTokens.get(timelineSourceKey(activity))} processMessages={replyGroups.active.get(activity.handle)} toolResults={toolResults} inlineImages={inlineImages} onError={reportError} onStop={stopTurn} />)}</>}
+                </ToolMessageContext.Provider>
               </MessageRendererErrorBoundary>
             )}
             {!historyWindow && status === "submitted" && !replyActivities.some((activity) => activity.active) ? <ThinkingPlaceholder /> : null}
@@ -233,7 +236,7 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
           {hasMessages ? <ThreadFind {...find} host={findHost} revision={`${timelineMessages.length}:${timelineMessages.at(-1)?.id ?? ""}`} /> : null}
           {hasMessages ? <MessageSelectionLayer sessionId={activeSessionId} /> : null}
           {hasMessages ? <MessageMenuHost /> : null}
-          <NarrowReadingChrome key={activeSessionId} />
+          <NarrowReadingChrome sessionId={activeSessionId} />
           <ToggleKeepsPlace />
           <ReadingReturnButton generating={isGeneratingChatStatus(status)} inHistory={!!historyWindow}
             onReturn={() => { find.session.setOpen(false); controller.historyWindow.close(); }} />

@@ -137,6 +137,12 @@ export class WebTurnTraceRegistry {
   output(sessionId: string, id: string, finish: string) {
     if (finish === "continue") {
       this.pace(id, 0, false);
+      // 工具往返结束当前草稿，下一段重新等待首字。
+      const entry = this.messages.get(id);
+      if (entry) {
+        entry.progress = performance.now();
+        entry.chars = 0;
+      }
       return;
     }
     this.received(this.bind(sessionId, id), "terminal");
@@ -226,7 +232,7 @@ export class WebTurnTraceRegistry {
     for (const entry of this.entries) {
       if (entry.reported || entry.times.final_rx !== undefined) continue;
       this.settleBacklog(entry, now);
-      if (now - entry.progress >= 5000) this.report(entry, "no_progress");
+      if (now - entry.progress >= (entry.chars ? 15_000 : 30_000)) this.report(entry, "no_progress");
     }
   }
 
@@ -244,7 +250,6 @@ export class WebTurnTraceRegistry {
       max_upstream_gap_ms: Math.round(entry.gap), max_backlog_chars: entry.backlog,
       max_stall_with_backlog_ms: Math.round(entry.stall),
     });
-    if (reason) this.telemetry.flushNow();
   }
 
   snapshot(): readonly WebTurnTraceRecord[] {

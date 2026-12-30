@@ -1,3 +1,4 @@
+import { LoadToolResult } from "./tool-preview";
 import { webTurnTrace } from "./web-turn-trace";
 import { parse, postprocess, preprocess } from "micromark";
 import {
@@ -10,6 +11,7 @@ import {
   timelineReply,
   timelineText,
   timelineTruncated,
+  toolPreview,
   type OwnerPart,
   type ReplyActivity,
   type TimelineAttachment,
@@ -1041,7 +1043,7 @@ function UnpairedResult({ message, label, children }: { message: TimelineMessage
       <ChevronDown className={`timeline-details__chevron${open ? " open" : ""}`} size={14} aria-hidden="true" />
       <span>工具结果 · {label}</span><FindRegionCount count={matches} />
     </button>
-    <Disclosure open={open}>{open ? children : null}</Disclosure>
+    <Disclosure open={open}>{open ? toolPreview(message) ? <LoadToolResult preview={message} /> : children : null}</Disclosure>
   </div>;
 }
 
@@ -1148,7 +1150,7 @@ const ToolStep = memo(function ToolStep({
   const { open, sticky, rowRef, toggle, setOpen } = useStickyDisclosure();
   const [mounted, setMounted] = useState(false);
   const prefetch = () => setMounted(true);
-  const showDetails = mounted || open || sticky;
+  const showDetails = open || (mounted && !block.preview);
   const findText = useCallback(() => toolDetailFindText(block), [block]);
   const matches = useFindRegion(rowRef, open, findText, (next) => { setMounted(true); setOpen(next); });
   // 成功是默认结果，不再逐行写"完成"；运行中与失败常驻，耗时只在悬停时出现。

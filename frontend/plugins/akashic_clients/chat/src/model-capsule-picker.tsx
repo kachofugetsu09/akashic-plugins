@@ -1,3 +1,4 @@
+import { afterLayout } from "./after-layout";
 export type { ChatModelRuntime, ModelCapsulePickerProps, ModelPickerBodyProps } from "@akashic/models-ui-v1";
 import type { ChatModelRuntime, ModelCapsulePickerProps, ModelPickerBodyProps } from "@akashic/models-ui-v1";
 /** 共享模型与思考强度胶囊选择器：供全装 Akashic Chat（models 插件）与 Herdr 共用同一实现与样式。 */
@@ -84,6 +85,11 @@ function useFixedPanelStyle(open: boolean, triggerRef: RefObject<HTMLElement | n
     function place() {
       const trigger = triggerRef.current;
       if (!trigger) return;
+      // 窄屏抽屉完全由 CSS 定位，不需要测量按钮。
+      if (trigger.closest('[data-chat-width~="820"], [data-chat-short]')) {
+        setStyle({ "--chat-model-pop-origin": "center bottom" });
+        return;
+      }
       const rect = trigger.getBoundingClientRect();
       const spaceAbove = Math.max(0, rect.top - PANEL_GAP - PANEL_MARGIN);
       const spaceBelow = Math.max(0, window.innerHeight - rect.bottom - PANEL_GAP - PANEL_MARGIN);
@@ -309,13 +315,17 @@ export function ModelPickerBody({ runtimes, selectedId, follow, onChoose }: Mode
   const active = view.options.some((option) => option.key === activeKey) ? activeKey : view.options[0]?.key ?? "";
   const optionId = (key: string) => `${baseId}-${key}`;
 
-  useEffect(() => {
-    const coarse = window.matchMedia("(pointer: coarse)").matches;
-    (coarse ? listRef.current : searchRef.current)?.focus({ preventScroll: true });
-  }, []);
   useLayoutEffect(() => {
-    if (active) document.getElementById(`${baseId}-${active}`)?.scrollIntoView({ block: "nearest" });
+    const list = listRef.current;
+    if (!list || !active) return;
+    return afterLayout(list, () => {
+      document.getElementById(`${baseId}-${active}`)?.scrollIntoView({ block: "nearest" });
+    });
   }, [active, baseId]);
+  useLayoutEffect(() => {
+    const target = window.matchMedia("(pointer: coarse)").matches ? listRef.current : searchRef.current;
+    return target ? afterLayout(target, () => target.focus({ preventScroll: true })) : undefined;
+  }, []);
 
   function onNavKey(event: React.KeyboardEvent<HTMLElement>) {
     const fromSearch = event.target === searchRef.current;

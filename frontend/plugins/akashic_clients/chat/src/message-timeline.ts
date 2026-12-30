@@ -160,6 +160,10 @@ export function readTimelineMessage(value: unknown): TimelineMessage {
   return message as unknown as TimelineMessage;
 }
 
+export function toolPreview(message: TimelineMessage): boolean {
+  return message.body.kind === "tool_result" && "truncated" in message.body && message.body.truncated === true;
+}
+
 /** 保持 seq 顺序并发现跨页身份冲突；正常重叠只保留一份。 */
 export function mergeTimelineMessages(current: TimelineMessage[], incoming: TimelineMessage[]): TimelineMessage[] {
   const byId = new Map(current.map((row) => [row.id, row]));
@@ -172,9 +176,12 @@ export function mergeTimelineMessages(current: TimelineMessage[], incoming: Time
     if (prior) {
       const { metadata: before, ...oldFacts } = prior;
       const { metadata: after, ...newFacts } = row;
-      if (JSON.stringify(messageFacts(oldFacts)) !== JSON.stringify(messageFacts(newFacts)) || JSON.stringify(before) !== JSON.stringify(after)) {
+      const partial = toolPreview(prior) || toolPreview(row);
+      if (JSON.stringify(messageFacts(oldFacts, partial)) !== JSON.stringify(messageFacts(newFacts, partial))
+        || JSON.stringify(before) !== JSON.stringify(after)) {
         throw new Error("历史消息正文发生变化");
       }
+      if (toolPreview(row)) continue;
     }
     byId.set(row.id, row);
     bySeq.set(row.seq, row.id);
@@ -183,8 +190,12 @@ export function mergeTimelineMessages(current: TimelineMessage[], incoming: Time
 }
 
 /** 引用展示可以随可用性刷新；原内容、身份与顺序仍必须一致。 */
-function messageFacts(message: Omit<TimelineMessage, "metadata">) {
+function messageFacts(message: Omit<TimelineMessage, "metadata">, partial = false) {
   if (message.body.kind !== "tool_result") return message;
+  if (partial) {
+    const { kind, call_ref, outcome } = message.body;
+    return { ...message, body: { kind, call_ref, outcome } };
+  }
   return { ...message, body: { ...message.body, parts: message.body.parts.map((part) => {
     if (!("display" in part) || part.display !== "data") return part;
     const { rendered: _rendered, ...facts } = part;

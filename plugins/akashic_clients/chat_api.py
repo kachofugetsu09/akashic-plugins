@@ -630,6 +630,7 @@ def create_chat_app(
         before_seq: int | None = Query(default=None, ge=0),
         through_seq: int | None = Query(default=None, ge=-1),
         after_seq: int | None = Query(default=None, ge=-1),
+        compact_tools: bool = Query(False, description="折叠大型工具回执，按消息 ID 读取全文"),
         align_turns: bool = Query(False, description="按用户提问补齐页面，超长轮次由游标续读"),
     ) -> Response:
         payload = await service.list_messages(
@@ -639,8 +640,13 @@ def create_chat_app(
             through_seq=through_seq,
             after_seq=after_seq,
             align_turns=align_turns,
+            compact_tools=compact_tools,
         )
         return await _json_response(request, payload)
+
+    @app.get("/api/chat/sessions/{session_key:path}/messages/{message_id}")
+    async def get_message(session_key: str, message_id: str, request: Request) -> Response:
+        return await _json_response(request, await service.get_message(session_key, message_id))
 
     # 会话内查找：服务端按完整历史匹配正文，返回命中消息的位置与摘要，前端据此预览并跳转。
     # 空查询只建好索引（打开查找框时预热，长会话首建约半秒，输入完成前就绪）。

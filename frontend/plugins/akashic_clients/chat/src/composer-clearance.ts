@@ -17,6 +17,7 @@ export function useComposerClearance(wrapRef: React.RefObject<HTMLDivElement | n
     // 同值守护：输入卡高度不变时不重复写自定义属性，避免多余的失效与样式重算；
     // 0 与未设置等价（消费端 var(--composer-grown, 0px) 兜底），初始紧凑态不写。
     let lastGrown = 0;
+    let frame = 0;
     const sync = () => {
       const style = getComputedStyle(main);
       const rem = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
@@ -33,12 +34,15 @@ export function useComposerClearance(wrapRef: React.RefObject<HTMLDivElement | n
       }
       // 2. 紧凑高度本身也会随聚焦态变化（窄屏），所以无论哪种长高，贴底时都把底部重新露出来；
       //    正在把本轮提问锚定在阅读区顶缘时不再拉回底部。
-      if (pinned && !scroller.dataset.turnAnchored) scroller.scrollTop = scroller.scrollHeight;
+      window.cancelAnimationFrame(frame);
+      frame = window.requestAnimationFrame(() => {
+        if (pinned && !scroller.dataset.turnAnchored) scroller.scrollTop = scroller.scrollHeight;
+      });
     };
     const observer = new ResizeObserver(sync);
     observer.observe(wrap);
-    sync();
     return () => {
+      window.cancelAnimationFrame(frame);
       observer.disconnect();
       scroller.removeEventListener("scroll", onScroll);
       main.style.removeProperty("--composer-grown");

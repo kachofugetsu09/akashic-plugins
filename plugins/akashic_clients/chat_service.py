@@ -1,6 +1,7 @@
 """聊天目录领域操作：HTTP 路由与 CHAT_SESSIONS 消费者调用同一段代码。"""
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncIterable, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
 from pathlib import Path
@@ -8,11 +9,12 @@ from typing import Any, cast
 
 from pydantic import ValidationError
 
+from core.common.file_io import run_file_io
 from plugins.ui.contract import read_message_rows, session_row
 
 from .services import ArtifactContent, ChatRequestError
 from .navigation import NavigationPreferences, PinUpdate, session_pin_row
-from .services import InvalidPage, MessageCatalogPort, SessionAdminPort
+from .services import InvalidPage, MessageCatalogPort, MessagePagePort, MessageReaderPort, SessionAdminPort
 from .web_chat import MAX_UPLOAD_BYTES, UploadTooLargeError, WebChatChannel
 
 CatalogOpener = Callable[[], AbstractAsyncContextManager[MessageCatalogPort]]
@@ -25,6 +27,56 @@ def _bounded(name: str, value: int, low: int, high: int | None = None) -> int:
     if value < low or (high is not None and value > high):
         raise ChatRequestError(422, f"{name} 超出范围 [{low}, {high if high is not None else '∞'}]")
     return value
+
+
+# 按实际展示 JSON 的 UTF-8 字节计费。超大单轮至少保留八条，余下部分仍能用双向游标读齐。
+_COMPACT_PAGE_BYTES = 72 * 1024
+_COMPACT_PAGE_ROWS = 80
+_TOOL_PARTS_BYTES = 1024
+
+
+def _encoded(value: object) -> bytes:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def _compact_rows(
+    rows: list[dict[str, object]], *, target: int | None, forward: bool,
+) -> list[dict[str, object]]:
+    kept: list[dict[str, object]] = []
+    size = boundary = 0
+    for row in (rows if forward else reversed(rows)):
+        body = cast(dict[str, Any], row["body"])
+        user = body["kind"] == "input" and row["actor"] == "user"
+        if forward and user:
+            if target and len(kept) >= target:
+                break
+            boundary = len(kept)
+        # 文件结果也可能作为未折叠的回复插图展示，保留其说明和引用。
+        if body["kind"] == "tool_result" and not any(
+            ref["kind"] == "file" for ref in cast(list[dict[str, object]], row["attachments"])
+        ):
+            parts = body["parts"]
+            original = len(_encoded(parts))
+            if original > _TOOL_PARTS_BYTES:
+                preview = next((part["value"][:160] for part in parts
+                                if part["kind"] == "text" and isinstance(part.get("value"), str)), "")
+                body = {**body, "truncated": True, "original_bytes": original,
+                        "parts": [{"kind": "text", "value": preview + "…"}]}
+                row = {**row, "body": body}
+        if target:
+            size += len(_encoded(row)) + 1
+            if size > _COMPACT_PAGE_BYTES and (boundary or len(kept) >= 8):
+                if boundary:
+                    del kept[boundary:]
+                break
+        kept.append(row)
+        if not forward and user:
+            if target and len(kept) >= target:
+                break
+            boundary = len(kept)
+    if not forward:
+        kept.reverse()
+    return kept
 
 
 class ChatService:
@@ -70,6 +122,7 @@ class ChatService:
     async def list_messages(
         self, session_key: str, *, page_size: int = 50, before_seq: int | None = None,
         through_seq: int | None = None, after_seq: int | None = None, align_turns: bool = False,
+        compact_tools: bool = False,
     ) -> dict[str, object]:
         # after_seq 往新的方向读（查找跳到较早位置后向下补齐）；不带时照旧从尾部往前翻。
         if after_seq is not None and before_seq is not None:
@@ -81,18 +134,25 @@ class ChatService:
         async with self._open_catalog() as catalog:
             try:
                 reader = catalog.reader(session_key)
-                if align_turns:
+                # 紧凑页在展示投影后按字节对齐。先限制账本读取，避免为一页解码整轮数百条回执。
+                target = limit if compact_tools and align_turns else None
+                read_limit = _COMPACT_PAGE_ROWS if target else limit
+                if align_turns and not compact_tools:
                     page = await reader.read_async(lambda current: current.read_turn_page(
                         before_seq=before_seq, after_seq=after_seq, through_seq=through_seq, target=limit))
                 elif after_seq is not None:
                     page = await reader.read_async(lambda current: current.read_page(
-                        after_seq=after_seq, through_seq=through_seq, limit=limit))
+                        after_seq=after_seq, through_seq=through_seq, limit=read_limit))
                 else:
-                    page = await reader.read_tail_async(before_seq=before_seq, through_seq=through_seq, limit=limit)
-                items = await read_message_rows(cast(Any, page), display_only=True, reader=self._channel.message_display)
+                    page = await reader.read_tail_async(before_seq=before_seq, through_seq=through_seq, limit=read_limit)
+                rows = await read_message_rows(cast(Any, page), display_only=True, reader=self._channel.message_display)
+                items = rows
+                if compact_tools:
+                    items = await run_file_io(lambda: _compact_rows(rows, target=target, forward=after_seq is not None))
+                has_more = page.has_more or len(items) < len(rows)
                 if after_seq is not None:
                     return {"version": 2, "items": items, "through_seq": page.through_seq,
-                            "has_more": page.has_more, "after_seq": after_seq}
+                            "has_more": has_more, "after_seq": after_seq}
                 # 软删会话仍物理存在：如实返回消息并标记 deleted，供前端只读展示。
                 deleted = await reader.deleted_async()
             except KeyError as error:
@@ -100,8 +160,26 @@ class ChatService:
             except InvalidPage as error:
                 raise ChatRequestError(422, str(error)) from error
         return {"version": 2, "items": items, "through_seq": page.through_seq,
-                "has_more": page.has_more, "deleted": deleted,
-                "before_seq": page.messages[0].seq if page.has_more else None}
+                "has_more": has_more, "deleted": deleted,
+                "before_seq": items[0]["seq"] if has_more else None}
+
+    async def get_message(self, session_key: str, message_id: str) -> dict[str, object]:
+        # get 只在获授会话内查找。按同一 seq 读一行以带齐附件、binding 和展示过滤。
+        def read(reader: MessageReaderPort) -> MessagePagePort:
+            message = reader.get(message_id)
+            if message is None:
+                raise KeyError(message_id)
+            return reader.read_page(after_seq=message.seq - 1, through_seq=message.seq, limit=1)
+
+        async with self._open_catalog() as catalog:
+            try:
+                page = await catalog.reader(session_key).read_async(read)
+            except KeyError as error:
+                raise ChatRequestError(404, "消息不存在") from error
+            if not page.messages or page.messages[0].message_id != message_id:
+                raise ChatRequestError(404, "消息不存在")
+            rows = await read_message_rows(cast(Any, page), display_only=True, reader=self._channel.message_display)
+            return rows[0]
 
     # 会话内查找：按完整历史匹配正文，返回命中消息的位置与摘要；空查询只建好索引。
     async def search_messages(

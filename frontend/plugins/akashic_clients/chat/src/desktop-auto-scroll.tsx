@@ -1,3 +1,4 @@
+import { afterLayout } from "./after-layout";
 import { useChatFactories } from "./chat-factories";
 import { showHistoryMessage } from "./history-row";
 import { ArrowDown } from "lucide-react";
@@ -85,20 +86,10 @@ export function DesktopAutoScroll({
       const content = contentRef.current;
       if (scroller && content) {
         scroller.closest(".chat-main")?.classList.remove("is-reading");
-        holdTurnRoom(scroller, content);
         turnAnchoredRef.current = true;
         scroller.dataset.turnAnchored = "true";
         stopScroll();
-        const start = latestTurnStart(scroller);
-        if (start) {
-          const key = start.dataset.messageId ?? "";
-          if (key) anchoredAnswerRef.current = key;
-          const targetTop = Math.max(0, scroller.scrollTop + offsetToReadingTop(scroller, start));
-          if (Math.abs(targetTop - scroller.scrollTop) > 1) {
-            const reduce = media("(prefers-reduced-motion: reduce)").matches;
-            scroller.scrollTo({ top: targetTop, behavior: reduce ? "auto" : "smooth" });
-          }
-        }
+        anchorNewTurn(scroller, content, anchoredAnswerRef);
       }
       return;
     }
@@ -196,7 +187,7 @@ export function DesktopAutoScroll({
   useEffect(() => {
     followingRef.current = isAtBottom && !escapedFromLock && !turnAnchoredRef.current;
     const scroller = scrollRef.current;
-    const answer = scroller && generating && escapedFromLock ? currentAnswer(scroller) : undefined;
+    const answer = scroller && !turnAnchoredRef.current && generating && escapedFromLock ? currentAnswer(scroller) : undefined;
     if (scroller && answer && offsetToReadingTop(scroller, answer.element) <= 0) anchoredAnswerRef.current = answer.key;
   }, [escapedFromLock, generating, isAtBottom, scrollRef]);
 
@@ -311,20 +302,10 @@ export function SurfaceAutoScroll({
       const content = contentRef.current;
       if (scroller && content) {
         scroller.closest(".chat-main")?.classList.remove("is-reading");
-        holdTurnRoom(scroller, content);
         turnAnchoredRef.current = true;
         scroller.dataset.turnAnchored = "true";
         stopScroll();
-        const start = latestTurnStart(scroller);
-        if (start) {
-          const key = start.dataset.messageId ?? "";
-          if (key) anchoredAnswerRef.current = key;
-          const targetTop = Math.max(0, scroller.scrollTop + offsetToReadingTop(scroller, start));
-          if (Math.abs(targetTop - scroller.scrollTop) > 1) {
-            const reduce = media("(prefers-reduced-motion: reduce)").matches;
-            scroller.scrollTo({ top: targetTop, behavior: reduce ? "auto" : "smooth" });
-          }
-        }
+        anchorNewTurn(scroller, content, anchoredAnswerRef);
       }
       return;
     }
@@ -496,6 +477,22 @@ function readingBottomEdge(scroller: HTMLElement): number {
   return box.bottom;
 }
 
+function anchorNewTurn(scroller: HTMLElement, content: HTMLElement, answer: { current: string }) {
+  const start = latestTurnStart(scroller);
+  if (!start) return;
+  if (start.dataset.messageId) answer.current = start.dataset.messageId;
+  afterLayout(content, () => {
+    const current = latestTurnStart(scroller);
+    if (!scroller.dataset.turnAnchored || !current || current.dataset.messageId !== start.dataset.messageId) return;
+    const delta = offsetToReadingTop(scroller, current);
+    const top = Math.max(0, scroller.scrollTop + delta);
+    holdTurnRoom(scroller, content);
+    if (Math.abs(delta) > 1) {
+      scroller.scrollTo({ top, behavior: media("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+    }
+  });
+}
+
 // 新一轮提问先给回答留出一屏（参考 Claude Desktop 的 turn room）：内容区的最小高度刚好让提问停在阅读区顶缘。
 // 回答在留白里长出，滚动高度不变，贴底跟随无事可做，屏幕不再随每一行上跳；写满后内容照常增高。
 // 留白保留到下一轮提问或换会话：回答落定时撤掉会让滚动区变矮、整屏往下掉。
@@ -638,8 +635,13 @@ function isNarrowSurface(main: HTMLElement): boolean {
 }
 
 /** 窄屏阅读态：向下读时收起浮动标题栏，向上翻或回到顶部时放回；并同步顶栏实测高度给吸顶工具条。 */
-export function NarrowReadingChrome() {
+export function NarrowReadingChrome({ sessionId }: { sessionId?: string } = {}) {
   const { scrollRef } = useStickToBottomContext();
+
+  // 切会话只复位阅读态，保留标题高度和观察器，避免清空再写入继承变量使整列样式失效。
+  useLayoutEffect(() => {
+    scrollRef.current?.closest(".chat-main")?.classList.remove("is-reading");
+  }, [scrollRef, sessionId]);
 
   // 必要 effect：订阅滚动方向并切换 chat-main 的阅读态 class（纯 DOM 副作用，不触发渲染）
   useEffect(() => {
@@ -662,7 +664,7 @@ export function NarrowReadingChrome() {
     if (heading && ro) ro.observe(heading, { box: "border-box" });
     else if (heading) syncHeadingHeight(heading.getBoundingClientRect().height);
 
-    let last = scroller.scrollTop;
+    let last = 0;
     let touchedAt = Number.NEGATIVE_INFINITY;
     let direction = 0;
     let touchY = 0;
@@ -953,11 +955,6 @@ export function SessionReadingMemory({ sessionId, ready, loading = false }: { se
       if (cancelled) return;
       const found = find();
       if (found) {
-        if (target.kind === "last-turn") {
-          const content = contentRef.current;
-          if (content) holdTurnRoom(found.scroller, content);
-          found.scroller.dataset.turnAnchored = "true";
-        }
         // 3. 第一次找到锚点时离开贴底跟随，之后的内容增长不再把视图拉回底部。
         if (!located) stopScroll();
         located = true;
@@ -967,6 +964,11 @@ export function SessionReadingMemory({ sessionId, ready, loading = false }: { se
         // 上方的历史 Markdown 分批提交，长代码可能在首轮定位之后才挂上。
         // 从锚点在内容中的位置稳定时计帧。到底后无法消除的偏差不应一直重试。
         const top = found.scroller.scrollTop + delta;
+        if (target.kind === "last-turn") {
+          const content = contentRef.current;
+          if (content) holdTurnRoom(found.scroller, content);
+          if (!found.scroller.dataset.turnAnchored) found.scroller.dataset.turnAnchored = "true";
+        }
         if (previousTop !== undefined && Math.abs(top - previousTop) > 1) frames = 0;
         previousTop = top;
         if (Math.abs(delta) > 1) found.scroller.scrollTop = Math.max(0, top);
@@ -976,6 +978,12 @@ export function SessionReadingMemory({ sessionId, ready, loading = false }: { se
       else if (!loading) finish(true);
     };
     // 首次打开在绘制前定位。恢复旧行可能需要同步挂载正文，等提交结束再做。
+    const content = contentRef.current;
+    // 宽屏的首帧滚动基线在 rAF 中就会被读取；窄屏等抽屉和消息树完成布局再定位。
+    if (target.kind === "last-turn" && content && chatLayout().compact) {
+      const cancel = afterLayout(content, step);
+      return () => { cancel(); finish(false); };
+    }
     if (target.kind === "last-turn") step();
     else frame = window.requestAnimationFrame(step);
     return () => finish(false);

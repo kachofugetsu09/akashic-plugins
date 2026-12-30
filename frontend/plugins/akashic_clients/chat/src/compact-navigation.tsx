@@ -1,5 +1,6 @@
+import { afterLayout } from "./after-layout";
 import { Menu } from "lucide-react";
-import { memo, startTransition, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { memo, startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useAssistantName } from "./assistant-name";
 import { Dialog, DialogContent, DialogTitle } from "./components/ui/dialog";
 import { useExitPresence } from "./presence";
@@ -24,6 +25,7 @@ export const CompactNavigation = memo(function CompactNavigation(props: DesktopS
   const [formRequest, setFormRequest] = useState<GroupFormRequest | null>(null);
   const [destinationForm, setDestinationForm] = useState<DestinationForm | null>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const keyboardFocus = useRef(false);
   // 分屏复用原有侧栏，非模态：点右侧文件时不拦截那次点击，也不锁整个工作台。
   useEffect(() => {
     if (!railOpen) return;
@@ -117,7 +119,8 @@ export const CompactNavigation = memo(function CompactNavigation(props: DesktopS
   return <>
     <button ref={triggerRef} data-perf="chat.nav.toggle" className="compact-navigation-trigger" type="button" data-alert={panelAlert || undefined}
       aria-expanded={floating ? railOpen : open}
-      aria-label={panelAlert ? "打开导航，插件面板有提醒" : "打开导航"} onClick={() => {
+      aria-label={panelAlert ? "打开导航，插件面板有提醒" : "打开导航"} onClick={(event) => {
+      keyboardFocus.current = event.detail === 0 || !window.matchMedia("(pointer: coarse)").matches;
       if (floating) { setRailOpen(!railOpen); return; }
       startTransition(() => setOpen(true));
     }}>
@@ -135,12 +138,16 @@ export const CompactNavigation = memo(function CompactNavigation(props: DesktopS
         onOpenAutoFocus={(event) => {
           event.preventDefault();
           const dialog = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
-          // 同步 focus() 会在 Radix 刚改完 DOM/aria-hidden 时强制全页样式与布局重算；
-          // 延后到下一帧（布局已自然完成）聚焦，既保留无障碍焦点又不阻塞点击当帧（#2239）。
-          window.requestAnimationFrame(() => {
-            if (!dialog?.isConnected || dialog.inert) return;
+          if (!dialog || !keyboardFocus.current) return;
+          afterLayout(dialog, () => {
+            if (dialog.inert || dialog.contains(document.activeElement)) return;
             (dialog.querySelector<HTMLElement>(".chat-sidebar__new") ?? dialog).focus({ preventScroll: true });
           });
+        }}
+        onKeyDownCapture={() => { keyboardFocus.current = true; }}
+        onEscapeKeyDown={() => { keyboardFocus.current = true; }}
+        onPointerDownCapture={(event) => {
+          if (event.pointerType === "touch") keyboardFocus.current = false;
         }}
         onCloseAutoFocus={(event) => {
           event.preventDefault();
@@ -148,20 +155,20 @@ export const CompactNavigation = memo(function CompactNavigation(props: DesktopS
             setFormRequest(formAfterClose.current);
             formAfterClose.current = null;
           } else if (actionAfterClose.current) {
-            triggerRef.current?.focus({ preventScroll: true });
             actionAfterClose.current();
             actionAfterClose.current = null;
-          } else {
+          } else if (keyboardFocus.current && triggerRef.current) {
             const trigger = triggerRef.current;
-            trigger?.focus({ preventScroll: true });
-            if (document.activeElement !== trigger) {
-              document.querySelector<HTMLElement>(".chat-main .composer textarea")?.focus({ preventScroll: true });
-            }
+            afterLayout(trigger, () => {
+              if (document.activeElement === document.body && trigger.getAttribute("aria-expanded") === "false") {
+                trigger.focus({ preventScroll: true });
+              }
+            });
           }
         }}
       >
         <DialogTitle className="sr-only">{assistantName} 导航</DialogTitle>
-        {sidebar}
+        <DrawerBody>{sidebar}</DrawerBody>
       </DialogContent> : null}
     </Dialog>
     {destinationForm && props.destination?.source ? <DestinationFormDialog source={props.destination.source} form={destinationForm}
@@ -171,3 +178,10 @@ export const CompactNavigation = memo(function CompactNavigation(props: DesktopS
       onClose={() => setFormRequest(null)} onCloseFocus={() => triggerRef.current?.focus()} /> : null}
   </>;
 });
+
+// Radix Presence 挂载遮罩时同步读取 animationName。等它测完空壳再提交会话列表，仍赶在首次绘制之前。
+function DrawerBody({ children }: { children: React.ReactNode }) {
+  const [ready, setReady] = useState(false);
+  useLayoutEffect(() => setReady(true), []);
+  return ready ? children : null;
+}

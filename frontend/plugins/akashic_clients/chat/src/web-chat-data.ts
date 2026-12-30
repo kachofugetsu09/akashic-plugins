@@ -136,44 +136,6 @@ export function writeSessionsSnapshot(rows: readonly SessionRow[]): void {
   catch { /* 存储不可用时下次照常等网络 */ }
 }
 
-// 当前会话最近读到的尾页原文记在本机，只留一份：重新打开页面先显示它，同时照常读最新尾页。
-const TAIL_SNAPSHOT_KEY = "akashic.chat.session-tail.v1";
-const TAIL_SNAPSHOT_MAX_CHARS = 512 * 1024;
-
-export function readTailSnapshot(): { sessionId: string; payload: unknown } | null {
-  try {
-    const value: unknown = JSON.parse(localStorage.getItem(TAIL_SNAPSHOT_KEY) ?? "null");
-    const record = recordValue(value);
-    return record && typeof record.sessionId === "string" ? { sessionId: record.sessionId, payload: record.payload } : null;
-  } catch { return null; }
-}
-
-export function writeTailSnapshot(sessionId: string, payload: unknown): void {
-  try {
-    const text = JSON.stringify({ sessionId, payload });
-    if (text.length <= TAIL_SNAPSHOT_MAX_CHARS) localStorage.setItem(TAIL_SNAPSHOT_KEY, text);
-    else localStorage.removeItem(TAIL_SNAPSHOT_KEY);
-  } catch { /* 存储不可用时下次照常等网络 */ }
-}
-
-// 实时追加只在用户提问处裁掉旧轮次，避免重开时退回半截工具记录。过大的快照仍由写入上限淘汰。
-export function appendTailSnapshot(sessionId: string, rows: readonly unknown[], throughSeq: number): void {
-  const snapshot = readTailSnapshot();
-  const body = recordValue(snapshot?.payload);
-  if (!snapshot || snapshot.sessionId !== sessionId || !body || !Array.isArray(body.items)) return;
-  const seq = (row: unknown) => Number(recordValue(row)?.seq);
-  const merged = [...body.items, ...rows.filter((row) => seq(row) > Number(body.through_seq))];
-  let start = Math.max(0, merged.length - 50);
-  while (start > 0) {
-    const row = recordValue(merged[start]);
-    if (row?.actor === "user" && recordValue(row.body)?.kind === "input") break;
-    start -= 1;
-  }
-  const items = merged.slice(start);
-  const hasMore = body.has_more === true || items.length < merged.length;
-  writeTailSnapshot(sessionId, { ...body, items, through_seq: throughSeq, has_more: hasMore, before_seq: hasMore ? seq(items[0]) : null });
-}
-
 export function sessionPage(payload: unknown): {
   items: SessionRow[]; nextCursor: { updated_at: string; session_id: string } | null; catalogEpoch: string | null;
 } {

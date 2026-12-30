@@ -10,6 +10,8 @@ const js = await build({
       export * from "./frontend/plugins/ui/dashboard/src/client-diagnostics";
       export * from "./frontend/plugins/akashic_clients/chat/src/web-turn-trace";
       export * from "./frontend/plugins/akashic_clients/chat/src/session-switch-trace";
+      export * from "./frontend/plugins/akashic_clients/chat/src/chat-host";
+      export * from "./frontend/plugins/akashic_clients/chat/src/plugin-ui-queries";
     `,
   },
   bundle: true, format: "iife", globalName: "sdk", write: false,
@@ -86,7 +88,10 @@ function fixture() {
     trace.submitted("s", { submit: window.performance.now(), op_id: reason });
     preview("msg", "", "a");
     if (reason === "backlog") trace.pace("msg", 3, false);
-    advance(reason === "backlog" ? 2000 : 5000);
+    advance(reason === "backlog" ? 1999 : 14999);
+    tick(500);
+    assert.equal(rows.some((r) => r.op_id === reason), false);
+    advance(1);
     tick(500);
     tick(500);
     trace.leave("switched");
@@ -100,6 +105,20 @@ function fixture() {
   trace.connect(telemetry);
   frame();
   assert.equal(rows.length, 4);
+  for (const phase of ["first", "tool"]) {
+    trace.submitted("s", { submit: window.performance.now(), op_id: phase });
+    if (phase === "tool") {
+      preview("call", "thinking", "");
+      trace.output("s", "call", "continue");
+    }
+    advance(29999);
+    tick(500);
+    assert.equal(rows.some((r) => r.op_id === phase), false);
+    advance(1);
+    tick(500);
+    assert.equal(rows.at(-1).reason, "no_progress");
+    trace.reset();
+  }
   assert.equal(trace.snapshot().length, 0);
 }
 
@@ -128,7 +147,63 @@ function fixture() {
   assert.deepEqual(stages.slice(-3), ["ws_following", "next_frame_est", "ok"]);
 }
 
+{
+  const { window, sdk, advance, tick } = fixture();
+  window.console.log = () => {};
+  const rows = [], started = [];
+  sdk.connectHost({ telemetry: { track: (kind, props) => rows.push([kind, props.duration, props.outcome]) } });
+  const query = (slot, send) => sdk.enqueuePluginQuery({
+    pluginId: "test", pluginRevision: "1", ownerId: "test", method: "test", slot, options: {}, payload: {},
+  }, send);
+  for (const ms of [999, 1000]) await query("message.meta", async () => { advance(ms); return {}; });
+  await assert.rejects(query("message.meta", () => { throw new Error("failed"); }));
+  assert.deepEqual(rows, [["query", 1000, "received"], ["query", 0, "failed"]]);
+
+  const release = sdk.prioritizeHistory(true);
+  const header = query("header.meta", async () => { started.push("header"); return {}; });
+  await query("composer.suggest", async () => { started.push("interactive"); return {}; });
+  const next = sdk.prioritizeHistory(true);
+  release();
+  assert.deepEqual(started, ["interactive"]);
+  next();
+  await header;
+  sdk.prioritizeHistory(true);
+  const delayed = query("message.meta", async () => { started.push("timeout"); return {}; });
+  tick(1500);
+  await delayed;
+  assert.deepEqual(started, ["interactive", "header", "timeout"]);
+}
+
 const settle = () => new Promise((resolve) => setImmediate(resolve));
+{
+  const { window, sdk, advance, tick } = fixture();
+  const posts = [];
+  window.fetch = async (_, { body }) => {
+    if (body) posts.push(JSON.parse(body).records);
+    return { ok: true, json: () => ({ schema_versions: [2] }) };
+  };
+  sdk.startClientDiagnostics();
+  await settle();
+  const telemetry = sdk.telemetryFor("demo");
+  for (const kind of ["request", "query", "mount", "turn_view"]) telemetry.track(kind, { duration: 1200 });
+  for (const [duration, load_ms, outcome] of [[99, 499, "ok"], [1, 1, "disposed"], [100, 0, "ok"], [0, 500, "ok"], [1, 1, "failed"]]) {
+    const op = telemetry.begin("plugin.activate");
+    op.mark("loaded", { load_ms });
+    advance(duration);
+    op.end(outcome);
+  }
+  tick(2000);
+  assert.equal(posts.length, 0);
+  tick(15000);
+  assert.equal(posts.length, 1);
+  assert.deepEqual(posts[0].filter((r) => r.kind === "op").map((r) => r.duration), [100, 0, 1]);
+  for (const kind of ["interaction", "loaf", "op", "turn_stall", "error"]) {
+    telemetry.track(kind, { duration: 250, action: "chat.test" });
+    tick(2000);
+    assert.equal(posts.at(-1)[0].kind, kind);
+  }
+}
+
 for (const versions of [[1], [1, 2]]) {
   const { window, sdk, entries, tick } = fixture();
   const posts = [];

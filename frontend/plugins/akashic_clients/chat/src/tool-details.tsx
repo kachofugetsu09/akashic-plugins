@@ -1,3 +1,5 @@
+import { LoadToolResult } from "./tool-preview";
+import { copyText } from "./copy-text";
 import type { AgentBlock, ToolBlock } from "./chat-message";
 import { type ReactNode, useEffect, useMemo, useState } from "react";
 import { readToolData, toolDataText } from "@/message-rendering-policy";
@@ -38,19 +40,23 @@ export function ToolDetailSurface({ block, open, onCopyDetail, className = "", o
   const toolName = named ? block.name : undefined;
   const result = useMemo(() => open ? toolDataText(resultValue) : "", [open, resultValue]);
   const parameterCopyText = useMemo(() => open ? toolParameterCopyText(block.input) : "", [block.input, open]);
+  const [copyFailed, setCopyFailed] = useState(false);
   const [copiedDetail, setCopiedDetail] = useState<{ section: "parameters" | "result"; text: string } | null>(null);
   useEffect(() => {
     if (copiedDetail === null) return;
     const timer = window.setTimeout(() => setCopiedDetail(null), 1600);
     return () => window.clearTimeout(timer);
   }, [copiedDetail]);
-  const copy = (section: "parameters" | "result", text: string) => onCopyDetail ? () => {
-    onCopyDetail(text);
-    setCopiedDetail({ section, text });
-  } : undefined;
+  const copy = (section: "parameters" | "result", text: string) => () => {
+    setCopyFailed(false);
+    const done = () => setCopiedDetail({ section, text });
+    if (onCopyDetail) { onCopyDetail(text); done(); }
+    else void copyText(text).then(done, () => setCopyFailed(true));
+  };
   const error = block.status === "output-error";
   return (
     <div className={`tool-detail-surface${className ? ` ${className}` : ""}`}>
+      {copyFailed ? <span role="alert">复制失败，请手动复制</span> : null}
       {parameters.length > 0 ? (
         <section
           className="tool-detail-section"
@@ -76,9 +82,10 @@ export function ToolDetailSurface({ block, open, onCopyDetail, className = "", o
           aria-label={error ? "工具错误" : "工具结果"}
         >
           <ToolDetailHeading label={error ? "错误" : "结果"} meta={parameters.length ? undefined : toolName}
-            onCopy={copy("result", result)}
+            onCopy={block.preview ? undefined : copy("result", result)}
             copied={copiedDetail?.section === "result" && copiedDetail.text === result} />
-          {errorMessage !== null ? <ToolResultContent value={errorMessage} error />
+          {block.preview ? <LoadToolResult preview={block.preview} />
+            : errorMessage !== null ? <ToolResultContent value={errorMessage} error />
             : toolHasValue(resultValue) ? <ToolResultContent value={resultValue} error={error}
               tool={{ owner: block.owner, name: block.name, arguments: block.input }} /> : null}
           {block.attachments?.length ? <SentAttachments items={block.attachments} /> : null}
