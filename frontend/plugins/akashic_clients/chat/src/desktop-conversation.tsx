@@ -459,6 +459,7 @@ const TimelineRows = React.memo(function TimelineRows({
     return <React.Fragment key={message.id}>
       {dayBreaks.has(message.id) ? <DaySeparator label={dayBreaks.get(message.id)!} /> : null}
       <HistoryRow watch={watch} message={message} partOnly={partOnly} isolated={isolated} eager={eager}
+        historical={index < visibleMessages.length - 1}
         copied={copiedMessageId === message.id} messageElementsRef={messageElementsRef}>
         {() => <>
           <TimelineMessageView message={message} turnStartedAt={turnStarts.get(message.id)} hideBody={groups.hiddenBodies.has(message.id) || groups.moved.has(message.id)} processMessages={groups.completed.get(message.id)} turnOpen={groups.unsettled.has(message.id)}

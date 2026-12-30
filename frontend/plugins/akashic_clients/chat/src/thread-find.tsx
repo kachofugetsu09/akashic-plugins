@@ -105,17 +105,29 @@ function skipped(element: Element): boolean {
 
 // 同一段里的行内样式只分割 DOM，不分割一句话。保留两端真实节点供 Highlight 使用。
 function collectHits(root: HTMLElement, needle: string, hits: Range[]): void {
-  const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
-    acceptNode: (node) => node instanceof Element && skipped(node) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT,
-  });
   const nodes: { node: Text; start: number }[] = [];
   let text = "";
-  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-    if (node instanceof Text) {
-      nodes.push({ node, start: text.length });
-      text += node.data;
-    } else if (node instanceof HTMLElement && node.matches("br,p,pre,li,tr,td,th,h1,h2,h3,h4,h5,h6")) text += "\n";
-  }
+  const walk = (scope: HTMLElement | ShadowRoot) => {
+    const walker = document.createTreeWalker(scope, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+      acceptNode: (node) => node instanceof Element && skipped(node) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT,
+    });
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      if (node instanceof Text) {
+        nodes.push({ node, start: text.length });
+        text += node.data;
+      } else if (node instanceof HTMLElement) {
+        // 在宿主原位置进入代码树，保留 token 间的连续匹配，行与树之间分隔。
+        if (node.localName === "diffs-container" && node.shadowRoot) {
+          text += "\n";
+          walk(node.shadowRoot);
+          text += "\n";
+        } else if (node.matches("br,p,pre,li,tr,td,th,h1,h2,h3,h4,h5,h6")
+          // boundary-ok: data-line 是本地 diffs-container 高亮器 Shadow DOM 的行标记。
+          || (scope instanceof ShadowRoot && node.matches("[data-line]"))) text += "\n";
+      }
+    }
+  };
+  walk(root);
   const lower = text.toLowerCase();
   let start = 0, end = 0;
   for (let at = lower.indexOf(needle); at >= 0 && hits.length < MATCH_LIMIT; at = lower.indexOf(needle, at + needle.length)) {
@@ -123,6 +135,7 @@ function collectHits(root: HTMLElement, needle: string, hits: Range[]): void {
     while (end + 1 < nodes.length && nodes[end + 1].start < at + needle.length) end++;
     const first = nodes[start], last = nodes[end];
     if (!first || !last || at + needle.length > last.start + last.node.length) continue;
+    if (first.node.getRootNode() !== last.node.getRootNode()) continue;
     const range = document.createRange();
     range.setStart(first.node, at - first.start);
     range.setEnd(last.node, at + needle.length - last.start);
@@ -173,6 +186,7 @@ class FindSession {
   snapshot: FindSnapshot = { open: false, tools: false, expanded: true, loading: false, draft: "", query: "", hits: [], total: 0, capped: false,
     active: -1, local: 0, localCount: 0, error: "" };
   private local: Range[] = [];
+  private codeChanges: MutationObserver | null = null;
   private scope: HTMLElement[] = [];
   private through = -1;
   private revealed = new Set<FindRegion>();
@@ -195,7 +209,25 @@ class FindSession {
     for (const listener of this.listeners) listener();
   }
 
+  watchContent(root: HTMLElement) {
+    let timer = 0;
+    const schedule = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => this.repaint(), 150);
+    };
+    this.codeChanges = new MutationObserver(schedule);
+    const observer = new MutationObserver(schedule);
+    observer.observe(root, { childList: true, subtree: true, characterData: true });
+    return () => {
+      this.codeChanges?.disconnect();
+      this.codeChanges = null;
+      observer.disconnect();
+      window.clearTimeout(timer);
+    };
+  }
+
   private clearLocal(): void {
+    this.codeChanges?.disconnect();
     for (const region of this.revealed) region.conceal();
     this.revealed.clear();
     this.local = [];
@@ -342,7 +374,14 @@ class FindSession {
     const needle = this.snapshot.query.trim().toLowerCase();
     this.local = [];
     if (!hit || !needle) return;
-    for (const part of this.scope) collectHits(part, needle, this.local);
+    // 高亮器可在宿主挂载后才写入或替换 token，普通正文的观察器看不到这些变化。
+    this.codeChanges?.disconnect();
+    for (const part of this.scope) {
+      for (const host of part.querySelectorAll("diffs-container")) {
+        if (host.shadowRoot) this.codeChanges?.observe(host.shadowRoot, { childList: true, subtree: true, characterData: true });
+      }
+      collectHits(part, needle, this.local);
+    }
     // 先按原样找，代码中的星号不受影响。只有明确的源码命中才尝试映射到显示片段。
     if (!this.local.length && hit.kind === "source") {
       const visible = needle.replace(/\*\*|__|~~|`/gu, "");
@@ -465,13 +504,7 @@ export function ThreadFind({ session, snapshot, openFind, host, revision }: Thre
   useEffect(() => {
     const root = contentRef.current;
     if (!snapshot.open || !root) return;
-    let timer = 0;
-    const observer = new MutationObserver(() => {
-      window.clearTimeout(timer);
-      timer = window.setTimeout(() => session.repaint(), 150);
-    });
-    observer.observe(root, { childList: true, subtree: true, characterData: true });
-    return () => { observer.disconnect(); window.clearTimeout(timer); };
+    return session.watchContent(root);
   }, [contentRef, session, snapshot.open]);
 
   // 5. 换会话或关闭时收起

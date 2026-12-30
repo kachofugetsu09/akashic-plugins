@@ -198,7 +198,11 @@ let shadowFocusRing: CSSStyleSheet | null = null;
 function adoptFocusRing(root: ShadowRoot): void {
   shadowFocusRing ??= (() => {
     const sheet = new CSSStyleSheet();
-    sheet.replaceSync("[data-scroll-stop]:focus-visible { outline: 2px solid var(--ak-rule-focus); outline-offset: -2px; }");
+    sheet.replaceSync(`
+      [data-scroll-stop]:focus-visible { outline: 2px solid var(--ak-rule-focus); outline-offset: -2px; }
+      ::highlight(thread-find) { background-color: light-dark(oklch(0.9 0.12 95 / 0.7), oklch(0.62 0.12 85 / 0.45)); color: inherit; }
+      ::highlight(thread-find-active) { background-color: light-dark(oklch(0.78 0.16 62), oklch(0.75 0.16 62)); color: oklch(0.2 0 0); }
+    `);
     return sheet;
   })();
   if (!root.adoptedStyleSheets.includes(shadowFocusRing)) root.adoptedStyleSheets = [...root.adoptedStyleSheets, shadowFocusRing];
@@ -387,9 +391,16 @@ function ClosedCode(props: NodeComponentProps<CodeData>) {
   const streaming = Boolean(ctx?.renderCodeBlocksAsPre);
   const key = `${isDark ? "dark" : "light"}\u0000${node.language}\u0000${node.code.replace(/\n+$/, "")}`;
   const [ready, setReady] = useState(() => codeSnapshots.has(key));
+  const carryCopyFocus = useRef(false);
   const ref = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
-    if (ready) return;
+    if (ready) {
+      if (carryCopyFocus.current && document.activeElement === document.body) {
+        ref.current?.querySelector<HTMLElement>(".code-action-btn")?.focus({ preventScroll: true });
+      }
+      carryCopyFocus.current = false;
+      return;
+    }
     const host = ref.current!;
     const observer = highlightObserver ??= new IntersectionObserver(entries => {
       for (const entry of entries) {
@@ -403,24 +414,24 @@ function ClosedCode(props: NodeComponentProps<CodeData>) {
     };
     const show = () => {
       cancel();
+      carryCopyFocus.current = document.activeElement === host.querySelector(".code-action-btn");
       setReady(true);
     };
     nearbyHighlights.set(host, show);
     observer.observe(host);
-    // Offscreen draft blocks may be replaced by the committed message before use.
-    if (!streaming) {
+    // 最新回复落定后仍逐帧补齐高亮。更早的回复保留等高可复制的源码，靠近视口再挂载高亮树。
+    if (!streaming && !host.closest("[data-history-reply]")) {
       pendingHighlights.add(show);
       if (!highlightFrame) highlightFrame = requestAnimationFrame(flushHighlights);
     }
     return cancel;
   }, [ready, streaming]);
-  return ready ? <HighlightedCode {...props} snapshotKey={key} />
+  return ready ? <HighlightedCode {...props} snapshotKey={key} hostRef={ref} />
     : <StreamingCode node={node} hostRef={ref} />;
 }
 
-function HighlightedCode(props: NodeComponentProps<CodeData> & { snapshotKey: string }) {
-  const { node, ctx, isDark } = props;
-  const ref = useRef<HTMLDivElement>(null);
+function HighlightedCode(props: NodeComponentProps<CodeData> & { snapshotKey: string; hostRef: RefObject<HTMLDivElement | null> }) {
+  const { node, ctx, isDark, hostRef: ref } = props;
   // 围栏正文自带结尾换行，高亮层会把它渲染成一整行空白。
   const settled = node.code.endsWith("\n") ? { ...node, code: node.code.replace(/\n+$/, "") } : node;
   useCodeOverflowEdges(ref, props.snapshotKey, Boolean(ctx?.renderCodeBlocksAsPre));

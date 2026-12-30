@@ -209,13 +209,13 @@ function MetaLine({ lineRef: ref, project, levels, open, onOpen }: {
   useEffect(() => {
     const element = ref.current;
     if (!element) return;
-    const observer = new ResizeObserver(() => setWidth(element.clientWidth));
+    const observer = new ResizeObserver(([entry]) => setWidth(Math.round(entry.contentRect.width)));
     observer.observe(element);
     return () => observer.disconnect();
   }, [ref]);
   useLayoutEffect(() => {
     const element = ref.current;
-    const next = element && element.scrollWidth > element.clientWidth + 1 && index < levels.length - 1 ? index + 1 : index;
+    const next = index < levels.length - 1 && element && element.scrollWidth > element.clientWidth + 1 ? index + 1 : index;
     if (fit.levels !== levels || fit.width !== width || fit.index !== next) setFit({ levels, width, index: next });
   }, [fit, index, levels, ref, width]);
   const level = levels[index] ?? { path: [], roots: [], hidden: 0, account: [] };
