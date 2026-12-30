@@ -115,7 +115,7 @@ export const CompactNavigation = memo(function CompactNavigation(props: DesktopS
   />, [props, navigationGroups, closeThen, afterClose, selectSession]);
 
   return <>
-    <button ref={triggerRef} className="compact-navigation-trigger" type="button" data-alert={panelAlert || undefined}
+    <button ref={triggerRef} data-perf="chat.nav.toggle" className="compact-navigation-trigger" type="button" data-alert={panelAlert || undefined}
       aria-expanded={floating ? railOpen : open}
       aria-label={panelAlert ? "打开导航，插件面板有提醒" : "打开导航"} onClick={() => {
       if (floating) { setRailOpen(!railOpen); return; }

@@ -71,8 +71,8 @@ export function RichMarkdownWarmup() {
 }
 
 /** 草稿正文按到达节奏放字，结束时由 usePacedText 一次刷出剩余。 */
-export function PacedMessageBody({ content, streaming, onError }: { content: string; streaming: boolean; onError?: (error: unknown) => void }) {
-  const paced = usePacedText(content, streaming);
+export function PacedMessageBody({ turnId, content, streaming, onError }: { turnId?: string; content: string; streaming: boolean; onError?: (error: unknown) => void }) {
+  const paced = usePacedText(content, streaming, turnId);
   return <MessageBody content={paced} streaming={streaming} paced deferRichContent onError={onError} />;
 }
 

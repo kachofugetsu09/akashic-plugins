@@ -1,3 +1,4 @@
+import { hostLink } from "./chat-host";
 import type {
   ComposerSuggestProvider,
   DestinationControls,
@@ -503,9 +504,15 @@ function MountedPlugin({
           console.debug(`[plugin-ui] prefetch failed: ${pluginId}`, error);
         });
       } else {
+        const start = performance.now();
         cleanup = renderer.mount(host, queryContext);
+        const duration = Math.round(performance.now() - start);
+        if (duration >= 16) hostLink()?.telemetry?.track("mount", {
+          nested_plugin_id: pluginId, action: "plugin.mount", slot, duration, at: Date.now() - duration,
+        });
       }
     } catch (error) {
+      hostLink()?.telemetry?.captureError(error, { nested_plugin_id: pluginId, slot, action: "plugin.mount" });
       setError(error instanceof Error ? error.message : String(error));
     }
     return () => {
@@ -526,6 +533,6 @@ function MountedPlugin({
       host.replaceChildren();
     };
   }, [messageId, pluginId, pluginRevision, renderer, sessionId, slot, stableBlock, prefetch, dimension, scopeValue, fields, extra, factories]);
-  return <><div ref={hostRef} className="plugin-ui-host" data-plugin={pluginId} hidden={error !== null} />
+  return <><div ref={hostRef} className="plugin-ui-host" data-plugin={pluginId} data-perf-plugin={pluginId} data-perf-slot={slot} hidden={error !== null} />
     {error !== null && <><p role="status">交互内容暂不可用：{error}</p>{fallback}</>}</>;
 }

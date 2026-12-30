@@ -1623,7 +1623,7 @@ function renderConversation(ctx, host, view, props) {
   root.appendChild(chatHost);
   host.replaceChildren(root);
   const spaces = props?.spaces;
-  const chat = connectChat((host, link) => mountChat(host, link, ctx.factories), chatHost, railActions, ctx.branding?.assistantName, spaces);
+  const chat = connectChat((host, link) => mountChat(host, { ...link, telemetry: ctx.telemetry }, ctx.factories), chatHost, railActions, ctx.branding?.assistantName, spaces);
   const stopSpaces = spaces?.subscribe
     ? spaces.subscribe(() => chat.handle.setSpaces?.(spaces.snapshot()))
     : () => {};

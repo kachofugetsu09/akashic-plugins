@@ -88,7 +88,7 @@ export function InlineMessageImage({ attachment, alt }: {
     );
   }
   return (
-    <figure className="inline-message-image" data-artifact-id={attachment.artifact_id}>
+    <figure data-perf="chat.attachment.open" className="inline-message-image" data-artifact-id={attachment.artifact_id}>
       <div className="inline-message-image-frame">
         <img
           src={url}

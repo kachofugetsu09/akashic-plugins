@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { webTurnTrace } from "./web-turn-trace";
+import { useEffect, useLayoutEffect, useState } from "react";
 import { useReducedMotion } from "motion/react";
 
 // 到达节奏不稳（中转站成批转发、服务端事件循环停顿）时，按观测到的到达间隔把积压均匀放出：
@@ -100,26 +101,34 @@ function surrogateSafe(text: string, end: number): number {
 }
 
 /** 流式时返回按节奏放出的前缀；结束时一次把剩余全部刷出。 */
-export function usePacedText(text: string, active: boolean): string {
+export function usePacedText(text: string, active: boolean, turnId?: string): string {
   const reducedMotion = useReducedMotion();
   const pacing = active && !reducedMotion;
   const [pacer] = useState(() => new StreamPacer(text));
   const [shown, setShown] = useState(text.length);
+  // 只在换草稿、停止放字或卸载时清零。每个增量都清零会漏掉持续积压。
+  useLayoutEffect(() => () => {
+    if (turnId) webTurnTrace.pace(turnId, 0, false);
+  }, [turnId, pacing]);
   // 必要 effect：放字跟随显示帧（requestAnimationFrame），只在新文本到达后挂一个帧循环。
   useEffect(() => {
-    pacer.update(text, performance.now());
+    let previous = pacer.update(text, performance.now());
     if (!pacing) {
+      if (turnId) webTurnTrace.pace(turnId, 0, false);
       pacer.flush();
       return;
     }
+    if (turnId) webTurnTrace.pace(turnId, text.length - previous, false);
     let frame = 0;
     const step = (now: number) => {
       const next = pacer.tick(now);
+      if (turnId) webTurnTrace.pace(turnId, text.length - next.shown, next.shown > previous);
+      previous = next.shown;
       setShown(next.shown);
       frame = next.settled ? 0 : requestAnimationFrame(step);
     };
     frame = requestAnimationFrame(step);
     return () => cancelAnimationFrame(frame);
-  }, [pacer, text, pacing]);
+  }, [pacer, text, pacing, turnId]);
   return pacing ? text.slice(0, Math.min(shown, text.length)) : text;
 }

@@ -107,7 +107,7 @@ export function SidebarEdgePull({ rail }: { rail: SidebarRailControl }) {
     tabIndex={0}
     aria-label="向右拖动或点击展开侧栏"
     title="向右拖动或点击展开侧栏"
-    onClick={() => rail.setCollapsed(false)}
+    data-perf="chat.nav.toggle" onClick={() => rail.setCollapsed(false)}
     onKeyDown={(event) => {
       if (event.key === "Enter" || event.key === " ") {
         event.preventDefault();
@@ -153,7 +153,7 @@ export function SidebarExpandButton({ rail }: { rail: SidebarRailControl }) {
     className="conversation-heading__rail"
     aria-label="展开侧栏"
     data-tip="展开侧栏"
-    onClick={() => rail.setCollapsed(false)}
+    data-perf="chat.nav.toggle" onClick={() => rail.setCollapsed(false)}
   >
     <PanelLeftOpen size={20} strokeWidth={1.75} aria-hidden="true" />
   </button>;

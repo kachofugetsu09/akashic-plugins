@@ -124,7 +124,7 @@ export function AttachmentCard({ data, pending = false, onOpen, openVerb = "预�
   const description = describe(data, broken);
   return <div className={`ak-attachment ${media ? "is-media" : "is-file"}`} data-kind={data.kind} data-tone={toneOf(data, broken)}
     aria-busy={pending || undefined} style={style}>
-    <button type="button" className="ak-attachment__surface" disabled={pending} title={data.name}
+    <button type="button" data-perf="chat.attachment.open" className="ak-attachment__surface" disabled={pending} title={data.name}
       aria-label={`${media ? "查看 " : onOpen ? `${openVerb} ` : ""}${label}${description ? `（${description}）` : ""}`}
       data-static={!media && !onOpen ? "" : undefined}
       onClick={media ? () => openMediaPopup({ url: data.url ?? "", kind: data.kind === "video" ? "video" : "image", label }) : onOpen} onKeyDown={onSurfaceKeyDown}>

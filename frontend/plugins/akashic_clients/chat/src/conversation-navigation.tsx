@@ -402,7 +402,7 @@ export const ConversationSessionRow = memo(function ConversationSessionRow({ ses
         event.preventDefault();
         dragHandlers?.drop(session.id, rowHalf(event));
       }}
-      onClick={() => onActivate(session.id)}
+      data-perf="chat.session.switch" onClick={() => onActivate(session.id)}
       onPointerEnter={() => { if (!session.unavailable) onPrefetch?.(session.id); }}
       onFocus={() => { if (!session.unavailable) onPrefetch?.(session.id); }}
       onDoubleClick={startRename}>

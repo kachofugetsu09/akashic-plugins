@@ -1,3 +1,4 @@
+import { hostLink } from "./chat-host";
 import { createUuid as createRequestId } from "./browser-uuid.ts";
 import { PluginUiQueryQueue } from "./plugin-ui-query-queue";
 import { PluginUiResultCache } from "./plugin-ui-result-cache";
@@ -217,6 +218,13 @@ export function createOwnerId(): string {
 
 /** 复用原生已有的结构日志入口，只记录请求身份和阶段耗时。 */
 function tracePluginQuery(requestId: string, request: PendingQuery, phase: string) {
+  const duration = Math.round(performance.now() - request.queuedAt);
+  if ((phase === "received" && duration >= 250) || phase === "failed" || phase === "timeout") {
+    hostLink()?.telemetry?.track("query", {
+      nested_plugin_id: request.pluginId, action: "plugin.query", slot: request.slot, method: request.method,
+      duration, at: Date.now() - duration, outcome: phase,
+    });
+  }
   console.log(`[akashic-trace] ${JSON.stringify({
     event: `webui.plugin_query.${phase}`, request_id: requestId, owner_id: request.ownerId,
     plugin_id: request.pluginId, method: request.method, slot: request.slot,

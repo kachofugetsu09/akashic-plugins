@@ -1,3 +1,4 @@
+import { owners, pageContext, telemetryFor } from "./client-diagnostics";
 import type { WebChildRenderOptions, WebEntry, WebEntryView, WebHostContextV1, WebMountCardinality, WebMountRegistration } from "@akashic/web-ui-v1";
 import {
   activationOrder,
@@ -27,6 +28,7 @@ import {
 import { setExternalThemeFamilies } from "../../../../../packages/akashic-theme/src/theme-runtime";
 
 type MountCardinality = WebMountCardinality;
+type LoadedModule = { exports: WebModuleExports; load_ms: number };
 let activeThemeOwner: symbol | null = null;
 
 /** 当前宿主运行时支持的最高 WebHostContext 能力版本；服务端要求更高版本时整页刷新而非原地注入不兼容模块。 */
@@ -62,6 +64,7 @@ class BrandingStore {
 }
 
 interface MountedEntry {
+  readonly slot: string;
   readonly entry: WebEntry;
   readonly owner: ModuleActivation;
   readonly childMountIds: string[];
@@ -82,6 +85,7 @@ interface Injection {
 }
 
 interface ModuleActivation {
+  readonly telemetry: ReturnType<typeof telemetryFor>;
   readonly themes: WebThemes;
   style?: ReturnType<typeof prepareBundleStyle>;
   module: WebModulePayload;
@@ -241,11 +245,13 @@ class BrowserCatalogSession implements WebHostSession {
     const all = activationOrder(this.bootstrap.modules);
     const ordered = (current && await this.prepareAppearance(current, all)) ?? all;
     // 两条提交路径共享校验和激活，预取失败也交给对应模块的错误边界。
-    const preimported = new Map<string, Promise<WebModuleExports>>();
+    const preimported = new Map<string, Promise<LoadedModule>>();
     for (const module of ordered) {
       const imported = (async () => {
+        const start = performance.now();
         verifyModuleDescriptor(module);
-        return importModule(module, cached);
+        const exports = await importModule(module, cached);
+        return { exports, load_ms: Math.round(performance.now() - start) };
       })();
       imported.catch(() => undefined);
       preimported.set(module.pluginId, imported);
@@ -392,15 +398,18 @@ class BrowserCatalogSession implements WebHostSession {
     this.closing = false;
   }
 
-  private async activateModule(module: WebModulePayload, imported: Promise<WebModuleExports>): Promise<void> {
+  private async activateModule(module: WebModulePayload, imported: Promise<LoadedModule>): Promise<void> {
+    const telemetry = telemetryFor(module.pluginId);
+    const op = telemetry.begin("plugin.activate");
     const activation: ModuleActivation = {
+      telemetry,
       module,
       themes: new WebThemes(module.pluginId, () => activation.admitting && this.admissionOpen, this),
       effects: [],
       admitting: false,
       disposed: false,
     };
-    activation.effects.push(() => activation.themes.close());
+    activation.effects.push(telemetry.dispose, () => activation.themes.close());
     this.activations.push(activation);
     try {
       // 字节已在 activateModules 里统一校验过；这里不重复。
@@ -411,7 +420,8 @@ class BrowserCatalogSession implements WebHostSession {
         activation.style = prepareBundleStyle(module);
         activation.effects.push(() => activation.style?.close());
       }
-      const [exports] = await Promise.all([imported, activation.style?.ready]);
+      const [{ exports, load_ms }] = await Promise.all([imported, activation.style?.ready]);
+      op.mark("loaded", { load_ms });
       if (typeof exports.activate !== "function") {
         throw new Error("web module does not export activate(ctx)");
       }
@@ -426,7 +436,10 @@ class BrowserCatalogSession implements WebHostSession {
       }
       if (!activation.effects.includes(disposer)) activation.effects.push(once(disposer));
       this.flushInjections();
+      op.end();
     } catch (reason) {
+      telemetry.captureError(reason, { action: "plugin.activate", op_id: op.id });
+      op.end("failed");
       activation.admitting = false;
       activation.disposed = true;
       disposeReverse(activation.effects);
@@ -441,6 +454,7 @@ class BrowserCatalogSession implements WebHostSession {
     const keys = new Set<string>();
     const branding = this.branding;
     return {
+      telemetry: owner.telemetry,
       factories: this.factories.scope(owner.module.pluginId, () => owner.admitting, () => owner.disposed, owner.effects),
       branding: {
         get assistantName() { return branding.current; },
@@ -484,6 +498,20 @@ class BrowserCatalogSession implements WebHostSession {
   }
 
   private async request(owner: ModuleActivation, path: string, init: RequestInit = {}): Promise<Response> {
+    const start = performance.now();
+    let response;
+    try {
+      response = await this.fetchModule(owner, path, init);
+      return response;
+    } finally {
+      const duration = Math.round(performance.now() - start);
+      if (duration >= 250) owner.telemetry.track("request", {
+        action: "plugin.request", duration, at: Date.now() - duration, status: response?.status ?? 0,
+      });
+    }
+  }
+
+  private async fetchModule(owner: ModuleActivation, path: string, init: RequestInit): Promise<Response> {
     const readOnly = (init.method ?? "GET").toUpperCase() === "GET";
     if (this.staleCatalog && readOnly) return this.readCurrent(owner, path, init);
     const url = this.dashboardUrl(owner, path);
@@ -684,7 +712,7 @@ class BrowserCatalogSession implements WebHostSession {
       childIds.add(child.id);
     }
     const childMountIds: string[] = [];
-    const mounted: MountedEntry = { entry: raw, owner, childMountIds };
+    const mounted: MountedEntry = { slot: mount.id, entry: raw, owner, childMountIds };
     for (const child of definitions) {
       this.mounts.set(child.id, {
         id: child.id,
@@ -776,13 +804,21 @@ class BrowserCatalogSession implements WebHostSession {
         };
       },
     };
+    const { slot, owner: { module, telemetry } } = mounted;
+    const entryId = mounted.entry.id;
+    const identity = { pluginId: module.pluginId, slot, entryId };
+    owners.set(host, identity);
+    const op = telemetry.begin("plugin.render", { slot, entry_id: entryId });
     let pluginDispose: void | Disposer;
     try {
       pluginDispose = mounted.entry.render(host, view, props);
       if (pluginDispose !== undefined && typeof pluginDispose !== "function") {
         throw new Error(`entry ${mounted.entry.id} render returned an invalid disposer`);
       }
+      op.end();
     } catch (reason) {
+      telemetry.captureError(reason, { action: "plugin.render", op_id: op.id, slot });
+      op.end("failed");
       host.replaceChildren();
       const error = document.createElement("p");
       error.className = "web-host-entry-error";
@@ -793,6 +829,7 @@ class BrowserCatalogSession implements WebHostSession {
       options?.onError?.(asError(reason));
     }
     return once(() => {
+      if (owners.get(host) === identity) owners.delete(host);
       disposeReverse(childRenderEffects);
       pluginDispose?.();
       host.replaceChildren();
@@ -886,11 +923,20 @@ export async function startWebHost(host: HTMLElement): Promise<WebHostSession> {
     catch (error) { next.close(); throw error; }
   };
   let session: BrowserCatalogSession;
+  function commitContext() {
+    const { catalogId, snapshotId, modules } = session.bootstrap;
+    host.dataset.akashicCatalog = catalogId;
+    pageContext.catalog_id = catalogId;
+    pageContext.epoch = snapshotId;
+    const chat = modules.find((item) => item.pluginId === "conversation-ui");
+    if (chat) pageContext.chat_build = chat.moduleSha256.slice(0, 12);
+    else delete pageContext.chat_build;
+  }
   try { session = await open(true); }
   finally { for (const link of preloads) link.remove(); }
   session.applyThemes();
   session.renderRoot(host);
-  host.dataset.akashicCatalog = session.bootstrap.catalogId;
+  commitContext();
   let closed = false;
   let checking = false;
   // 核对进行中又来了触发（如关闭设置）：当前这次可能读的是旧目录，结束后补查一次。
@@ -945,7 +991,7 @@ export async function startWebHost(host: HTMLElement): Promise<WebHostSession> {
           session.applyThemes();
           session.renderRoot(host);
         }
-        host.dataset.akashicCatalog = session.bootstrap.catalogId;
+        commitContext();
         clearFastPoll(); notice.remove();
       };
       // 仅在正式目录稳定后更换宿主；保留路由与非敏感回执，不重载浏览器。

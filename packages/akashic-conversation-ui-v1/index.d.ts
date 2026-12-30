@@ -1,4 +1,4 @@
-import type {} from "@akashic/web-ui-v1";
+import type { WebTelemetry } from "@akashic/web-ui-v1";
 import type { ReactNode } from "react";
 import type { ComposerSuggestion, ToolIconSpec, ToolTaskSummary, WorkbenchIntentStatus } from "@akashic/chat-ui-v1";
 
@@ -113,6 +113,7 @@ export interface ConversationSurfaceState {
 
 /** 聊天到宿主：会话、遮罩、底栏与标题行动作激活、工具区意图。 */
 export interface ChatHostLink {
+  readonly telemetry?: WebTelemetry;
   activateRailAction(id: string): void;
   activateHeaderAction(id: string): void;
   activateSpace?(id: string, geometry?: unknown): void;

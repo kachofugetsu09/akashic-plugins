@@ -79,7 +79,7 @@ export function HeaderActions({ onFind, newChat }: { onFind?: () => void; newCha
     icon: <HostIcon svg={item.iconSvg} />, run: () => activateShellRailAction(item.id) }));
   if (!compact) {
     return <>{actions.map((action) => <button key={action.id} type="button" className="conversation-heading__action"
-      data-header-action={action.id} data-attention={action.attention || undefined}
+      data-perf={action.id === "workbench" ? "chat.workbench.toggle" : undefined} data-header-action={action.id} data-attention={action.attention || undefined}
       aria-pressed={action.active !== undefined ? action.active : undefined} aria-label={action.hint}
       data-tip={action.hint} aria-keyshortcuts={action.keys} onClick={action.run}>{action.icon}</button>)}
       <MoreMenu groups={[more]} />{newChat}</>;
@@ -117,7 +117,7 @@ function MoreMenu({ groups }: { groups: readonly (readonly HeadingAction[])[] })
     }}>
       {filled.map((group, index) => [
         index ? <DropdownMenuSeparator key={`separator:${index}`} /> : null,
-        ...group.map((action) => <DropdownMenuItem key={action.id} data-header-action={action.id}
+        ...group.map((action) => <DropdownMenuItem key={action.id} data-perf={action.id === "workbench" ? "chat.workbench.toggle" : undefined} data-header-action={action.id}
           data-attention={action.attention || undefined} onSelect={() => { pending.current = action.run; }}>
           {action.icon}<span>{action.label}</span>
         </DropdownMenuItem>),

@@ -39,6 +39,10 @@ export async function startDesktopFixtureServer(root, { port = 0, historyCount =
     socket.on("message", (data) => {
       const frame = JSON.parse(String(data));
       receivedFrames.push(frame);
+      if (frame.type === "session.follow") {
+        socket.send(JSON.stringify({ type: "session.following", version: 2, request_id: frame.request_id,
+          session_id: frame.session_id, through_seq: frame.after_seq }));
+      }
       if (frame.type === "message.send" && typeof frame.request_id === "string") {
         socket.send(JSON.stringify({ type: "message.accepted", request_id: frame.request_id, session_id: frame.session_id }));
       }
@@ -52,9 +56,9 @@ export async function startDesktopFixtureServer(root, { port = 0, historyCount =
       response.writeHead(204).end();
       return;
     }
-    // Dashboard 启动 3 秒后读取版本，离开时上报本页诊断。
+    // Dashboard 启动时协商诊断版本。
     if (url.pathname === "/api/client/diagnostics") {
-      if (request.method === "GET") return sendJson(response, { release: "fixture" });
+      if (request.method === "GET") return sendJson(response, { release: "fixture", schema_versions: [1, 2] });
       if (request.method === "POST") return response.writeHead(204).end();
     }
     if (request.method === "POST" && url.pathname === "/__fixture/reset") {
