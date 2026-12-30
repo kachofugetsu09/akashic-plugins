@@ -7,7 +7,7 @@ from agent.plugin_composition.runtime_catalog import RUNTIME_CATALOG
 from plugins.ui.contract import UI
 from plugins.onboarding.contract import ONBOARDING
 from plugins.operations.contract import OPERATIONS_V1, OperationRequest, OperationResult, OperationSpec, OptionSpec
-from .projection import Registry
+from .projection import Registry, snapshot
 
 api_version = 3
 name = "onboarding"
@@ -18,21 +18,24 @@ inject = (RUNTIME_CATALOG,)
 
 async def apply(ctx: Context) -> None:
     registry = Registry(ctx)
-    await ctx.provide(ONBOARDING, registry)
-    await ctx.inject((UI, ONBOARDING), register_ui, name="ui")
+    _ = await ctx.provide(ONBOARDING, registry)
+    _ = await ctx.inject((UI, ONBOARDING), register_ui, name="ui")
     _ = await ctx.inject((OPERATIONS_V1,), lambda child: register_ops(child, registry), name="operations")
 
 
 async def register_ui(ctx: Context) -> None:
-    await ctx.require(UI).register(ctx, web="web_module.js",
+    _ = await ctx.require(UI).register(ctx, web="web_module.js",
         dashboard=lambda: import_module(".dashboard", __package__), requires=("shell.settings.v1",),
         contract_digests={"shell.settings.v1": "1f4dd2eaee9118c799590a36745975150c46979a3f62b431f73aa29e949ce189"})
 
 
-# 引导目录与单步状态：与设置页同一 Registry，只读。
+# 引导目录与状态：与设置页同一 Registry，只读。
 async def register_ops(ctx: Context, registry: Registry) -> None:
     async def catalog(_req: OperationRequest) -> OperationResult:
         return OperationResult(True, "引导目录已读取", data=await registry.catalog())
+
+    async def statuses(_req: OperationRequest) -> OperationResult:
+        return OperationResult(True, "引导目录与状态已读取", data=await snapshot(registry))
 
     async def status(req: OperationRequest) -> OperationResult:
         key = str(req.args["key"])
@@ -50,3 +53,6 @@ async def register_ops(ctx: Context, registry: Registry) -> None:
         "onboarding.status", ("onboarding", "status"), "读取一个引导步骤的就绪状态", status,
         (OptionSpec("key", "步骤键（catalog 里的 key）", required=True),),
         mirrors=("http:onboarding:GET /api/dashboard/onboarding/status/{key:path}",)))
+    _ = await operations.register(ctx, OperationSpec(
+        "onboarding.snapshot", ("onboarding", "snapshot"), "读取引导目录与所有步骤的就绪状态", statuses,
+        mirrors=("http:onboarding:GET /api/dashboard/onboarding/status",)))

@@ -11,7 +11,10 @@ function answerChanges(host, context) {
   let timer = 0;
   let summary = null;
   if (!context.messageId || !context.sessionId) throw new Error("改动摘要缺少消息上下文");
-  host.classList.add("changes-tail-host");
+  let visible = typeof IntersectionObserver === "undefined";
+  let loading = false;
+  let attempt = 0;
+  let observer;
 
   function render() {
     if (!summary) return;
@@ -29,24 +32,39 @@ function answerChanges(host, context) {
     host.replaceChildren(button);
   }
 
-  function load(attempt) {
+  function load() {
+    if (!active || !visible || loading) return;
+    loading = true;
     context.query("turn.message", { message_id: context.messageId }, { cache: "none" }).then((result) => {
       if (!active) return;
+      // 空的 changes-tail-host 为 display:none，首次查询前要保留可观察的布局盒。
+      host.classList.add("changes-tail-host");
       summary = result;
       render();
-      if (result.phase !== "pending") return;
+      if (result.phase !== "pending") { observer?.disconnect(); return; }
       // 重试用完仍在统计（例如收尾卡住）：撤掉占位，不让“统计改动中…”一直挂着。
-      if (attempt < RETRY_MS.length) timer = window.setTimeout(() => load(attempt + 1), RETRY_MS[attempt]);
-      else host.replaceChildren();
+      if (attempt < RETRY_MS.length) timer = window.setTimeout(load, RETRY_MS[attempt++]);
+      else { observer?.disconnect(); summary = null; host.replaceChildren(); }
     }).catch((error) => {
+      observer?.disconnect();
       if (active) context.reportError(error instanceof Error ? error.message : String(error));
-    });
+    }).finally(() => { loading = false; });
   }
 
-  load(0);
+  if (visible) load();
+  else {
+    observer = new IntersectionObserver((entries) => {
+      visible = entries.at(-1).isIntersecting;
+      window.clearTimeout(timer);
+      if (visible) load();
+    }, { rootMargin: "160px 0px" });
+    observer.observe(host);
+  }
   const stop = context.onInvalidate(render);
   return () => {
     active = false;
+    observer?.disconnect();
+    host.classList.remove("changes-tail-host");
     window.clearTimeout(timer);
     stop();
   };

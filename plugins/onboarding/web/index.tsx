@@ -3,7 +3,7 @@ import { createRoot } from "react-dom/client";
 import { createPortal } from "react-dom";
 import type { WebHostContextV1, WebResource, WebUiDisposer } from "@akashic/web-ui-v1";
 import type { RenderSettingsRoute, ShellSettingsRenderProps } from "@akashic/shell-ui-v1";
-import { Confirm, request, type EmbedProps, type Status } from "@akashic/plugin-kit/configuration";
+import { Confirm, request, RequestError, type EmbedProps, type Status } from "@akashic/plugin-kit/configuration";
 import { akashicBrandIcon } from "@akashic/plugin-kit/brand";
 import "./style.css";
 
@@ -69,35 +69,54 @@ function markSeen(): void {
 }
 
 async function readCatalog(ctx: WebHostContextV1, signal: AbortSignal): Promise<Snapshot> {
+  try {
+    return await request<Snapshot>(ctx, "/api/dashboard/onboarding/status", {signal, priority: "low"});
+  } catch (error) {
+    if (!(error instanceof RequestError && error.status === 404)) throw error;
+  }
+  // 热更遇到旧后端时逐项读取，保留路径分隔符，避免代理拒绝编码后的斜杠。
   const catalog = await request<Catalog>(ctx, "/api/dashboard/onboarding/catalog", {signal});
-  const entries = await Promise.all(catalog.steps.map(async step => {
-    // The entry proxy rejects encoded slashes; keep path separators literal.
+  const statuses: Statuses = {};
+  for (const step of catalog.steps) {
+    signal.throwIfAborted();
     const keyPath = step.id.split("/").map(encodeURIComponent).join("/");
-    try { return [step.id, await request<StepStatus>(ctx, `/api/dashboard/onboarding/status/${keyPath}`, {signal})] as const; }
-    catch (reason) { return [step.id, {fault: reason instanceof Error ? reason.message : String(reason)}] as const; }
-  }));
-  return {catalog, statuses: Object.fromEntries(entries)};
-}
-
-/** 首跑自动打开时置位：本分节下一次渲染直接进入整屏流程，结束后连同设置一起关闭。 */
-const firstRun = { pending: false };
-
-// 首次打开且必需能力未就绪时，经 hash 深链接让 Shell 打开本分节；不抢已有的深链接。
-// 界面换代前引导正在进行时，换代后直接续上（hash 由宿主保留）。
-async function openOnFirstRun(data: WebResource<Snapshot>): Promise<void> {
-  if (readResume()) { firstRun.pending = true; if (!window.location.hash) window.location.hash = "onboarding"; return; }
-  if (readSeen() || window.location.hash) return;
-  const {catalog, statuses} = await data.refresh();
-  const required = new Set(catalog.groups.filter(group => group.required).map(group => group.key));
-  const missing = catalog.steps.some(step => required.has(step.group) && !ready(statuses[step.id]) && !statuses[step.id]?.fault);
-  if (missing && !window.location.hash) { firstRun.pending = true; window.location.hash = "onboarding"; }
+    try { statuses[step.id] = await request<StepStatus>(ctx, `/api/dashboard/onboarding/status/${keyPath}`, {signal}); }
+    catch (reason) { statuses[step.id] = {fault: reason instanceof Error ? reason.message : String(reason)}; }
+  }
+  return {catalog, statuses};
 }
 
 export function activate(ctx: WebHostContextV1): WebUiDisposer {
   // 目录与各步状态随模块保留（ADR 0127）：再次打开新手引导先画上次的状态，后台再核对。
   const data = ctx.data.resource<Snapshot>("catalog", signal => readCatalog(ctx, signal));
-  void openOnFirstRun(data).catch(() => { /* 首跑探测失败只是不自动弹出，入口仍在设置里 */ });
-  return ctx.ui.inject("shell.settings.v1", mount => mount.register({
+  let pending = !!readResume();
+  if (pending && !window.location.hash) window.location.hash = "onboarding";
+  let disposed = false;
+  let timer = 0;
+  // 续接引导不等待。新的首跑探测让出聊天首屏，等可见后再发出一次低优先级读取。
+  const probe = async () => {
+    if (readSeen() || window.location.hash || disposed) return;
+    const {catalog, statuses} = await data.refresh();
+    const required = new Set(catalog.groups.filter(group => group.required).map(group => group.key));
+    const missing = catalog.steps.some(step => required.has(step.group) && !ready(statuses[step.id]) && !statuses[step.id]?.fault);
+    if (missing && !disposed && !readSeen() && !window.location.hash) {
+      pending = true;
+      window.location.hash = "onboarding";
+    }
+  };
+  const schedule = () => {
+    window.clearTimeout(timer);
+    if (document.hidden) return;
+    timer = window.setTimeout(() => {
+      document.removeEventListener("visibilitychange", schedule);
+      void probe().catch(() => { /* 自动探测失败仍可手动打开 */ });
+    }, 1500);
+  };
+  if (!pending && !readSeen() && !window.location.hash) {
+    document.addEventListener("visibilitychange", schedule);
+    schedule();
+  }
+  const dispose = ctx.ui.inject("shell.settings.v1", mount => mount.register({
     id: "onboarding", label: "新手引导", route: "onboarding", iconSvg: onboardingIcon, order: 90,
     render(host, _view, props) {
       const { pages, renderRoute, close } = (props ?? {}) as ShellSettingsRenderProps;
@@ -107,12 +126,18 @@ export function activate(ctx: WebHostContextV1): WebUiDisposer {
       document.body.appendChild(surfaceHost);
       const root = createRoot(host);
       // 换代时新模块先激活、旧引导后写续接记录，所以续接要在真正渲染时再看一次。
-      const auto = firstRun.pending || !!readResume();
-      firstRun.pending = false;
+      const auto = pending || !!readResume();
+      pending = false;
       root.render(<OnboardingSection data={data} navigation={ctx.navigation} branding={ctx.branding} renderRoute={renderRoute} close={close} surfaceHost={surfaceHost} auto={auto} />);
       return () => { root.unmount(); releaseStyle(); surfaceHost.remove(); };
     },
   }));
+  return () => {
+    disposed = true;
+    window.clearTimeout(timer);
+    document.removeEventListener("visibilitychange", schedule);
+    dispose();
+  };
 }
 
 // 离开能力页时定格待配置的分组，保存成功后不会因分组变为就绪而跳步。
@@ -137,7 +162,7 @@ function initialChoice(catalog: Catalog, statuses: Statuses): Set<string> {
 }
 
 // 读取目录与各步状态；打开、保存后与窗口回到前台时重读，不轮询。
-function useCatalog(data: WebResource<Snapshot>) {
+function useCatalog(data: WebResource<Snapshot>, reuse: boolean) {
   const snapshot = useSyncExternalStore(data.subscribe, () => data.current);
   const failure = useSyncExternalStore(data.subscribe, () => data.error);
   const [chosen, setChosenState] = useState<Set<string> | null>(() => snapshot ? initialChoice(snapshot.catalog, snapshot.statuses) : null);
@@ -148,10 +173,10 @@ function useCatalog(data: WebResource<Snapshot>) {
   const refresh = useCallback(async () => { await data.refresh({fresh: true}).catch(() => undefined); }, [data]);
   useEffect(() => {
     const load = () => { void data.refresh().catch(() => undefined); };
-    load();
+    if (!reuse || !data.current) load();
     window.addEventListener("focus", load);
     return () => window.removeEventListener("focus", load);
-  }, [data]);
+  }, [data, reuse]);
   useEffect(() => { if (snapshot && !touched.current) setChosenState(initialChoice(snapshot.catalog, snapshot.statuses)); }, [snapshot]);
   // 有上次的内容也照常报核对失败：界面上的状态可能已经过时。
   const error = failure ? `读取引导失败：${failure.message}` : "";
@@ -163,7 +188,7 @@ function OnboardingSection({data, navigation, branding, renderRoute, close, surf
   data: WebResource<Snapshot>; navigation: Navigation; branding?: WebHostContextV1["branding"]; renderRoute?: RenderSettingsRoute; close?: () => void; surfaceHost: HTMLElement; auto: boolean;
 }) {
   const [running, setRunning] = useState(auto);
-  const {catalog, statuses, error, refresh} = useCatalog(data);
+  const {catalog, statuses, error, refresh} = useCatalog(data, auto);
   const failedSteps = catalog?.steps.filter(step => statuses[step.id]?.fault) ?? [];
   // 1. 首跑流程结束连同设置一起关闭，回到对话；2. 从设置里重走的流程结束后回到概览。
   // 结束时丢掉换代续接记录：之后的换代不该把引导重新打开。
@@ -205,7 +230,7 @@ function Onboarding({data, navigation, branding, renderRoute, exit, surfaceHost}
     [branding],
   );
   const assistantName = useSyncExternalStore(subscribeBranding, () => branding?.assistantName ?? "Akashic");
-  const {catalog, statuses, chosen, setChosen, error, refresh} = useCatalog(data);
+  const {catalog, statuses, chosen, setChosen, error, refresh} = useCatalog(data, true);
   const [resume] = useState(takeResume);
   const [planned, setPlanned] = useState<Set<string> | null>(() => resume?.planned ? new Set(resume.planned) : null);
   const [index, setIndex] = useState(0);

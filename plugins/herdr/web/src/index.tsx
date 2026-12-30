@@ -107,6 +107,53 @@ class StatusBus {
   private current: SpaceStatus = {};
   private listeners = new Set<(s: SpaceStatus) => void>();
 
+  private inflight: Promise<void> | null = null;
+  private queued: "normal" | "force" | null = null;
+  private disposed = false;
+  onFleet?: (snap: FleetSnapshot) => void;
+
+  constructor(private api: HerdrApi) {}
+
+  // 徽标、空间和事件流共用一次读取。读取中的变更合并为一次追读，定时对账不排队。
+  poll = () => {
+    if (!this.inflight && !document.hidden) void this.refresh();
+  };
+
+  refresh = (force = false): Promise<void> => {
+    if (this.disposed) return Promise.resolve();
+    if (this.inflight) {
+      this.queued = force || this.queued === "force" ? "force" : "normal";
+      return this.inflight;
+    }
+    this.inflight = this.read(force).finally(() => { this.inflight = null; });
+    return this.inflight;
+  };
+
+  dispose() {
+    this.disposed = true;
+    this.listeners.clear();
+  }
+
+  private async read(force: boolean) {
+    do {
+      this.queued = null;
+      try {
+        const snap = await this.api.fleet(force);
+        if (this.disposed || document.hidden) return;
+        this.publish({
+          alert: snap.blocked_count > 0,
+          live: snap.working_count > 0,
+          summary: snap.blocked_count > 0 ? `${snap.blocked_count} 待确认`
+            : snap.working_count > 0 ? `${snap.working_count} 运行中` : undefined,
+        });
+        this.onFleet?.(snap);
+      } catch {
+        // 离线时维持现有视图，由下次事件/刷新恢复。
+      }
+      force = this.queued === "force";
+    } while (this.queued && !this.disposed && !document.hidden);
+  }
+
   publish(next: SpaceStatus) {
     if (
       next.alert === this.current.alert &&
@@ -277,8 +324,6 @@ function HerdrSpaceApp({
     [spaces],
   );
   const isSpaceActive = useSyncExternalStore(subscribeSpaces, getIsSpaceActive, () => true);
-  const isSpaceActiveRef = useRef(isSpaceActive);
-  isSpaceActiveRef.current = isSpaceActive;
 
   const activeMeta = useMemo(() => {
     if (!active || !fleet) return null;
@@ -339,46 +384,34 @@ function HerdrSpaceApp({
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  const loadFleet = useCallback(
-    async (refresh = false) => {
-      try {
-        const snap = await api.fleet(refresh);
-        statusBus.publish({
-          alert: snap.blocked_count > 0,
-          live: snap.working_count > 0,
-          summary:
-            snap.blocked_count > 0
-              ? `${snap.blocked_count} 待确认`
-              : snap.working_count > 0
-                ? `${snap.working_count} 运行中`
-                : undefined,
-        });
-        const sig = fleetSignature(snap);
-        if (sig !== fleetSigRef.current) {
-          fleetSigRef.current = sig;
-          setFleet(snap);
-        }
-        setSelection((prev) => {
-          const m = snap.machines.find((x) => x.id === prev.machineId) ?? snap.machines[0];
-          if (!m) return prev;
-          const p = m.projects.find((x) => x.workspace_id === prev.workspaceId) ?? m.projects[0];
-          const nextWorkspaceId = p?.workspace_id ?? "";
-          const nextCwd = p?.cwd ?? prev.cwd;
-          if (prev.machineId === m.id && prev.workspaceId === nextWorkspaceId && prev.cwd === nextCwd) {
-            return prev;
-          }
-          return {
-            ...selectMachine(prev, m.id),
-            workspaceId: nextWorkspaceId,
-            cwd: nextCwd,
-          };
-        });
-      } catch {
-        // 离线时维持现有视图，由下次事件/刷新恢复
+  const loadFleet = statusBus.refresh;
+  useEffect(() => {
+    if (!isSpaceActive) return;
+    statusBus.onFleet = (snap) => {
+      const sig = fleetSignature(snap);
+      if (sig !== fleetSigRef.current) {
+        fleetSigRef.current = sig;
+        setFleet(snap);
       }
-    },
-    [api, statusBus],
-  );
+      setSelection((prev) => {
+        const m = snap.machines.find((x) => x.id === prev.machineId) ?? snap.machines[0];
+        if (!m) return prev;
+        const p = m.projects.find((x) => x.workspace_id === prev.workspaceId) ?? m.projects[0];
+        const nextWorkspaceId = p?.workspace_id ?? "";
+        const nextCwd = p?.cwd ?? prev.cwd;
+        if (prev.machineId === m.id && prev.workspaceId === nextWorkspaceId && prev.cwd === nextCwd) {
+          return prev;
+        }
+        return {
+          ...selectMachine(prev, m.id),
+          workspaceId: nextWorkspaceId,
+          cwd: nextCwd,
+        };
+      });
+    };
+    if (!document.hidden) void loadFleet(!fleetSigRef.current);
+    return () => { statusBus.onFleet = undefined; };
+  }, [isSpaceActive, loadFleet, statusBus]);
 
   // 为在线机器上的 Git 项目静默探测 PR / CI 状态徽标（后端 60s 缓存）。
   useEffect(() => {
@@ -615,12 +648,9 @@ function HerdrSpaceApp({
     }
   }, [api, applyChatDelta, hasOlder, loadingOlder]);
 
+  // 全局 Fleet 事件 WebSocket（180ms 合并防抖，切离空间时关闭）。
   useEffect(() => {
-    void loadFleet(true);
-  }, [loadFleet]);
-
-  // 全局 Fleet 事件 WebSocket（180ms 合并防抖，切离空间时静默跳过避免后台空转）。
-  useEffect(() => {
+    if (!isSpaceActive) return;
     let closed = false;
     let ws: WebSocket | null = null;
     let timer = 0;
@@ -629,7 +659,7 @@ function HerdrSpaceApp({
       if (fleetDebounce) return;
       fleetDebounce = window.setTimeout(() => {
         fleetDebounce = 0;
-        if (closed || !isSpaceActiveRef.current) return;
+        if (closed || document.hidden) return;
         void loadFleet(false);
       }, 180);
     };
@@ -644,7 +674,7 @@ function HerdrSpaceApp({
           } catch {
             return;
           }
-          if (!isSpaceActiveRef.current) return;
+          if (closed || document.hidden) return;
           scheduleFleet();
           if (activeRef.current && !paneClosedRef.current && !wsConnectedRef.current) {
             void pollChat(activeRef.current, false);
@@ -664,17 +694,7 @@ function HerdrSpaceApp({
       window.clearTimeout(fleetDebounce);
       ws?.close();
     };
-  }, [api, loadFleet, pollChat]);
-
-  // 切回 Herdr 空间时静默刷新一次 fleet 快照，补齐隐藏期间的状态变化。
-  const wasActiveRef = useRef(isSpaceActive);
-  useEffect(() => {
-    const prev = wasActiveRef.current;
-    wasActiveRef.current = isSpaceActive;
-    if (!prev && isSpaceActive) {
-      void loadFleet(false);
-    }
-  }, [isSpaceActive, loadFleet]);
+  }, [api, isSpaceActive, loadFleet, pollChat]);
 
   const activeSessionKey = active ? `${active.machineId}/${active.paneId}` : "";
   const workbenchLayout = useMemo<WorkbenchLayout>(() => {
@@ -753,7 +773,7 @@ function HerdrSpaceApp({
     });
 
     const fallbackInterval = window.setInterval(() => {
-      if (!wsConnectedRef.current && !paneClosedRef.current) {
+      if (!document.hidden && !wsConnectedRef.current && !paneClosedRef.current) {
         void pollChat(active, false);
       }
     }, 3500);
@@ -1812,29 +1832,18 @@ function HerdrSpaceApp({
 
 export function activate(ctx: WebHostContextV1): WebUiDisposer {
   const api = new HerdrApi(ctx);
-  const statusBus = new StatusBus();
+  const statusBus = new StatusBus(api);
 
+  // 空间打开时由 WS 驱动；未打开时也为侧栏徽标保留低频对账。
   let statusTimer = 0;
-  const pollStatus = async () => {
-    if (typeof document !== "undefined" && document.hidden) return;
-    try {
-      const snap = await api.fleet(false);
-      statusBus.publish({
-        alert: snap.blocked_count > 0,
-        live: snap.working_count > 0,
-        summary:
-          snap.blocked_count > 0
-            ? `${snap.blocked_count} 待确认`
-            : snap.working_count > 0
-              ? `${snap.working_count} 运行中`
-              : undefined,
-      });
-    } catch {
-      // 忽略静默轮询失败
-    }
+  const onVisibility = () => {
+    window.clearInterval(statusTimer);
+    if (document.hidden) return;
+    statusBus.poll();
+    statusTimer = window.setInterval(statusBus.poll, 60_000);
   };
-  void pollStatus();
-  statusTimer = window.setInterval(() => void pollStatus(), 10_000);
+  document.addEventListener("visibilitychange", onVisibility);
+  onVisibility();
 
   const disposePage = ctx.ui.inject("shell.pages.v1", (mount) =>
     mount.register({
@@ -1870,8 +1879,10 @@ export function activate(ctx: WebHostContextV1): WebUiDisposer {
   );
 
   return () => {
+    document.removeEventListener("visibilitychange", onVisibility);
     window.clearInterval(statusTimer);
     disposePage();
+    statusBus.dispose();
     api.dispose();
   };
 }

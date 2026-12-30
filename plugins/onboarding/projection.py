@@ -1,13 +1,14 @@
 """步骤随贡献者 Effect 存在，顺序由真实功能 Fiber 计算。"""
 from __future__ import annotations
 
+import asyncio
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from typing import Any, cast
 
 from agent.plugin_composition import CompositionError, Context, Effect, FiberState
 from agent.plugin_composition.runtime_catalog import RUNTIME_CATALOG
-from plugins.onboarding.contract import Ability, Step
+from plugins.onboarding.contract import Ability, Onboarding, Step
 
 
 @dataclass(frozen=True)
@@ -51,7 +52,7 @@ class Registry:
         return await ctx.effect(start, label=f"onboarding:{step.key}")
 
     async def catalog(self) -> dict[str, object]:
-        """只返回目录；单项状态由独立请求读取，故障不会吞掉其他项。"""
+        """只返回目录；状态由调用方按需读取。"""
         async with self.ctx.runtime_scope():
             graph = self.ctx.require(RUNTIME_CATALOG)(self.ctx)
         items = cast(list[dict[str, Any]], graph["plugins"])
@@ -84,7 +85,7 @@ class Registry:
             visiting.remove(owner)
             levels[owner] = result
             return result
-        rows = []
+        rows: list[dict[str, Any]] = []
         for key, registration in tuple(self.steps.items()):
             if registration.context.fiber.state is not FiberState.ACTIVE:
                 continue
@@ -135,3 +136,22 @@ class Registry:
             except CompositionError as error:
                 raise KeyError(key) from error
             return await registration.step.status()
+
+
+async def snapshot(registry: Onboarding) -> dict[str, object]:
+    """只探测目录中可见的步骤；换代或单步故障不影响其余项。"""
+    catalog = await registry.catalog()
+    steps = cast(list[dict[str, Any]], catalog["steps"])
+    limit = asyncio.Semaphore(3)
+
+    async def read(key: str) -> tuple[str, dict[str, object]]:
+        async with limit:
+            try:
+                return key, await registry.status(key)
+            except KeyError:
+                return key, {"fault": "此配置项已移除，请刷新目录"}
+            except Exception:
+                return key, {"fault": "暂时无法读取配置状态，请重试"}
+
+    entries = await asyncio.gather(*(read(step["id"]) for step in steps))
+    return {"catalog": catalog, "statuses": dict(entries)}

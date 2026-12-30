@@ -5,7 +5,22 @@ const escapeHtml = (value) => String(value ?? "").replace(/[&<>"']/g, (character
   "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
 })[character]);
 
-/** 聚合事实在服务端确认闭合前仍可变化，不进入页面结果缓存。 */
+// legacy_pending 页也可能 pending=false，不能交给宿主按单页缓存。
+// 只保留本模块最近 64 份已闭合、已合并的视图，热更后随模块释放。
+const closedViews = new Map();
+
+// 一屏可能同时出现多条短消息。给聊天主请求留出带宽，排队期间可随时移除离屏行。
+const waiting = new Set();
+let reading = 0;
+function drain() {
+  while (reading < 2 && waiting.size) {
+    const read = waiting.values().next().value;
+    waiting.delete(read);
+    reading++;
+    void read().finally(() => { reading--; drain(); });
+  }
+}
+
 async function readRecall(context, isActive) {
   const query = async (messageId, offset) => {
     while (true) {
@@ -24,7 +39,7 @@ async function readRecall(context, isActive) {
   while (offset != null) {
     const page = await query(result.input_message_id, offset);
     items.push(...page.items);
-    pending = page.pending;
+    pending ||= page.pending;
     offset = page.next_offset;
   }
   return { ...result, items, pending };
@@ -148,9 +163,12 @@ function attachPanel(anchor, getView) {
 /** 已接纳 Input 持有一行「N 段回想」；事实失效只刷新内容，不重新挂载。 */
 export function mountRecall(host, context) {
   if (typeof context.onInvalidate !== "function") throw new Error("聊天页面不支持召回刷新，请刷新页面后重试");
+  const key = JSON.stringify([context.sessionId, context.messageId, context.block?.source ?? ""]);
   let active = true;
+  let visible = typeof IntersectionObserver === "undefined";
+  let observer;
   let loading = false;
-  let dirty = false;
+  let dirty = true;
   let rendered = null;
   let unsubscribe;
   let view = null;
@@ -181,22 +199,28 @@ export function mountRecall(host, context) {
     badge.innerHTML = markup;
   };
 
-  const load = async () => {
+  function schedule() {
     if (!active) return;
-    if (loading) { dirty = true; return; }
+    dirty = true;
+    if (!visible || loading) return;
+    if (closedViews.has(key)) void load();
+    else { waiting.add(load); drain(); }
+  }
+
+  async function load() {
     loading = true;
     dirty = false;
     let settled = false;
     // 2. 读取期间不写占位：回想是回答的旁注，等的是查询而不是召回本身；
     //    打开历史会话时逐轮闪「回想中…」只是噪声，结果到了再出现那一行。
     try {
-      const result = await readRecall(context, () => active);
+      const cached = closedViews.get(key);
+      const result = cached ? null : await readRecall(context, () => active);
       if (!active) return;
-      const next = recallView(result);
-      view = next;
+      view = cached ?? recallView(result);
       show(view);
       status.hidden = true;
-      settled = result.pending === false;
+      settled = !!cached || result.pending === false;
     } catch (error) {
       // 3. 失败只更新局部状态，重试沿同一查询入口走，不销毁已有的回想。
       if (active) {
@@ -204,21 +228,43 @@ export function mountRecall(host, context) {
         retry.type = "button";
         const stale = error.code === "plugin_ui_stale_revision" || error.code === "plugin_ui_unavailable";
         retry.textContent = stale ? "刷新页面" : "重试";
-        retry.addEventListener("click", () => { if (stale) window.location.reload(); else void load(); });
+        retry.addEventListener("click", () => { if (stale) window.location.reload(); else schedule(); });
         status.replaceChildren(document.createTextNode(`情景记忆展示暂不可用：${error.message} `), retry);
         status.hidden = false;
       }
     } finally {
       loading = false;
       // 读取期间收到的提交不能丢失，即使这份旧快照已经声称闭合。
-      if (active && dirty) void load();
-      else if (active && settled) { unsubscribe?.(); unsubscribe = undefined; }
+      if (active && dirty) {
+        closedViews.delete(key);
+        schedule();
+      } else if (active && settled) {
+        closedViews.delete(key);
+        closedViews.set(key, view);
+        if (closedViews.size > 64) closedViews.delete(closedViews.keys().next().value);
+        observer?.disconnect();
+        unsubscribe?.();
+        unsubscribe = undefined;
+      }
     }
-  };
-  unsubscribe = context.onInvalidate(() => { void load(); });
-  void load();
+  }
+  unsubscribe = context.onInvalidate(() => {
+    closedViews.delete(key);
+    schedule();
+  });
+  if (visible) schedule();
+  else {
+    observer = new IntersectionObserver((entries) => {
+      visible = entries.at(-1).isIntersecting;
+      if (!visible) waiting.delete(load);
+      else if (dirty) schedule();
+    }, { rootMargin: "160px 0px" });
+    observer.observe(host);
+  }
   return () => {
     active = false;
+    waiting.delete(load);
+    observer?.disconnect();
     unsubscribe?.();
     if (openPanel?.anchor === content.querySelector(".akasha-recall-badge")) closePanel();
   };

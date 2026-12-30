@@ -1,6 +1,7 @@
 from fastapi import FastAPI, HTTPException
 from agent.plugin_composition import DashboardContext
 from plugins.onboarding.contract import ONBOARDING
+from .projection import snapshot
 
 inject = (ONBOARDING,)
 
@@ -9,6 +10,10 @@ def register(app: FastAPI, context: DashboardContext) -> None:
     @app.get("/api/dashboard/onboarding/catalog")
     async def catalog():
         return await context.require(ONBOARDING).catalog()
+
+    @app.get("/api/dashboard/onboarding/status")
+    async def statuses():
+        return await snapshot(context.require(ONBOARDING))
 
     @app.get("/api/dashboard/onboarding/status/{key:path}")
     async def status(key: str):

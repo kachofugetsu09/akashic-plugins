@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import { Notice, render, type PluginUiContext, type PluginUiDefinition } from "@akashic/chat-ui-v1";
 
-const POLL_INTERVAL_MS = 5000;
+const POLL_INTERVAL_MS = 60_000;
+const RETRY_INTERVAL_MS = 5_000;
 // 单次查询由宿主限时；15 秒宽限保证一次偶发失败不报警，持续失败约 15 秒后才提示未知。
 const UNCONFIRMED_GRACE_MS = 15_000;
 const UNCONFIRMED_NOTICE = "暂时无法确认宿主执行状态，正在重新检查。";
@@ -18,13 +19,15 @@ function HostBridgeNotice({ context }: { context: PluginUiContext<"chat.notice">
     // 计时链因隐藏而停下的时刻；隐藏超过宽限期，回来时失败重新起算。
     let pausedAt: number | null = null;
     async function refresh() {
-      // 页面隐藏时不轮询；回到可见时立刻核对一次再恢复计时。
-      if (document.visibilityState === "hidden") { pausedAt ??= Date.now(); return; }
+      if (!active || inflight || document.hidden) return;
+      clearTimeout(timer);
+      let delay = RETRY_INTERVAL_MS;
       const startedAt = Date.now();
       inflight = true;
       try {
         const next = noticeFor(await context.query("bridge.state", {}, { cache: "none" }));
         if (active) setNotice(next);
+        if (!next) delay = POLL_INTERVAL_MS;
         failingSince = null;
       } catch {
         if (!active) return;
@@ -34,19 +37,27 @@ function HostBridgeNotice({ context }: { context: PluginUiContext<"chat.notice">
       } finally {
         inflight = false;
       }
-      if (active) timer = setTimeout(refresh, POLL_INTERVAL_MS);
+      if (active && !document.hidden) timer = setTimeout(refresh, delay);
     }
-    function onShown() {
-      // 只补停掉的计时链；在途或仍在计时的链会自己排下一次。
-      if (!active || inflight || pausedAt === null || document.visibilityState === "hidden") return;
-      if (Date.now() - pausedAt >= UNCONFIRMED_GRACE_MS) failingSince = null;
+    function onVisibility() {
+      if (document.hidden) {
+        clearTimeout(timer);
+        pausedAt ??= Date.now();
+        return;
+      }
+      if (pausedAt !== null && Date.now() - pausedAt >= UNCONFIRMED_GRACE_MS) failingSince = null;
       pausedAt = null;
-      clearTimeout(timer);
       void refresh();
     }
-    const stopShown = context.onShown(onShown);
-    void refresh();
-    return () => { active = false; clearTimeout(timer); stopShown(); };
+    document.addEventListener("visibilitychange", onVisibility);
+    const stopShown = context.onShown(onVisibility);
+    onVisibility();
+    return () => {
+      active = false;
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+      stopShown();
+    };
   }, [context]);
   return notice ? <Notice>{notice}</Notice> : null;
 }
