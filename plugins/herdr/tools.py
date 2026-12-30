@@ -424,7 +424,8 @@ class HerdrTool:
         for cfg, snap, pstats in zip(cfgs, snaps, stats_list, strict=True):
             m_row: dict[str, Any] = {k: snap.get(k) for k in ("id", "label", "transport", "online", "error")}
             proc_panes = pstats.get("panes") if isinstance(pstats.get("panes"), dict) else {}
-            mem_info = pstats.get("memory") if isinstance(pstats.get("memory"), dict) else {}
+            memory = pstats.get("memory")
+            mem_info = memory if isinstance(memory, dict) else {}
 
             by_status: dict[str, int] = {}
             total_panes = 0
