@@ -119,6 +119,32 @@ function fixture() {
     assert.equal(rows.at(-1).reason, "no_progress");
     trace.reset();
   }
+  for (const phase of ["retry-clear", "retry-shorten", "no-preview"]) {
+    trace.submitted("s", { submit: window.performance.now(), op_id: phase });
+    if (phase === "no-preview") {
+      advance(29000);
+      trace.output("s", "tool-only", "continue");
+    } else {
+      preview("retry", "long draft", "", 10);
+      advance(14000);
+      preview("retry", phase === "retry-clear" ? "" : "a", "", 0);
+    }
+    const wait = phase === "retry-shorten" ? 15000 : 30000;
+    advance(wait - 1);
+    tick(500);
+    assert.equal(rows.some((r) => r.op_id === phase), false);
+    if (phase !== "no-preview") {
+      preview("retry", "ab", "", 1);
+      advance(14999);
+      tick(500);
+      assert.equal(rows.some((r) => r.op_id === phase), false);
+    }
+    advance(1);
+    tick(500);
+    assert.equal(rows.at(-1).op_id, phase);
+    assert.equal(rows.at(-1).reason, "no_progress");
+    trace.reset();
+  }
   assert.equal(trace.snapshot().length, 0);
 }
 
@@ -169,8 +195,16 @@ function fixture() {
   await header;
   sdk.prioritizeHistory(true);
   const delayed = query("message.meta", async () => { started.push("timeout"); return {}; });
+  advance(1500);
   tick(1500);
   await delayed;
+  assert.equal(rows.length, 2);
+  const unlock = sdk.prioritizeHistory(true);
+  const slow = query("message.meta", async () => { advance(1100); return {}; });
+  advance(1400);
+  unlock();
+  await slow;
+  assert.deepEqual(rows.at(-1), ["query", 1100, "received"]);
   assert.deepEqual(started, ["interactive", "header", "timeout"]);
 }
 

@@ -123,9 +123,11 @@ export class WebTurnTraceRegistry {
     const entry = this.bind(session_id, preview.message_id, handle);
     const chars = preview.thinking.length + preview.text.length;
     const deltas = preview.output_deltas ?? 0;
-    if (chars <= entry.chars && deltas <= entry.deltas) return;
-    entry.chars = Math.max(entry.chars, chars);
-    entry.deltas = Math.max(entry.deltas, deltas);
+    if (chars === entry.chars && deltas === entry.deltas) return;
+    // 同一消息重试会清空或缩短草稿，后续增长只与当前尝试比较。
+    if (chars < entry.chars || deltas < entry.deltas) entry.waitingSince = undefined;
+    entry.chars = chars;
+    entry.deltas = deltas;
     const now = performance.now();
     if (entry.lastRx !== undefined) entry.gap = Math.max(entry.gap, now - entry.lastRx);
     entry.lastRx = entry.progress = now;
@@ -136,13 +138,11 @@ export class WebTurnTraceRegistry {
 
   output(sessionId: string, id: string, finish: string) {
     if (finish === "continue") {
+      // 没有流式草稿的工具调用同样推进回合，下一段重新等待首字。
+      const entry = this.bind(sessionId, id);
       this.pace(id, 0, false);
-      // 工具往返结束当前草稿，下一段重新等待首字。
-      const entry = this.messages.get(id);
-      if (entry) {
-        entry.progress = performance.now();
-        entry.chars = 0;
-      }
+      entry.progress = performance.now();
+      entry.chars = entry.deltas = 0;
       return;
     }
     this.received(this.bind(sessionId, id), "terminal");

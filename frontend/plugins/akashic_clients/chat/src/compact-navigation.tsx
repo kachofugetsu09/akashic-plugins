@@ -138,10 +138,11 @@ export const CompactNavigation = memo(function CompactNavigation(props: DesktopS
         onOpenAutoFocus={(event) => {
           event.preventDefault();
           const dialog = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
-          if (!dialog || !keyboardFocus.current) return;
+          if (!dialog) return;
           afterLayout(dialog, () => {
             if (dialog.inert || dialog.contains(document.activeElement)) return;
-            (dialog.querySelector<HTMLElement>(".chat-sidebar__new") ?? dialog).focus({ preventScroll: true });
+            const target = keyboardFocus.current ? dialog.querySelector<HTMLElement>(".chat-sidebar__new") : dialog;
+            (target ?? dialog).focus({ preventScroll: true });
           });
         }}
         onKeyDownCapture={() => { keyboardFocus.current = true; }}

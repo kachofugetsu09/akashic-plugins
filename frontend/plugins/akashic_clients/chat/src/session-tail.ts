@@ -22,7 +22,7 @@ export async function storedTail(sessionId: string): Promise<SessionTail | null>
   try {
     const page = chatHistoryPage(payload, "本机会话快照");
     if (page.items.some((row) => row.session_id !== sessionId)
-      || (page.items.at(-1)?.seq ?? -1) !== page.throughSeq) return null;
+      || (page.items.at(-1)?.seq ?? -1) > page.throughSeq) return null;
     return { ...page, historyCharacters: 0 };
   } catch { return null; }
 }

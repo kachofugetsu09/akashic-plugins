@@ -638,8 +638,10 @@ function isNarrowSurface(main: HTMLElement): boolean {
 export function NarrowReadingChrome({ sessionId }: { sessionId?: string } = {}) {
   const { scrollRef } = useStickToBottomContext();
 
+  const motion = useRef({ last: 0, touchedAt: -Infinity, direction: 0, touchY: 0 });
   // 切会话只复位阅读态，保留标题高度和观察器，避免清空再写入继承变量使整列样式失效。
   useLayoutEffect(() => {
+    motion.current = { last: 0, touchedAt: -Infinity, direction: 0, touchY: 0 };
     scrollRef.current?.closest(".chat-main")?.classList.remove("is-reading");
   }, [scrollRef, sessionId]);
 
@@ -664,27 +666,24 @@ export function NarrowReadingChrome({ sessionId }: { sessionId?: string } = {}) 
     if (heading && ro) ro.observe(heading, { box: "border-box" });
     else if (heading) syncHeadingHeight(heading.getBoundingClientRect().height);
 
-    let last = 0;
-    let touchedAt = Number.NEGATIVE_INFINITY;
-    let direction = 0;
-    let touchY = 0;
     // 在顶部补页时 scrollTop 会增加一整页，即使手势一直在向上翻。只认与手势同向的滚动。
     const intent = (delta: number) => {
       if (!delta) return;
-      direction = Math.sign(delta);
-      touchedAt = performance.now();
+      motion.current.direction = Math.sign(delta);
+      motion.current.touchedAt = performance.now();
     };
     const wheel = (event: WheelEvent) => intent(event.deltaY);
     const touch = (event: TouchEvent) => {
       if (event.touches.length !== 1) return;
       const y = event.touches[0].clientY;
-      if (event.type === "touchmove") intent(touchY - y);
-      touchY = y;
+      if (event.type === "touchmove") intent(motion.current.touchY - y);
+      motion.current.touchY = y;
     };
     const onScroll = () => {
       const top = scroller.scrollTop;
+      const { last, touchedAt, direction } = motion.current;
       const delta = top - last;
-      last = top;
+      motion.current.last = top;
       if (!isNarrowSurface(main) || top < 64) main.classList.remove("is-reading");
       else if (performance.now() - touchedAt <= 1200 && delta * direction > 8) {
         main.classList.toggle("is-reading", direction > 0);

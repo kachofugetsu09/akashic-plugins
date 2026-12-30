@@ -644,8 +644,8 @@ def create_chat_app(
         )
         return await _json_response(request, payload)
 
-    @app.get("/api/chat/sessions/{session_key:path}/messages/{message_id}")
-    async def get_message(session_key: str, message_id: str, request: Request) -> Response:
+    @app.get("/api/chat/sessions/{session_key:path}/message")
+    async def get_message(session_key: str, request: Request, message_id: str = Query(min_length=1)) -> Response:
         return await _json_response(request, await service.get_message(session_key, message_id))
 
     # 会话内查找：服务端按完整历史匹配正文，返回命中消息的位置与摘要，前端据此预览并跳转。

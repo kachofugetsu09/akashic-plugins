@@ -4,7 +4,7 @@ const MAX_BYTES = 16 * 1024 * 1024;
 const MAX_SESSIONS = 18;
 type RawPage = {
   version: number; through_seq: number; before_seq: number | null; has_more: boolean; deleted?: boolean;
-  items: { id: string; seq: number; actor: string; body: { kind: string } }[];
+  items: { id: string; seq: number; actor: string; body: { kind: string; truncated?: boolean } }[];
 };
 type Entry = { payload: RawPage; bytes: number; used: number };
 let database: Promise<IDBDatabase> | undefined;
@@ -22,6 +22,10 @@ function openDatabase() {
       db.onclose = () => { database = undefined; };
       resolve(db);
     };
+  }).catch((error: unknown) => {
+    // 拒绝的 Promise 不能留在缓存里，下一次切会话可重新打开。
+    database = undefined;
+    throw error;
   });
 }
 
@@ -75,7 +79,16 @@ export function readTailSnapshot(sessionId: string) {
 export function writeTailSnapshot(sessionId: string, payload?: unknown) {
   if (payload === undefined) return void update(sessionId, "touch");
   const next = payload as RawPage;
-  void update(sessionId, (page) => page && page.through_seq > next.through_seq ? page : next);
+  void update(sessionId, (page) => {
+    if (!page || page.through_seq < next.through_seq) return next;
+    if (page.through_seq > next.through_seq) return page;
+    const full = new Map(page.items.filter((row) => row.body.kind === "tool_result" && !row.body.truncated)
+      .map((row) => [row.id, row]));
+    return { ...next, items: next.items.map((row) => {
+      const saved = full.get(row.id);
+      return row.body.kind === "tool_result" && row.body.truncated && saved?.seq === row.seq ? saved : row;
+    }) };
+  });
 }
 
 export function appendTailSnapshot(sessionId: string, rows: unknown[], throughSeq: number, afterSeq = -1) {

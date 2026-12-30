@@ -39,10 +39,44 @@ def _encoded(value: object) -> bytes:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
+def _previewable_calls(rows: list[dict[str, object]]) -> set[tuple[object, int]]:
+    # 委派任务的折叠卡会读取完整回执（包括纯文本状态）。调用不在本页时也不能假定结果只在展开后使用。
+    calls: set[tuple[object, int]] = set()
+    for row in rows:
+        body = cast(dict[str, Any], row["body"])
+        if body["kind"] != "output":
+            continue
+        for index, part in enumerate(body["parts"]):
+            if part["kind"] != "tool_call" or "task_summary" in part:
+                continue
+            if part.get("owner") in {"herdr", "subagent", "jobs"} or part.get("name") in {
+                "herdr_spawn", "herdr_send", "herdr_follow", "spawn", "jobs",
+            }:
+                continue
+            calls.add((row["id"], index))
+    return calls
+
+
+def _preview_text(row: dict[str, object], body: dict[str, Any]) -> dict[str, object]:
+    # 图片句柄依赖原始 part 下标。只压缩纯文本，不覆盖展示插件投影的数据。
+    parts = body["parts"]
+    if not parts or any(
+        part["kind"] != "text" or not isinstance(part.get("value"), str)
+        or "display" in part or "rendered" in part for part in parts
+    ):
+        return row
+    original = len(_encoded(parts))
+    if original <= _TOOL_PARTS_BYTES:
+        return row
+    preview: dict[str, str] = {"kind": "text", "value": parts[0]["value"][:160] + "…"}
+    return {**row, "body": {**body, "truncated": True, "original_bytes": original, "parts": [preview]}}
+
+
 def _compact_rows(
     rows: list[dict[str, object]], *, target: int | None, forward: bool,
 ) -> list[dict[str, object]]:
     kept: list[dict[str, object]] = []
+    previewable = _previewable_calls(rows)
     size = boundary = 0
     for row in (rows if forward else reversed(rows)):
         body = cast(dict[str, Any], row["body"])
@@ -51,18 +85,10 @@ def _compact_rows(
             if target and len(kept) >= target:
                 break
             boundary = len(kept)
-        # 文件结果也可能作为未折叠的回复插图展示，保留其说明和引用。
-        if body["kind"] == "tool_result" and not any(
-            ref["kind"] == "file" for ref in cast(list[dict[str, object]], row["attachments"])
-        ):
-            parts = body["parts"]
-            original = len(_encoded(parts))
-            if original > _TOOL_PARTS_BYTES:
-                preview = next((part["value"][:160] for part in parts
-                                if part["kind"] == "text" and isinstance(part.get("value"), str)), "")
-                body = {**body, "truncated": True, "original_bytes": original,
-                        "parts": [{"kind": "text", "value": preview + "…"}]}
-                row = {**row, "body": body}
+        if body["kind"] == "tool_result" and not row["attachments"]:
+            ref = body["call_ref"]
+            if (ref["message_id"], ref["part_index"]) in previewable:
+                row = _preview_text(row, body)
         if target:
             size += len(_encoded(row)) + 1
             if size > _COMPACT_PAGE_BYTES and (boundary or len(kept) >= 8):
@@ -161,9 +187,11 @@ class ChatService:
                 raise ChatRequestError(422, str(error)) from error
         return {"version": 2, "items": items, "through_seq": page.through_seq,
                 "has_more": has_more, "deleted": deleted,
-                "before_seq": items[0]["seq"] if has_more else None}
+                "before_seq": items[0]["seq"] if has_more and items else None}
 
     async def get_message(self, session_key: str, message_id: str) -> dict[str, object]:
+        await self.ensure_listed(session_key)
+
         # get 只在获授会话内查找。按同一 seq 读一行以带齐附件、binding 和展示过滤。
         def read(reader: MessageReaderPort) -> MessagePagePort:
             message = reader.get(message_id)
@@ -209,7 +237,7 @@ class ChatService:
         async with self._open_catalog() as catalog:
             try:
                 attributes = await catalog.reader(session_key).read_async(lambda row: row.attributes)
-            except KeyError as error:
+            except (KeyError, ValueError) as error:
                 raise ChatRequestError(404, "会话不存在") from error
         if attributes.visibility != "listed":
             raise ChatRequestError(404, "会话不存在")

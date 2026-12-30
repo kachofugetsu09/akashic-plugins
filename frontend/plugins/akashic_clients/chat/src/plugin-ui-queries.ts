@@ -16,6 +16,7 @@ interface PendingQuery {
   sessionId?: string;
   messageId?: string;
   queuedAt: number;
+  sentAt?: number;
   resolve: (value: Record<string, unknown>) => void;
   reject: (error: Error) => void;
   ownerId: string;
@@ -111,6 +112,7 @@ export function enqueuePluginQuery(
       // 已挂载的槽位是用户正在看的内容，走交互通道；只有预取占后台名额。
       interactive: !prefetch,
       send: () => {
+        request.sentAt = performance.now();
         tracePluginQuery(requestId, request, "sent");
         request.timeout = window.setTimeout(() => {
           tracePluginQuery(requestId, request, "timeout");
@@ -240,7 +242,7 @@ export function createOwnerId(): string {
 
 /** 复用原生已有的结构日志入口，只记录请求身份和阶段耗时。 */
 function tracePluginQuery(requestId: string, request: PendingQuery, phase: string) {
-  const duration = Math.round(performance.now() - request.queuedAt);
+  const duration = Math.round(performance.now() - (request.sentAt ?? request.queuedAt));
   if ((phase === "received" && duration >= 1000) || phase === "failed" || phase === "timeout") {
     hostLink()?.telemetry?.track("query", {
       nested_plugin_id: request.pluginId, action: "plugin.query", slot: request.slot, method: request.method,

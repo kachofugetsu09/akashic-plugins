@@ -1212,7 +1212,13 @@ export function useDesktopChatController() {
     // 空白页只订阅目录，没有旧正文跟随；首次进入会话可以复用已有连接。
     // 连接健康时会话间切换也只换跟随：服务端收到新 session.follow 会先排空上一会话的订阅
     // （web_chat._follow_session），整链重连会把目录刷新、插件基线与活动订阅全部重取一遍。
-    const releaseQueries = prioritizeHistory(!tailCacheRef.current.has(sessionId));
+    const cached = tailCacheRef.current.get(sessionId);
+    const knownHead = sessionHeadsMapRef.current.get(sessionId);
+    // 内存与本机缓存只要未落后超过一页，切回时直接经 WebSocket 增量 followSession 补齐，
+    // 不再因 30s TTL 重拉整页 50 条 HTTP JSON，弱网下从 2 RTT + 全量下载降为 1 RTT 增量同步。
+    const cachedFollowable = cached !== undefined
+      && (knownHead === undefined || knownHead - cached.throughSeq <= 50);
+    const releaseQueries = prioritizeHistory(!cachedFollowable);
     const previous = activeSessionRef.current;
     if (previous) {
       if (socketRef.current?.readyState === WebSocket.OPEN) invalidatePluginUiSession(previous);
@@ -1225,12 +1231,6 @@ export function useDesktopChatController() {
     messagesRequestRef.current = null;
     olderMessagesRequestRef.current?.abort();
     olderMessagesRequestRef.current = null;
-    const cached = tailCacheRef.current.get(sessionId);
-    const knownHead = sessionHeadsMapRef.current.get(sessionId);
-    // 内存与本机缓存只要未落后超过一页，切回时直接经 WebSocket 增量 followSession 补齐，
-    // 不再因 30s TTL 重拉整页 50 条 HTTP JSON，弱网下从 2 RTT + 全量下载降为 1 RTT 增量同步。
-    const cachedFollowable = cached !== undefined
-      && (knownHead === undefined || knownHead - cached.throughSeq <= 50);
     op?.mark(cached ? "cache_ready" : "cache_empty");
     const cachedReply = replyCacheRef.current.get(sessionId);
     const replyFresh = cachedReply !== undefined && Date.now() - cachedReply.savedAt < SESSION_TAIL_FRESH_MS * 2;
