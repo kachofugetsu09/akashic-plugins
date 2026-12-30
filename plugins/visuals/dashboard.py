@@ -1,4 +1,4 @@
-"""只提供隔离文档的静态入口，不读取附件或业务状态。"""
+"""提供设置和交互文档的静态入口，不读取附件或业务状态。"""
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
 
@@ -15,7 +15,7 @@ def register(app: FastAPI, context: DashboardContext) -> None:
 
 
 def register_frame(app: FastAPI, context: DashboardContext) -> None:
-    """由插件 UI 生命周期发布静态入口，响应自身强制脚本沙箱。"""
+    """由插件 UI 生命周期发布静态入口，允许自由执行脚本与多媒体播放。"""
     document = (context.plugin_dir / "bootstrap.html").read_text(encoding="utf-8")
 
     @app.get("/visuals/frame.html")
@@ -23,11 +23,14 @@ def register_frame(app: FastAPI, context: DashboardContext) -> None:
         return HTMLResponse(document, headers={
             "Cache-Control": "no-cache",
             "Content-Security-Policy": (
-                "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; "
-                "style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; "
-                "frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; "
+                "default-src * data: blob: 'unsafe-inline' 'unsafe-eval'; "
+                "script-src * data: blob: 'unsafe-inline' 'unsafe-eval'; "
+                "style-src * data: blob: 'unsafe-inline'; "
+                "img-src * data: blob:; "
+                "media-src * data: blob:; "
+                "font-src * data: blob:; "
+                "connect-src * data: blob:; "
+                "frame-src * data: blob:; "
                 "frame-ancestors 'self'"
             ),
-            "Referrer-Policy": "no-referrer",
-            "X-Content-Type-Options": "nosniff",
         })

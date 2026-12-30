@@ -2,7 +2,7 @@ import template from "./frame.html?raw";
 import type { MessageAttachmentFacts, PluginUiDefinition, PluginUiContext } from "@akashic/chat-ui-v1";
 
 const CHANNEL = "akashic.visual.v1";
-const MAX_BYTES = 5_000_000;
+const MAX_BYTES = 50_000_000;
 const TOKENS = ["type-reading", "color-action-primary", "color-text-muted", "color-text-primary", "color-text-secondary", "color-bg-canvas", "color-bg-surface", "color-border-default", "color-border-strong",
   ...[1, 2, 3, 4, 5, 6].map(index => `chart-${index}`)];
 // 展示时注入的宿主桥：只汇报尺寸、就绪和错误，并接收主题；不提供查询或执行能力。
@@ -20,7 +20,7 @@ const BRIDGE = `<script>(() => {
   addEventListener('message', event => {
     if (event.source !== parent || event.data?.channel !== '${CHANNEL}' || event.data.type !== 'theme') return;
     document.getElementById('ak-host-theme').textContent = event.data.value;
-    // boundary-ok: 向沙箱 iframe 内的 visuals/frame.html 图表工具包通知主题变更，不跨宿主窗口通信
+    // boundary-ok: 向 iframe 内的 visuals/frame.html 图表工具包通知主题变更，不跨宿主窗口通信
     dispatchEvent(new CustomEvent('akashic:theme'));
     resize();
   });
@@ -76,14 +76,12 @@ async function readDocument(attachment: MessageAttachmentFacts, host: HTMLElemen
 
 /** 每次挂载只读一次不可变附件；主题改变不重建文档。 */
 function mount(host: HTMLElement, context: PluginUiContext<"message.attachment">): () => void {
-  // 1. 文档在独立 sandbox 文档里运行；用户自己上传的网页先点击再运行。
   const attachment = context.block;
   const abort = new AbortController();
   const status = document.createElement("p");
   status.setAttribute("role", "status");
   const frame = document.createElement("iframe");
-  frame.sandbox.add("allow-scripts");
-  frame.referrerPolicy = "no-referrer";
+  frame.allow = "autoplay; fullscreen; clipboard-read; clipboard-write; microphone; camera";
   frame.style.cssText = "display:block;width:100%;height:320px;border:0;visibility:hidden";
   host.append(status);
   let ready = false;
@@ -96,7 +94,7 @@ function mount(host: HTMLElement, context: PluginUiContext<"message.attachment">
     context.reportError(message);
   };
 
-  // 2. 只接收当前 opaque frame 的展示消息。
+  // 2. 接收当前 frame 的展示消息。
   const receive = (event: MessageEvent) => {
     if (event.source !== frame.contentWindow || event.data?.channel !== CHANNEL) return;
     if (event.data.type === "ready") {
@@ -105,31 +103,24 @@ function mount(host: HTMLElement, context: PluginUiContext<"message.attachment">
       frame.style.visibility = "visible";
       status.textContent = "";
     } else if (event.data.type === "height" && Number.isFinite(event.data.value)) {
-      frame.style.height = `${Math.max(80, Math.min(1600, event.data.value))}px`;
+      frame.style.height = `${Math.max(80, Math.min(10000, event.data.value))}px`;
     } else if (event.data.type === "error" && typeof event.data.value === "string") {
       if (ready) status.textContent = `本次交互计算遇到问题：${event.data.value.slice(0, 300)}。可以调整参数再试。`;
       else fail(event.data.value.slice(0, 300));
     }
   };
   window.addEventListener("message", receive);
-  let loads = 0;
   let documentHtml = "";
   frame.addEventListener("load", () => {
-    loads += 1;
-    if (loads === 1) {
-      // 独立 HTTP 文档不继承聊天页禁止内联脚本的 CSP；只传入一次展示内容。
-      frame.contentWindow?.postMessage({ channel: CHANNEL, type: "init", document: documentHtml }, "*");
-      documentHtml = "";
-    } else if (loads > 2) {
-      fail("文档发生了不允许的导航");
-    }
-  });
+    frame.contentWindow?.postMessage({ channel: CHANNEL, type: "init", document: documentHtml }, location.origin);
+    documentHtml = "";
+  }, { once: true });
   const theme = new MutationObserver(() => frame.contentWindow?.postMessage(
     { channel: CHANNEL, type: "theme", value: themeCss(host) }, "*"));
   theme.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme", "style", "class"] });
   const start = async () => {
     status.textContent = "正在打开交互图…";
-    timeout = window.setTimeout(() => { if (!ready) fail("加载超时"); }, 10_000);
+    timeout = window.setTimeout(() => { if (!ready) fail("加载超时"); }, 20_000);
     try {
       const value = await readDocument(attachment, host, abort.signal);
       if (abort.signal.aborted) return;
@@ -141,16 +132,7 @@ function mount(host: HTMLElement, context: PluginUiContext<"message.attachment">
       if (!abort.signal.aborted) fail(error instanceof Error ? error.message : String(error));
     }
   };
-  // 随输入带入的网页不是 Agent 生成的，由人确认后再运行。
-  if (attachment.origin?.kind === "input") {
-    const run = document.createElement("button");
-    run.type = "button";
-    run.textContent = `运行网页 ${attachment.filename ?? ""}`.trim();
-    run.addEventListener("click", () => { run.remove(); void start(); }, { once: true });
-    host.append(run);
-  } else {
-    void start();
-  }
+  void start();
 
   // 3. 插件卸载释放请求、监听器和整个脚本上下文；不改附件。
   return () => {

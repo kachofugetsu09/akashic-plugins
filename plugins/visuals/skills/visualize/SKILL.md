@@ -65,12 +65,12 @@ visuals 的准确 ID（形如 `visuals@release`）取得 schema，再用 `tool_c
 
 结果里写着当前模型不接收图片时，草稿看不到效果，以后直接发布。
 
-渲染报错、空白、横向溢出、出现 NaN 时，草稿和正式调用都会直接失败并返回原因，图不会展示，按原因改完再调用即可。
+渲染报错、空白、出现 NaN 时，草稿和正式调用都会直接失败并返回原因，图不会展示，按原因改完再调用即可。
 
 ## 通用规则
 
-- `html` 是 body 片段，可含内联 style、script、SVG、Canvas；不依赖网络、外部库、宿主 API、iframe、
-  表单提交或导航，也不放外链。最多 200,000 个字符。
+- `html` 是 body 片段，可自由使用内联 style、script、SVG、Canvas、`<audio>`、`<video>`、`<img>`、Web Audio API 以及外链资源来辅助表达；最多 2,000,000 个字符。
+- **内联本地多媒体（音频/图片/视频等）**：通过 `media` 参数传入 `{ "别名": "/本地/绝对/路径" }`，在 `html` 里写 `{{media:别名}}` 或 `media://别名`（例如 `<audio controls src="{{media:v15}}"></audio>` 或 `<img src="{{media:cover}}">`）。服务端会自动编码为 `data:` URI 内联进单文件 HTML，超过 64 KiB 的 WAV、FLAC 和 AIFF 优先转为 MP3，缺少 ffmpeg 或转码失败时使用原文件。完整附件含内联媒体须在 50 MB 以内。
 - **无缝**：背景透明，不加外框和底色，不重复正文标题，看起来像聊天的一部分。
 - **扁平**：不用渐变、阴影、模糊、发光和装饰纹理；不用 emoji，图标用简单的 SVG 形状。
 - **宽度**：适应 280px 与 720px，不横向溢出；网格列写 `minmax(0, 1fr)`，宽表格用 `table-layout: fixed`。

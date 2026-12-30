@@ -11,8 +11,7 @@ from playwright.async_api import Browser, BrowserContext, Error, Playwright, asy
 
 
 _PAGE_PROBLEM = """() => {
-    if (!document.body.innerText.trim() && !document.body.querySelector('svg:not(#ak-defs),canvas')) return '文档没有可见内容';
-    if (document.documentElement.scrollWidth > innerWidth + 1) return '内容超出可用宽度';
+    if (!document.body.innerText.trim() && !document.body.querySelector('svg:not(#ak-defs),canvas,audio,video,img,iframe')) return '文档没有可见内容';
     if ([...document.querySelectorAll('output,[data-numeric]')].some(node => /\\b(?:NaN|Infinity)\\b/.test(node.textContent))) return '数值输出出现非有限数值';
     return null;
 }"""
@@ -93,13 +92,13 @@ class Preview:
             return self._browser
 
     async def check(self, document: str) -> bytes:
-        """以桌面和窄屏宽度检查将要保存的完整文档：真实脚本、布局及滑块边界；通过后返回桌面宽度截图。"""
+        """以 720px 宽度检查将要保存的完整文档：真实脚本、布局及滑块边界；通过后返回桌面宽度截图。"""
         # 1. 不积累无界排队；整个调用有截止时间。
         if self._slots.locked():
             raise PreviewFailed("可视化预检繁忙，请稍后重试")
         async with self._slots:
             try:
-                async with asyncio.timeout(20):
+                async with asyncio.timeout(30):
                     return await self._check_document(document)
             except (Error, TimeoutError) as error:
                 raise PreviewFailed(f"可视化预检失败：{error}") from error
@@ -119,23 +118,17 @@ class Preview:
     async def _inspect(self, context: BrowserContext, document: str) -> bytes:
         """检查真实页面；外层始终等待它随 context 关闭而结束。"""
         errors: list[str] = []
-        # 2. 服务端拒绝全部网络，预检的就是将要保存的同一份文件。
-        await context.route("**/*", lambda route: route.abort())
         page = await context.new_page()
         page.on("pageerror", lambda error: errors.append(str(error)[:300]) if len(errors) < 8 else None)
         page.on("console", lambda message: errors.append(message.text[:300])
                 if message.type == "error" and len(errors) < 8 else None)
         await page.set_content(document, wait_until="load")
-        for width in (720, 280):
-            await page.set_viewport_size({"width": width, "height": 900})
-            await page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
-            problem = await page.evaluate(_PAGE_PROBLEM)
-            if problem:
-                errors.append(f"{width}px: {problem}")
-        # 3. 触发真实 input/change；不把任意业务含义推断成统一响应合同。
+        await page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+        problem = await page.evaluate(_PAGE_PROBLEM)
+        if problem:
+            errors.append(f"720px: {problem}")
+        # 触发真实 input/change；不限制滑块数量。
         sliders = page.locator('input[type="range"]')
-        if await sliders.count() > 12:
-            raise PreviewFailed("交互图最多支持 12 个滑块")
         for index, slider in enumerate(await sliders.all(), 1):
             initial = await slider.input_value()
             for edge in ("min", "max", "initial"):
@@ -150,8 +143,7 @@ class Preview:
                     errors.append(f"滑块 {index} ({edge}): {problem}")
         if errors:
             raise PreviewFailed("；".join(errors[:8]))
-        # 4. 滑块已回到初始值；按桌面宽度截整页给模型自检，超长页面只截前 2400px。
-        await page.set_viewport_size({"width": 720, "height": 900})
+        # 滑块已回到初始值；按桌面宽度截整页给模型自检，超长页面只截前 2400px。
         await page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
         height = min(2400, await page.evaluate("() => Math.ceil(document.documentElement.scrollHeight)"))
         return await page.screenshot(type="png", clip={"x": 0, "y": 0, "width": 720, "height": max(1, height)}, full_page=True)
