@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { copyText, render, type PluginUiContext, type PluginUiDefinition } from "@akashic/chat-ui-v1";
 import { ICONS, useValue, valueStore, type ValueStore } from "@akashic/plugin-kit/meta-store";
 import "./plugin-ui.css";
@@ -45,33 +45,49 @@ interface DirectoryView {
 function SessionDirectory({ context }: { context: PluginUiContext<"header.meta"> }) {
   const [current, setCurrent] = useState<CurrentDirectory | null>(null);
   const [error, setError] = useState("");
-  const [retry, setRetry] = useState(0);
+  const retry = useRef<() => void>(() => {});
   useEffect(() => {
-    // 只采纳最后一次发出的读取；较早的响应晚到时不能把标记退回旧目录。
-    let latest = 0;
-    const refresh = async () => {
-      if (document.visibilityState === "hidden") return;
-      const request = ++latest;
+    let active = true;
+    let loading = false;
+    let dirty = false;
+    let timer = 0;
+    function schedule(delay = 200) {
+      window.clearTimeout(timer);
+      if (active && !document.hidden && !loading) timer = window.setTimeout(refresh, delay);
+    }
+    async function refresh() {
+      if (!active || document.hidden || loading) return;
+      loading = true;
+      dirty = false;
       try {
         const next = currentDirectory(await context.query("directory.current", {}, { cache: "none" }));
-        if (request === latest) { setCurrent(next); setError(""); }
+        if (active && !dirty) { setCurrent(next); setError(""); }
       } catch (reason) {
-        if (request === latest) setError(reason instanceof Error ? reason.message : "目录状态未能刷新");
+        if (active && !dirty) setError(reason instanceof Error ? reason.message : "目录状态未能刷新");
+      } finally {
+        loading = false;
+        schedule(dirty ? 200 : 60_000);
       }
+    }
+    // 切会话、显示和聚焦共用一个去抖窗口。读取中若目录真的失效，只追读一次。
+    const invalidate = () => { dirty = true; schedule(); };
+    const onVisible = () => {
+      if (document.hidden && loading) dirty = true;
+      schedule();
     };
-    // 先订阅宿主能力再建计时器：宿主缺少能力时在这里失败，不留下无人清理的轮询。
-    const onVisible = () => { void refresh(); };
+    retry.current = invalidate;
     const stopShown = context.onShown(onVisible);
-    const unsubscribe = context.onInvalidate(onVisible);
-    const timer = window.setInterval(onVisible, 15000);
-    void refresh();
+    const unsubscribe = context.onInvalidate(invalidate);
+    document.addEventListener("visibilitychange", onVisible);
+    schedule();
     return () => {
-      latest = -1;
+      active = false;
       unsubscribe();
       stopShown();
-      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+      window.clearTimeout(timer);
     };
-  }, [context, retry]);
+  }, [context]);
   const store = useMemo<ValueStore<DirectoryView | null>>(() => valueStore(null), []);
   const path = current?.path ?? null;
   useEffect(() => {
@@ -84,7 +100,7 @@ function SessionDirectory({ context }: { context: PluginUiContext<"header.meta">
         void context.workbench.open("workspace.file.open.v1", { path });
         context.meta.closePanel();
       },
-      refresh: () => setRetry((value) => value + 1),
+      refresh: () => retry.current(),
     });
     syncStore();
     const stopWorkbench = context.onInvalidate(syncStore);

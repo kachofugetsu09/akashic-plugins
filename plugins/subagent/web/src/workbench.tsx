@@ -402,6 +402,48 @@ function ToolCallRail({ entries, live }: { entries: ToolEntry[]; live: boolean }
   );
 }
 
+// 切换会话、收起工作台或隐藏页面时撤销旧读取。发送和停止后可主动替换在途快照。
+function useVisiblePoll(read: (signal: AbortSignal) => Promise<void>, interval: number | null, initialDelay = 0) {
+  const refresh = useRef<() => Promise<void>>(undefined);
+  useEffect(() => {
+    if (interval === null) return;
+    let timer = 0;
+    let request: AbortController | undefined;
+    function stop() {
+      window.clearTimeout(timer);
+      request?.abort();
+      request = undefined;
+    }
+    async function run() {
+      stop();
+      if (document.hidden) return;
+      const current = new AbortController();
+      request = current;
+      timer = window.setTimeout(() => current.abort(), 15_000);
+      try {
+        await read(current.signal);
+      } finally {
+        // 超时的读取仍要续排；切会话、隐藏或卸载已经替换了 request。
+        if (request === current) {
+          request = undefined;
+          window.clearTimeout(timer);
+          if (interval && !document.hidden) timer = window.setTimeout(run, interval);
+        }
+      }
+    }
+    refresh.current = run;
+    document.addEventListener("visibilitychange", run);
+    if (!initialDelay) void run();
+    else if (!document.hidden) timer = window.setTimeout(run, initialDelay);
+    return () => {
+      refresh.current = undefined;
+      document.removeEventListener("visibilitychange", run);
+      stop();
+    };
+  }, [read, interval, initialDelay]);
+  return useCallback(() => refresh.current?.(), []);
+}
+
 export function SubagentWorkbench({ ctx, view }: { ctx: WebHostContextV1; view: ConversationTabView }) {
   const [sessionId, setSessionId] = useState<string | null>(view.session);
   const [active, setActive] = useState<boolean>(view.active);
@@ -432,15 +474,12 @@ export function SubagentWorkbench({ ctx, view }: { ctx: WebHostContextV1; view: 
   const streamRef = useRef<HTMLDivElement | null>(null);
   const switcherRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
-  const treeReqSeq = useRef(0);
-  const msgReqSeq = useRef(0);
   const selectionGenRef = useRef(0);
   const oldestExhaustedRef = useRef(false);
   const stickBottomRef = useRef(true);
   const prevTailKeyRef = useRef("");
 
   const selectChild = useCallback((next: Selection | null) => {
-    msgReqSeq.current += 1;
     selectionGenRef.current += 1;
     oldestExhaustedRef.current = false;
     stickBottomRef.current = true;
@@ -460,7 +499,7 @@ export function SubagentWorkbench({ ctx, view }: { ctx: WebHostContextV1; view: 
 
   useEffect(() => {
     const offSession = view.onSessionChange((next) => {
-      treeReqSeq.current += 1;
+      view.setIndicator(null);
       setSessionId(next);
       setSubagents([]);
       setRuns([]);
@@ -501,20 +540,15 @@ export function SubagentWorkbench({ ctx, view }: { ctx: WebHostContextV1; view: 
     };
   }, [switcherOpen]);
 
-  const refreshTree = useCallback(async () => {
-    const seq = ++treeReqSeq.current;
-    if (!sessionId) {
-      setSubagents([]);
-      setRuns([]);
-      view.setIndicator(null);
-      return;
-    }
+  const readTree = useCallback(async (signal: AbortSignal) => {
+    if (!sessionId) return;
     try {
       const data = await apiJson<{ subagents?: TreeSubagent[]; runs?: TreeExternalRun[] }>(
         ctx,
         `${API_BASE}/tree?session=${encodeURIComponent(sessionId)}`,
+        { signal },
       );
-      if (seq !== treeReqSeq.current) return;
+      if (signal.aborted || view.session !== sessionId) return;
       const nextSub = Array.isArray(data.subagents) ? data.subagents : [];
       const nextRuns = Array.isArray(data.runs) ? data.runs : [];
       setSubagents(nextSub);
@@ -528,14 +562,13 @@ export function SubagentWorkbench({ ctx, view }: { ctx: WebHostContextV1; view: 
         else if (nextRuns.length > 0) selectChild({ kind: "external", id: nextRuns[0].id });
       }
     } catch (err) {
-      if (seq !== treeReqSeq.current) return;
+      if (signal.aborted || view.session !== sessionId) return;
       setLoadError(err instanceof Error ? err.message : "读取子任务列表失败");
     }
   }, [ctx, selectChild, sessionId, view]);
 
-  const refreshMessages = useCallback(async () => {
+  const readMessages = useCallback(async (signal: AbortSignal) => {
     if (!sessionId || !selected || selected.kind !== "subagent") return;
-    const seq = ++msgReqSeq.current;
     const afterSeq = lastSeqRef.current;
     const query = afterSeq >= 0 ? `after_seq=${afterSeq}&limit=200` : "limit=100";
     try {
@@ -549,8 +582,9 @@ export function SubagentWorkbench({ ctx, view }: { ctx: WebHostContextV1; view: 
       }>(
         ctx,
         `${API_BASE}/messages?session=${encodeURIComponent(sessionId)}&job_id=${encodeURIComponent(selected.id)}&${query}`,
+        { signal },
       );
-      if (seq !== msgReqSeq.current) return;
+      if (signal.aborted || selectedRef.current !== selected) return;
       const latest = Array.isArray(data.messages) ? data.messages : [];
       if (latest.length) lastSeqRef.current = Math.max(lastSeqRef.current, latest[latest.length - 1].seq);
       if (afterSeq < 0) {
@@ -562,7 +596,7 @@ export function SubagentWorkbench({ ctx, view }: { ctx: WebHostContextV1; view: 
       setLoadError("");
       setChildMeta({ status: data.status, active: data.active, cwd: data.cwd, model_id: data.model_id });
     } catch (err) {
-      if (seq !== msgReqSeq.current) return;
+      if (signal.aborted || selectedRef.current !== selected) return;
       setLoadError(err instanceof Error ? err.message : "读取子任务消息失败");
     }
   }, [ctx, sessionId, selected]);
@@ -589,28 +623,12 @@ export function SubagentWorkbench({ ctx, view }: { ctx: WebHostContextV1; view: 
     }
   };
 
-  useEffect(() => {
-    void refreshTree();
-    const timer = window.setInterval(() => {
-      if (active || document.visibilityState === "visible") {
-        void refreshTree();
-      }
-    }, active ? 1500 : 4000);
-    return () => window.clearInterval(timer);
-  }, [active, refreshTree]);
-
+  // 后台标签只维护运行徽标，切会话时让首屏先加载。
+  const refreshTree = useVisiblePoll(readTree, !sessionId ? null : active ? 1500 : 60_000, active ? 0 : 1500);
   const currentSub = selected?.kind === "subagent" ? subagents.find((s) => s.job_id === selected.id) : undefined;
   const childLive = Boolean(currentSub?.active || childMeta?.active);
-
-  useEffect(() => {
-    if (!active || !selected || selected.kind !== "subagent") return;
-    void refreshMessages();
-    if (!childLive) return;
-    const timer = window.setInterval(() => {
-      void refreshMessages();
-    }, 1200);
-    return () => window.clearInterval(timer);
-  }, [active, childLive, selected, refreshMessages]);
+  const refreshMessages = useVisiblePoll(readMessages,
+    active && selected?.kind === "subagent" ? (childLive ? 1200 : 0) : null);
 
   const currentRun = selected?.kind === "external" ? runs.find((r) => r.id === selected.id) : undefined;
   const runActivities = useMemo(

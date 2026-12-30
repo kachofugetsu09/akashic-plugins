@@ -74,9 +74,10 @@ export class HerdrApi {
 
   constructor(private readonly ctx: WebHostContextV1) {}
 
-  private async json<T>(path: string, init?: { method?: string; body?: unknown }): Promise<T> {
+  private async json<T>(path: string, init?: { method?: string; body?: unknown; signal?: AbortSignal }): Promise<T> {
     const res = await this.ctx.http.request(`${BASE}${path}`, {
       method: init?.method ?? "GET",
+      signal: init?.signal,
       headers: init?.body !== undefined ? { "Content-Type": "application/json" } : undefined,
       body: init?.body !== undefined ? JSON.stringify(init.body) : undefined,
     });
@@ -95,8 +96,8 @@ export class HerdrApi {
     return (await res.json()) as T;
   }
 
-  fleet(refresh = false): Promise<FleetSnapshot> {
-    return this.json(`/fleet${refresh ? "?refresh=1" : ""}`);
+  fleet(refresh = false, signal?: AbortSignal): Promise<FleetSnapshot> {
+    return this.json(`/fleet${refresh ? "?refresh=1" : ""}`, { signal });
   }
 
   capabilities(): Promise<HerdrCapabilities> {
