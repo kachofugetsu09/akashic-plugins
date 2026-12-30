@@ -29,7 +29,7 @@ from .preview import Preview, PreviewFailed, PreviewUnavailable
 
 api_version = 3
 name = "visuals"
-version = "1.2.0"
+version = "1.2.1"
 desc = "生成可交互的多媒体图表、解释和表达页面，支持内联音频/图片/视频，作为 HTML 消息附件保存"
 inject = (PLUGIN_CONFIG, TOOLS, ARTIFACT_IMPORT, INSTALLED_ASSETS)
 workspace_roots = ("visuals",)
