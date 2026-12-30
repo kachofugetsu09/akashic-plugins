@@ -37,10 +37,8 @@
 }
 
 /* 只有外层网格使用列宽。拖动每帧更新它时不让聊天和工具的后代继承。 */
-@property --conversation-tools-width {
-  syntax: "<length>";
-  inherits: false;
-  initial-value: 0px;
+.conversation-page > * {
+  --conversation-tools-width: initial;
 }
 
 .conversation-page {
