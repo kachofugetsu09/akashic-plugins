@@ -2288,14 +2288,25 @@ class HerdrService:
                     raise
             return {"ok": True}
 
-    async def close_session(self, machine_id: str, pane_id: str) -> dict[str, Any]:
+    async def proc_stats(self, machine_id: str) -> dict[str, Any]:
+        """采集目标机器的窗格进程占用与系统内存概况，失败时静默降级为空。"""
+        try:
+            async with asyncio.timeout(4.0):
+                res = await self._client_for(machine_id).proc_stats()
+                return res if isinstance(res, dict) else {}
+        except Exception:
+            logger.debug("Herdr proc_stats failed for %s", machine_id, exc_info=True)
+            return {}
+
+    async def close_session(self, machine_id: str, pane_id: str, *, refresh: bool = True) -> dict[str, Any]:
         q_key = f"{machine_id}/{pane_id}"
         lock = self._pane_locks.setdefault(q_key, asyncio.Lock())
         async with lock:
             client = self._client_for(machine_id)
             res = await client.call("pane.close", {"pane_id": pane_id}, timeout=8.0)
         self._cleanup_pane_state(q_key)
-        await self.refresh_machine(machine_id)
+        if refresh:
+            await self.refresh_machine(machine_id)
         return res
 
     async def list_dirs(self, machine_id: str, path: str = "") -> dict[str, Any]:

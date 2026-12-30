@@ -9,7 +9,7 @@ description: 与本机或 SSH 远端的外部编码 Agent（Codex/Astra、Agy、
 
 同一件事优先接着对应的空闲会话聊。新任务另开会话，交代目标、路径、约束、可执行动作和验收依据。对方看不到这边的聊天。工作中只需等回复就旁听；停下来可能是提问、失败或完成，收到回调后用结果核对原目标，再决定是否继续。
 
-- 用 `herdr_list` 查机器和窗格。跨机器操作始终带上 `machine_id` 和 `pane_id`。需要现场状态时用 `refresh=true`，待审批可筛选 `status="blocked"`。
+- 用 `herdr_list` 查机器和窗格。跨机器操作始终带上 `machine_id` 和 `pane_id`。需要现场状态时用 `refresh=true`，待审批可筛选 `status="blocked"`。返回含各机器内存占用、单窗格 RSS 与 `cleanup_hint`（`stale` / `idle(bg)` / `idle(quiet)`）；遇到 `stale` 堆积可及时用 `herdr_close` 清理，`idle(bg)` 表示存在活跃后台子进程不要误杀。
 - 用 `herdr_spawn` 在 `cwd` 启动，或传 `workspace_id` 复用项目。创建独立 worktree 时同时传 `worktree_branch`。用 `prompt` 交代目标、约束和验收方式。
 - 用 `herdr_send` 给空闲 Agent 派下一轮任务。默认拒绝向工作中的窗格发送。草稿或菜单占用输入框时先读屏，保留用户现场。审批用 `herdr_answer`。
 - 只想等已有任务的结果时用 `herdr_follow(pane_id="…")`，无需发送“进度如何”。正在工作就等这轮，空闲就等下一轮，已在等待输入则直接返回问题。每次只通知一次。不同会话可以同时监听。

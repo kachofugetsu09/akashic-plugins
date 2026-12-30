@@ -15,6 +15,7 @@ from typing import Any
 from .foreground import foreground_profile
 from .model_catalog import PROBE_SOURCE, read_probe_output
 from .preview import read_task_inputs
+from .proc_stats import collect_proc_stats
 from .protocol import (
     MAX_LINE_BYTES,
     HerdrError,
@@ -144,6 +145,9 @@ class LocalHerdrClient:
     async def foreground_profile(self, pane_id: str, agent: str) -> dict[str, str]:
         reply = await self.call("pane.process_info", {"pane_id": pane_id}, timeout=4.0)
         return await asyncio.to_thread(foreground_profile, agent, reply["process_info"])
+
+    async def proc_stats(self) -> dict[str, Any]:
+        return await asyncio.to_thread(collect_proc_stats)
 
     async def snapshot(self) -> dict[str, Any]:
         res = await self.call("session.snapshot", {}, timeout=6.0)
