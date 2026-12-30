@@ -1,6 +1,17 @@
 import { useEffect, useMemo, useState } from "react";
 import { render, ToolText, type HeaderMetaItem, type PluginUiContext, type PluginUiDefinition, type ToolSummaryFacts, type ToolTaskSummary } from "@akashic/chat-ui-v1";
 import { ICONS, useValue, valueStore, type ValueStore } from "@akashic/plugin-kit/meta-store";
+import {
+  ackFailures,
+  classifyRunFailure,
+  classifySubagentFailure,
+  collectFailures,
+  readAckedKeys,
+  runFailureKey,
+  subagentFailureKey,
+  subscribeFailureAck,
+  unackFailure,
+} from "./failure-state";
 import "./runner-ui.css";
 
 type Run = {
@@ -28,6 +39,7 @@ type SubagentNode = {
   active: boolean;
   error?: string;
   fail_seq?: number;
+  finished_at?: string;
 };
 
 type SubagentPayload = {
@@ -71,6 +83,7 @@ function parsePayload(value: Record<string, unknown> | null): SubagentPayload {
 function buildLineageItems(
   payload: SubagentPayload,
   store: ValueStore<SubagentPayload>,
+  sessionId: string | undefined,
   actions: {
     stopRunner: (id: string) => Promise<string>;
     cancelSubagent: (jobId: string) => Promise<string>;
@@ -81,9 +94,13 @@ function buildLineageItems(
   const { runs, subagents } = payload;
   const total = runs.length + subagents.length;
   if (!total) return [];
+  const ackedKeys = readAckedKeys(sessionId);
+  const failures = collectFailures(subagents, runs, ackedKeys);
+  const activeFailures = failures.filter((f) => f.state === "active");
+  const supersededCount = failures.filter((f) => f.state === "superseded").length;
+  const ackedCount = failures.filter((f) => f.state === "acked").length;
   const runningCount = runs.filter(busyRun).length + subagents.filter((s) => s.active).length;
-  const failedCount = runs.filter((r) => r.status === "failed").length
-    + subagents.filter((s) => s.status === "failed").length;
+  const failedCount = activeFailures.length;
   const rootTone: HeaderMetaItem["tone"] = failedCount > 0 ? "alert" : runningCount > 0 ? "live" : "info";
   const bySession = new Map<string, SubagentNode>();
   for (const s of subagents) bySession.set(s.session_id, s);
@@ -98,24 +115,41 @@ function buildLineageItems(
     value: [
       runningCount ? `${runningCount} 运行中` : "",
       failedCount ? `${failedCount} 失败` : "",
+      supersededCount ? `${supersededCount} 已重跑` : "",
+      ackedCount ? `${ackedCount} 已阅` : "",
       `${total} 项`,
     ].filter(Boolean).join(" · "),
     detail: (host) => render(
       host,
-      <p className="agent-runs__notice">展示当前会话树下的全部内部子任务与外部只读代理；点击条目可在右侧工作台查看完整实时流。</p>,
+      <div className="agent-runs__body">
+        <p className="agent-runs__notice">展示当前会话树下的全部内部子任务与外部只读代理；点击条目可在右侧工作台查看完整实时流。</p>
+        {activeFailures.length > 0 && sessionId ? (
+          <div className="agent-runs__actions">
+            <button type="button" onClick={() => ackFailures(sessionId, activeFailures.map((f) => f.key))}>
+              全部标为已阅
+            </button>
+          </div>
+        ) : null}
+      </div>,
     ),
   };
 
   const subItems: HeaderMetaItem[] = subagents.map((node) => {
     const parentNode = bySession.get(node.parent_session_id);
     const parentId = parentNode ? `sub:${parentNode.job_id}` : "subagents-tree";
+    const failState = classifySubagentFailure(node, subagents, ackedKeys);
     const tags = [
       node.depth > 1 ? `L${node.depth}` : "",
       node.fork ? "fork" : "",
       node.isolation === "worktree" ? "worktree" : "",
       node.read_only ? "只读" : "",
     ].filter(Boolean).join(" · ");
-    const tone: HeaderMetaItem["tone"] = node.active ? "live" : node.status === "failed" ? "alert" : "info";
+    const statusText = failState === "superseded"
+      ? "已重跑"
+      : failState === "acked"
+        ? "已阅"
+        : (labels[node.status] ?? node.status);
+    const tone: HeaderMetaItem["tone"] = node.active ? "live" : failState === "active" ? "alert" : "info";
     return {
       id: `sub:${node.job_id}`,
       parent: parentId,
@@ -123,21 +157,25 @@ function buildLineageItems(
       label: node.label,
       iconSvg: ICONS.bot,
       tone,
-      value: [tags, labels[node.status] ?? node.status].filter(Boolean).join(" · "),
-      detail: (host) => render(host, <SubagentNodeDetail store={store} jobId={node.job_id} actions={actions} />),
+      value: [tags, statusText].filter(Boolean).join(" · "),
+      detail: (host) => render(host, <SubagentNodeDetail store={store} jobId={node.job_id} sessionId={sessionId} actions={actions} />),
     };
   });
 
-  const runItems: HeaderMetaItem[] = runs.map((run) => ({
-    id: `run:${run.id}`,
-    parent: "subagents-tree",
-    scope: "session",
-    label: run.label,
-    iconSvg: ICONS.bot,
-    tone: busyRun(run) ? "live" : run.status === "failed" ? "alert" : "info",
-    value: `${run.runner} · 外部只读 · ${labels[run.status] ?? run.status}`,
-    detail: (host) => render(host, <RunDetail store={store} id={run.id} actions={actions} />),
-  }));
+  const runItems: HeaderMetaItem[] = runs.map((run) => {
+    const failState = classifyRunFailure(run, ackedKeys);
+    const statusText = failState === "acked" ? "已阅" : (labels[run.status] ?? run.status);
+    return {
+      id: `run:${run.id}`,
+      parent: "subagents-tree",
+      scope: "session",
+      label: run.label,
+      iconSvg: ICONS.bot,
+      tone: busyRun(run) ? "live" : failState === "active" ? "alert" : "info",
+      value: `${run.runner} · 外部只读 · ${statusText}`,
+      detail: (host) => render(host, <RunDetail store={store} id={run.id} sessionId={sessionId} actions={actions} />),
+    };
+  });
 
   return [rootItem, ...subItems, ...runItems];
 }
@@ -145,31 +183,51 @@ function buildLineageItems(
 function SubagentNodeDetail({
   store,
   jobId,
+  sessionId,
   actions,
 }: {
   store: ValueStore<SubagentPayload>;
   jobId: string;
+  sessionId: string | undefined;
   actions: {
     cancelSubagent: (jobId: string) => Promise<string>;
     openWorkbench: (kind: "subagent" | "external", jobId: string, label: string) => void;
     canOpenWorkbench: boolean;
   };
 }) {
-  const node = useValue(store).subagents.find((item) => item.job_id === jobId);
+  const payload = useValue(store);
+  const node = payload.subagents.find((item) => item.job_id === jobId);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
+  const [ackedKeys, setAckedKeys] = useState<Set<string>>(() => readAckedKeys(sessionId));
+  useEffect(() => {
+    setAckedKeys(readAckedKeys(sessionId));
+    return subscribeFailureAck(sessionId, () => setAckedKeys(readAckedKeys(sessionId)));
+  }, [sessionId]);
   if (!node) return <p className="agent-runs__notice">该子任务已不在当前血缘列表。</p>;
+  const failState = classifySubagentFailure(node, payload.subagents, ackedKeys);
+  const failKey = subagentFailureKey(node);
   return (
     <div className="agent-runs__body">
       {error && <p role="alert">{error}</p>}
       <p className="agent-runs__notice">
         深度 L{node.depth}{node.read_only ? " · 只读" : ""}{node.fork ? " · fork" : ""}{node.isolation === "worktree" ? " · worktree" : ""}
+        {failState === "superseded" ? " · 同名任务已在更晚时间完成" : failState === "acked" ? " · 已标记为已阅" : ""}
       </p>
-      {node.error ? <p role="alert">{node.error}</p> : null}
+      {node.error ? <p role={failState === "active" ? "alert" : undefined} className={failState === "active" ? undefined : "agent-runs__notice"}>{node.error}</p> : null}
       <div className="agent-runs__actions">
         {actions.canOpenWorkbench ? (
           <button type="button" onClick={() => actions.openWorkbench("subagent", node.job_id, node.label)}>
             在工作台查看
+          </button>
+        ) : null}
+        {failState === "active" && sessionId ? (
+          <button type="button" onClick={() => ackFailures(sessionId, [failKey])}>
+            知道了
+          </button>
+        ) : failState === "acked" && sessionId ? (
+          <button type="button" onClick={() => unackFailure(sessionId, failKey)}>
+            恢复提醒
           </button>
         ) : null}
         {node.active ? (
@@ -196,10 +254,12 @@ function SubagentNodeDetail({
 function RunDetail({
   store,
   id,
+  sessionId,
   actions,
 }: {
   store: ValueStore<SubagentPayload>;
   id: string;
+  sessionId: string | undefined;
   actions: {
     stopRunner: (id: string) => Promise<string>;
     openWorkbench: (kind: "subagent" | "external", jobId: string, label: string) => void;
@@ -209,7 +269,14 @@ function RunDetail({
   const run = useValue(store).runs.find((item) => item.id === id);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
+  const [ackedKeys, setAckedKeys] = useState<Set<string>>(() => readAckedKeys(sessionId));
+  useEffect(() => {
+    setAckedKeys(readAckedKeys(sessionId));
+    return subscribeFailureAck(sessionId, () => setAckedKeys(readAckedKeys(sessionId)));
+  }, [sessionId]);
   if (!run) return <p className="agent-runs__notice">这次执行已不在列表里。</p>;
+  const failState = classifyRunFailure(run, ackedKeys);
+  const failKey = runFailureKey(run);
   return (
     <div className="agent-runs__body">
       {error && <p role="alert">{error}</p>}
@@ -217,6 +284,15 @@ function RunDetail({
         {actions.canOpenWorkbench ? (
           <button type="button" onClick={() => actions.openWorkbench("external", run.id, run.label)}>
             在工作台查看
+          </button>
+        ) : null}
+        {failState === "active" && sessionId ? (
+          <button type="button" onClick={() => ackFailures(sessionId, [failKey])}>
+            知道了
+          </button>
+        ) : failState === "acked" && sessionId ? (
+          <button type="button" onClick={() => unackFailure(sessionId, failKey)}>
+            恢复提醒
           </button>
         ) : null}
         {run.status === "running" && (
@@ -337,78 +413,43 @@ function LineageHeaderMeta({ context }: { context: PluginUiContext<"header.meta"
     };
     const publish = (value: SubagentPayload) => {
       store.set(value);
-      context.meta.publish(buildLineageItems(value, store, {
+      context.meta.publish(buildLineageItems(value, store, context.sessionId, {
         ...actions,
         canOpenWorkbench: context.workbench.accepts("subagent.open.v1"),
       }));
     };
     const offSub = context.subscribe((raw) => publish(parsePayload(raw)));
     const offInv = context.onInvalidate(() => publish(store.get()));
+    const offAck = subscribeFailureAck(context.sessionId, () => publish(store.get()));
     return () => {
       offSub();
       offInv();
+      offAck();
     };
   }, [context, store]);
   return null;
 }
 
-function readDismissed(sessionId: string | undefined): string {
-  if (!sessionId) return "";
-  try {
-    return window.sessionStorage.getItem(`akashic:subagent-dismissed:${sessionId}`) ?? "";
-  } catch {
-    return "";
-  }
-}
-
-function saveDismissed(sessionId: string | undefined, signature: string): void {
-  if (!sessionId) return;
-  try {
-    window.sessionStorage.setItem(`akashic:subagent-dismissed:${sessionId}`, signature);
-  } catch {
-    // 忽略受限环境下的 sessionStorage 异常
-  }
-}
-
 function ChatAttentionBanner({ context }: { context: PluginUiContext<"chat.notice"> }) {
   const [payload, setPayload] = useState<SubagentPayload>({ runs: [], subagents: [] });
-  const [dismissedKey, setDismissedKey] = useState<string>(() => readDismissed(context.sessionId));
+  const [ackedKeys, setAckedKeys] = useState<Set<string>>(() => readAckedKeys(context.sessionId));
   const [canOpen, setCanOpen] = useState(() => context.workbench.accepts("subagent.open.v1"));
 
   useEffect(() => {
     setPayload({ runs: [], subagents: [] });
-    setDismissedKey(readDismissed(context.sessionId));
+    setAckedKeys(readAckedKeys(context.sessionId));
     const offSub = context.subscribe((raw) => setPayload(parsePayload(raw)));
     const offInv = context.onInvalidate(() => setCanOpen(context.workbench.accepts("subagent.open.v1")));
+    const offAck = subscribeFailureAck(context.sessionId, () => setAckedKeys(readAckedKeys(context.sessionId)));
     return () => {
       offSub();
       offInv();
+      offAck();
     };
   }, [context]);
 
-  const failures = [
-    ...payload.subagents
-      .filter((s) => s.status === "failed")
-      .map((s) => ({
-        kind: "subagent" as const,
-        id: s.job_id,
-        label: s.label,
-        detail: s.error || "执行失败",
-        failSeq: typeof s.fail_seq === "number" ? s.fail_seq : 0,
-      })),
-    ...payload.runs
-      .filter((r) => r.status === "failed")
-      .map((r) => ({
-        kind: "external" as const,
-        id: r.id,
-        label: r.label,
-        detail: r.result || "外部任务失败",
-        failSeq: r.activities.length,
-      })),
-  ];
-
-  const signature = failures.map((f) => `${f.kind}:${f.id}:${f.failSeq}:${f.detail}`).join("|");
-  if (!failures.length || dismissedKey === signature) return null;
+  const failures = collectFailures(payload.subagents, payload.runs, ackedKeys).filter((f) => f.state === "active");
+  if (!failures.length) return null;
   const first = failures[0];
 
   return (
@@ -431,12 +472,9 @@ function ChatAttentionBanner({ context }: { context: PluginUiContext<"chat.notic
         <button
           type="button"
           className="subagent-composer-alert__dismiss"
-          onClick={() => {
-            saveDismissed(context.sessionId, signature);
-            setDismissedKey(signature);
-          }}
+          onClick={() => ackFailures(context.sessionId, failures.map((f) => f.key))}
         >
-          忽略
+          知道了
         </button>
       </span>
     </div>
