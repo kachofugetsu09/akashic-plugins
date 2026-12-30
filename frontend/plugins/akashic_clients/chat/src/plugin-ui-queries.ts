@@ -16,6 +16,7 @@ interface PendingQuery {
   sessionId?: string;
   messageId?: string;
   queuedAt: number;
+  sentAt?: number;
   resolve: (value: Record<string, unknown>) => void;
   reject: (error: Error) => void;
   ownerId: string;
@@ -111,6 +112,7 @@ export function enqueuePluginQuery(
       // 已挂载的槽位是用户正在看的内容，走交互通道；只有预取占后台名额。
       interactive: !prefetch,
       send: () => {
+        request.sentAt = performance.now();
         tracePluginQuery(requestId, request, "sent");
         request.timeout = window.setTimeout(() => {
           tracePluginQuery(requestId, request, "timeout");
@@ -189,14 +191,36 @@ export function invalidateQueries(revisionChanged: boolean) {
   drainQueryQueue();
 }
 
+const deferredSlots = new Set<PluginUiSlotName>([
+  "message.meta", "turn.before_reasoning", "turn.after_answer", "header.meta", "header.end",
+  "composer.status", "scope.meta", "scope.badge", "sidebar.panels", "navigation.groups", "navigation.destinations",
+]);
+let historyTimer = 0;
+
+// 只延迟尚未发送的预取和辅助槽位。快速连续切换时，上一页的 finally 不能提前解锁新一页。
+export function prioritizeHistory(wait: boolean) {
+  window.clearTimeout(historyTimer);
+  const release = () => {
+    if (historyTimer !== timer) return;
+    window.clearTimeout(timer);
+    historyTimer = 0;
+    drainQueryQueue();
+  };
+  const timer = wait ? window.setTimeout(release, 1500) : 0;
+  historyTimer = timer;
+  if (!wait) drainQueryQueue();
+  return release;
+}
+
 function drainQueryQueue() {
   while (true) {
-    const next = pendingQueries.startNext();
+    const next = pendingQueries.startNext(historyTimer ? (request) => !deferredSlots.has(request.slot) : undefined);
     if (!next) return;
     const [requestId, request] = next;
     try {
       request.send();
     } catch (error) {
+      tracePluginQuery(requestId, request, "failed");
       completePending(requestId, request, false);
       request.reject(error instanceof Error ? error : new Error("插件请求失败"));
     }
@@ -218,8 +242,8 @@ export function createOwnerId(): string {
 
 /** 复用原生已有的结构日志入口，只记录请求身份和阶段耗时。 */
 function tracePluginQuery(requestId: string, request: PendingQuery, phase: string) {
-  const duration = Math.round(performance.now() - request.queuedAt);
-  if ((phase === "received" && duration >= 250) || phase === "failed" || phase === "timeout") {
+  const duration = Math.round(performance.now() - (request.sentAt ?? request.queuedAt));
+  if ((phase === "received" && duration >= 1000) || phase === "failed" || phase === "timeout") {
     hostLink()?.telemetry?.track("query", {
       nested_plugin_id: request.pluginId, action: "plugin.query", slot: request.slot, method: request.method,
       duration, at: Date.now() - duration, outcome: phase,

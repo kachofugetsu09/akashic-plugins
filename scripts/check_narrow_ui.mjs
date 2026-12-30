@@ -526,11 +526,14 @@ try {
       } catch {}
       const read =
         req.method() === "POST" &&
-        url.pathname === "/api/chat/plugin-ui/query" &&
-        (readQuery(q) || (
-          // 真实 models.usage 会更新统计检查点，仅向本地夹具读取用量。
-          fixture && url.origin === fixture.origin && q?.plugin_id === "models" && q.method === "usage.status"
-          && typeof q.session_id === "string" && q.session_id && q.payload && Object.keys(q.payload).length === 0
+        ((url.pathname === "/api/chat/plugin-ui/query" &&
+          (readQuery(q) || (
+            // 真实 models.usage 会更新统计检查点，仅向本地夹具读取用量。
+            fixture && url.origin === fixture.origin && q?.plugin_id === "models" && q.method === "usage.status"
+            && typeof q.session_id === "string" && q.session_id && q.payload && Object.keys(q.payload).length === 0
+          ))) || (
+          // 本地夹具显式提供 /api/client/diagnostics；仅对夹具放行前端诊断上报，不污染真实服务。
+          fixture && url.origin === fixture.origin && url.pathname === "/api/client/diagnostics"
         ));
       if (!["GET", "HEAD"].includes(req.method()) && !read) {
         report.blockedRequests.push({

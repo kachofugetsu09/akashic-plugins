@@ -67,18 +67,18 @@ export class PluginUiQueryQueue<T extends PluginUiQueuedRequest> {
   }
 
   /** 按交互优先级取出一个可启动请求，并原子推进并发计数。 */
-  startNext(): [string, T] | undefined {
+  startNext(allow?: (request: T) => boolean): [string, T] | undefined {
     if (this.active >= this.maxActive) return undefined;
 
     // 1. 交互请求优先；后台请求还要遵守独立并发上限
     const interactiveIndex = this.queued.findIndex((requestId) => {
       const request = this.pending.get(requestId);
       if (!request) throw new Error("插件请求队列与 pending 索引失配");
-      return this.isInteractive(request);
+      return this.isInteractive(request) && (!allow || allow(request));
     });
     const nextIndex = interactiveIndex >= 0
       ? interactiveIndex
-      : this.activeBackground < this.maxBackground ? 0 : -1;
+      : !allow && this.activeBackground < this.maxBackground ? 0 : -1;
     if (nextIndex < 0 || nextIndex >= this.queued.length) return undefined;
 
     // 2. 从等待队列迁到 active，但仍计入 pending 总量

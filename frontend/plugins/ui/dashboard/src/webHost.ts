@@ -505,7 +505,7 @@ class BrowserCatalogSession implements WebHostSession {
       return response;
     } finally {
       const duration = Math.round(performance.now() - start);
-      if (duration >= 250) owner.telemetry.track("request", {
+      if (!response?.ok || duration >= 1000) owner.telemetry.track("request", {
         action: "plugin.request", duration, at: Date.now() - duration, status: response?.status ?? 0,
       });
     }
@@ -928,7 +928,7 @@ export async function startWebHost(host: HTMLElement): Promise<WebHostSession> {
     host.dataset.akashicCatalog = catalogId;
     pageContext.catalog_id = catalogId;
     pageContext.epoch = snapshotId;
-    const chat = modules.find((item) => item.pluginId === "conversation-ui");
+    const chat = modules.find((item) => item.pluginId === "conversation-ui" || item.pluginId.startsWith("conversation-ui@"));
     if (chat) pageContext.chat_build = chat.moduleSha256.slice(0, 12);
     else delete pageContext.chat_build;
   }

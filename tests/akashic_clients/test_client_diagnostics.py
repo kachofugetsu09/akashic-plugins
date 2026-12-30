@@ -98,6 +98,8 @@ def test_read_only_queries(tmp_path, monkeypatch):
         {"kind": "loaf", "duration": 300, "script": 260},
         {"kind": "op", "op_id": "x", "outcome": "failed", "action": "send", "duration": 12, "marks": {"ack": 10}},
         {"kind": "turn_view", "max_upstream_gap_ms": 2300},
+        {"kind": "op", "action": "plugin.activate", "duration": 1200, "outcome": "ok", "op_id": "cold"},
+        {"kind": "op", "action": "plugin.activate", "duration": 2, "outcome": "failed", "op_id": "broken"},
         {"kind": "input_hist", "buckets": [0, 0, 3, 1]},
         *[{"kind": "op", "action": "rare", "duration": 510} for _ in range(2)],
         *[{"kind": "op", "action": "regular", "duration": n} for n in range(1, 101)],
@@ -116,6 +118,7 @@ def test_read_only_queries(tmp_path, monkeypatch):
     op = run("--db", str(path), "op", "x")
     assert "强制样式" in op and "ack=+10" in op and "同期" in op
     hot = run("hotspots", "--days", "7")
+    assert "op_id=cold" not in hot and "op_id=broken" in hot
     assert "regular 100 50 75 95" in hot and hot.count("rare") == 2
     assert "p50=16 max=24" in hot and "1010ms" in hot and "failed" in hot and "loaf" in hot
     assert "dropped=2 send_failed=1" in run("health")

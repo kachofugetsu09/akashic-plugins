@@ -46,7 +46,7 @@ def diagnosis(data: dict) -> str:
 
     if data.get("kind") in ("turn_view", "turn_stall"):
         if data.get("reason") == "no_progress":
-            return "可见态连续 5 秒无进展，核对首字等待、工具执行与传输"
+            return "可见态连续无进展，核对首字等待、工具执行与传输"
         if slow_pacer(data):
             return "放字有积压且停滞，核对同期主线程长帧"
         if slow_commit(data):
@@ -97,6 +97,7 @@ def print_hist(hist: dict) -> None:
         rank = math.ceil(n / 2)
         if not n:
             continue
+        ms = 0
         for ms in sorted(buckets):
             rank -= buckets[ms]
             if rank <= 0:
@@ -145,7 +146,9 @@ def timeline(db: sqlite3.Connection, args: argparse.Namespace) -> None:
           AND (kind!='interaction' OR duration>=80 OR json_extract(payload,'$.icp_ms')>=250
                OR json_extract(payload,'$.forced_style_layout')>=30 OR json_extract(payload,'$.max_frame_ms')>=150)
           AND (kind!='op' OR action IS NULL OR action NOT IN ('plugin.activate','plugin.render')
-               OR json_extract(payload,'$.outcome') IS NOT 'ok' OR duration>=50 OR json_extract(payload,'$.load_ms')>=50)
+               OR json_extract(payload,'$.outcome') IS NOT 'ok'
+               OR duration>=CASE action WHEN 'plugin.activate' THEN 100 ELSE 50 END
+               OR json_extract(payload,'$.load_ms')>=CASE action WHEN 'plugin.activate' THEN 500 ELSE 50 END)
         ORDER BY moment
     """, (end, start, start)):
         seen = True
@@ -189,6 +192,8 @@ def hotspots(db: sqlite3.Connection, args: argparse.Namespace) -> None:
             outcome = data.get("outcome")
             failed = (kind == "op" and outcome not in (None, "ok", "disposed", "cancelled")) or (
                 kind == "query" and outcome in ("failed", "timeout"))
+            if kind == "op" and row["action"] == "plugin.activate" and not failed:
+                continue
             if row["duration"] is not None:
                 groups[key].append(duration)
             if not failed and duration < 500:

@@ -23,7 +23,8 @@ python3 scripts/query_perf.py --db /tmp/telemetry.sqlite3 health
 - 点按先看 input_delay、processing、presentation。输入排队长，向前找阻塞主线程的脚本。处理长，查事件处理器。绘制等待长，核对长帧和 ICP。ICP 还可能包含异步更新，不能和前三项相加。
 - forced_style_layout 高，检查写 DOM 后同步读布局。style_layout 是 render 的一部分。script 和 render 也可能重叠。按 page_id 与 frame_ids 去重，同一帧可能影响多个交互。script_source 指向 React 调度器时，只能说明回调入口，继续查 script_plugin_id、moduleSha256、sourceCharPosition、slot 和同期业务操作。
 - 时间线按快照和终态产生时间显示 turn_stall 与 turn_view，库中 at 仍为回合起点。turn_view 记录相对提交的阶段，旁观回合从首个接收帧起算。跨工具调用沿用同一 turn_id。首字等待看 ack 到 first_thinking_rx、first_answer_rx。max_upstream_gap_ms 只看相邻内容增长，间隔大且没有积压时先查工具耗时、上游和传输。max_backlog_chars 大、max_stall_with_backlog_ms 高，查放字和同期长帧。收帧到 react_commit 长，查调度和组件工作量。next_frame_est 是动画帧回调估计。主线程阻塞也会推迟 WebSocket 回调，单靠间隔不能断言断流。
-- turn_stall 是未完成时的快照，每轮最多一次。reason 为 backlog 表示可见态积压停滞达到 2 秒，no_progress 表示可见态 5 秒无进展。切走、失败或卸载也可能触发，结合后续同 op_id 的 turn_view 判断。流式慢例只选快照、积压停滞 ≥200 ms 或首个回答到 React 提交 ≥250 ms。整轮时长包含模型和工具耗时。
+- turn_stall 是未完成时的快照，每轮最多一次。reason 为 backlog 表示可见态积压停滞达到 2 秒，no_progress 表示可见态等待首字（含工具往返后）30 秒无进展，或已有思考或正文后 15 秒无进展。切走、失败或卸载也可能触发，结合后续同 op_id 的 turn_view 判断。流式慢例只选快照、积压停滞 ≥200 ms 或首个回答到 React 提交 ≥250 ms。整轮时长包含模型和工具耗时。
+- request、query 记录失败、超时和耗时 ≥1000 ms 的请求。plugin.activate 记录失败、耗时 ≥100 ms 或 load_ms ≥500 ms 的激活，hotspots 只列激活失败。常规合批间隔 15 秒，队列满或离开页面会提前发送。仅 error、turn_stall 和耗时 ≥250 ms 的 interaction、loaf、chat.* 操作触发 2 秒快发。
 - hotspots 在同端、插件、类型与动作内满 30 条才给分位数。query、mount、request 和插件激活与渲染只采慢或失败样本，单独标注。单次 ≥1000 ms、重复 ≥500 ms、失败操作及查询失败或超时单列，每组最多 3 条，默认合计 20 条。--client 和 --plugin 精确筛选，嵌套插件按 nested_plugin_id 归组。快输入按 8 ms 桶合并，不能与慢输入明细直接平均。浏览器 Event Timing 还有最低观测阈值。
 - 没查到时先看 health。常规批次最多等 15 秒，严重卡顿或错误约 2 秒快发，服务端另有 1.5 秒缓冲。dropped、send_failed 按页取累计最大值后求和。clock_offset_median_ms 是接收减发送的中位数，含网络延迟。服务端写失败和丢弃数见 GET /api/client/diagnostics 的 server_health。旧页面的交互仍在 diagnostics/client 的 JSONL 里。
 

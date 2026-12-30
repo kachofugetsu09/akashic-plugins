@@ -1,3 +1,4 @@
+import { afterLayout } from "./after-layout";
 import { useStickToBottomContext } from "use-stick-to-bottom";
 import { PureComponent, useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { chatLayout } from "./chat-layout";
@@ -123,13 +124,16 @@ export function HistoryBoundary({ direction, edgeId, hasMore, loading, preload, 
     const root = scrollRef.current;
     if (failed || loading || !hasMore || !row || !root || typeof IntersectionObserver === "undefined") return;
     // 快速连续上翻时提前接下一页。短会话不让预读区覆盖整列，查找窗口只在接近边界时补页。
-    const distance = older && preload ? Math.min(root.scrollHeight / 2, root.clientHeight * 16) : root.clientHeight * 0.8;
-    const margin = Math.max(240, Math.round(distance));
-    const observer = new IntersectionObserver((entries) => {
-      if (entries.some((entry) => entry.isIntersecting)) void load();
-    }, { root, rootMargin: older ? `${margin}px 0px 0px` : `0px 0px ${margin}px` });
-    observer.observe(row);
-    return () => observer.disconnect();
+    let observer: IntersectionObserver | undefined;
+    const cancel = afterLayout(root, () => {
+      const distance = older && preload ? Math.min(root.scrollHeight / 2, root.clientHeight * 16) : root.clientHeight * 0.8;
+      const margin = Math.max(240, Math.round(distance));
+      observer = new IntersectionObserver((entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) void load();
+      }, { root, rootMargin: older ? `${margin}px 0px 0px` : `0px 0px ${margin}px` });
+      observer.observe(row);
+    });
+    return () => { cancel(); observer?.disconnect(); };
   }, [failed, hasMore, load, loading, older, preload, scrollRef]);
 
   useEffect(() => {

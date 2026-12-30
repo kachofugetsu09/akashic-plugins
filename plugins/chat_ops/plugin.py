@@ -94,7 +94,8 @@ def _session_read_specs(host: ChatSessionsHost) -> tuple[OperationSpec, ...]:
                      OptionSpec("before_seq", "读取此 seq 之前的较早消息", value_type="int"),
                      OptionSpec("through_seq", "固定读取上界 seq（-1 表示空）", value_type="int"),
                      OptionSpec("after_seq", "读取此 seq 之后的较新消息；不能与 before_seq 同用", value_type="int")),
-            mirrors=("http:akashic_clients:GET /api/chat/sessions/{session_key:path}/messages",),
+            mirrors=("http:akashic_clients:GET /api/chat/sessions/{session_key:path}/messages",
+                     "http:akashic_clients:GET /api/chat/sessions/{session_key:path}/message"),
         ),
         OperationSpec(
             operation_id="chat_ops.session.search", path=("session", "search"),

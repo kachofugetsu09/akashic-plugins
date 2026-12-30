@@ -1,3 +1,4 @@
+import type { TimelineMessage } from "./message-timeline";
 import type { ToolIconSpec, ToolTaskSummary } from "@akashic/chat-ui-v1";
 import type { FileUIPart } from "ai";
 import type { SentAttachmentItem } from "./attachment-card";
@@ -24,6 +25,7 @@ export interface ToolBlock {
   status: "input-available" | "output-available" | "output-error" | "output-unknown";
   input: unknown;
   output: unknown;
+  preview?: TimelineMessage;
   errorText: string | undefined;
   durationMs?: number;
   /** 结果附带的图片（截图、读图）；与文字结果一起在调用卡片里展示。 */
