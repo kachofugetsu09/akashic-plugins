@@ -69,7 +69,7 @@ const PASTE_AS_FILE_BYTES = 4096;
 
 export const DesktopComposer = memo(function DesktopComposer({
   chatReady, canSend, sendProblem, draftKey, autoFocus = false, fresh = false, status, stopPending, replyTarget,
-  onCancelReply, onSend, onSteer, onStop, scope, standalone = false, surfaceSuggest, attachmentAccept, ref,
+  onCancelReply, onSend, onSteer, onStop, scope, standalone = false, surfaceSuggest, attachmentAccept, attachmentMaxBytes, ref,
 }: {
   chatReady: boolean;
   canSend: boolean;
@@ -96,6 +96,7 @@ export const DesktopComposer = memo(function DesktopComposer({
   /** 外部对话面（如 Herdr）传入的补全数据源，复用原生 .composer-suggest 浮层。 */
   surfaceSuggest?: readonly SurfaceSuggestProvider[];
   attachmentAccept?: string;
+  attachmentMaxBytes?: number;
   ref?: Ref<ComposerApi>;
 }) {
   // 标签页文本草稿是展示状态，既不上传，也不创建 Message。
@@ -125,7 +126,7 @@ export const DesktopComposer = memo(function DesktopComposer({
   // 输入卡根节点：会话引用拖到这里就算投放。挂在整个卡片上比只挂输入框更好点中。
   const cardRef = useRef<HTMLFormElement | null>(null);
   useEffect(() => {
-    if (autoFocus && chatReady) textareaRef.current?.focus();
+    if (autoFocus && chatReady) textareaRef.current?.focus({ preventScroll: true });
   }, [autoFocus, chatReady, draftKey]);
   const [expanded, setExpanded] = useState(false);
   const [hasAttachments, setHasAttachments] = useState(false);
@@ -270,7 +271,8 @@ export const DesktopComposer = memo(function DesktopComposer({
     const timer = window.setTimeout(() => setNotice(null), notice.ms);
     return () => window.clearTimeout(timer);
   }, [notice]);
-  const maxFileSize = standalone ? fileLimit : chatLimit;
+  const surfaceLimit = useCallback(() => Math.min(attachmentMaxBytes ?? fileLimit(), fileLimit()), [attachmentMaxBytes]);
+  const maxFileSize = standalone ? surfaceLimit : chatLimit;
   const rejectFiles = useCallback((files: File[], reason: RejectReason) => {
     const names = files.map((file) => file.name || "未命名");
     if (reason === "count") {
@@ -281,7 +283,7 @@ export const DesktopComposer = memo(function DesktopComposer({
     const first = [...names[0]].length > 40 ? `${[...names[0]].slice(0, 20).join("")}…${[...names[0]].slice(-16).join("")}` : names[0];
     const limit = maxFileSize(files[0]) / MiB;
     const message = names.length > 1
-      ? `${names.length} 个附件过大，未添加。${standalone ? "单个上限 50 MiB" : "视频上限 256 MiB，其他附件 50 MiB"}`
+      ? `${names.length} 个附件过大，未添加。${standalone ? `单个上限 ${limit} MiB` : "视频上限 256 MiB，其他附件 50 MiB"}`
       : `${first} 超过 ${limit} MiB，未添加`;
     setNotice({ text: `${message}，请裁剪或压缩后重试。`, ms: 6000, title: names.join("\n") });
   }, [maxFileSize, standalone]);
@@ -367,7 +369,7 @@ export const DesktopComposer = memo(function DesktopComposer({
         // Leave native controls in the shared toolbar in charge of their own focus.
         if (target?.closest("button, a, input, select, label, summary, [role='button'], [data-radix-popper-content-wrapper]")) return;
         setEngaged(true);
-        if (!target?.closest("textarea")) textareaRef.current?.focus();
+        if (!target?.closest("textarea")) textareaRef.current?.focus({ preventScroll: true });
       }}
       onKeyDown={() => setEngaged(true)}
       onBlur={onComposerBlur}

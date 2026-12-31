@@ -312,6 +312,11 @@ def register(app: FastAPI, context: DashboardContext) -> None:
         mode: str = Query(default="since", max_length=16),
         before: int = Query(default=-1, ge=-1),
         limit: int = Query(default=60, ge=1, le=400),
+        compact: bool = False,
+        cursor: str = Query(default="", max_length=64),
+        expand: int = Query(default=0, ge=0),
+        through: int = Query(default=0, ge=0),
+        item: str = Query(default="", max_length=512),
     ) -> dict[str, Any]:
         try:
             return await svc().get_chat(
@@ -321,6 +326,11 @@ def register(app: FastAPI, context: DashboardContext) -> None:
                 mode=mode,
                 before=before,
                 limit=limit,
+                compact=compact,
+                cursor=cursor,
+                expand=expand,
+                through=through,
+                detail=(offset, before, item) if item and before >= offset else None,
             )
         except Exception as exc:
             raise _http_error(exc) from exc
@@ -650,6 +660,8 @@ def register(app: FastAPI, context: DashboardContext) -> None:
         machine_id: str = Query(min_length=1, max_length=64),
         pane_id: str = Query(min_length=1, max_length=128),
         from_offset: int = Query(default=0, ge=0),
+        compact: bool = False,
+        cursor: str = Query(default="", max_length=64),
     ) -> None:
         """单会话专用字节偏移增量流（每 400ms 仅推新增行与状态/审批差异，避免全量轮询跳动）。"""
         await socket.accept()
@@ -657,23 +669,30 @@ def register(app: FastAPI, context: DashboardContext) -> None:
         cur_offset = from_offset
         last_sig = ""
         last_tp: str | None = None
+
+        async def wait_closed() -> None:
+            while (await socket.receive())["type"] != "websocket.disconnect":
+                pass
+
+        closed = asyncio.create_task(wait_closed())
         try:
-            while True:
+            while not closed.done():
                 try:
-                    res = await service.get_chat(machine_id, pane_id, from_offset=cur_offset, mode="since")
+                    res = await service.get_chat(machine_id, pane_id, from_offset=cur_offset, mode="since", compact=compact, cursor=cursor)
                 except HerdrError as exc:
-                    if exc.code in {"pane_not_found", "not_found"}:
+                    if exc.code in {"pane_not_found", "not_found", "too_large"}:
                         await socket.send_text(json.dumps({"type": "closed", "message": str(exc)}, ensure_ascii=False))
                         break
-                    await asyncio.sleep(1.0)
+                    await asyncio.wait({closed}, timeout=1.0)
                     continue
                 tp = res.get("transcript_path")
-                if tp and last_tp and tp != last_tp:
-                    res = await service.get_chat(machine_id, pane_id, mode="tail", limit=60)
+                if tp and last_tp and tp != last_tp and not res.get("reset"):
+                    res = await service.get_chat(machine_id, pane_id, mode="tail", limit=60, compact=compact)
                     res["reset"] = True
                 if tp:
                     last_tp = str(tp)
-                next_off = int(res.get("offset") or cur_offset)
+                next_off = int(res.get("offset", cur_offset))
+                cursor = res.get("cursor", "")
                 sig = json.dumps(
                     {
                         "status": res.get("status"),
@@ -686,16 +705,24 @@ def register(app: FastAPI, context: DashboardContext) -> None:
                     sort_keys=True,
                     ensure_ascii=False,
                 )
+                advanced = next_off > cur_offset
                 if res.get("reset") or res.get("items") or sig != last_sig or next_off != cur_offset:
                     cur_offset = next_off
                     last_sig = sig
                     await socket.send_text(json.dumps({"type": "delta", **res}, ensure_ascii=False))
                 st = str(res.get("status") or "")
                 delay = 0.45 if st == "working" else (1.0 if st == "blocked" else 2.5)
-                await asyncio.sleep(delay)
+                # Drain complete backlog immediately. A partial final line must not spin.
+                if advanced and next_off < res["size"]:
+                    await asyncio.sleep(0)
+                else:
+                    await asyncio.wait({closed}, timeout=delay)
         except (WebSocketDisconnect, RuntimeError):
             pass
         finally:
+            closed.cancel()
+            with suppress(asyncio.CancelledError, WebSocketDisconnect, RuntimeError):
+                await closed
             if socket.client_state is WebSocketState.CONNECTED:
                 with suppress(Exception):
                     await socket.close(code=1000)

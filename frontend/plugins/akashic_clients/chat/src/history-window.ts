@@ -1,3 +1,4 @@
+import type { HistoryRequest } from "@akashic/conversation-ui-v1";
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import { mergeTimelineMessages, type TimelineMessage } from "./message-timeline";
 import { chatHistoryPage, chatNewerPage, fetchChatJson } from "./web-chat-data";
@@ -34,8 +35,8 @@ export interface HistoryWindowApi {
   window: HistoryWindow | null;
   /** 确保这条消息已经渲染：在时间线里就不动，近处连续补齐，远处开窗口。 */
   reveal: (seq: number) => Promise<void>;
-  loadOlder: () => Promise<void>;
-  loadNewer: () => Promise<void>;
+  loadOlder: (size?: number, request?: HistoryRequest) => Promise<void>;
+  loadNewer: (size?: number, request?: HistoryRequest) => Promise<void>;
   close: () => void;
 }
 
@@ -52,10 +53,10 @@ export function useHistoryWindow({ sessionId, throughSeq, beforeSeq, timelineRef
   const close = useCallback(() => { navigation.current += 1; setWindow(null); }, [setWindow]);
   useEffect(() => close, [sessionId, close]);
 
-  const tail = useCallback(async (before: number, size: number) => {
+  const tail = useCallback(async (before: number, size: number, signal?: AbortSignal) => {
     const { throughSeq: through } = latest.current;
     const page = chatHistoryPage(await fetchChatJson<unknown>(
-      `${endpoint}?page_size=${size}&align_turns=true&before_seq=${before}${through === null ? "" : `&through_seq=${through}`}`), endpoint);
+      `${endpoint}?page_size=${size}&align_turns=true&before_seq=${before}${through === null ? "" : `&through_seq=${through}`}`, { signal }), endpoint);
     if (latest.current.sessionId !== sessionId) throw new DOMException("会话已切换", "AbortError");
     return page;
   }, [endpoint, sessionId]);
@@ -82,14 +83,16 @@ export function useHistoryWindow({ sessionId, throughSeq, beforeSeq, timelineRef
     setWindow({ id: ticket, items: page.items, olderSeq: page.hasMore ? page.beforeSeq : null, loadingOlder: false, loadingNewer: false });
   }, [setWindow, tail, timelineRef]);
 
-  const loadOlder = useCallback(async () => {
+  const loadOlder = useCallback(async (_size?: number, request?: HistoryRequest) => {
     const current = windowRef.current;
     if (!current || current.olderSeq === null || current.loadingOlder) return;
     setWindow({ ...current, loadingOlder: true });
     try {
-      const page = await tail(current.olderSeq, PAGE_SIZE);
+      const page = await tail(current.olderSeq, PAGE_SIZE, request?.signal);
+      await request?.waitForCommit();
+      request?.signal.throwIfAborted();
       const now = windowRef.current;
-      if (now?.id !== current.id) return;
+      if (now?.id !== current.id || now.olderSeq !== current.olderSeq || latest.current.sessionId !== sessionId) return;
       setWindow({ ...now, items: mergeTimelineMessages(now.items, page.items),
         olderSeq: page.hasMore ? page.beforeSeq : null, loadingOlder: false });
     } catch (error) {
@@ -97,10 +100,10 @@ export function useHistoryWindow({ sessionId, throughSeq, beforeSeq, timelineRef
       setWindow({ ...windowRef.current, loadingOlder: false });
       throw error;
     }
-  }, [setWindow, tail]);
+  }, [sessionId, setWindow, tail]);
 
   // 往下读一页；读到与时间线相接（或已读到上界）时把窗口并回时间线。
-  const loadNewer = useCallback(async () => {
+  const loadNewer = useCallback(async (_size?: number, request?: HistoryRequest) => {
     const current = windowRef.current;
     if (!current || current.loadingNewer) return;
     setWindow({ ...current, loadingNewer: true });
@@ -108,9 +111,11 @@ export function useHistoryWindow({ sessionId, throughSeq, beforeSeq, timelineRef
       const { throughSeq: through } = latest.current;
       const after = current.items.at(-1)!.seq;
       const page = chatNewerPage(await fetchChatJson<unknown>(
-        `${endpoint}?page_size=${PAGE_SIZE}&align_turns=true&after_seq=${after}${through === null ? "" : `&through_seq=${through}`}`), endpoint);
+        `${endpoint}?page_size=${PAGE_SIZE}&align_turns=true&after_seq=${after}${through === null ? "" : `&through_seq=${through}`}`, { signal: request?.signal }), endpoint);
+      await request?.waitForCommit();
+      request?.signal.throwIfAborted();
       const now = windowRef.current;
-      if (now?.id !== current.id || latest.current.sessionId !== sessionId) return;
+      if (now?.id !== current.id || now.items.at(-1)?.seq !== after || latest.current.sessionId !== sessionId) return;
       const items = mergeTimelineMessages(now.items, page.items);
       const first = timelineRef.current[0]?.seq ?? Infinity;
       if (!page.hasMore || items.at(-1)!.seq + 1 >= first) {

@@ -1663,6 +1663,8 @@ input {
 }
 
 .conversation-content {
+  /* Dialog scroll-lock compensation belongs to the viewport, never the reading column. */
+  --removed-body-scroll-bar-size: initial;
   width: min(100%, var(--chat-column));
   margin: 0;
   margin-inline-start: max(0px, calc((100% - var(--chat-column)) / 4));
@@ -2670,6 +2672,12 @@ form.composer:focus-within [data-slot="input-group"] {
     }
   }
 
+  /* The fixed modal scrim intercepts input. Keep the inherited pointer policy of
+     large Markdown trees stable while the drawer locks the document body. */
+  &:has(> .compact-navigation-overlay) .conversation-content {
+    pointer-events: auto;
+  }
+
   .compact-navigation-overlay {
     position: fixed;
     inset: 0;
@@ -2677,7 +2685,8 @@ form.composer:focus-within [data-slot="input-group"] {
     background-color: var(--chat-scrim);
     animation: none;
     opacity: 0;
-    pointer-events: none;
+    /* The body stays locked through the exit transition. */
+    pointer-events: auto;
     transition: opacity 200ms var(--ak-sys-motion-emphasized, cubic-bezier(0.05, 0.7, 0.1, 1));
   }
 
@@ -3112,7 +3121,10 @@ form.composer:focus-within [data-slot="input-group"] {
   .chat-main.is-reading .conversation-heading { translate: 0 -100%; }
   /* 标题栏在场时吸顶的工具/思考行停在它下面（优先取实测顶栏高度，兜底 57px），向下阅读它移出后贴回顶缘。 */
   .chat-main:not(.is-empty) { --heading-cover: var(--heading-measured-height, 57px); }
-  .chat-main.is-reading { --heading-cover: 0px; }
+  /* 只更新吸顶偏移，避免标题每次收放时让全部正文继承新值。 */
+  .chat-main.is-reading :is(.tool-step-sticky, .process-trigger-sticky, .code-block-header, .reading-code-stream-label) {
+    --heading-cover: 0px;
+  }
   .chat-main :is(.tool-step-sticky, .process-trigger-sticky) { /* motion-exempt: 窄屏阅读时顶栏收起，吸顶偏移跟着过渡；合成写法要逐个吸顶元素做 FLIP，ADR 0166 已知限制 */ transition: top var(--ak-sys-duration-short) var(--ak-sys-motion-standard); }
   .chat-main:not(.is-empty) .conversation-content { padding-block-start: max(calc(1.5rem + var(--heading-measured-height, 53px)), var(--find-clearance, 0px)); }
 

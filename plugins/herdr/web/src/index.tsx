@@ -5,7 +5,7 @@ import type { WebHostContextV1, WebUiDisposer } from "@akashic/web-ui-v1";
 import "./style.css";
 import { HerdrApi, machineImagePath } from "./api";
 import { bindSpaceFactories, SpaceFactories, useSpaceFactories } from "./factories";
-import type { ConversationSurfaceState, SurfaceSuggestProvider } from "@akashic/conversation-ui-v1";
+import type { ConversationSurfaceState, HistoryRequest, SurfaceSuggestProvider } from "@akashic/conversation-ui-v1";
 import type { SpaceHeaderActionItem } from "@akashic/space-ui-v1";
 import { ApprovalCard, ChangedFilesBar, HerdrImage, HerdrVisualCard, PendingModelBanner, PendingPermissionBanner } from "./chat-view";
 import { extractChangedFiles, extractTurnAnchors, toTimeline } from "./timeline";
@@ -198,6 +198,7 @@ interface ActivePaneRef {
 const EMPTY_ITEMS: ChatItem[] = [];
 
 interface PaneCacheEntry {
+  cursor?: string;
   items: ChatItem[];
   startOffset: number;
   endOffset: number;
@@ -214,7 +215,11 @@ function mergeChatItems(prev: ChatItem[], incoming: readonly ChatItem[], prepend
   if (!incoming.length) return prev;
   if (prepend) {
     const seen = new Set(prev.map((x) => x.id));
-    const freshOlder = incoming.filter((x) => !seen.has(x.id));
+    const freshOlder = incoming.filter((x) => {
+      if (seen.has(x.id)) return false;
+      seen.add(x.id);
+      return true;
+    });
     if (!freshOlder.length) return prev;
     return [...freshOlder, ...prev];
   }
@@ -319,7 +324,9 @@ function HerdrSpaceApp({
 
   const paneCacheRef = useRef(new Map<string, PaneCacheEntry>());
   const commandsCacheRef = useRef(new Map<string, readonly CommandItem[]>());
+  const cursorRef = useRef("");
   const startOffsetRef = useRef(0);
+  const transcriptGeneration = useRef(0);
   const endOffsetRef = useRef(0);
   const transcriptPathRef = useRef<string | null>(null);
   const activeKeyRef = useRef("");
@@ -456,6 +463,7 @@ function HerdrSpaceApp({
 
   const applyChatDelta = useCallback(
     (key: string, res: {
+      cursor?: string;
       items?: readonly ChatItem[];
       offset?: number;
       start_offset?: number;
@@ -472,11 +480,15 @@ function HerdrSpaceApp({
       const pathSwitched = Boolean(
         res.transcript_path && transcriptPathRef.current && res.transcript_path !== transcriptPathRef.current,
       );
-      if (res.transcript_path) transcriptPathRef.current = res.transcript_path;
+      if (mode === "older" && (pathSwitched || res.end_offset !== startOffsetRef.current)) throw new Error("历史游标已失效");
+      if (mode === "since" && !res.reset && res.start_offset !== undefined && res.start_offset !== endOffsetRef.current) return;
+      if (mode !== "older") cursorRef.current = res.cursor ?? "";
+      if (res.transcript_path || res.reset) transcriptPathRef.current = res.transcript_path ?? null;
       const nextEnd = res.end_offset ?? res.offset ?? endOffsetRef.current;
       const nextStart = res.start_offset ?? startOffsetRef.current;
 
       if (mode === "tail" || res.reset || pathSwitched) {
+        transcriptGeneration.current++;
         startOffsetRef.current = res.start_offset ?? 0;
         endOffsetRef.current = nextEnd;
         setHasOlder(Boolean(res.has_older));
@@ -487,6 +499,29 @@ function HerdrSpaceApp({
         endOffsetRef.current = Math.max(endOffsetRef.current, nextEnd);
       }
 
+      const incoming = res.items ?? [];
+      const shouldReplace = mode === "tail" || Boolean(res.reset) || pathSwitched;
+      const previous = paneCacheRef.current.get(key);
+      const next = shouldReplace ? mergeChatItems([], incoming)
+        : mergeChatItems(previous?.items ?? [], incoming, mode === "older");
+      const state = mode === "older" ? {} : res;
+      paneCacheRef.current.delete(key);
+      paneCacheRef.current.set(key, {
+        cursor: cursorRef.current,
+        items: next,
+        startOffset: startOffsetRef.current,
+        endOffset: endOffsetRef.current,
+        hasOlder: mode === "since" && !shouldReplace ? previous?.hasOlder ?? false : Boolean(res.has_older),
+        transcriptPath: transcriptPathRef.current,
+        status: state.status ?? previous?.status ?? "idle",
+        approval: state.approval !== undefined ? state.approval : previous?.approval ?? null,
+        settings: state.settings ?? previous?.settings,
+        pendingModel: state.pending_model !== undefined ? state.pending_model : previous?.pendingModel,
+        pendingPermission: state.pending_permission !== undefined ? state.pending_permission : previous?.pendingPermission,
+      });
+      if (paneCacheRef.current.size > 12) paneCacheRef.current.delete(paneCacheRef.current.keys().next().value!);
+      if (next !== previous?.items) setTranscript({ key, items: next });
+      if (mode === "older") return;
       if (res.status !== undefined) {
         setPaneStatus((prev) => (prev === res.status ? prev : res.status!));
         if (res.status !== "working") setStopping(false);
@@ -529,46 +564,6 @@ function HerdrSpaceApp({
         });
       }
       setReadState("ready");
-
-      const incoming = res.items ?? [];
-      const shouldReplace = mode === "tail" || Boolean(res.reset) || pathSwitched;
-      if (shouldReplace || incoming.length > 0) {
-        setTranscript((current) => {
-          const prev = current?.key === key ? current.items : [];
-          const next = shouldReplace
-            ? [...incoming]
-            : mode === "older"
-              ? mergeChatItems(prev, incoming, true)
-              : mergeChatItems(prev, incoming, false);
-          paneCacheRef.current.set(key, {
-            items: next,
-            startOffset: startOffsetRef.current,
-            endOffset: endOffsetRef.current,
-            hasOlder: mode === "since" ? paneCacheRef.current.get(key)?.hasOlder ?? false : Boolean(res.has_older),
-            transcriptPath: transcriptPathRef.current,
-            status: res.status ?? paneCacheRef.current.get(key)?.status ?? "idle",
-            approval: res.approval !== undefined ? res.approval : paneCacheRef.current.get(key)?.approval ?? null,
-            settings: res.settings ?? paneCacheRef.current.get(key)?.settings,
-            pendingModel: res.pending_model !== undefined ? res.pending_model : paneCacheRef.current.get(key)?.pendingModel ?? null,
-            pendingPermission: res.pending_permission !== undefined ? res.pending_permission : paneCacheRef.current.get(key)?.pendingPermission ?? null,
-          });
-          return { key, items: next };
-        });
-      } else {
-        const prevEntry = paneCacheRef.current.get(key);
-        if (prevEntry) {
-          paneCacheRef.current.set(key, {
-            ...prevEntry,
-            startOffset: startOffsetRef.current,
-            endOffset: endOffsetRef.current,
-            status: res.status ?? prevEntry.status,
-            approval: res.approval !== undefined ? res.approval : prevEntry.approval,
-            settings: res.settings ?? prevEntry.settings,
-            pendingModel: res.pending_model !== undefined ? res.pending_model : prevEntry.pendingModel,
-            pendingPermission: res.pending_permission !== undefined ? res.pending_permission : prevEntry.pendingPermission,
-          });
-        }
-      }
     },
     [],
   );
@@ -583,6 +578,8 @@ function HerdrSpaceApp({
 
       if (reset) {
         paneClosedRef.current = false;
+        setLoadingOlder(false);
+        cursorRef.current = cached?.cursor ?? "";
         setActionErr("");
         setStopping(false);
         if (cached && cached.items.length > 0) {
@@ -612,10 +609,10 @@ function HerdrSpaceApp({
       }
 
       try {
-        const useTail = reset && !(cached && cached.items.length > 0);
+        const useTail = !paneCacheRef.current.has(key) || (reset && !cached?.items.length);
         const res = useTail
           ? await api.chatTail(target.machineId, target.paneId, 60)
-          : await api.chat(target.machineId, target.paneId, endOffsetRef.current);
+          : await api.chat(target.machineId, target.paneId, endOffsetRef.current, cursorRef.current);
         if (activeKeyRef.current !== key || pollGenRef.current !== gen) return;
 
         const pathSwitched =
@@ -634,6 +631,10 @@ function HerdrSpaceApp({
         if (activeKeyRef.current !== key || pollGenRef.current !== gen) return;
         if (!cached) setReadState("unavailable");
         const status = (err as { status?: number })?.status;
+        if (status === 413) {
+          paneClosedRef.current = true;
+          setActionErr("单条会话记录超过 16 MiB，请在终端查看。");
+        }
         if (status === 404) {
           paneClosedRef.current = true;
           setApproval(null);
@@ -648,19 +649,23 @@ function HerdrSpaceApp({
     [api, applyChatDelta],
   );
 
-  const handleLoadOlder = useCallback(async () => {
+  const handleLoadOlder = useCallback(async (request?: HistoryRequest) => {
     const target = activeRef.current;
     if (!target || loadingOlder || !hasOlder || startOffsetRef.current <= 0) return;
     const key = `${target.machineId}/${target.paneId}`;
+    const gen = pollGenRef.current;
+    const before = startOffsetRef.current;
+    const transcript = transcriptGeneration.current;
     setLoadingOlder(true);
     try {
-      const res = await api.chatOlder(target.machineId, target.paneId, startOffsetRef.current, 60);
-      if (activeKeyRef.current !== key) return;
+      const res = await api.chatOlder(target.machineId, target.paneId, before, endOffsetRef.current, cursorRef.current, undefined, request?.signal);
+      await request?.waitForCommit();
+      if (request?.signal.aborted || activeKeyRef.current !== key || gen !== pollGenRef.current
+        || transcript !== transcriptGeneration.current || before !== startOffsetRef.current) return;
+      if (res.start_offset === undefined || res.start_offset >= before) throw new Error("历史游标没有前进");
       applyChatDelta(key, res, "older");
-    } catch {
-      // 向上分页失败保持当前窗口不跳动
     } finally {
-      setLoadingOlder(false);
+      if (gen === pollGenRef.current) setLoadingOlder(false);
     }
   }, [api, applyChatDelta, hasOlder, loadingOlder]);
 
@@ -742,10 +747,20 @@ function HerdrSpaceApp({
 
     const connectChatWs = () => {
       if (disposed || paneClosedRef.current) return;
+      // An initial HTTP failure has no high-water mark. Retry the aligned tail
+      // before subscribing, otherwise offset zero replays the entire file.
+      if (!paneCacheRef.current.has(key)) {
+        reconnectTimer = window.setTimeout(() => {
+          if (document.hidden) connectChatWs();
+          else void pollChat(active).then(connectChatWs);
+        }, 2000);
+        return;
+      }
       try {
-        const url = api.chatWsUrl(active.machineId, active.paneId, endOffsetRef.current);
+        const url = api.chatWsUrl(active.machineId, active.paneId, endOffsetRef.current, cursorRef.current);
         chatWs = new WebSocket(url);
         chatWs.onopen = () => {
+          if (disposed) return;
           wsConnectedRef.current = true;
         };
         chatWs.onmessage = (ev) => {
@@ -753,6 +768,7 @@ function HerdrSpaceApp({
           try {
             const msg = JSON.parse(String(ev.data)) as {
               type?: string;
+              message?: string;
               items?: readonly ChatItem[];
               offset?: number;
               end_offset?: number;
@@ -767,6 +783,7 @@ function HerdrSpaceApp({
             if (msg.type === "ping") return;
             if (msg.type === "closed") {
               paneClosedRef.current = true;
+              setActionErr(msg.message || "该窗格已关闭，已停止同步。");
               setApproval(null);
               return;
             }
@@ -778,6 +795,7 @@ function HerdrSpaceApp({
           }
         };
         chatWs.onclose = () => {
+          if (disposed) return;
           wsConnectedRef.current = false;
           if (!disposed && !paneClosedRef.current) {
             reconnectTimer = window.setTimeout(connectChatWs, 2000);
@@ -793,13 +811,14 @@ function HerdrSpaceApp({
     });
 
     const fallbackInterval = window.setInterval(() => {
-      if (!document.hidden && !wsConnectedRef.current && !paneClosedRef.current) {
+      if (!document.hidden && !wsConnectedRef.current && !paneClosedRef.current && paneCacheRef.current.has(key)) {
         void pollChat(active, false);
       }
     }, 3500);
 
     return () => {
       disposed = true;
+      ++pollGenRef.current;
       wsConnectedRef.current = false;
       window.clearTimeout(reconnectTimer);
       window.clearInterval(fallbackInterval);
@@ -1294,8 +1313,32 @@ function HerdrSpaceApp({
     load: (path) => api.loadImageUrl(imageMachine, path),
     open: openLightbox,
   } : undefined, [api, imageMachine, openLightbox]);
+  const loadDetail = useCallback(async (id: string) => {
+    const target = activeRef.current;
+    const key = activeKeyRef.current;
+    const gen = pollGenRef.current;
+    const row = paneCacheRef.current.get(key)?.items.find((item) => item.id === id);
+    if (!target || !row || (!row.detail && !row.steps)) return;
+    const incoming = await api.chatDetail(target.machineId, target.paneId, row, endOffsetRef.current, cursorRef.current);
+    const entry = paneCacheRef.current.get(key);
+    if (!entry || key !== activeKeyRef.current || gen !== pollGenRef.current) return;
+    const index = entry.items.indexOf(row);
+    if (index < 0) return;
+    const next = [...entry.items];
+    next.splice(index, 1, ...incoming);
+    entry.items = next;
+    setTranscript({ key, items: next });
+  }, [api]);
+  const loadToolResult = useCallback<NonNullable<ConversationSurfaceState["loadToolResult"]>>(
+    (row) => loadDetail(row.id.slice(surfaceId.length + 1, -":result".length)), [loadDetail, surfaceId],
+  );
   const renderAttachment = useCallback<NonNullable<ConversationSurfaceState["renderAttachment"]>>(
     ({ artifact_id, filename }) => {
+      if (artifact_id.startsWith("herdr-steps:")) {
+        return <button type="button" className="herdr-steps" onClick={() => {
+          void loadDetail(artifact_id.slice("herdr-steps:".length)).catch(() => setActionErr("步骤读取失败，请重试。"));
+        }}>{filename}</button>;
+      }
       if (artifact_id.startsWith("herdr-visual:")) {
         const visualId = artifact_id.slice("herdr-visual:".length);
         const boundKey = activePaneKeyForAttachment;
@@ -1313,7 +1356,7 @@ function HerdrSpaceApp({
         <HerdrImage api={api} machineId={machineIdForAttachment} path={artifact_id} onOpen={(url) => openLightbox(url, false)} />
       ) : null;
     },
-    [activePaneKeyForAttachment, api, caps.visuals, handleVisualPrompt, machineIdForAttachment, openLightbox],
+    [activePaneKeyForAttachment, api, loadDetail, caps.visuals, handleVisualPrompt, machineIdForAttachment, openLightbox],
   );
 
   const emptyHero = useMemo(
@@ -1686,6 +1729,8 @@ function HerdrSpaceApp({
       sendProblem: surfaceSendProblem,
       error: actionErr || undefined,
       attachmentAccept: "image/*",
+      attachmentMaxBytes: 20 * 1024 * 1024,
+      loadToolResult,
       renderAttachment,
       markdownImages,
       title: sessionTitle,
@@ -1709,6 +1754,7 @@ function HerdrSpaceApp({
       isRunning,
       loadingOlder,
       paneStatus,
+      loadToolResult,
       renderAttachment,
       markdownImages,
       sessionTitle,

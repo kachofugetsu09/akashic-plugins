@@ -24,11 +24,9 @@ function watchCompletedReply(row: HTMLElement) {
   let measured: DOMRectReadOnly | undefined;
   const visibility = new IntersectionObserver(entries => {
     const { isIntersecting, boundingClientRect: box } = entries[entries.length - 1];
-    if (isIntersecting || !box.height) {
-      measured = undefined;
-      reset();
-      return;
-    }
+    // auto already paints intersecting rows. Clearing containment as a row
+    // crosses the viewport invalidates the highlighted subtree before scroll.
+    if (isIntersecting || !box.height) return;
     measured = box;
     row.style.containIntrinsicBlockSize = `auto ${box.height}px`;
     row.style.contentVisibility = "auto";

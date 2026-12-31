@@ -1,3 +1,6 @@
+import { watchHistoryPin } from "./reading-scroll";
+import type { HistoryRequest } from "@akashic/conversation-ui-v1";
+import { historyInteraction } from "./history-interaction";
 import { afterLayout } from "./after-layout";
 import { useStickToBottomContext } from "use-stick-to-bottom";
 import { PureComponent, useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
@@ -31,7 +34,7 @@ export function watchRowSpacing(content: Element) {
 
 /** Keep the same row in place while the new page and its rich text settle. */
 class HistoryPin extends PureComponent<PinProps> {
-  private resize?: ResizeObserver;
+  private release?: () => void;
   private rows?: ReturnType<typeof watchRowSpacing>;
 
   componentDidMount() {
@@ -41,13 +44,13 @@ class HistoryPin extends PureComponent<PinProps> {
 
   componentWillUnmount() {
     this.rows?.disconnect();
-    this.resize?.disconnect();
+    this.release?.();
   }
 
   getSnapshotBeforeUpdate(previous: PinProps) {
     const scroller = this.props.scrollRef.current;
     if (!scroller || previous.edgeId === this.props.edgeId) return null;
-    this.resize?.disconnect();
+    this.release?.();
     const position = readingPosition(scroller);
     if (position) return position;
     // 停在最上方时，阅读线可能落在加载按钮或日期分隔上。
@@ -71,9 +74,9 @@ class HistoryPin extends PureComponent<PinProps> {
     const top = () => anchor.getBoundingClientRect().top - content.getBoundingClientRect().top;
     let before = top();
     let scroll = scroller.scrollTop;
-    this.resize = new ResizeObserver(() => {
+    const resize = new ResizeObserver(() => {
       if (!anchor.isConnected || Math.abs(scroller.scrollTop - scroll) > 2) {
-        this.resize?.disconnect();
+        this.release?.();
         return;
       }
       const after = top();
@@ -81,7 +84,8 @@ class HistoryPin extends PureComponent<PinProps> {
       before = after;
       scroll = scroller.scrollTop;
     });
-    this.resize.observe(content);
+    this.release = watchHistoryPin(scroller, resize);
+    resize.observe(content);
   }
 
   render() { return null; }
@@ -94,28 +98,46 @@ export function HistoryBoundary({ direction, edgeId, hasMore, loading, preload, 
   edgeId: string | undefined;
   hasMore: boolean;
   loading: boolean;
-  onLoad: (preloadSize?: number) => Promise<void>;
+  onLoad: (preloadSize?: number, request?: HistoryRequest) => Promise<void>;
 }) {
   const older = direction === "older";
   const { scrollRef } = useStickToBottomContext();
   const rowRef = useRef<HTMLDivElement>(null);
   const latest = useRef({ onLoad, loading });
   useLayoutEffect(() => { latest.current = { onLoad, loading }; }, [onLoad, loading]);
-  const busy = useRef<string | null>(null);
+  const interaction = useRef<ReturnType<typeof historyInteraction> | null>(null);
+  const busy = useRef<AbortController | null>(null);
+  useEffect(() => {
+    const root = scrollRef.current;
+    if (!root || !hasMore) return;
+    const state = historyInteraction(root, older);
+    interaction.current = state;
+    return () => { interaction.current = null; state.dispose(); };
+  }, [hasMore, older, scrollRef]);
+  useLayoutEffect(() => () => {
+    busy.current?.abort();
+    busy.current = null;
+  }, [edgeId, hasMore]);
   const [failure, setFailure] = useState<{ id: string; reason: string } | null>(null);
   const failed = failure && failure.id === edgeId;
 
-  const load = useCallback(async (preloadSize?: number) => {
-    if (!edgeId || busy.current === edgeId || latest.current.loading) return;
-    busy.current = edgeId;
+  const load = useCallback(async (preloadSize?: number, explicit = false) => {
+    if (!edgeId || !rowRef.current?.isConnected || busy.current || latest.current.loading) return;
+    const controller = new AbortController();
+    busy.current = controller;
     setFailure(null);
     try {
-      await latest.current.onLoad(preloadSize);
+      await latest.current.onLoad(preloadSize, {
+        signal: controller.signal,
+        async waitForCommit(signal = controller.signal) {
+          if (!explicit) await interaction.current?.wait(signal);
+        },
+      });
     } catch (error) {
-      if (error instanceof DOMException && error.name === "AbortError") return;
+      if (controller.signal.aborted || (error instanceof DOMException && error.name === "AbortError")) return;
       setFailure({ id: edgeId, reason: error instanceof Error ? error.message : String(error) });
     } finally {
-      if (busy.current === edgeId) busy.current = null;
+      if (busy.current === controller) busy.current = null;
     }
   }, [edgeId]);
 
@@ -129,11 +151,11 @@ export function HistoryBoundary({ direction, edgeId, hasMore, loading, preload, 
       const distance = older && preload ? Math.min(root.scrollHeight / 2, root.clientHeight * 16) : root.clientHeight * 0.8;
       const margin = Math.max(240, Math.round(distance));
       observer = new IntersectionObserver((entries) => {
-        if (entries.some((entry) => entry.isIntersecting)) void load();
+        if (observer && entries.some((entry) => entry.isIntersecting)) void load();
       }, { root, rootMargin: older ? `${margin}px 0px 0px` : `0px 0px ${margin}px` });
       observer.observe(row);
     });
-    return () => { cancel(); observer?.disconnect(); };
+    return () => { cancel(); observer?.disconnect(); observer = undefined; };
   }, [failed, hasMore, load, loading, older, preload, scrollRef]);
 
   useEffect(() => {
@@ -170,7 +192,7 @@ export function HistoryBoundary({ direction, edgeId, hasMore, loading, preload, 
   return <>{pin}<div ref={rowRef} className={older ? "desktop-history-loader" : "desktop-history-loader history-window-end"}
     data-loading={loading || undefined}>
     {loading ? <span role="status"><i className="desktop-history-loader__spinner" aria-hidden="true" />正在加载{label}</span>
-      : failed ? <button type="button" title={failure.reason} onClick={() => void load()}>加载{label}失败，重试</button>
-      : <button type="button" onClick={() => void load()}>{older ? "↑" : "↓"} {label}</button>}
+      : failed ? <button type="button" title={failure.reason} onClick={() => void load(undefined, true)}>加载{label}失败，重试</button>
+      : <button type="button" onClick={() => void load(undefined, true)}>{older ? "↑" : "↓"} {label}</button>}
   </div></>;
 }

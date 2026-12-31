@@ -208,6 +208,9 @@ export interface ChatToolPayload {
 }
 
 export interface ChatItem {
+  readonly detail?: readonly [number, number];
+  readonly steps?: readonly [number, number, number, string];
+  readonly step_count?: number;
   readonly id: string;
   readonly kind: "user" | "assistant" | "thinking" | "tool" | "notice";
   readonly text?: string;
@@ -250,6 +253,7 @@ export interface SessionSettings {
 }
 
 export interface ChatResponse {
+  readonly cursor?: string;
   readonly pane: HerdrSessionMeta;
   readonly agent: string;
   readonly status: string;

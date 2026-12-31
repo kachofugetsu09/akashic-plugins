@@ -1,6 +1,7 @@
 """各 Harness 启动参数、本地 Transcript 定位与增量 GUI IR 解析（codex / agy / claude）。"""
 from __future__ import annotations
 
+from contextvars import ContextVar
 import hashlib
 import html
 import json
@@ -316,6 +317,13 @@ def normalize_permission_mode(kind: str, permission: str, *, strict: bool = Fals
     if strict:
         raise ValueError(f"运行器 {k or '未知'} 不支持权限模式 {permission!r}（支持：{', '.join(valid)}）")
     return default_permission_mode(k)
+
+
+full_tool_output = ContextVar("full_tool_output", default=False)
+
+
+def _tool_result(text: str) -> str:
+    return text if full_tool_output.get() else clip_text(text, 6000)
 
 
 def clip_text(text: str, limit: int) -> str:
@@ -1285,7 +1293,7 @@ def _codex_command_completed(
     result = _ANSI_RE.sub("", str(event.get("aggregated_output") or "")).strip()
     if not result and failed:
         result = "命令未获批准" if status == "declined" else f"命令失败（{exit_code if exit_code is not None else status}）"
-    tool.update(result=clip_text(result, 6000) or None, done=True, is_error=failed, execution_id=key)
+    tool.update(result=_tool_result(result) or None, done=True, is_error=failed, execution_id=key)
     if type(exit_code) is int:
         tool["exit_code"] = exit_code
     return row
@@ -1508,7 +1516,7 @@ def parse_codex_chunk(
                             and ec is None and not (script_failed or payload.get("is_error") or ent.get("error"))
                         ):
                             tool_obj["process_id"] = str(ent["session_id"])
-                            tool_obj.update(done=False, result=clip_text(out_txt, 6000) or None)
+                            tool_obj.update(done=False, result=_tool_result(out_txt) or None)
                             if sub_item["id"] not in emitted:
                                 emitted.add(sub_item["id"])
                                 items.append(sub_item)
@@ -1517,9 +1525,9 @@ def parse_codex_chunk(
                         if tool_obj.get("name") == "apply_patch" and not out_txt and not failed:
                             # Show clean unified diff as result for apply_patch!
                             diff_txt = tool_obj.get("diff") or ""
-                            tool_obj["result"] = clip_text(diff_txt, 6000) if diff_txt else "已应用修改"
+                            tool_obj["result"] = _tool_result(diff_txt) if diff_txt else "已应用修改"
                         elif out_txt:
-                            tool_obj["result"] = clip_text(out_txt, 6000)
+                            tool_obj["result"] = _tool_result(out_txt)
                         elif not tool_obj.get("result"):
                             tool_obj["result"] = None
                         tool_obj["is_error"] = failed
@@ -1531,9 +1539,9 @@ def parse_codex_chunk(
                             continue
                         if tool_obj.get("name") == "apply_patch" and not script_failed:
                             diff_txt = tool_obj.get("diff") or ""
-                            tool_obj["result"] = clip_text(diff_txt, 6000) if diff_txt else "已应用修改"
+                            tool_obj["result"] = _tool_result(diff_txt) if diff_txt else "已应用修改"
                         elif plain:
-                            tool_obj["result"] = clip_text(plain, 6000)
+                            tool_obj["result"] = _tool_result(plain)
                         tool_obj["is_error"] = script_failed or bool(payload.get("is_error"))
                     tool_obj["done"] = True
                     if sub_item["id"] not in emitted:
@@ -1558,7 +1566,7 @@ def parse_codex_chunk(
                     tool_item["tool"]["name"] == "Bash" and ent.get("session_id") is not None
                     and ec is None and not (script_failed or payload.get("is_error") or ent.get("error"))
                 ):
-                    tool_item["tool"].update(done=False, result=clip_text(text, 6000) or None, process_id=str(ent["session_id"]))
+                    tool_item["tool"].update(done=False, result=_tool_result(text) or None, process_id=str(ent["session_id"]))
                     if tool_item["id"] not in emitted:
                         emitted.add(tool_item["id"])
                         items.append(tool_item)
@@ -1572,9 +1580,9 @@ def parse_codex_chunk(
                 _attach_visual_design_markers(tool_item["tool"], text)
             if tool_item["tool"].get("name") == "apply_patch" and not text and not failed:
                 diff_txt = tool_item["tool"].get("diff") or ""
-                tool_item["tool"]["result"] = clip_text(diff_txt, 6000) if diff_txt else "已应用修改"
+                tool_item["tool"]["result"] = _tool_result(diff_txt) if diff_txt else "已应用修改"
             else:
-                tool_item["tool"]["result"] = clip_text(text, 6000) if text else None
+                tool_item["tool"]["result"] = _tool_result(text) if text else None
             tool_item["tool"]["is_error"] = failed
             tool_item["tool"]["done"] = True
             if tool_item["id"] not in emitted:
@@ -1753,7 +1761,7 @@ def _apply_agy_result(item: dict[str, Any], rec: dict[str, Any]) -> None:
     pieces = [str(rec.get("content") or "").strip(), str(rec.get("error") or "").strip()]
     cleaned = _AGY_TS_HEADER_RE.sub("", _ANSI_RE.sub("", "\n".join(dict.fromkeys(filter(None, pieces))))).strip()
     failed = status in ("ERROR", "FAILED", "CANCELLED", "CANCELED") or bool(rec.get("error"))
-    tool.update(done=status != "RUNNING", is_error=failed, result=clip_text(cleaned, 6000) or None)
+    tool.update(done=status != "RUNNING", is_error=failed, result=_tool_result(cleaned) or None)
     if tool["done"] and not failed and cleaned:
         _attach_visual_design_markers(tool, cleaned)
 
@@ -2026,7 +2034,7 @@ def _finish_claude_task(text: str, pending: dict[str, dict[str, Any]]) -> dict[s
     if status not in ("completed", "failed", "killed", "cancelled", "stopped"):
         return None
     result = _claude_tag(text, "result") or _claude_tag(text, "summary")
-    source["tool"].update(done=True, is_error=status != "completed", result=clip_text(result, 6000))
+    source["tool"].update(done=True, is_error=status != "completed", result=_tool_result(result))
     source["tool"].pop("task_summary", None)
     return source
 
@@ -2128,7 +2136,7 @@ def parse_claude_chunk(
                     text = "\n".join(str(x.get("text") or "") for x in rc if _is_json_object(x))
                 else:
                     text = ""
-                tool_item["tool"]["result"] = clip_text(_ANSI_RE.sub("", text).strip(), 6000) or None
+                tool_item["tool"]["result"] = _tool_result(_ANSI_RE.sub("", text).strip()) or None
                 tool_item["tool"]["is_error"] = bool(p.get("is_error"))
                 tool_item["tool"]["done"] = True
                 tool_item["tool"].pop("task_summary", None)

@@ -984,8 +984,23 @@ function mountTools(root, chat, tools, entries) {
     for (const record of new Set([...records.singles(), ...allTabs()])) paintPanel(record);
   }
 
+  // 在自然布局后只滚动标签条。一次更新可能搬动两个组，不能在组间强排或滚动祖先。
+  const revealTabs = new ResizeObserver((entries) => {
+    revealTabs.disconnect();
+    if (!state.open) return;
+    for (const { target } of entries) {
+      const strip = target.parentElement;
+      if (!strip || !target.isConnected) continue;
+      const tab = target.getBoundingClientRect();
+      const box = strip.getBoundingClientRect();
+      if (tab.left < box.left) strip.scrollLeft += tab.left - box.left;
+      else if (tab.right > box.right) strip.scrollLeft += tab.right - box.right;
+    }
+  });
+
   // 1. 各组标签条按组内顺序排列，同一工具的多个实例按全局顺序编号；顺序没变时不动 DOM，免得夺走键盘焦点。
   function paintStrips() {
+    revealTabs.disconnect();
     const counts = new Map();
     chrome.groups.forEach((shell, index) => {
       const group = state.groups[index];
@@ -1022,7 +1037,7 @@ function mountTools(root, chat, tools, entries) {
       shell.root.classList.toggle("is-focused", state.groups.length > 1 && index === state.focus);
       if (group) {
         const active = activeOf(group);
-        if (state.open && active?.item.isConnected) active.item.scrollIntoView({ block: "nearest", inline: "nearest" });
+        if (state.open && active?.item.isConnected) revealTabs.observe(active.item);
       }
     });
     const liveClusterIds = new Set(state.groups.flatMap((group) => group.clusters.map((cluster) => cluster.id)));
@@ -1464,7 +1479,6 @@ function mountTools(root, chat, tools, entries) {
   }
 
   // 聊天模态层只影响 reveal 是否自动打开工作台，界面无需重画；不调 update()，
-  // 否则 paintStrips 的 scrollIntoView 会在抽屉关闭当帧强制整页同步布局（#2311）。
   function followChatOverlay(open) {
     state.chatOverlay = open === true;
   }
@@ -1603,6 +1617,7 @@ function mountTools(root, chat, tools, entries) {
     },
     dispose() {
       disposed = true;
+      revealTabs.disconnect();
       stopSplitter();
       chat.handle.setHeaderActions([]);
       narrow.removeEventListener("change", onNarrow);

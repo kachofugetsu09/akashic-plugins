@@ -80,9 +80,13 @@
   background: var(--ak-paper-sheet);
 }
 
-/* 铺满：对话列收起但保留挂载，不丢草稿与滚动位置 */
-.conversation-page.tools-maximized {
-  grid-template-columns: 0 0 minmax(0, 1fr);
+/* 工具跨过原有分栏，聊天列保持原宽和滚动几何。 */
+@media (width > 68rem) {
+  .conversation-page.tools-maximized .conversation-tools {
+    grid-column: 1 / -1;
+    /* 与仍保有几何的聊天列按 DOM 顺序叠放。 */
+    position: relative;
+  }
 }
 
 .conversation-page.tools-maximized .conversation-page-chat,
@@ -615,10 +619,19 @@
   outline-offset: -2px;
 }
 
+/* 跳过被覆盖的整列，避免继承 visibility 的变化让代码和历史逐个重算。 */
+@supports (content-visibility: hidden) {
+  .conversation-page.tools-maximized > .conversation-page-chat {
+    content-visibility: hidden;
+    visibility: visible;
+  }
+}
+
 /* 聊天的模态对话框打开时（宽屏打开后再缩窄或铺满），聊天先不隐藏，对话框才看得见、关得掉。
    只认聊天自己声明的 data-chat-modal（ADR 0126）；模型面板等非模态弹层不豁免。 */
 .conversation-page.tools-open > .conversation-page-chat:has([data-chat-modal]) {
   visibility: visible;
+  content-visibility: visible;
 }
 
 @media (max-width: 68rem) {

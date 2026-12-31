@@ -149,12 +149,20 @@ function fixture() {
 }
 
 {
-  const { sdk, frame } = fixture();
+  const { sdk, window } = fixture();
   const stages = [];
+  let visible;
+  window.IntersectionObserver = class {
+    constructor(callback) { visible = callback; }
+    observe() {}
+    disconnect() {}
+  };
+  const op = name => ({ mark: s => stages.push(s), end: s => stages.push(name + "-" + s) });
   function select(id, request) {
-    const trace = new sdk.SessionSwitchTrace(id, { mark: (s) => stages.push(s), end: (s) => stages.push(s) });
+    const trace = new sdk.SessionSwitchTrace(id, op("view"), op("sync"));
     trace.follow(id, request);
     trace.history();
+    trace.committed(id, [window.document.body], false);
     return trace;
   }
   const a = select("A", "old");
@@ -164,13 +172,15 @@ function fixture() {
   const current = select("A", "new");
   current.following("A", "old");
   current.following("B", "new");
-  frame();
-  assert.equal(stages.filter((s) => s === "ws_following").length, 1);
-  assert(!stages.includes("ok"));
+  assert.equal(stages.filter(s => s === "ws_following").length, 1);
+  visible([{ isIntersecting: true, target: window.document.body, intersectionRect: { width: 1, height: 1 } }]);
+  assert.deepEqual(stages.slice(-2), ["body_visible_est", "view-ok"]);
   current.following("A", "new");
-  assert.equal(stages.at(-1), "ws_following");
-  frame();
-  assert.deepEqual(stages.slice(-3), ["ws_following", "next_frame_est", "ok"]);
+  assert.deepEqual(stages.slice(-2), ["ws_following", "sync-ok"]);
+  select("A", "background");
+  Object.defineProperty(window.document, "hidden", { value: true });
+  window.document.dispatchEvent(new window.Event("visibilitychange"));
+  assert.deepEqual(stages.slice(-2), ["sync-background", "view-background"]);
 }
 
 {

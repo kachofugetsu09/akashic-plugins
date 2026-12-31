@@ -47,6 +47,8 @@ python3 scripts/query_perf.py --db /tmp/telemetry.sqlite3 health
 ```sql
 SELECT at, client, action, op_id, json_extract(payload, '$.marks') AS stages
 FROM perf_events
-WHERE kind = 'op' AND action = 'chat.session.switch'
+WHERE kind = 'op' AND action IN ('chat.session.switch', 'chat.session.follow')
 ORDER BY at DESC LIMIT 20;
 ```
+
+切会话分别查看两条操作。新版 `chat.session.switch` 用 `history_ready`、`body_commit`、`body_visible_est` 区分数据可用、提交和布局后可见估计。最后一项来自 IntersectionObserver，实际呈现时间请对照浏览器帧。单独的 `chat.session.follow` 记录 `ws_send` 到匹配请求的 `ws_following`。两条操作可以先后独立结束。统计前台成功样本时分别排除后台、取消、空会话与失败，并按版本分组。

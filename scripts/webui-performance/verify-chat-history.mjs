@@ -85,19 +85,98 @@ async function verify(status) {
       button.click();
     });
     await page.locator('[data-message-id="desktop-plain-99"]').waitFor();
-    assert.deepEqual(await page.locator(".conversation-scroll").first().evaluate(scroll => {
+    assert.deepEqual(await page.locator(".conversation-scroll").first().evaluate(async scroll => {
       const reading = () => scroll.closest(".chat-main").classList.contains("is-reading");
-      const move = top => { scroll.scrollTop = top; scroll.dispatchEvent(new Event("scroll")); return reading(); };
-      move(0);
-      const restored = move(200);
+      // Use native scroll events and sample after the corresponding layout.
+      const move = async top => {
+        scroll.scrollTop = top;
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        return reading();
+      };
+      // Wait for the initial last-prompt restoration to stop correcting scrollTop.
+      // No new gesture here: wheel intent from the previous session must be gone.
+      for (let i = 0; i < 30; i++) {
+        await move(0);
+        if (scroll.scrollTop === 0) break;
+      }
+      if (scroll.scrollTop !== 0) throw new Error("session restoration did not settle");
+      const restored = await move(200);
       scroll.dispatchEvent(new WheelEvent("wheel", { deltaY: 100 }));
-      return [restored, move(400)];
-    }), [false, true]);
+      const down = await move(400);
+      scroll.dispatchEvent(new WheelEvent("wheel", { deltaY: -100 }));
+      return [restored, down, await move(200)];
+    }), [false, true, false]);
   }
   assert.deepEqual(errors, []);
   await page.close();
 }
+
+// The same request must survive a drag. Appended rows can arrive while its
+// response waits, and approaching the start must promote the next page.
+async function verifyPrepend() {
+  const page = await browser.newPage({ viewport: { width: 1380, height: 900 }, hasTouch: true });
+  const input = await page.context().newCDPSession(page);
+  const touch = (type, y) => input.send("Input.dispatchTouchEvent", {
+    type, touchPoints: y ? [{ x: 800, y }] : [],
+  });
+  const rows = desktopMessages(100, { profile: "plain" }).items.map((row, i) => ({ ...row, id: `gesture-${i}` }));
+  const requests = [];
+  const release = [Promise.withResolvers(), Promise.withResolvers()];
+  const respond = async (index, before) => {
+    const sent = page.waitForResponse(response =>
+      new URL(response.url()).searchParams.get("before_seq") === String(before));
+    release[index].resolve();
+    await (await sent).finished();
+  };
+  page.setDefaultTimeout(10000);
+  await page.addInitScript(() => localStorage.setItem("akashic.onboarding.seen", "1"));
+  await page.route("**/api/chat/sessions/perf-session/messages*", async route => {
+    const before = Number(new URL(route.request().url()).searchParams.get("before_seq")) || 100;
+    const start = before === 100 ? 20 : before - 10;
+    const index = before === 100 ? -1 : requests.push(before) - 1;
+    if (index >= 0) await release[index].promise;
+    await route.fulfill({ json: { version: 2, items: rows.slice(start, before), through_seq: 99,
+      has_more: start > 0, before_seq: start || null } });
+  });
+  await page.goto(server.origin);
+  await page.locator(".conversation-session:visible").filter({ hasText: "性能基线会话" }).first().click();
+  const scroll = page.locator(".conversation-scroll:visible").first();
+  const row = i => scroll.locator(`.web-message-anchor[data-message-id="gesture-${i}"]`);
+  await row(99).waitFor({ state: "attached" });
+  await scroll.locator(".desktop-history-loader[data-loading]").waitFor({ state: "attached" });
+  await page.mouse.move(800, 360);
+  await page.mouse.wheel(0, -150);
+  await scroll.evaluate(root => { root.scrollTop = 450; });
+  await touch("touchStart", 360);
+  await touch("touchMove", 395);
+  await page.waitForTimeout(180);
+  const y = () => row(25).evaluate(element => element.getBoundingClientRect().top);
+  const before = await y();
+  await respond(0, 20);
+  await fetch(server.origin + "/__fixture/stream?count=8&interval_ms=6&terminal=1", { method: "POST" });
+  const live = scroll.locator('[data-message-seq="100"]');
+  await live.waitFor({ state: "attached" });
+  assert.equal(await row(10).count(), 0);
+  await touch("touchEnd");
+  await row(10).waitFor({ state: "attached" });
+  await page.waitForTimeout(200);
+  assert(Math.abs(await y() - before) <= 2);
+  assert.equal(await live.count(), 1);
+
+  await scroll.evaluate(root => { root.scrollTop = 440; });
+  await scroll.locator(".desktop-history-loader[data-loading]").waitFor({ state: "attached" });
+  await touch("touchStart", 360);
+  await respond(1, 10);
+  await scroll.evaluate(root => { root.scrollTop = 32; });
+  await row(0).waitFor({ state: "attached" });
+  await touch("touchEnd");
+  assert.deepEqual(requests, [20, 10]);
+  assert.equal(await live.count(), 1);
+  await page.close();
+}
+
 try {
+  await verifyPrepend();
   for (const status of [200, 404, 405]) await verify(status);
   console.log("chat history regression checks passed");
 } finally {

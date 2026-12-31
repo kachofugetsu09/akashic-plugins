@@ -1007,6 +1007,17 @@
   white-space: pre;
 }
 
+/* Suspense shows the static renderer until the Markdown chunk arrives. Match
+   fenced code to the rich renderer, including its 44px header and copy area. */
+.static-code-block:not(.reading-plain-text) {
+  margin-block: 1rem;
+}
+.static-code-block:not(.reading-plain-text) > pre {
+  padding: 48px 16px 12px;
+  font-size: 12px;
+  line-height: 18px;
+}
+
 :where(.static-code-block, .reading-plain-text) > pre > code {
   font: inherit;
   background: transparent;

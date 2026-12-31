@@ -2779,3 +2779,13 @@
   flex: 1 1 0;
   padding: 24px;
 }
+
+.herdr-steps {
+  padding: 4px 8px;
+  border: 1px solid currentColor;
+  border-radius: var(--ak-radius-sm);
+  background: transparent;
+  color: var(--ak-ink-muted);
+  font: inherit;
+  cursor: pointer;
+}

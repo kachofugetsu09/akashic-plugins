@@ -61,6 +61,13 @@ interface CachedTimelineRows {
 
 const timelineItemCache = new WeakMap<ChatItem, CachedTimelineRows>();
 
+// Herdr uses byte cursors for IO. The surface only needs ordered, non-negative
+// integers. Start midway through the safe range to leave room in both directions.
+// Each item owns a call/body slot and a possible result slot. Expanding a folded
+// run consumes its reserved slots without renumbering the following messages.
+const INITIAL_SEQ = Math.floor(Number.MAX_SAFE_INTEGER / 2);
+const span = (item: ChatItem) => 2 * (item.step_count ?? 1);
+
 /** 将 Herdr transcript 映射为 Akashic 原生 TimelineMessage，完全复用宿主工具行、连续步骤折叠、Diff 与 TaskCard 样式。
  * 按 ChatItem 引用做逐项缓存（WeakMap），流式增量追加时历史消息保持引用稳定，避免击穿下游 React.memo。 */
 export function toTimeline(items: readonly ChatItem[], sessionId: string, running: boolean): TimelineMessage[] {
@@ -68,7 +75,14 @@ export function toTimeline(items: readonly ChatItem[], sessionId: string, runnin
   const text = (value: string) => ({ kind: "text" as const, value });
   const settleAt = new Set<number>();
   let lastReply = -1;
+  let origin: number | undefined;
+  let width = 0;
   items.forEach((item, index) => {
+    if (origin === undefined) {
+      const anchor = timelineItemCache.get(item);
+      if (anchor?.sessionId === sessionId) origin = anchor.seq - width;
+    }
+    width += span(item);
     if (item.kind === "user" && lastReply !== -1) {
       settleAt.add(lastReply);
       lastReply = -1;
@@ -77,8 +91,10 @@ export function toTimeline(items: readonly ChatItem[], sessionId: string, runnin
   });
   if (!running && lastReply !== -1) settleAt.add(lastReply);
 
+  let nextSeq = origin !== undefined && origin >= 0 && Number.isSafeInteger(origin + width) ? origin : INITIAL_SEQ;
   items.forEach((item, index) => {
-    const startSeq = rows.length + 1;
+    const startSeq = nextSeq;
+    nextSeq += span(item);
     const settled = settleAt.has(index);
     const cached = timelineItemCache.get(item);
     if (cached && cached.sessionId === sessionId && cached.seq === startSeq && cached.settled === settled) {
@@ -131,6 +147,10 @@ export function toTimeline(items: readonly ChatItem[], sessionId: string, runnin
         { kind: "output", finish: "continue", parts: [{ kind: "herdr.thinking", display: "thinking", text: item.text ?? null }] },
         "model",
       );
+    } else if (item.steps) {
+      const row = add(item, { kind: "output", finish: "quiet", parts: [{ kind: "artifact_ref", value: "herdr-steps:" + item.id }] }, "host");
+      row.attachments = [{ artifact_id: "herdr-steps:" + item.id, kind: "file", filename: item.text ?? null,
+        media_type: null, size_bytes: 0, sha256: "" }];
     } else if (item.kind === "notice") {
       add(item, { kind: "output", finish: "quiet", parts: [{ kind: "context.notice", value: { text: item.text ?? "" } }] }, "host");
     } else if (item.tool) {
@@ -232,6 +252,7 @@ export function toTimeline(items: readonly ChatItem[], sessionId: string, runnin
             item,
             {
               kind: "tool_result",
+              truncated: Boolean(item.detail),
               parts: resultText ? [text(resultText)] : [],
               call_ref: { message_id: call.id, part_index: 0 },
               outcome: tool.is_error ? "error" : "success",

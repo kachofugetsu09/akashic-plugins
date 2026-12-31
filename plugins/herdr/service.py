@@ -12,6 +12,7 @@ import posixpath
 import re
 import secrets
 import time
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -28,6 +29,7 @@ from .adapters import (
     discover_commands,
     enrich_items_for_ui,
     extract_session_meta,
+    full_tool_output,
     is_generic_pane_title,
     load_agy_full_map,
     locate_local_transcript,
@@ -36,6 +38,7 @@ from .adapters import (
     parse_transcript_chunk,
     search_transcript_snippet,
 )
+from .turn_pages import Record, display_blocks, fold_rows, parse_display, prepare_detail, preview_rows, prune_completed, records, turn_page
 from .blocked import (
     agy_write_in_ready,
     build_answer_steps,
@@ -102,6 +105,8 @@ class HerdrService:
         self.watches = WatchManager(data_root, self._wake)
         self._watchers: dict[str, tuple[asyncio.Event, asyncio.Task[None]]] = {}
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
+        self._chat_tails: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._folded_pages: OrderedDict[tuple[str, str, int], list[dict[str, Any]]] = OrderedDict()
         self._pending_tools: dict[str, dict[str, dict[str, Any]]] = {}
         self._queued_prompts: dict[str, tuple[str, list[str] | None, str]] = {}
         self._transcript_cache: dict[tuple[str, str, str], str] = {}
@@ -284,6 +289,7 @@ class HerdrService:
         self._remote_meta_cache.pop(q_key, None)
         for key in [k for k in self._pending_tools if k.startswith(q_key + ":")]:
             self._pending_tools.pop(key, None)
+            self._chat_tails.pop(key, None)
 
     def _cleanup_machine_state(self, machine_id: str) -> None:
         task = self._remote_meta_tasks.pop(machine_id, None)
@@ -1044,6 +1050,7 @@ class HerdrService:
         prefix = f"{machine_id}/"
         for key in [k for k in self._pending_tools if k.startswith(prefix)]:
             self._pending_tools.pop(key, None)
+            self._chat_tails.pop(key, None)
         for key in [k for k in self._queued_prompts if k.startswith(prefix)]:
             self._queued_prompts.pop(key, None)
         for key in [k for k in self._pane_locks if k.startswith(prefix)]:
@@ -1811,6 +1818,11 @@ class HerdrService:
         before: int = -1,
         limit: int = 60,
         watch: AgentWatch | None = None,
+        compact: bool = False,
+        cursor: str = "",
+        expand: int = 0,
+        detail: tuple[int, int, str] | None = None,
+        through: int = 0,
     ) -> dict[str, Any]:
         if machine_id not in self._snapshots:
             await self.refresh_machine(machine_id, broadcast=False)
@@ -1839,18 +1851,20 @@ class HerdrService:
         has_older = False
         file_size = 0
         reset_stream = False
+        next_cursor = ""
         q_key = f"{machine_id}/{pane_id}"
         settings = {} if watch or mode == "preview" else self._pane_settings.setdefault(q_key, {})
 
-        async def _parse_data(data_bytes: bytes, pending_map: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+        async def _parse_data(data_bytes: bytes, pending_map: dict[str, dict[str, Any]],
+                              lines: list[Record] | None = None) -> list[dict[str, Any]]:
             stream = pending_map.get("__agy_last_step__", {})
             waiting = stream.get("waiting")
-            if not data_bytes and not waiting:
+            if not data_bytes and not lines and not waiting:
                 return []
             local_path_obj = None if isinstance(client, RemoteHerdrClient) else (Path(transcript_path) if transcript_path else None)
             full_map_override: dict[int, dict[str, Any]] | None = None
             if agent.lower() == "agy" and transcript_path:
-                trunc_steps = agy_truncated_steps(data_bytes)
+                trunc_steps = await asyncio.to_thread(agy_truncated_steps, data_bytes)
                 if waiting:
                     # 副本在紧凑日志之后落盘。仅在副本变化时补查，避免每次 WS 心跳扫描全文件。
                     full_path = posixpath.join(posixpath.dirname(transcript_path), "transcript_full.jsonl")
@@ -1865,27 +1879,92 @@ class HerdrService:
                     full_map_override = await client.read_agy_full_lines(transcript_path, trunc_steps)
                 elif trunc_steps:
                     full_map_override = await asyncio.to_thread(load_agy_full_map, Path(transcript_path), set(trunc_steps))
-            parsed = parse_transcript_chunk(
-                agent,
-                data_bytes,
-                pending_map,
-                local_path_obj,
-                # 向上翻页时旧轮次只能改变展示窗口，不能回写当前模型与推理强度。
-                settings=settings if before < 0 else None,
-                full_map_override=full_map_override,
-            )
+            current = settings if before < 0 and not detail else None
+            if lines is not None:
+                parsed = await asyncio.to_thread(parse_display, agent, lines, pending_map, current, full_map_override)
+            else:
+                parsed = await asyncio.to_thread(parse_transcript_chunk, agent, data_bytes, pending_map,
+                                                 local_path_obj, current, full_map_override)
             return enrich_items_for_ui(parsed)
 
+        cached_tail: dict[str, Any] | None = None
         if transcript_path:
-            key = f"{machine_id}/{pane_id}:{transcript_path}"
+            key = f"{machine_id}/{pane_id}:{transcript_path}" + (":gui" if compact else "")
             use_tail = mode in ("tail", "preview") or before >= 0
-            if use_tail:
-                # 尾部优先自适应倍增读取（参考 Alma ET.readBefore）：122MB 长会话毫秒级只读尾窗！
+            if compact and cursor and through and (detail or before >= 0):
+                sample = await client.chat_block(transcript_path, offset=through, limit=0)
+                if cursor != sample.get("cursor"):
+                    raise HerdrError("conflict", "会话记录已变化")
+            if detail:
+                call, last, item_id = detail
+                parts: list[bytes] = []
+                for position in dict.fromkeys((call, last)):
+                    sl = await client.read_file_slice(transcript_path, offset=position, limit=1)
+                    parts.append(sl["data"])
+                token = full_tool_output.set(True)
+                try:
+                    detail_pending: dict[str, dict[str, Any]] = {}
+                    rows = await _parse_data(parts[0], detail_pending)
+                    if len(parts) == 2:
+                        await asyncio.to_thread(prepare_detail, agent, detail_pending, item_id, *parts)
+                        rows = await _parse_data(parts[1], detail_pending)
+                finally:
+                    full_tool_output.reset(token)
+                for row in rows:
+                    if row["id"] == item_id and row.get("tool", {}).get("done"):
+                        return {"items": [row]}
+                raise HerdrError("conflict", "工具记录已变化")
+            if compact and expand and before > 0 and cursor:
+                probe = await client.chat_block(transcript_path, offset=before, limit=0)
+                if probe.get("cursor") != cursor:
+                    raise HerdrError("conflict", "会话记录已变化")
+                cached = self._folded_pages.get((key, cursor, limit))
+                if cached:
+                    return {"items": fold_rows(cached, before, limit, cursor, expand), "cursor": cursor}
+            cached_tail = self._chat_tails.get(key) if compact and mode == "tail" and before < 0 else None
+            if cached_tail and cached_tail["limit"] == limit:
+                probe = await client.chat_block(transcript_path, offset=cached_tail["end"], limit=0)
+                if probe.get("cursor") != cached_tail["cursor"] or probe["size"] != cached_tail["end"]:
+                    cached_tail = None
+            else:
+                cached_tail = None
+            if cached_tail:
+                start_offset = cached_tail["start"]
+                has_older = start_offset > 0
+                next_offset = file_size = cached_tail["end"]
+                next_cursor = cached_tail["cursor"]
+                items = cached_tail["items"]
+                self._chat_tails.move_to_end(key)
+            elif use_tail and not watch and mode != "preview":
+                sl = await turn_page(client, transcript_path, agent, before, limit, compact)
+                start_offset = sl["start_offset"]
+                next_offset = sl["end_offset"]
+                if compact and before >= 0 and before != next_offset:
+                    raise HerdrError("conflict", "会话游标已失效")
+                file_size = sl["size"]
+                next_cursor = sl.get("cursor", "")
+                has_older = sl["has_older"]
+                temp_pending: dict[str, dict[str, Any]] = {}
+                by_id: dict[str, dict[str, Any]] = {}
+                async for lines in display_blocks(client, transcript_path, sl):
+                    data = b"".join(line for _, _, line in lines) if not compact or agent == "agy" else b""
+                    for row in await _parse_data(data, temp_pending, lines if compact else None):
+                        by_id[row["id"]] = row
+                    if compact:
+                        prune_completed(temp_pending)
+                items = list(by_id.values())
+                if before < 0:
+                    if compact:
+                        temp_pending["__cursor__"] = {"value": next_cursor}
+                    self._pending_tools[key] = temp_pending
+                    if "__agy_last_step__" in temp_pending:
+                        temp_pending["__agy_last_step__"]["offset"] = next_offset
+            elif use_tail:
+                # 工具预览与已封存的 watch 必须保留原始字节、摘要和范围校验。
                 target_before = before if before >= 0 else -1
                 win = max(256 * 1024, min(2 * 1024 * 1024, limit * 12 * 1024))
                 chosen_sl: dict[str, Any] = {}
                 chosen_items: list[dict[str, Any]] = []
-                temp_pending: dict[str, dict[str, Any]] = {}
                 for _ in range(4):
                     temp_pending = {}
                     sl = await client.read_file_tail(transcript_path, before_offset=target_before, max_bytes=win)
@@ -1933,16 +2012,20 @@ class HerdrService:
                         else:
                             raise HerdrError("result_unavailable", "无法定位本轮首条指令，请检查现场")
                     return {"items": items, "offset": next_offset, "has_older": has_older}
-                if before < 0:
-                    # 首次尾读完成后把 pending_tools 对齐到文件末尾供后续增量 WS 使用
-                    self._pending_tools[key] = temp_pending
-                    if "__agy_last_step__" in temp_pending:
-                        temp_pending["__agy_last_step__"]["offset"] = next_offset
             else:
                 if from_offset <= 0:
                     self._pending_tools[key] = {}
                 pending = self._pending_tools.setdefault(key, {})
-                sl = await client.read_file_slice(transcript_path, offset=from_offset, limit=1024 * 1024)
+                if compact:
+                    sl = await client.chat_block(transcript_path, offset=from_offset)
+                    next_cursor = sl.get("cursor", "")
+                    if from_offset > sl["size"] or (cursor and cursor != sl.get("previous")):
+                        settings.clear()
+                        fresh = await self.get_chat(machine_id, pane_id, mode="tail", limit=limit, compact=True)
+                        fresh["reset"] = True
+                        return fresh
+                else:
+                    sl = await client.read_file_slice(transcript_path, offset=from_offset, limit=1024 * 1024)
                 file_size = int(sl.get("size") or 0)
                 if from_offset > file_size:
                     self._pending_tools[key] = {}
@@ -1953,18 +2036,55 @@ class HerdrService:
                 start_offset = 0 if reset_stream else max(0, from_offset)
                 next_offset = int(sl.get("offset") or 0)
                 has_older = False
-                items = await _parse_data(sl.get("data") or b"", pending)
+                if compact and sl["data"]:
+                    # A FIFO has one owner. Concurrent followers reconstruct from
+                    # their own cursor instead of racing the same mutable parser.
+                    pending = self._pending_tools.pop(key, {})
+                if compact and from_offset and sl["data"] and pending.get("__cursor__", {}).get("value") != sl.get("previous"):
+                    # On reconnect or after another reader advanced, reconstruct the exact
+                    # prefix for this cursor. In particular Agy's FIFO is destructive.
+                    prior = await turn_page(client, transcript_path, agent, from_offset, 1, True)
+                    pending = {}
+                    async for lines in display_blocks(client, transcript_path, prior):
+                        data = b"".join(line for _, _, line in lines) if agent == "agy" else b""
+                        await _parse_data(data, pending, lines)
+                items = await _parse_data(sl.get("data") or b"", pending, records(sl) if compact else None)
+                if compact and (sl["data"] or not from_offset):
+                    prune_completed(pending)
+                    pending["__cursor__"] = {"value": next_cursor}
+                    self._pending_tools[key] = pending
                 if (stream := pending.get("__agy_last_step__")) is not None:
                     if stream.pop("rewound", False) and stream.get("offset") == from_offset:
                         # 旧分支可能比新分支长。整页替换让下游移除已经撤回的回答。
                         settings.clear()
-                        fresh = await self.get_chat(machine_id, pane_id, mode="tail", limit=limit)
+                        fresh = await self.get_chat(machine_id, pane_id, mode="tail", limit=limit, compact=compact)
                         fresh["reset"] = True
                         return fresh
                     stream["offset"] = next_offset
 
         if mode == "preview":
             return {"items": [], "settings": {}}
+
+        if compact and transcript_path and not cached_tail:
+            items = preview_rows(items)
+            if mode == "tail":
+                folded = fold_rows(items, next_offset, limit, next_cursor, expand)
+                if any("steps" in row for row in folded) and len(items) <= 4096:
+                    cache_key = (key, next_cursor, limit)
+                    self._folded_pages[cache_key] = items
+                    self._folded_pages.move_to_end(cache_key)
+                    if len(self._folded_pages) > 4:
+                        self._folded_pages.popitem(last=False)
+                items = folded
+                # Cache only small immutable projections. Status and pending actions
+                # are still resolved live. Agy may gain a late full transcript.
+                if before < 0 and agent != "agy" and next_cursor and len(items) <= 128 and next_offset == file_size:
+                    if len(json.dumps(items, ensure_ascii=False)) <= 128 * 1024:
+                        self._chat_tails[key] = {"items": items, "limit": limit, "end": next_offset,
+                                                 "start": start_offset, "cursor": next_cursor}
+                        self._chat_tails.move_to_end(key)
+                        if len(self._chat_tails) > 12:
+                            self._chat_tails.popitem(last=False)
 
         # 读接口不直接 pop 队列，仅在空闲时触发单实例锁内排空
         if status in ("idle", "done") and (
@@ -2001,6 +2121,7 @@ class HerdrService:
             "agent": agent,
             "status": status,
             "transcript_path": transcript_path,
+            "cursor": next_cursor,
             "offset": next_offset,
             "start_offset": start_offset,
             "end_offset": next_offset,

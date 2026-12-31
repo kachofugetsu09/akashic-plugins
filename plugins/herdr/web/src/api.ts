@@ -2,6 +2,7 @@
 import type { WebHostContextV1 } from "@akashic/web-ui-v1";
 import type {
   ArchivedSessionItem,
+  ChatItem,
   ChatResponse,
   CodexSpeed,
   CommandItem,
@@ -187,27 +188,47 @@ export class HerdrApi {
   }
 
   /** 增量拉取（since offset）。 */
-  chat(machineId: string, paneId: string, offset = 0): Promise<ChatResponse> {
-    const q = new URLSearchParams({ machine_id: machineId, pane_id: paneId, offset: String(offset), mode: "since" });
+  chat(machineId: string, paneId: string, offset = 0, cursor = ""): Promise<ChatResponse> {
+    const q = new URLSearchParams({ machine_id: machineId, pane_id: paneId, offset: String(offset), mode: "since", compact: "true", cursor });
     return this.json(`/chat?${q.toString()}`);
   }
 
-  /** 尾优先打开：直接从 transcript EOF 逆向读取最近 limit 条，122MB 会话 <30ms 首屏落位。 */
+  async chatDetail(machineId: string, paneId: string, row: ChatItem, through: number, cursor = ""): Promise<readonly ChatItem[]> {
+    const q = new URLSearchParams({ machine_id: machineId, pane_id: paneId, compact: "true", mode: "tail" });
+    if (row.steps) {
+      const [before, limit, expand, stamp] = row.steps;
+      q.set("cursor", stamp);
+      q.set("before", String(before));
+      q.set("limit", String(limit));
+      q.set("expand", String(expand));
+    } else if (row.detail) {
+      q.set("through", String(through));
+      q.set("cursor", cursor);
+      q.set("offset", String(row.detail[0]));
+      q.set("before", String(row.detail[1]));
+      q.set("item", row.id);
+    } else throw new Error("工具记录已变化");
+    const { items } = await this.json<Pick<ChatResponse, "items">>(`/chat?${q.toString()}`);
+    if (!items.length || (row.detail && items[0].id !== row.id)) throw new Error("工具记录已变化");
+    return items;
+  }
+
+  /** 尾优先打开：按用户提问对齐字节游标，折叠大输出。 */
   chatTail(machineId: string, paneId: string, limit = 60): Promise<ChatResponse> {
-    const q = new URLSearchParams({ machine_id: machineId, pane_id: paneId, mode: "tail", limit: String(limit) });
+    const q = new URLSearchParams({ machine_id: machineId, pane_id: paneId, mode: "tail", compact: "true", limit: String(limit) });
     return this.json(`/chat?${q.toString()}`);
   }
 
   /** 向上分页加载更早对话（before = 当前窗口 start_offset）。 */
-  chatOlder(machineId: string, paneId: string, before: number, limit = 60): Promise<ChatResponse> {
+  chatOlder(machineId: string, paneId: string, before: number, through: number, cursor = "", limit = 60, signal?: AbortSignal): Promise<ChatResponse> {
     const q = new URLSearchParams({
       machine_id: machineId,
       pane_id: paneId,
-      mode: "tail",
-      before: String(before),
+      mode: "tail", compact: "true",
+      before: String(before), through: String(through), cursor,
       limit: String(limit),
     });
-    return this.json(`/chat?${q.toString()}`);
+    return this.json(`/chat?${q.toString()}`, { signal });
   }
 
   screen(machineId: string, paneId: string, lines = 160, fmt: "text" | "ansi" = "text"): Promise<ScreenReadResponse> {
@@ -446,11 +467,11 @@ export class HerdrApi {
     return this.ctx.http.webSocketUrl(`${BASE}/events`);
   }
 
-  chatWsUrl(machineId: string, paneId: string, offset = 0): string {
+  chatWsUrl(machineId: string, paneId: string, offset = 0, cursor = ""): string {
     const q = new URLSearchParams({
       machine_id: machineId,
       pane_id: paneId,
-      from_offset: String(Math.max(0, offset)),
+      from_offset: String(Math.max(0, offset)), compact: "true", cursor,
     });
     return this.ctx.http.webSocketUrl(`${BASE}/chat-ws?${q.toString()}`);
   }
