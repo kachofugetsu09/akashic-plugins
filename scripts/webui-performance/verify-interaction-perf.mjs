@@ -324,8 +324,12 @@ async function run(page, mobile, file) {
   }
   if (process.argv.includes("--revisit")) {
     // Check the initial last-turn anchor before Playwright can scroll the attachment into view.
-    await page.waitForFunction(() => [89, 91, 93, 95, 97].every(seq =>
-      document.querySelector(`[data-message-seq="${seq}"]`)?.offsetHeight > 9000));
+    // The Suspense fallback is also tall. Wait for the actual rich source
+    // before comparing its geometry with the mounted highlighter on revisit.
+    await page.waitForFunction(() => [89, 91, 93, 95, 97].every(seq => {
+      const row = document.querySelector(`[data-message-seq="${seq}"]`);
+      return row?.offsetHeight > 9000 && row.querySelector(".reading-code-scroll");
+    }));
     await page.waitForFunction(() => {
       const turn = document.querySelector('[data-message-seq="98"]');
       const top = turn.getBoundingClientRect().top;
