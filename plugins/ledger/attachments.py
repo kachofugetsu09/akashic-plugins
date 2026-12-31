@@ -5,14 +5,18 @@ import hashlib
 import os
 import stat
 import threading
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterable, Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
+from tempfile import TemporaryFile
 from typing import TypeVar
 from uuid import uuid4
 
+from core.common.file_io import run_file_io
 from plugins.ledger.contract import (
+    MAX_ATTACHMENT_BYTES, MAX_VIDEO_BYTES, video_type,
     AttachmentKind,
     AttachmentRef,
     SUPPORTED_AUDIO_MIME_TYPES,
@@ -114,7 +118,7 @@ class _ArtifactReadLease:
         async with self._lock:
             if self._fd < 0:
                 raise RuntimeError("AttachmentReadLease 已关闭")
-            return await asyncio.to_thread(os.pread, self._fd, max_bytes, offset)
+            return await run_file_io(partial(os.pread, self._fd, max_bytes, offset))
 
     async def aclose(self) -> None:
         async with self._lock:
@@ -133,7 +137,7 @@ class ChannelAttachmentArtifactStore:
         *,
         workspace: Path,
         metadata_store: ArtifactStore,
-        max_import_bytes: int = 50 * 1024 * 1024,
+        max_import_bytes: int = MAX_ATTACHMENT_BYTES,
     ) -> None:
         if isinstance(max_import_bytes, bool) or not isinstance(max_import_bytes, int):
             raise TypeError("max_import_bytes 必须是 int")
@@ -181,6 +185,61 @@ class ChannelAttachmentArtifactStore:
         if cancelled:
             raise asyncio.CancelledError
         return result
+
+    async def import_stream(
+        self,
+        chunks: AsyncIterable[bytes],
+        *,
+        kind: AttachmentKind,
+        filename: str | None,
+        media_type: str | None,
+    ) -> AttachmentRef:
+        """边收边写，只有收齐、核验后才进入已有的原子发布流程。"""
+        video = video_type(filename)
+        limit = MAX_VIDEO_BYTES if video else self._max_import_bytes
+        root = self._resolve_artifact_root(create=True)
+        assert root is not None
+        # 匿名临时文件随 fd 关闭回收，断开、取消、写满磁盘都不会留下可见的半份附件。
+        with TemporaryFile(dir=root, buffering=0) as temp:
+            digest = hashlib.sha256()
+            head = b""
+            size = 0
+            async for chunk in chunks:
+                if not isinstance(chunk, bytes):
+                    raise TypeError("上传 chunk 必须是 bytes")
+                if not chunk:
+                    continue
+                size += len(chunk)
+                if size > limit:
+                    raise ValueError(f"附件超过导入上限 {limit // 1024**2} MiB")
+                if len(head) < 128:
+                    head += chunk[:128 - len(head)]
+                await run_file_io(partial(self._write_all, temp.fileno(), chunk))
+                digest.update(chunk)
+            if not size:
+                raise ValueError("上传内容不能为空")
+            # WebM 音频与视频共享容器。仅在聊天明确上传视频时保留视频类型，
+            # 不改变其他通道对语音文件的识别，也不让视频进入模型音频编码器。
+            webm = head.startswith(b"\x1a\x45\xdf\xa3") and b"webm" in head.lower()
+            if not (webm and video == media_type == "video/webm"):
+                kind, media_type = _verified_attachment_type(kind, media_type, head, filename=filename)
+            if size > self._max_import_bytes:
+                valid = (
+                    video in {"video/mp4", "video/quicktime"} and head[4:8] in {b"ftyp", b"moov", b"mdat", b"wide"}
+                    or video == "video/webm" and webm
+                    or video == "video/ogg" and head.startswith(b"OggS")
+                )
+                if not valid or media_type != video:
+                    raise ValueError("文件内容与视频格式不符，请检查文件或重新导出")
+            ref = AttachmentRef(artifact_id=uuid4().hex, kind=kind, filename=filename,
+                                media_type=media_type, size_bytes=size, sha256=digest.hexdigest())
+
+            def copy_to(fd: int) -> None:
+                temp.seek(0)
+                while block := temp.read(1024 * 1024):
+                    self._write_all(fd, block)
+
+            return await run_file_io(lambda: self._publish_content(ref, copy_to))
 
     async def adopt_file(
         self,

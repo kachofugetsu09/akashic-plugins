@@ -15,7 +15,7 @@ from plugins.ui.contract import read_message_rows, session_row
 from .services import ArtifactContent, ChatRequestError
 from .navigation import NavigationPreferences, PinUpdate, session_pin_row
 from .services import InvalidPage, MessageCatalogPort, MessagePagePort, MessageReaderPort, SessionAdminPort
-from .web_chat import MAX_UPLOAD_BYTES, UploadTooLargeError, WebChatChannel
+from .web_chat import UploadTooLargeError, WebChatChannel
 
 CatalogOpener = Callable[[], AbstractAsyncContextManager[MessageCatalogPort]]
 AdminOpener = Callable[[], AbstractAsyncContextManager[SessionAdminPort]]
@@ -291,18 +291,22 @@ class ChatService:
         return await self.read_pins()
 
     # 附件登记：有界读取后交给通道 artifact owner 导入，返回可随消息发送的 artifact 身份。
-    async def save_upload(self, chunks: AsyncIterable[bytes], filename: str) -> dict[str, object]:
+    async def save_upload(self, chunks: AsyncIterable[bytes], filename: str, *, audio_webm: bool = False) -> dict[str, object]:
         clean_name = Path(filename).name or "upload.bin"
         try:
-            return await self._channel.save_upload_stream(chunks, clean_name, max_bytes=MAX_UPLOAD_BYTES)
+            return await self._channel.save_upload_stream(chunks, clean_name, audio_webm=audio_webm)
         except UploadTooLargeError as error:
             raise ChatRequestError(413, str(error)) from error
         except ValueError as error:
             raise ChatRequestError(400, str(error)) from error
+        except OSError as error:
+            raise ChatRequestError(507, "无法保存附件，请检查服务器存储空间") from error
 
     async def read_artifact(self, artifact_id: str) -> ArtifactContent:
         try:
             data, media_type, filename = await self._channel.read_artifact(artifact_id)
+        except UploadTooLargeError as error:
+            raise ChatRequestError(413, str(error)) from error
         except (RuntimeError, ValueError) as error:
             raise ChatRequestError(404, "附件不存在") from error
         return ArtifactContent(artifact_id, data, media_type, filename)

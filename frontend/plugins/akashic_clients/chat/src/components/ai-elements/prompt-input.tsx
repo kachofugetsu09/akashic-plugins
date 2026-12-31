@@ -37,7 +37,7 @@ import {
 } from "react";
 
 /** 输入卡里的附件：本地 Blob URL 加选择时就知道的字节数（卡片上显示大小）。 */
-export type PromptInputFile = FileUIPart & { id: string; sizeBytes?: number };
+export type PromptInputFile = FileUIPart & { id: string; sizeBytes?: number; source: File };
 
 /** 拒收原因：单个超过大小上限，或这条消息的附件数已满。 */
 export type RejectReason = "size" | "count";
@@ -75,8 +75,10 @@ export type PromptInputProps = Omit<
   accept?: string;
   /** 附件归属（会话草稿键）；变化时当前附件存到旧键名下，换出新键的那一份。 */
   attachmentKey?: string;
+  /** 始终独占上方一行，不参加输入框与工具按钮的横向排列。 */
+  beforeInput?: ReactNode;
   /** 单个附件上限（字节）；超出的文件不入列，交给 onRejectFiles 提示。 */
-  maxFileSize?: number;
+  maxFileSize?: (file: File) => number;
   /** 一条消息最多带几个附件；多出的不入列。 */
   maxFiles?: number;
   onRejectFiles?: (files: File[], reason: RejectReason) => void;
@@ -95,6 +97,7 @@ export const PromptInput = ({
   multiple,
   accept,
   attachmentKey = "",
+  beforeInput,
   maxFileSize,
   maxFiles = Number.POSITIVE_INFINITY,
   onRejectFiles,
@@ -151,7 +154,7 @@ export const PromptInput = ({
       // 超限文件在选择时就拒掉：等到发送才被服务端 413，用户已经写完话、还会被引导去"重试"一个必然失败的上传。
       // 只剔除超限的那几个，其余照常入列（Desktop 同样部分接收）。
       const all = Array.from(fileList);
-      const sized = maxFileSize === undefined ? all : all.filter((file) => file.size <= maxFileSize);
+      const sized = maxFileSize === undefined ? all : all.filter((file) => file.size <= maxFileSize(file));
       if (sized.length < all.length) onRejectFiles?.(all.filter((file) => !sized.includes(file)), "size");
       const room = Math.max(0, maxFiles - filesRef.current.filter((file) => !submittedRef.current.includes(file.id)).length);
       const incoming = sized.slice(0, room);
@@ -163,6 +166,7 @@ export const PromptInput = ({
         id: nanoid(),
         mediaType: file.type,
         sizeBytes: file.size,
+        source: file,
         type: "file",
         url: URL.createObjectURL(file),
       }));
@@ -318,6 +322,7 @@ export const PromptInput = ({
         }}
         {...props}
       >
+        {beforeInput}
         <InputGroup className="overflow-hidden">{children}</InputGroup>
       </form>
     </LocalAttachmentsContext.Provider>

@@ -1,4 +1,4 @@
-import { AudioLines, Copy, Download, ImageIcon, Pencil, Play, X } from "lucide-react";
+import { AudioLines, Copy, Download, FileVideo, ImageIcon, Pencil, Play, X } from "lucide-react";
 import { openMediaPopup } from "./media-popup";
 import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
@@ -30,7 +30,7 @@ export interface AttachmentCardData {
 export const PASTED_TEXT_NAME = "粘贴的文本.txt";
 const PASTED_PATTERN = /^粘贴的文本(?:-\d+)?\.txt$/u;
 const AUDIO_EXT_PATTERN = /\.(?:mp3|wav|ogg|oga|m4a|aac|flac|opus|weba)$/iu;
-const VIDEO_EXT_PATTERN = /\.(?:mp4|webm|mov|m4v|ogv)$/iu;
+export const VIDEO_EXT_PATTERN = /^.+\.(?:mp4|webm|mov|m4v|ogv)$/iu;
 
 export function attachmentCardKind(mediaType: string | undefined, name: string): AttachmentCardKind {
   if (PASTED_PATTERN.test(name)) return "paste";
@@ -101,6 +101,7 @@ export interface AttachmentCardProps {
   data: AttachmentCardData;
   /** 已发送但还在上传：整卡骨架闪烁，不可点。 */
   pending?: boolean;
+  compact?: boolean;
   /** 点开：媒体在页内弹窗里看大图，文件交给调用方的预览。 */
   onOpen?: () => void;
   /** 读屏名里点开动作的动词：预览文本、下载其它文件。 */
@@ -115,20 +116,21 @@ export interface AttachmentCardProps {
 // <video loading> 是新属性（Chromium 150+），React 类型还没有；不认识它的浏览器忽略，行为同现在。
 const LAZY_VIDEO = { loading: "lazy" } as Record<string, string>;
 
-export function AttachmentCard({ data, pending = false, onOpen, openVerb = "预览", onRemove, onEdit, onSurfaceKeyDown, style }: AttachmentCardProps) {
+export function AttachmentCard({ data, compact = false, pending = false, onOpen, openVerb = "预览", onRemove, onEdit, onSurfaceKeyDown, style }: AttachmentCardProps) {
   // 浏览器解不了的图（HEIC、损坏文件）按文件卡显示，写"无法预览"，不露破图。
   const [brokenUrl, setBrokenUrl] = useState<string | null>(null);
   const broken = brokenUrl !== null && brokenUrl === (data.url ?? data.id);
   const media = (data.kind === "image" || data.kind === "video") && Boolean(data.url) && !broken;
+  const fallback = compact && broken && data.kind === "video";
   const label = data.kind === "paste" ? `粘贴的文本${data.lines !== undefined ? `，${data.lines} 行` : ""}` : data.name;
   const description = describe(data, broken);
-  return <div className={`ak-attachment ${media ? "is-media" : "is-file"}`} data-kind={data.kind} data-tone={toneOf(data, broken)}
+  return <div className={`ak-attachment ${media || fallback ? "is-media" : "is-file"}`} data-kind={data.kind} data-tone={toneOf(data, broken)}
     aria-busy={pending || undefined} style={style}>
-    <button type="button" data-perf="chat.attachment.open" className="ak-attachment__surface" disabled={pending} title={data.name}
+    <button type="button" data-perf="chat.attachment.open" className="ak-attachment__surface" disabled={pending} title={fallback ? `${data.name}（无法预览）` : data.name}
       aria-label={`${media ? "查看 " : onOpen ? `${openVerb} ` : ""}${label}${description ? `（${description}）` : ""}`}
       data-static={!media && !onOpen ? "" : undefined}
       onClick={media ? () => openMediaPopup({ url: data.url ?? "", kind: data.kind === "video" ? "video" : "image", label }) : onOpen} onKeyDown={onSurfaceKeyDown}>
-      {media ? <AttachmentThumb data={data} onBroken={() => setBrokenUrl(data.url ?? data.id)} /> : <>
+      {fallback ? <FileVideo size={22} aria-hidden="true" /> : media ? <AttachmentThumb data={data} onBroken={() => setBrokenUrl(data.url ?? data.id)} /> : <>
         <span className="ak-attachment__tile" aria-hidden="true">
           {data.kind === "paste" && data.previewText ? <span className="ak-attachment__paste">{data.previewText}</span>
             : data.kind === "audio" ? <AudioLines size={18} />

@@ -226,7 +226,7 @@ def _attachment_spec(host: ChatSessionsHost, files: Files) -> OperationSpec:
 
     return OperationSpec(
         operation_id="chat_ops.attachment.add", path=("attachment", "add"),
-        summary="把执行主机上的一个文件登记为可随消息发送的聊天附件（与界面上传同一登记，≤50MB）", handler=add,
+        summary="把执行主机上的一个文件登记为可随消息发送的聊天附件（MP4、MOV、M4V、WebM、OGV ≤256 MiB，其他 ≤50 MiB）", handler=add,
         options=(OptionSpec("path", "执行主机上的绝对路径", required=True),
                  OptionSpec("filename", "附件显示名；默认取路径文件名")),
         mirrors=("http:akashic_clients:POST /api/chat/uploads",),

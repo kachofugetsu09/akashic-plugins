@@ -6,7 +6,7 @@ import io
 import json
 import math
 import re
-from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping, Sequence, Set as AbstractSet
+from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping, Sequence, Set as AbstractSet
 from contextlib import AbstractAsyncContextManager, AbstractContextManager
 from dataclasses import astuple, dataclass, field, replace
 from datetime import datetime
@@ -1081,6 +1081,25 @@ class ChannelIdentity:
     rollback: Callable[[object], Awaitable[bool]]
 
 
+# 仅流式导入允许较大的视频。按扩展名预检，发布前还要核对容器头。
+MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024
+MAX_VIDEO_BYTES = 256 * 1024 * 1024
+VIDEO_TYPES = MappingProxyType({
+    "mp4": "video/mp4", "m4v": "video/mp4", "mov": "video/quicktime",
+    "webm": "video/webm", "ogv": "video/ogg",
+})
+
+
+def video_type(filename: str | None) -> str | None:
+    name, _, ext = (filename or "").rpartition(".")
+    return VIDEO_TYPES.get(ext.lower()) if name else None
+
+
+class ImportAttachmentStream(Protocol):
+    async def __call__(self, chunks: AsyncIterable[bytes], *, kind: AttachmentKind,
+                       filename: str | None, media_type: str | None) -> AttachmentRef: ...
+
+
 class ImportAttachment(Protocol):
     async def __call__(self, data: bytes, *, kind: AttachmentKind, filename: str | None, media_type: str | None) -> AttachmentRef: ...
 
@@ -1092,6 +1111,7 @@ class AcquireAttachment(Protocol):
 @dataclass(frozen=True, slots=True)
 class ChannelAttachmentImport:
     import_bytes: ImportAttachment
+    import_stream: ImportAttachmentStream
 
 
 @dataclass(frozen=True, slots=True)

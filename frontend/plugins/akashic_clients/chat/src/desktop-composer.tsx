@@ -32,7 +32,7 @@ import {
 import { adoptReferences, composerReferences, notifyReferencesSent, referenceParts, useComposerReferences } from "./composer-references";
 import { ComposerReferences, useReferenceDrop } from "./composer-references-ui";
 import { PromptInput, PromptInputBody, PromptInputFooter, PromptInputTextarea, PromptInputTools, touchOnly, type RejectReason } from "@/components/ai-elements/prompt-input";
-import { PASTED_TEXT_NAME } from "./attachment-card";
+import { PASTED_TEXT_NAME, VIDEO_EXT_PATTERN } from "./attachment-card";
 import { ComposerAttachmentBridge, ComposerAttachmentButton, ComposerAttachments, ComposerDropScrim, WindowFileDrop } from "./composer-attachments";
 import { ComposerQuotes } from "./composer-quotes-ui";
 import { ComposerReply } from "./message-actions";
@@ -57,8 +57,11 @@ export interface ComposerApi {
 
 /** Own transient editor state while the app controller owns transport and durable chat state. */
 // 浮层打开时拖放属于浮层（chatLayerOpen）：窗口拖放让路。
-// 与服务端单个上传上限（web_chat.MAX_UPLOAD_BYTES）一致。
-const MAX_ATTACHMENT_MB = 50;
+// 服务端同样按文件名预检，流式导入时再核验视频容器。
+const MiB = 1024 * 1024;
+const fileLimit = () => 50 * MiB;
+const chatLimit = (file: File) =>
+  !file.type.startsWith("audio/") && VIDEO_EXT_PATTERN.test(file.name) ? 256 * MiB : fileLimit();
 // 一条消息最多带的附件数（与 Desktop 相同）。
 const MAX_ATTACHMENTS = 20;
 // 粘贴的纯文本达到 4KB（UTF-8）就转成附件（与 Desktop 相同）。
@@ -267,6 +270,7 @@ export const DesktopComposer = memo(function DesktopComposer({
     const timer = window.setTimeout(() => setNotice(null), notice.ms);
     return () => window.clearTimeout(timer);
   }, [notice]);
+  const maxFileSize = standalone ? fileLimit : chatLimit;
   const rejectFiles = useCallback((files: File[], reason: RejectReason) => {
     const names = files.map((file) => file.name || "未命名");
     if (reason === "count") {
@@ -275,9 +279,12 @@ export const DesktopComposer = memo(function DesktopComposer({
     }
     // 过长的文件名中间省略：开头与带扩展名的结尾最能区分文件，完整名称放在 title 里。
     const first = [...names[0]].length > 40 ? `${[...names[0]].slice(0, 20).join("")}…${[...names[0]].slice(-16).join("")}` : names[0];
-    const label = names.length > 1 ? `${first} 等 ${names.length} 个文件` : first;
-    setNotice({ text: `${label} 超过 ${MAX_ATTACHMENT_MB}MB，未添加`, ms: 4000, title: names.join("\n") });
-  }, []);
+    const limit = maxFileSize(files[0]) / MiB;
+    const message = names.length > 1
+      ? `${names.length} 个附件过大，未添加。${standalone ? "单个上限 50 MiB" : "视频上限 256 MiB，其他附件 50 MiB"}`
+      : `${first} 超过 ${limit} MiB，未添加`;
+    setNotice({ text: `${message}，请裁剪或压缩后重试。`, ms: 6000, title: names.join("\n") });
+  }, [maxFileSize, standalone]);
   // 粘贴卡还原成文字：接在已有草稿之后，光标放到末尾。
   const restoreText = useCallback((text: string) => {
     const current = drafts.current.get(draftKey) ?? "";
@@ -309,8 +316,9 @@ export const DesktopComposer = memo(function DesktopComposer({
     submit(text, []).catch((error: unknown) => setNotice({ text: error instanceof Error ? error.message : "插话没有送达", ms: 3200 }));
   };
   // 新建态保持舒适双行净卡（Claude Desktop 风），已进行对话默认单行净卡，多行或带附件/引用时自动展开。
-  const stacked = fresh || expanded || hasAttachments || Boolean(replyTarget) || references.length > 0 || quotes.length > 0;
-  const shellExpanded = stacked;
+  // 超限提示独占一行，不能与文本框挤在固定高度的紧凑栏里。
+  const shellExpanded = fresh || expanded || hasAttachments || Boolean(notice) || Boolean(replyTarget)
+    || references.length > 0 || quotes.length > 0;
   // 窄屏阅读时输入卡只保留一行。用户点进卡片才展开（程序 autofocus 不算）；
   // 焦点离开整张卡（含它弹出的模型菜单）才收回。
   const [engaged, setEngaged] = useState(false);
@@ -332,7 +340,11 @@ export const DesktopComposer = memo(function DesktopComposer({
       multiple
       accept={attachmentAccept}
       attachmentKey={draftKey}
-      maxFileSize={MAX_ATTACHMENT_MB * 1024 * 1024}
+      beforeInput={<>
+        {notice ? <p className="composer-queue-refused" role="status" title={notice.title}>{notice.text}</p> : null}
+        <ComposerAttachments onPresenceChange={setHasAttachments} onRestoreText={restoreText} />
+      </>}
+      maxFileSize={maxFileSize}
       maxFiles={MAX_ATTACHMENTS}
       onRejectFiles={rejectFiles}
       data-draft-version={draftVersion}
@@ -365,10 +377,8 @@ export const DesktopComposer = memo(function DesktopComposer({
       {!standalone ? <ComposerReferences draftKey={draftKey} /> : null}
       {!standalone ? <ComposerQuotes draftKey={draftKey} sessionId={draftKey.startsWith("new:") ? "" : draftKey} /> : null}
       {replyTarget ? <ComposerReply author={replyTarget.author} preview={replyTarget.preview} onCancel={onCancelReply} /> : null}
-      {notice ? <p className="composer-queue-refused" role="status" title={notice.title}>{notice.text}</p> : null}
       {fileDragActive ? <ComposerDropScrim /> : null}
       <PromptInputBody>
-        <ComposerAttachments onPresenceChange={setHasAttachments} onRestoreText={restoreText} />
         <PromptInputTextarea
           ref={textareaRef}
           autoFocus={autoFocus}

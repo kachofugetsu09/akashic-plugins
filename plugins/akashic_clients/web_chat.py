@@ -10,6 +10,7 @@ from contextlib import aclosing, asynccontextmanager, suppress
 from typing import Any, cast
 from uuid import uuid4
 
+from plugins.ledger.contract import MAX_ATTACHMENT_BYTES, MAX_VIDEO_BYTES, video_type
 from plugins.channels.contract import (
     AttachmentKind as V3AttachmentKind,
     AttachmentReadLease,
@@ -53,12 +54,20 @@ from .services import (
 
 logger = logging.getLogger(__name__)
 
-MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+MAX_UPLOAD_BYTES = MAX_ATTACHMENT_BYTES
 MAX_WEB_INBOUND_ID_LENGTH = 256
 
 
 class UploadTooLargeError(ValueError):
     """上传内容超过单文件上限。"""
+
+
+def upload_limit(filename: str, *, audio_webm: bool = False) -> int:
+    return MAX_VIDEO_BYTES if not audio_webm and video_type(filename) else MAX_UPLOAD_BYTES
+
+
+def upload_limit_error(limit: int) -> str:
+    return f"单个附件不能超过 {limit // 1024**2} MiB，请裁剪或压缩后再上传"
 
 
 class WebNativeChannelAdapter:
@@ -578,44 +587,34 @@ class WebChatChannel:
         chunks: AsyncIterable[bytes],
         filename: str,
         *,
-        max_bytes: int = MAX_UPLOAD_BYTES,
+        max_bytes: int | None = None,
+        audio_webm: bool = False,
     ) -> dict[str, object]:
-        """在分配正式附件前有界读取，并以 fsync + replace 原子发布。"""
-
-        return await self._save_upload_stream(chunks, filename, max_bytes=max_bytes)
-
-    async def _save_upload_stream(
-        self,
-        chunks: AsyncIterable[bytes],
-        filename: str,
-        *,
-        max_bytes: int,
-    ) -> dict[str, object]:
-        if max_bytes <= 0:
-            raise ValueError("max_bytes must be positive")
+        """声明长度只供提前拒绝，实际收到的字节数始终受限。"""
         if self._artifact_store is None:
             raise RuntimeError("Web artifact store 尚未绑定")
-        data = bytearray()
-        total = 0
-        async for chunk in chunks:
-            if not isinstance(chunk, bytes):
-                raise TypeError("上传 chunk 必须是 bytes")
-            total += len(chunk)
-            if total > max_bytes:
-                raise UploadTooLargeError(
-                    f"上传内容超过 {max_bytes // (1024 * 1024)}MB 限制"
-                )
-            data.extend(chunk)
-        if total == 0:
-            raise ValueError("上传内容不能为空")
-        media_type = mimetypes.guess_type(filename)[0]
+        limit = upload_limit(filename, audio_webm=audio_webm)
+        if max_bytes is not None:
+            if max_bytes <= 0:
+                raise ValueError("max_bytes must be positive")
+            limit = min(limit, max_bytes)
+
+        async def bounded() -> AsyncIterator[bytes]:
+            total = 0
+            async for chunk in chunks:
+                total += len(chunk)
+                if total > limit:
+                    raise UploadTooLargeError(upload_limit_error(limit))
+                yield chunk
+
+        media_type = "audio/webm" if audio_webm else video_type(filename) or mimetypes.guess_type(filename)[0]
         kind = (
             V3AttachmentKind.IMAGE
             if media_type is not None and media_type.startswith("image/")
             else V3AttachmentKind.FILE
         )
-        ref = await self._artifact_store.import_bytes(
-            bytes(data),
+        ref = await self._artifact_store.import_stream(
+            bounded(),
             kind=kind,
             filename=filename,
             media_type=media_type,
@@ -650,17 +649,22 @@ class WebChatChannel:
             "url": f"/api/chat/artifacts/{ref.artifact_id}",
         }
 
-    async def read_artifact(self, artifact_id: str) -> tuple[bytes, str | None, str | None]:
-        """通过 Core read lease 读取一个有界、不可变 artifact。"""
-
+    def resolve_artifact(self, artifact_id: str) -> AttachmentRef:
         store = self._artifact_store
         if store is None:
             raise RuntimeError("Web artifact store 尚未绑定")
         refs = store.resolve_refs((artifact_id,))
         if len(refs) != 1:
             raise RuntimeError("Web artifact resolve 返回数量无效")
-        ref = refs[0]
-        lease = await store.acquire(ref)
+        return refs[0]
+
+    async def read_artifact(self, artifact_id: str) -> tuple[bytes, str | None, str | None]:
+        """只给需要完整内容的小附件调用方使用。"""
+        ref = self.resolve_artifact(artifact_id)
+        if ref.size_bytes > MAX_UPLOAD_BYTES:
+            raise UploadTooLargeError("附件超过 50 MiB，请通过聊天界面查看或下载")
+        assert self._artifact_store is not None
+        lease = await self._artifact_store.acquire(ref)
         try:
             data = await lease.read_bytes(max_bytes=MAX_UPLOAD_BYTES)
         finally:

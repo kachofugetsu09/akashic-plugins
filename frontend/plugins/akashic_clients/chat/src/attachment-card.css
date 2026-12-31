@@ -154,7 +154,7 @@ video.ak-attachment__image { opacity: 1; }
   word-break: break-all;
 }
 
-.ak-attachment__meta { display: grid; min-width: 0; flex: 1; gap: 2px; }
+.ak-attachment__meta { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; flex: 1; gap: 2px; }
 .ak-attachment__name {
   display: flex;
   min-width: 0;
@@ -163,7 +163,7 @@ video.ak-attachment__image { opacity: 1; }
   line-height: 1.35;
   white-space: nowrap;
 }
-.ak-attachment__head { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.ak-attachment__head { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 /* 结尾一般整段保留；全角字符很宽时也不越出卡片，至少给开头留一个字和省略号。 */
 .ak-attachment__tail { flex: none; max-width: calc(100% - 1.5em); overflow: hidden; white-space: pre; }
 .ak-attachment__desc {
@@ -266,7 +266,7 @@ video.ak-attachment__image { opacity: 1; }
 /* —— 输入卡托盘 —— */
 .composer-tray {
   display: flex;
-  grid-column: 1 / -1;
+  min-width: 0;
   width: 100%;
   gap: 10px;
   overflow-x: auto;
@@ -275,6 +275,11 @@ video.ak-attachment__image { opacity: 1; }
   padding: 10px 10px 8px 2px;
   scrollbar-width: none;
 }
+/* 视频元数据加载前后均由卡面定尺寸，不让原始宽高参与 flex 布局。 */
+.composer-tray > [role="listitem"] { flex: none; }
+.composer-tray .ak-attachment.is-media .ak-attachment__surface { justify-content: center; }
+.composer-tray .ak-attachment__surface[data-static] { cursor: default; }
+.composer-tray video.ak-attachment__image { position: absolute; inset: 0; min-width: 0; min-height: 0; }
 .composer-tray::-webkit-scrollbar { display: none; }
 .composer-tray[data-fade-end] { mask-image: linear-gradient(to right, #000 calc(100% - 32px), transparent); }
 .composer-tray[data-fade-start] { mask-image: linear-gradient(to right, transparent, #000 32px); }
