@@ -1,3 +1,5 @@
+import { afterLayout } from "./after-layout";
+import { observeReadingScroll } from "./reading-scroll";
 import type React from "react";
 import { useEffect } from "react";
 
@@ -12,13 +14,12 @@ export function useComposerClearance(wrapRef: React.RefObject<HTMLDivElement | n
     if (!wrap || !main || !scroller) return;
     // 1. 记下最近一次滚动时是否停在底部；留白变大时只有贴底的读者需要跟下去，往上翻着读的不动。
     let pinned = true;
-    const onScroll = () => { pinned = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 4; };
-    scroller.addEventListener("scroll", onScroll, { passive: true });
+    const unsubscribe = observeReadingScroll(scroller, ({ gap }) => { pinned = gap <= 4; });
     // 同值守护：输入卡高度不变时不重复写自定义属性，避免多余的失效与样式重算；
     // 0 与未设置等价（消费端 var(--composer-grown, 0px) 兜底），初始紧凑态不写。
     let lastGrown = 0;
-    let frame = 0;
-    const sync = () => {
+    let cancel: (() => void) | undefined;
+    const sync = ([entry]: ResizeObserverEntry[]) => {
       const style = getComputedStyle(main);
       const rem = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
       const length = (name: string) => {
@@ -26,7 +27,7 @@ export function useComposerClearance(wrapRef: React.RefObject<HTMLDivElement | n
         return value.endsWith("rem") ? parseFloat(value) * rem : parseFloat(value) || 0;
       };
       // 生成中的统计行本来就在预算里，不重复计入。
-      const grown = Math.max(0, Math.round(wrap.offsetHeight - length("--composer-compact-h")));
+      const grown = Math.max(0, Math.round(entry.borderBoxSize[0].blockSize - length("--composer-compact-h")));
       if (grown !== lastGrown) {
         lastGrown = grown;
         if (grown === 0) main.style.removeProperty("--composer-grown");
@@ -34,17 +35,17 @@ export function useComposerClearance(wrapRef: React.RefObject<HTMLDivElement | n
       }
       // 2. 紧凑高度本身也会随聚焦态变化（窄屏），所以无论哪种长高，贴底时都把底部重新露出来；
       //    正在把本轮提问锚定在阅读区顶缘时不再拉回底部。
-      window.cancelAnimationFrame(frame);
-      frame = window.requestAnimationFrame(() => {
+      cancel?.();
+      cancel = afterLayout(scroller, () => {
         if (pinned && !scroller.dataset.turnAnchored) scroller.scrollTop = scroller.scrollHeight;
       });
     };
     const observer = new ResizeObserver(sync);
-    observer.observe(wrap);
+    observer.observe(wrap, { box: "border-box" });
     return () => {
-      window.cancelAnimationFrame(frame);
+      cancel?.();
       observer.disconnect();
-      scroller.removeEventListener("scroll", onScroll);
+      unsubscribe();
       main.style.removeProperty("--composer-grown");
     };
   }, [wrapRef]);

@@ -60,9 +60,17 @@ function codeHighlightPool(): WorkerPoolManager | undefined {
 
 // 代码区上 4px、下 12px：44px 块头的标题下方已有留白，代码首行与标题、末行与块底边的距离都约 12–15px（与块头左缩进同一节奏）。
 // 流式 pre 与高亮占位按同一几何写（message-view.css），换手时块高不变。
+// A plain file without line numbers has no second column to align. A subgrid
+// otherwise resolves hundreds of row tracks again on each highlight or resize.
+// Keep the library's scroll host, padding and natural width of the longest line.
+const singleColumnCode = "pre[data-file][data-disable-line-numbers][data-overflow=scroll] [data-code]";
 export const CODE_BLOCK_OPTIONS: CodeBlockOptions = {
   overflow: "scroll",
-  unsafeCSS: `[data-line] { padding-inline: 16px; } [data-code] { padding-block: 4px 12px; } ${readableTokenCSS}`,
+  unsafeCSS: `
+    ${singleColumnCode} { display: block; }
+    ${singleColumnCode} > [data-gutter] { display: none; }
+    ${singleColumnCode} > [data-content] { display: block; min-width: max-content; }
+    [data-line] { padding-inline: 16px; } [data-code] { padding-block: 4px 12px; } ${readableTokenCSS}`,
   // 第一个代码块渲染时才建池：markstream 每次渲染代码块都展开这份选项，getter 在那一刻求值，没有代码的会话不起 Worker。
   get workerManager() { return codeHighlightPool(); },
 };

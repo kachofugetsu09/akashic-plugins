@@ -1,3 +1,4 @@
+import { observeReadingScroll } from "./reading-scroll";
 import { afterLayout } from "./after-layout";
 import { useChatFactories } from "./chat-factories";
 import { showHistoryMessage } from "./history-row";
@@ -143,43 +144,7 @@ export function DesktopAutoScroll({
   }, [contentRef, scrollRef, sessionId, messages.length, timelineMessages.length, replyActivities.length]);
 
   // 必要 effect：视口尺寸、标题栏收放或上方折叠变化时实时校准留白，避免上方收起后底部留下大片无效空白
-  useEffect(() => {
-    const scroller = scrollRef.current;
-    const content = contentRef.current;
-    if (!scroller || !content) return;
-    let frame = 0;
-    const sync = () => {
-      frame = 0;
-      if (content.style.minHeight) holdTurnRoom(scroller, content);
-    };
-    const schedule = () => {
-      if (content.style.minHeight && !frame) frame = window.requestAnimationFrame(sync);
-    };
-    const resizeObserver = new ResizeObserver(schedule);
-    resizeObserver.observe(scroller);
-    resizeObserver.observe(content);
-    const contentMutation = new MutationObserver(schedule);
-    contentMutation.observe(content, {
-      childList: true,
-      subtree: true,
-      attributes: true,
-      attributeFilter: ["open", "aria-expanded", "data-state", "hidden", "class"],
-    });
-    const main = scroller.closest(".chat-main");
-    const heading = main?.querySelector(".conversation-heading");
-    const mainMutation = main ? new MutationObserver(schedule) : null;
-    mainMutation?.observe(main!, { attributes: true, attributeFilter: ["class"] });
-    content.addEventListener("transitionend", schedule);
-    heading?.addEventListener("transitionend", schedule);
-    return () => {
-      window.cancelAnimationFrame(frame);
-      resizeObserver.disconnect();
-      contentMutation.disconnect();
-      mainMutation?.disconnect();
-      content.removeEventListener("transitionend", schedule);
-      heading?.removeEventListener("transitionend", schedule);
-    };
-  }, [contentRef, scrollRef]);
+  useTurnRoom(contentRef, scrollRef);
 
   const generating = isGeneratingChatStatus(status);
   const followingRef = useRef(false);
@@ -340,43 +305,7 @@ export function SurfaceAutoScroll({
     };
   }, [scrollRef, stopScroll]);
 
-  useEffect(() => {
-    const scroller = scrollRef.current;
-    const content = contentRef.current;
-    if (!scroller || !content) return;
-    let frame = 0;
-    const sync = () => {
-      frame = 0;
-      if (content.style.minHeight) holdTurnRoom(scroller, content);
-    };
-    const schedule = () => {
-      if (content.style.minHeight && !frame) frame = window.requestAnimationFrame(sync);
-    };
-    const resizeObserver = new ResizeObserver(schedule);
-    resizeObserver.observe(scroller);
-    resizeObserver.observe(content);
-    const contentMutation = new MutationObserver(schedule);
-    contentMutation.observe(content, {
-      childList: true,
-      subtree: true,
-      attributes: true,
-      attributeFilter: ["open", "aria-expanded", "data-state", "hidden", "class"],
-    });
-    const main = scroller.closest(".chat-main");
-    const heading = main?.querySelector(".conversation-heading");
-    const mainMutation = main ? new MutationObserver(schedule) : null;
-    mainMutation?.observe(main!, { attributes: true, attributeFilter: ["class"] });
-    content.addEventListener("transitionend", schedule);
-    heading?.addEventListener("transitionend", schedule);
-    return () => {
-      window.cancelAnimationFrame(frame);
-      resizeObserver.disconnect();
-      contentMutation.disconnect();
-      mainMutation?.disconnect();
-      content.removeEventListener("transitionend", schedule);
-      heading?.removeEventListener("transitionend", schedule);
-    };
-  }, [contentRef, scrollRef]);
+  useTurnRoom(contentRef, scrollRef);
 
   const followingRef = useRef(false);
   useEffect(() => {
@@ -421,7 +350,7 @@ function readingTopInset(scroller: HTMLElement): number {
   const main = scroller.closest(".chat-main");
   const heading = main?.querySelector<HTMLElement>(".conversation-heading");
   const geomCovered = heading ? heading.getBoundingClientRect().bottom - scroller.getBoundingClientRect().top : 0;
-  const cssCovered = main ? parseFloat(getComputedStyle(main).getPropertyValue("--heading-cover")) || 0 : 0;
+  const cssCovered = main && !main.classList.contains("is-reading") ? parseFloat(getComputedStyle(main).getPropertyValue("--heading-cover")) || 0 : 0;
   return Math.max(0, geomCovered, cssCovered) + 8;
 }
 
@@ -477,6 +406,46 @@ function readingBottomEdge(scroller: HTMLElement): number {
   return box.bottom;
 }
 
+function useTurnRoom(contentRef: React.RefObject<HTMLElement | null>, scrollRef: React.RefObject<HTMLElement | null>) {
+  useEffect(() => {
+    const scroller = scrollRef.current;
+    const content = contentRef.current;
+    if (!scroller || !content) return;
+    let cancel: (() => void) | undefined;
+    const sync = () => {
+      cancel = undefined;
+      if (content.style.minHeight) holdTurnRoom(scroller, content);
+    };
+    const schedule = () => {
+      if (content.style.minHeight) cancel ??= afterLayout(scroller, sync);
+    };
+    const resizeObserver = new ResizeObserver(schedule);
+    resizeObserver.observe(scroller);
+    resizeObserver.observe(content);
+    const contentMutation = new MutationObserver(schedule);
+    contentMutation.observe(content, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["open", "aria-expanded", "data-state", "hidden", "class"],
+    });
+    const main = scroller.closest(".chat-main");
+    const heading = main?.querySelector(".conversation-heading");
+    const mainMutation = main ? new MutationObserver(schedule) : null;
+    mainMutation?.observe(main!, { attributes: true, attributeFilter: ["class"] });
+    content.addEventListener("transitionend", schedule);
+    heading?.addEventListener("transitionend", schedule);
+    return () => {
+      cancel?.();
+      resizeObserver.disconnect();
+      contentMutation.disconnect();
+      mainMutation?.disconnect();
+      content.removeEventListener("transitionend", schedule);
+      heading?.removeEventListener("transitionend", schedule);
+    };
+  }, [contentRef, scrollRef]);
+}
+
 function anchorNewTurn(scroller: HTMLElement, content: HTMLElement, answer: { current: string }) {
   const start = latestTurnStart(scroller);
   if (!start) return;
@@ -484,9 +453,11 @@ function anchorNewTurn(scroller: HTMLElement, content: HTMLElement, answer: { cu
   afterLayout(content, () => {
     const current = latestTurnStart(scroller);
     if (!scroller.dataset.turnAnchored || !current || current.dataset.messageId !== start.dataset.messageId) return;
-    const delta = offsetToReadingTop(scroller, current);
+    const startTop = current.getBoundingClientRect().top;
+    const inset = readingTopInset(scroller);
+    const delta = startTop - scroller.getBoundingClientRect().top - inset;
     const top = Math.max(0, scroller.scrollTop + delta);
-    holdTurnRoom(scroller, content);
+    setTurnRoom(scroller, content, startTop - inset);
     if (Math.abs(delta) > 1) {
       scroller.scrollTo({ top, behavior: media("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
     }
@@ -502,10 +473,13 @@ export function holdTurnRoom(scroller: HTMLElement, content: HTMLElement): void 
     content.style.minHeight = "";
     return;
   }
+  setTurnRoom(scroller, content, start.getBoundingClientRect().top - readingTopInset(scroller));
+}
+
+function setTurnRoom(scroller: HTMLElement, content: HTMLElement, target: number) {
   // use-stick-to-bottom 停在离真正底部 1px 的位置，多留 1px 让提问正好落在顶缘。
   const room = Math.ceil(
-    start.getBoundingClientRect().top - content.getBoundingClientRect().top
-    - readingTopInset(scroller) + scroller.clientHeight + 1,
+    target - content.getBoundingClientRect().top + scroller.clientHeight + 1,
   );
   const next = room > 0 ? `${room}px` : "";
   if (content.style.minHeight !== next) content.style.minHeight = next;
@@ -526,21 +500,24 @@ export function ReadingReturnButton({ generating, inHistory = false, onReturn }:
     const scroller = scrollRef.current;
     const content = contentRef.current;
     if (!scroller || !content || inHistory) return;
-    let frame = 0;
-    const measure = () => {
-      frame = 0;
+    let cancel: (() => void) | undefined;
+    const measure = (gap: number) => {
       const bottom = readingBottomEdge(scroller);
       const start = latestTurnStart(content);
       const last = lastVisibleContentElement(content);
       const nextLatest = Boolean(start && start.getBoundingClientRect().top >= bottom);
-      const nextUnseen = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop > 2
+      const nextUnseen = gap > 2
         && Boolean(last && last.getBoundingClientRect().bottom > bottom + 2);
       setScrollState((state) => state.latestBelow === nextLatest && state.unseenBelow === nextUnseen
         ? state : { latestBelow: nextLatest, unseenBelow: nextUnseen });
     };
-    const schedule = () => { if (!frame) frame = window.requestAnimationFrame(measure); };
-    schedule();
-    scroller.addEventListener("scroll", schedule, { passive: true });
+    const schedule = () => {
+      cancel ??= afterLayout(scroller, () => {
+        cancel = undefined;
+        measure(scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop);
+      });
+    };
+    const unsubscribe = observeReadingScroll(scroller, ({ gap }) => { if (!cancel) measure(gap); });
     const resizeObserver = new ResizeObserver(schedule);
     resizeObserver.observe(scroller);
     resizeObserver.observe(content);
@@ -549,10 +526,10 @@ export function ReadingReturnButton({ generating, inHistory = false, onReturn }:
     const mutationObserver = new MutationObserver(schedule);
     mutationObserver.observe(content, { childList: true, subtree: true, characterData: true });
     return () => {
-      scroller.removeEventListener("scroll", schedule);
+      unsubscribe();
       resizeObserver.disconnect();
       mutationObserver.disconnect();
-      window.cancelAnimationFrame(frame);
+      cancel?.();
     };
   }, [contentRef, inHistory, scrollRef]);
 
@@ -679,25 +656,24 @@ export function NarrowReadingChrome({ sessionId }: { sessionId?: string } = {}) 
       if (event.type === "touchmove") intent(motion.current.touchY - y);
       motion.current.touchY = y;
     };
-    const onScroll = () => {
-      const top = scroller.scrollTop;
+    const unsubscribe = observeReadingScroll(scroller, ({ top }) => {
       const { last, touchedAt, direction } = motion.current;
       const delta = top - last;
       motion.current.last = top;
-      if (!isNarrowSurface(main) || top < 64) main.classList.remove("is-reading");
-      else if (performance.now() - touchedAt <= 1200 && delta * direction > 8) {
-        main.classList.toggle("is-reading", direction > 0);
-      }
-    };
+      const show = !isNarrowSurface(main) || top < 64;
+      if (!show && (performance.now() - touchedAt > 1200 || delta * direction <= 8)) return;
+      const reading = !show && direction > 0;
+      if (reading === main.classList.contains("is-reading")) return;
+      return () => { main.classList.toggle("is-reading", reading); };
+    });
     scroller.addEventListener("wheel", wheel, { passive: true });
     scroller.addEventListener("touchstart", touch, { passive: true });
     scroller.addEventListener("touchmove", touch, { passive: true });
-    scroller.addEventListener("scroll", onScroll, { passive: true });
     return () => {
       scroller.removeEventListener("wheel", wheel);
       scroller.removeEventListener("touchstart", touch);
       scroller.removeEventListener("touchmove", touch);
-      scroller.removeEventListener("scroll", onScroll);
+      unsubscribe();
       ro?.disconnect();
       main.classList.remove("is-reading");
       main.style.removeProperty("--heading-measured-height");
@@ -993,11 +969,8 @@ export function SessionReadingMemory({ sessionId, ready, loading = false }: { se
   useEffect(() => {
     const scroller = scrollRef.current;
     if (!scroller || !sessionId || !ready) return;
-    let frame = 0;
-    const record = () => {
-      frame = 0;
+    return observeReadingScroll(scroller, ({ gap }) => {
       if (restoringRef.current || applyingRef.current) return;
-      const gap = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
       if (gap <= 80) {
         readingPositions.delete(sessionId);
         return;
@@ -1012,13 +985,7 @@ export function SessionReadingMemory({ sessionId, ready, loading = false }: { se
       }
       const position = readingPosition(scroller);
       if (position?.id) rememberReading(sessionId, position);
-    };
-    const onScroll = () => { if (!frame) frame = window.requestAnimationFrame(record); };
-    scroller.addEventListener("scroll", onScroll, { passive: true });
-    return () => {
-      window.cancelAnimationFrame(frame);
-      scroller.removeEventListener("scroll", onScroll);
-    };
+    });
   }, [ready, scrollRef, sessionId]);
 
   return null;

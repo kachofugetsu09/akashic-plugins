@@ -85,14 +85,27 @@ async function verify(status) {
       button.click();
     });
     await page.locator('[data-message-id="desktop-plain-99"]').waitFor();
-    assert.deepEqual(await page.locator(".conversation-scroll").first().evaluate(scroll => {
+    assert.deepEqual(await page.locator(".conversation-scroll").first().evaluate(async scroll => {
       const reading = () => scroll.closest(".chat-main").classList.contains("is-reading");
-      const move = top => { scroll.scrollTop = top; scroll.dispatchEvent(new Event("scroll")); return reading(); };
-      move(0);
-      const restored = move(200);
+      // Use native scroll events and sample after the corresponding layout.
+      const move = async top => {
+        scroll.scrollTop = top;
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        return reading();
+      };
+      // Wait for the initial last-prompt restoration to stop correcting scrollTop.
+      // No new gesture here: wheel intent from the previous session must be gone.
+      for (let i = 0; i < 30; i++) {
+        await move(0);
+        if (scroll.scrollTop === 0) break;
+      }
+      if (scroll.scrollTop !== 0) throw new Error("session restoration did not settle");
+      const restored = await move(200);
       scroll.dispatchEvent(new WheelEvent("wheel", { deltaY: 100 }));
-      return [restored, move(400)];
-    }), [false, true]);
+      const down = await move(400);
+      scroll.dispatchEvent(new WheelEvent("wheel", { deltaY: -100 }));
+      return [restored, down, await move(200)];
+    }), [false, true, false]);
   }
   assert.deepEqual(errors, []);
   await page.close();
