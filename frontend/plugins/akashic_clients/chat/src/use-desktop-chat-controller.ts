@@ -5,7 +5,7 @@ import { SessionSwitchTrace } from "./session-switch-trace";
 import { useMissingRenderer } from "./render-assets";
 import { chatLayout } from "./chat-layout";
 import { createUuid, createUuidV7 } from "./browser-uuid.ts";
-import { startTransition, type SetStateAction, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { startTransition, type SetStateAction, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ChatRequestError,
   chatHistoryPage,
@@ -212,6 +212,15 @@ export function useDesktopChatController() {
   const stopRequestRef = useRef<AbortController | null>(null);
   const ackWaitersRef = useRef(new Map<string, (error?: Error) => void>());
   const switching = useRef<SessionSwitchTrace | undefined>(undefined);
+  useLayoutEffect(() => {
+    const trace = switching.current;
+    if (!trace?.needsBody || trace.sessionId !== activeSessionId || (historyLoading && !timelineMessages.length)) return;
+    if (timelineMessages.length && timelineMessages.at(-1)?.session_id !== activeSessionId) return;
+    const bodies = Array.from(messageElementsRef.current.values()).flatMap(row =>
+      Array.from(row.querySelectorAll<HTMLElement>(".message-row")));
+    if (bodies.length || !timelineMessages.length) trace.committed(activeSessionId, bodies, !timelineMessages.length);
+  }, [activeSessionId, timelineMessages, historyLoading]);
+
   const followRequestsRef = useRef(new Map<string, string>());
   const steerResultRef = useRef<(requestId: string, result: SteerResult) => void>(() => undefined);
   const probeRef = useRef<(() => void) | null>(null);
@@ -746,6 +755,7 @@ export function useDesktopChatController() {
         }
       },
       close(event) {
+        followRequestsRef.current.clear();
         // 弱网短暂断线时保留当前界面的回复活动、草稿与停止按钮，重连后的 reply.status 基线帧再对账替换；
         // 插件推送仍按连接失效，避免重连后无注册插件时残留旧值。
         disconnectSessionActivity();
@@ -994,11 +1004,13 @@ export function useDesktopChatController() {
         textLength: cleanText.length,
         files: files.length,
       });
-      const media = await uploadFiles(files, controller.signal, setUploadPercent);
+      const media = files.length ? await uploadFiles(files, controller.signal, setUploadPercent) : [];
       controller.signal.throwIfAborted();
-      const attachments = media.map((item) => uploadedFileToAttachment(item));
-      setMessages((current) => current.map((item) => item.id === clientMessageId ? { ...item, attachments } : item));
-      setStatusLive("submitted");
+      if (files.length) {
+        const attachments = media.map((item) => uploadedFileToAttachment(item));
+        setMessages((current) => current.map((item) => item.id === clientMessageId ? { ...item, attachments } : item));
+        setStatusLive("submitted");
+      }
       const payload: Record<string, unknown> = {
         type: "message.send",
         request_id: clientMessageId,
@@ -1202,8 +1214,10 @@ export function useDesktopChatController() {
     if (surface === "chat" && activeSessionRef.current === sessionId) return;
     webTurnTrace.leave("switched");
     switching.current?.end("cancelled");
-    const op = hostLink()?.telemetry?.begin("chat.session.switch");
-    const trace = op && new SessionSwitchTrace(sessionId, op);
+    const telemetry = hostLink()?.telemetry;
+    const op = telemetry?.begin("chat.session.switch");
+    const trace = telemetry && op && new SessionSwitchTrace(sessionId, op,
+      telemetry.begin("chat.session.follow"));
     switching.current = trace;
     const row = sessions.find((session) => session.key === sessionId)
       ?? navigationPins.sessions.find((session) => session.key === sessionId);
@@ -1224,8 +1238,9 @@ export function useDesktopChatController() {
     const releaseQueries = prioritizeHistory(!cachedFollowable);
     const previous = activeSessionRef.current;
     if (previous) {
-      if (socketRef.current?.readyState === WebSocket.OPEN) invalidatePluginUiSession(previous);
-      else closeConnection();
+      invalidatePluginUiSession(previous);
+      followRequestsRef.current.clear();
+      // CONNECTING and a reconnect in progress both read the active session in open().
     }
     activeSessionRef.current = sessionId;
     sendRequestRef.current?.abort();
@@ -1235,6 +1250,7 @@ export function useDesktopChatController() {
     olderMessagesRequestRef.current?.abort();
     olderMessagesRequestRef.current = null;
     op?.mark(cached ? "cache_ready" : "cache_empty");
+    if (cached?.items.length) trace?.history();
     const cachedReply = replyCacheRef.current.get(sessionId);
     const replyFresh = cachedReply !== undefined && Date.now() - cachedReply.savedAt < SESSION_TAIL_FRESH_MS * 2;
     const knownRunning = sessionStatusesRef.current.get(sessionId) === "running";
@@ -1281,7 +1297,7 @@ export function useDesktopChatController() {
       const requestId = followSession(socketRef.current ?? connectRef.current?.() ?? null, sessionId, cached.throughSeq, trace);
       if (requestId) followRequestsRef.current.set(requestId, sessionId);
     }
-  }, [closeConnection, loadMessages, rememberTail, reportError, reportHistoryError, setFollowAfter, setMessages, setTimelineMessages, setReplyAvailable, setStatusLive, surface, sessions, navigationPins.sessions]);
+  }, [loadMessages, rememberTail, reportError, reportHistoryError, setFollowAfter, setMessages, setTimelineMessages, setReplyAvailable, setStatusLive, surface, sessions, navigationPins.sessions]);
 
   // 直达会话的尾页先于 chatReady 到达时立即显示。
   useEffect(() => {

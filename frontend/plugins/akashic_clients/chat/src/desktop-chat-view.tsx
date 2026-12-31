@@ -17,7 +17,7 @@ import {
   type TimelineReply,
 } from "./message-timeline";
 import { isGeneratingChatStatus } from "./web-chat-status";
-import { DesktopConversationMessages, DesktopTimelineMessages, messageDayKey, withoutOrphanResults } from "./desktop-conversation";
+import { sameActivitySources, DesktopConversationMessages, DesktopTimelineMessages, messageDayKey, withoutOrphanResults } from "./desktop-conversation";
 import { useAssistantName } from "./assistant-name";
 import { SessionHeadingTitle, useDocumentTitle } from "./session-heading";
 import { useComposerClearance } from "./composer-clearance";
@@ -65,7 +65,15 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
   // 查找跳到很早的位置时显示那一段窗口：实时尾部（进行中的回复、本地消息）留在时间线里，回到最新时再出现。
   const historyWindow = controller.historyWindow.window;
   const shownTimeline = historyWindow?.items ?? controller.timelineMessages;
-  const shownActivities = historyWindow ? NO_ACTIVITIES : controller.replyActivities;
+  // Keep history indexes stable while ReplyActivityView receives every preview.
+  const activitySources = useMemo(() => {
+    let previous = NO_ACTIVITIES;
+    return (next: ReplyActivity[]) => {
+      if (!sameActivitySources(previous, next)) previous = next;
+      return previous;
+    };
+  }, []);
+  const shownActivities = historyWindow ? NO_ACTIVITIES : activitySources(controller.replyActivities);
   const replyGroups = useMemo(() => timelineReplyGroups(shownTimeline, shownActivities), [shownTimeline, shownActivities]);
   const inputStarts = useMemo(() => timelineInputStarts(shownTimeline), [shownTimeline]);
   const refreshTokens = useMemo(() => timelineSourceRefreshTokens(shownTimeline, shownActivities, controller.timelineRefresh),

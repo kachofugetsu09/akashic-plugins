@@ -20,7 +20,6 @@ import type { ChatStatus } from "./web-chat-status";
 import { chatLayout } from "./chat-layout";
 import { webTurnTrace } from "./web-turn-trace";
 
-const EAGER_MESSAGES = 120;
 const LIVE_TAIL_MESSAGES = 12;
 const FIND_CONTEXT_MESSAGES = 40;
 
@@ -331,6 +330,19 @@ function DaySeparator({ label }: { label: string }) {
   return <div className="day-separator" role="separator" aria-label={label}><span>{label}</span></div>;
 }
 
+/** Preview text changes on every delta. Only these fields affect history grouping. */
+export function sameActivitySources(previous: ReplyActivity[], next: ReplyActivity[]) {
+  return previous.length === next.length
+    && previous.every((activity, index) => {
+      const other = next[index];
+      return activity.handle === other.handle
+        && activity.session_id === other.session_id
+        && activity.source === other.source
+        && activity.active === other.active
+        && activity.preview?.message_id === other.preview?.message_id;
+    });
+}
+
 interface TimelineProps {
   messages: TimelineMessage[];
   hasMore?: boolean;
@@ -348,6 +360,7 @@ interface TimelineProps {
   /** 引擎放弃撞到步数上限的轮次后，用户看不到任何可点的出口；这个动作补齐它。 */
   onAbandon: () => Promise<void>;
   standalone?: boolean;
+  hasHistoryBoundary?: boolean;
   renderAttachment?: React.ComponentProps<typeof TimelineMessageView>["renderAttachment"];
   onCopied: (id: string) => void;
   onError: (error: unknown) => void;
@@ -362,12 +375,12 @@ export function DesktopTimelineMessages(props: TimelineProps) {
       if (row.body.kind === "output") webTurnTrace.committed(row.id);
     }
   }, [props.messages, props.standalone]);
-  // Standalone surfaces have no HistoryBoundary to track row spacing.
+  // Only unpaged standalone surfaces need their own spacing observer.
   useEffect(() => {
-    if (!props.standalone) return;
+    if (!props.standalone || props.hasHistoryBoundary) return;
     const content = scrollRef.current?.querySelector(".conversation-content");
     return content ? watchRowSpacing(content).disconnect : undefined;
-  }, [props.standalone, scrollRef]);
+  }, [props.standalone, props.hasHistoryBoundary, scrollRef]);
   return <TimelineRows {...props} stopScroll={stopScroll} scrollRef={scrollRef} />;
 }
 
@@ -452,14 +465,14 @@ const TimelineRows = React.memo(function TimelineRows({
   }, [onNavigate, standalone]);
   // 补到第一页也保留分帧挂载和布局隔离，排版时由 HistoryPin 保持阅读位置。
   const watch = useHistoryRows();
-  const settledFrom = visibleMessages.length - (standalone ? EAGER_MESSAGES : LIVE_TAIL_MESSAGES);
+  const settledFrom = visibleMessages.length - LIVE_TAIL_MESSAGES;
   const findIndex = findMessageId ? anchorIndexes.get(findMessageId) : undefined;
   return <>{visibleMessages.map((message, index) => {
     const partOnly = isPartOnlyMessage(message);
     // 给查找命中的上下文先排好版，避免居中后占位高度改变，命中跑出屏幕。
     const nearFind = findIndex !== undefined && Math.abs(index - findIndex) <= FIND_CONTEXT_MESSAGES;
     const isolated = index < settledFrom && !nearFind;
-    const eager = standalone || !isolated;
+    const eager = !isolated;
     return <React.Fragment key={message.id}>
       {dayBreaks.has(message.id) ? <DaySeparator label={dayBreaks.get(message.id)!} /> : null}
       <HistoryRow watch={watch} message={message} partOnly={partOnly} isolated={isolated} eager={eager}
@@ -514,15 +527,7 @@ const TimelineRows = React.memo(function TimelineRows({
     && previous.onAbandon === next.onAbandon
     && previous.onCopied === next.onCopied
     && previous.onError === next.onError
-    && previous.activities.length === next.activities.length
-    && previous.activities.every((activity, index) => {
-      const other = next.activities[index];
-      return activity.handle === other.handle
-        && activity.session_id === other.session_id
-        && activity.source === other.source
-        && activity.active === other.active
-        && activity.preview?.message_id === other.preview?.message_id;
-    });
+    && sameActivitySources(previous.activities, next.activities);
 });
 
 /** 引擎自己的放弃：撞到步数上限时由 react 写入，与用户点「放弃」同一种控制、不同原因。 */

@@ -876,9 +876,10 @@ class WebChatChannel:
                 raise ValueError("after_seq 必须是大于等于 -1 的整数")
             async with self._open_message_catalog() as messages:
                 reader = messages.reader(session_id)
-                head = await reader.head_async()
-                # 新对话先订阅再发首条，会话行尚未写入；没有消息的会话不可能被软删。
-                deleted = head >= 0 and await reader.deleted_async()
+                # 订阅水位和软删状态共用一次短读，避免排两次 I/O 队列。
+                head, deleted = await reader.read_async(
+                    lambda current: (head := current.head(), head >= 0 and current.deleted)
+                )
             if after_seq > head:
                 raise ValueError("after_seq 超过当前消息 head")
         except ValueError as error:
