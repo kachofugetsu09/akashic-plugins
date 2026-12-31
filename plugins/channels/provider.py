@@ -7,7 +7,7 @@ import hashlib
 import inspect
 import uuid
 from collections import deque
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from typing import Any, ContextManager, Literal, TypeVar, cast
@@ -818,7 +818,20 @@ class _ChannelAttachmentImport:
         filename: str | None,
         media_type: str | None,
     ) -> AttachmentRef:
-        """Import bytes while retaining this binding in the Host drain set."""
+        return await self._run_import(lambda: self._port.import_bytes(
+            data, kind=kind, filename=filename, media_type=media_type,
+        ))
+
+    async def import_stream(
+        self, chunks: AsyncIterable[bytes], *, kind: AttachmentKind,
+        filename: str | None, media_type: str | None,
+    ) -> AttachmentRef:
+        return await self._run_import(lambda: self._port.import_stream(
+            chunks, kind=kind, filename=filename, media_type=media_type,
+        ), cancel_child=True)
+
+    async def _run_import(self, run: Callable[[], Awaitable[AttachmentRef]], *, cancel_child: bool = False) -> AttachmentRef:
+        """在接收与发布的整个周期内持有当前 binding。"""
 
         self._host._begin_attachment_operation(self._key)
         try:
@@ -828,12 +841,7 @@ class _ChannelAttachmentImport:
                 raise RuntimeError("attachment import 缺少贡献 Context")
 
             async def operation(_scope: RuntimeScope) -> AttachmentRef:
-                result = self._port.import_bytes(
-                    data,
-                    kind=kind,
-                    filename=filename,
-                    media_type=media_type,
-                )
+                result = run()
                 if not inspect.isawaitable(result):
                     raise TypeError("attachment import 必须返回 awaitable")
                 result = await result
@@ -845,6 +853,7 @@ class _ChannelAttachmentImport:
                 context,
                 operation,
                 name=f"channel-attachment-import:{state.channel_name}",
+                cancel_child=cancel_child,
             )
         finally:
             self._host._release_attachment_operation(self._key)

@@ -249,7 +249,9 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
         </Conversation>
 
         <div ref={composerWrapRef} className={`composer-wrap ${!conversationLayout ? "home" : ""}`}>
-          {status === "uploading" ? <p className="reply-unavailable" role="status">正在上传附件…</p> : null}
+          {status === "uploading" ? <p className="reply-unavailable" role="status">
+            {controller.uploadPercent >= 100 ? "正在保存附件…" : `正在上传附件 ${controller.uploadPercent}%`}
+          </p> : null}
           {activeSessionDeleted ? <p className="reply-unavailable" role="status">
             此会话已删除，内容只读保留。
             <button type="button" className="session-restore-button" disabled={restoringSessionIds.has(activeSessionId)}

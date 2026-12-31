@@ -172,6 +172,7 @@ export function useDesktopChatController() {
     (action) => commitMessages(action),
     [commitMessages],
   );
+  const [uploadPercent, setUploadPercent] = useState(0);
   const [status, setStatus] = useState<ChatStatus>("idle");
   const setStatusLive = useCallback((next: ChatStatus): void => {
     statusLiveRef.current = next;
@@ -961,6 +962,7 @@ export function useDesktopChatController() {
     if (!canSend) throw new Error(sendProblem || "聊天服务暂不可用，请稍后重试。");
     if (sendRequestRef.current) throw new Error("消息正在发送，请稍等。");
     setError("");
+    setUploadPercent(0);
     setStatusLive(files.length ? "uploading" : "submitted");
     messagesRequestRef.current?.abort();
     olderMessagesRequestRef.current?.abort();
@@ -992,7 +994,7 @@ export function useDesktopChatController() {
         textLength: cleanText.length,
         files: files.length,
       });
-      const media = await uploadFiles(files, controller.signal);
+      const media = await uploadFiles(files, controller.signal, setUploadPercent);
       controller.signal.throwIfAborted();
       const attachments = media.map((item) => uploadedFileToAttachment(item));
       setMessages((current) => current.map((item) => item.id === clientMessageId ? { ...item, attachments } : item));
@@ -1040,8 +1042,9 @@ export function useDesktopChatController() {
         if (sendRequestRef.current === controller) setStatusLive("idle");
         throw error;
       }
+      const retry = error instanceof ChatRequestError && error.status < 500 ? "" : "，可以直接再发";
       reportError(error instanceof DeliveryFailed ? error
-        : new SendFailed(`没有发出：${errorMessage(error).replace(/[。.]$/u, "")}。内容还在输入框里，可以直接再发。`), "error");
+        : new SendFailed(`没有发出：${errorMessage(error).replace(/[。.]$/u, "")}。内容还在输入框里${retry}。`), "error");
       throw error;
     } finally {
       if (sendRequestRef.current === controller) sendRequestRef.current = null;
@@ -1415,7 +1418,7 @@ export function useDesktopChatController() {
   }, [closeConnection, connect, loadMessagesSafely, loadSessionsSafely, setReplyAvailable]);
 
   return {
-    surface, sidebarSessions, activeSessionId, pendingSessionId, chatReady, messages, timelineMessages, timelineRefresh, liveToolToken, replyActivities, replyAvailable, status,
+    surface, sidebarSessions, activeSessionId, pendingSessionId, chatReady, messages, timelineMessages, timelineRefresh, liveToolToken, replyActivities, replyAvailable, status, uploadPercent,
     streamStore, messageElementsRef, copiedMessageId, shellState, stopPending,
     canSend, sendProblem, draftKey: activeSessionId || `new:${newChatGroup ? groupKey(newChatGroup) : ""}`,
     replaceToolMessage, historyHasMore, historyLoading, historyLoadingOlder, loadOlderMessages, historyWindow, sessionRequested: requestedSessionId !== "",

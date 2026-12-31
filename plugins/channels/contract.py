@@ -4,7 +4,7 @@ import asyncio
 import json
 import math
 import re
-from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
+from collections.abc import AsyncIterable, Awaitable, Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field
 from contextlib import AbstractAsyncContextManager
 from pathlib import Path
@@ -199,6 +199,11 @@ class ChannelIdentityPort(Protocol):
 
 
 class ChannelAttachmentImportPort(Protocol):
+    async def import_stream(
+        self, chunks: AsyncIterable[bytes], *, kind: AttachmentKind,
+        filename: str | None, media_type: str | None,
+    ) -> AttachmentRef: ...
+
     async def import_bytes(
         self,
         data: bytes,

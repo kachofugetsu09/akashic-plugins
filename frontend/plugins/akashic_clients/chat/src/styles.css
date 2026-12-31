@@ -1416,7 +1416,7 @@ input {
   margin: 0;
   /* 提示里可能带外部文件名（超限附件），长名任意处断行，不被输入卡裁掉。 */
   overflow-wrap: anywhere;
-  padding: 4px 0 0;
+  padding: 4px 0;
   color: var(--chat-muted);
   font-size: 0.8125rem;
 }
@@ -2184,6 +2184,13 @@ input {
   padding: 10px var(--composer-control-inset) var(--composer-control-inset);
 }
 
+/* 托盘和提示是表单的独立行。首帧即使仍处在紧凑态，也不能按单行高度裁切。 */
+.composer:has(> .composer-tray, > .composer-queue-refused) {
+  height: auto;
+  max-height: none;
+  transition: none;
+}
+
 .composer:focus-within {
   box-shadow: var(--ak-elevation-raised), var(--composer-lift-shadow-focus);
 }
@@ -2528,6 +2535,7 @@ form.composer:focus-within [data-slot="input-group"] {
 }
 
 .error-line {
+  overflow-wrap: anywhere;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -3128,7 +3136,7 @@ form.composer:focus-within [data-slot="input-group"] {
   }
 
   /* 以具体子项结尾。裸 :not 会使每次 data-chat-width 改变都失效整棵消息树。 */
-  .chat-main .composer.is-expanded [data-slot="input-group"] > :is(.contents, .composer-queue-refused, .composer-reply, .composer-references, .composer-reference__notice) {
+  .chat-main .composer.is-expanded [data-slot="input-group"] > :is(.contents, .composer-reply, .composer-references, .composer-reference__notice) {
     width: 100%;
     min-width: 0;
   }

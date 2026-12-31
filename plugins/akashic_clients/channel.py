@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Mapping, Sequence
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -92,9 +92,9 @@ class _ChannelArtifactStore:
         if not callable(getattr(self._read, "resolve_refs", None)):
             raise TypeError("akashic channel attachment_read 缺少 resolve_refs(ids)")
 
-    async def import_bytes(
+    async def import_stream(
         self,
-        data: bytes,
+        chunks: AsyncIterable[bytes],
         *,
         kind: object,
         filename: str | None,
@@ -102,8 +102,8 @@ class _ChannelArtifactStore:
     ) -> AttachmentRef:
         if not isinstance(kind, AttachmentKind):
             raise TypeError("artifact kind 必须是 AttachmentKind")
-        return await self._import.import_bytes(
-            data,
+        return await self._import.import_stream(
+            chunks,
             kind=kind,
             filename=filename,
             media_type=media_type,

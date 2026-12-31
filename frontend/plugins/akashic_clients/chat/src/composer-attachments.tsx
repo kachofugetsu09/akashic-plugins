@@ -32,7 +32,8 @@ export function ComposerAttachments({ onPresenceChange, onRestoreText }: {
   const transitionRef = useRef<ViewTransition | null>(null);
   const preview = useAttachmentPreview();
   const hasAttachments = files.length > 0;
-  useEffect(() => {
+  // 附件与展开状态要在同一帧生效，避免首帧把托盘挤进固定高度的单行。
+  useLayoutEffect(() => {
     onPresenceChange(hasAttachments);
   }, [hasAttachments, onPresenceChange]);
   useTrayEdges(trayRef, files.length);
@@ -85,7 +86,7 @@ function ComposerAttachment({ file, onRemove, onRestoreText, onPreview }: {
     onRestoreText(await readAttachmentText(file.url));
     onRemove(false);
   };
-  return <AttachmentCard
+  return <AttachmentCard compact
     data={{ id: file.id, name, kind, mediaType: file.mediaType, url: file.url, sizeBytes: file.sizeBytes,
       lines: facts?.lines, previewText: kind === "paste" ? facts?.preview : undefined }}
     onOpen={!media && textual && file.url ? () => onPreview({ name, url: file.url!, sizeBytes: file.sizeBytes }) : undefined}

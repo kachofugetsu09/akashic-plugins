@@ -73,7 +73,7 @@ async def apply(ctx: Context) -> None:
         return identities.rollback(receipt)
 
     await ctx.provide(CHANNEL_IDENTITY, ChannelIdentity(identities.resolve, remember, rollback))
-    await ctx.provide(CHANNEL_ATTACHMENT_IMPORT, ChannelAttachmentImport(attachments.import_bytes))
+    await ctx.provide(CHANNEL_ATTACHMENT_IMPORT, ChannelAttachmentImport(attachments.import_bytes, attachments.import_stream))
     await ctx.provide(CHANNEL_ATTACHMENT_READ, ChannelAttachmentRead(attachments.resolve_refs, attachments.acquire))
     await ctx.provide(INPUT_CUSTODY, InputCustody(
         custody.prepare_channel_input, custody.complete_channel_input, custody.retain_channel_input,
