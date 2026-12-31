@@ -250,7 +250,8 @@ def fold_rows(rows: list[Row], end: int, limit: int, cursor: str, skip: int = 0)
         identity = hashlib.blake2s(rows[start]["id"].encode(), digest_size=12).hexdigest()
         label = "工具步骤" if all(rows[i]["kind"] == "tool" for i in range(start, stop)) else "过程步骤"
         return {"kind": "notice", "id": "steps:" + identity,
-                "text": f"展开 {stop - start} 个{label}", "steps": [end, limit, start, cursor]}
+                "text": f"展开 {stop - start} 个{label}", "step_count": stop - start,
+                "steps": [end, limit, start, cursor]}
 
     result: list[Row] = []
     index = 0

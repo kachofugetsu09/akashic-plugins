@@ -102,6 +102,7 @@ async def test_fold_expand_and_resume(tmp_path: Path, bridge: bool) -> None:
             before, limit, skip, stamp = steps["steps"]
             more = await read(mode="tail", before=before, limit=limit, expand=skip, cursor=stamp)
             assert 0 < len(more["items"]) <= 65
+            assert steps["step_count"] == sum(r.get("step_count", 1) for r in more["items"])
             index = rows.index(steps)
             rows[index:index + 1] = more["items"]
         assert [row["id"] for row in rows] == ["m1", *(f"t{i}" for i in range(182))]
