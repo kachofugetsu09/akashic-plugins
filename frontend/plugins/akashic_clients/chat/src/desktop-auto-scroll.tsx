@@ -58,7 +58,8 @@ export function DesktopAutoScroll({
     lastMessage?.blocks.length ?? 0,
     lastBlock && lastBlock.kind !== "tool" ? lastBlock.content.length : "",
     timelineMessages.at(-1)?.id ?? "",
-    ...replyActivities.map((item) => `${item.handle}:${item.preview?.message_id}:${item.preview?.text.length}:${item.preview?.thinking.length}`),
+    // 草稿放字引起的高度变化由 StickToBottom 的 ResizeObserver 跟随。
+    ...replyActivities.map((item) => `${item.handle}:${item.preview?.message_id}`),
   ].join(":");
   const lastMessageRole = lastMessage?.role;
 
@@ -161,16 +162,16 @@ export function DesktopAutoScroll({
   useEffect(() => {
     const scroller = scrollRef.current;
     if (!scroller || !generating) return;
-    const onScroll = () => {
-      if (turnAnchoredRef.current) return;
+    return observeReadingScroll(scroller, ({ top }) => {
+      if (turnAnchoredRef.current || !followingRef.current) return;
       const answer = anchorableAnswer(scroller, anchoredAnswerRef.current);
-      if (!answer || !followingRef.current) return;
-      anchoredAnswerRef.current = answer.key;
-      stopScroll();
-      scroller.scrollTop += answer.offset;
-    };
-    scroller.addEventListener("scroll", onScroll, { passive: true });
-    return () => scroller.removeEventListener("scroll", onScroll);
+      if (!answer) return;
+      return () => {
+        anchoredAnswerRef.current = answer.key;
+        stopScroll();
+        if (answer.offset) scroller.scrollTop = top + answer.offset;
+      };
+    });
   }, [generating, scrollRef, stopScroll]);
 
   return null;
@@ -785,11 +786,14 @@ export function TurnRail({ revision, timeline }: { revision: string; timeline?: 
   // 长会话的刻度可能超出栏高，当前提问始终可见。
   useLayoutEffect(() => {
     const ticks = ticksRef.current;
-    const current = ticks?.querySelector<HTMLElement>("[data-active]");
-    if (!ticks || !current || ticks.scrollHeight <= ticks.clientHeight) return;
-    const track = ticks.getBoundingClientRect();
-    const mark = current.getBoundingClientRect();
-    if (mark.top < track.top || mark.bottom > track.bottom) ticks.scrollTop += mark.top - track.top - track.height / 2;
+    if (!ticks) return;
+    return afterLayout(ticks, () => {
+      const current = ticks.querySelector<HTMLElement>("[data-active]");
+      if (!current || ticks.scrollHeight <= ticks.clientHeight) return;
+      const track = ticks.getBoundingClientRect();
+      const mark = current.getBoundingClientRect();
+      if (mark.top < track.top || mark.bottom > track.bottom) ticks.scrollTop += mark.top - track.top - track.height / 2;
+    });
   }, [active, segments]);
   // 必要 effect：展开时把当前一轮滚进列表视野（长会话的列表超过 60vh）
   useEffect(() => {

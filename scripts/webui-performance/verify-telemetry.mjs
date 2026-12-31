@@ -249,7 +249,7 @@ const settle = () => new Promise((resolve) => setImmediate(resolve));
 }
 
 for (const versions of [[1], [1, 2]]) {
-  const { window, sdk, entries, tick } = fixture();
+  const { window, sdk, entries, tick, advance } = fixture();
   const posts = [];
   let gets = 0, status = 204;
   window.fetch = async (_, { body }) => {
@@ -334,6 +334,24 @@ for (const versions of [[1], [1, 2]]) {
   assert.equal(hist.buckets[7], 2);
   assert(hist.first_at < hist.last_at && !("count" in hist));
   assert.equal(samples.at(-1).icp_ms, 999);
+
+  // 切走前已完成的帧仍结算。切回后才投递的跨后台帧不应归给新交互。
+  advance(2000);
+  const visibility = (value) => {
+    Object.defineProperty(window.document, "hidden", { value, configurable: true });
+    window.document.dispatchEvent(new window.Event("visibilitychange"));
+  };
+  const longFrame = (startTime, duration) => ({ startTime, duration, scripts: [], blockingDuration: 80 });
+  frames.push(longFrame(1600, 200));
+  visibility(true);
+  advance(10000);
+  visibility(false);
+  event(11, 12010, "click");
+  frames.push(longFrame(1900, 10250), longFrame(12160, 200));
+  hide();
+  const records = posts.flatMap(p => p.records);
+  assert.deepEqual(records.filter(r => r.kind === "loaf").map(r => r.frame_id), ["1600", "12160"]);
+  assert.equal(records.find(r => r.interaction_id === 11).frame_ids, undefined);
 
   plugin.captureError("repeat");
   plugin.flushNow();

@@ -55,33 +55,53 @@ export function observeChatLayout(frame: HTMLElement, publish = true): () => voi
   const shortCoarse = window.matchMedia(SHORT_COARSE);
   const desktop = window.matchMedia("(min-width: 821px) and (hover: hover) and (pointer: fine)");
   const touch = window.matchMedia(TOUCH);
-  const apply = () => {
-    // 隐藏态（如切到其他空间页）或 3D 旋转瞬间不要按 0 宽把桌面侧栏塌成窄屏；clientWidth 读取真实布局宽不受 transform 投影影响。
-    const width = frame.clientWidth;
+  const apply = (width: number, rem: number) => {
+    // 隐藏空间的 0 宽不改变侧栏状态。ResizeObserver 的布局宽度不受 transform 投影影响。
     if (width <= 0) return;
-    const rem = Number.parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+    const isLow = low.matches;
+    const short = shortCoarse.matches;
+    const isTouch = touch.matches;
+    const floatingRail = publish && width <= 820 && desktop.matches;
     const tokens = MAX_WIDTHS.filter(([, px]) => width <= px(rem)).map(([token]) => token).join(" ");
     if (frame.dataset.chatWidth !== tokens) frame.dataset.chatWidth = tokens;
     toggle(frame, "chatWide", width >= WIDE);
-    toggle(frame, "chatLow", low.matches);
-    toggle(frame, "chatShort", shortCoarse.matches);
-    toggle(frame, "chatTouch", touch.matches);
-    const floatingRail = publish && width <= 820 && desktop.matches;
+    toggle(frame, "chatLow", isLow);
+    toggle(frame, "chatShort", short);
+    toggle(frame, "chatTouch", isTouch);
     toggle(frame, "chatFloatingRail", floatingRail);
     if (!publish) return;
-    const next = { floatingRail, compact: width <= 820 || shortCoarse.matches, narrow: width <= 36 * rem, wide: width >= WIDE };
+    const next = { floatingRail, compact: width <= 820 || short, narrow: width <= 36 * rem, wide: width >= WIDE };
     if (next.floatingRail === current.floatingRail && next.compact === current.compact && next.narrow === current.narrow && next.wide === current.wide) return;
     current = next;
     for (const listener of [...listeners]) listener();
   };
-  const observer = new ResizeObserver(apply);
+  // 首次挂载前同步确定断点。之后媒体查询只请求重新观察，等本轮布局给出实际宽度。
+  // 根字号可独立于窗口和 frame 改变，用脱离文档流的标尺一起观察。
+  const ruler = document.createElement("div");
+  ruler.style.cssText = "position:fixed;inset:0 auto auto 0;width:1rem;height:0;visibility:hidden;pointer-events:none";
+  document.body.append(ruler);
+  let width = frame.clientWidth;
+  let rem = Number.parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+  const observer = new ResizeObserver((entries) => {
+    for (const entry of entries) {
+      if (entry.target === frame) width = Math.round(entry.contentRect.width);
+      else rem = entry.contentRect.width;
+    }
+    apply(width, rem);
+  });
+  const refresh = () => {
+    observer.unobserve(frame);
+    observer.observe(frame);
+  };
   observer.observe(frame);
+  observer.observe(ruler);
   const queries = [low, shortCoarse, touch, desktop];
-  for (const query of queries) query.addEventListener("change", apply);
-  apply();
+  for (const query of queries) query.addEventListener("change", refresh);
+  apply(width, rem);
   return () => {
     observer.disconnect();
-    for (const query of queries) query.removeEventListener("change", apply);
+    ruler.remove();
+    for (const query of queries) query.removeEventListener("change", refresh);
     if (portalRoot === frame) portalRoot = null;
   };
 }

@@ -218,7 +218,19 @@ export function watchPerformance(ownerMap: WeakMap<Element, Owner>, inputs: Inpu
     observer.observe({ type, buffered: true, durationThreshold: 16 } as PerformanceObserverInit);
     drains.push(() => read(observer.takeRecords()));
   }
+  // 冻结前开始的帧可能直到切回才投递。跨隐藏区间的整帧总量无法拆成前台耗时，
+  // 也不能把它按时长分摊给切回后的交互。隐藏时仍允许 drain 已完成的前台帧。
+  let visibleFrom = document.hidden ? Infinity : 0;
+  let visibleUntil = Infinity;
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) visibleUntil = performance.now();
+    else {
+      visibleFrom = performance.now();
+      visibleUntil = Infinity;
+    }
+  });
   observe<AnimationFrameTiming>("long-animation-frame", (timing) => {
+    if (timing.startTime < visibleFrom || timing.startTime + timing.duration > visibleUntil) return;
     const id = String(timing.startTime);
     if (!frames.has(id)) frames.set(id, { id, timing, matched: false });
     if (frames.size > 128) frames.delete(frames.keys().next().value!);

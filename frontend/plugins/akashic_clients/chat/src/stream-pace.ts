@@ -1,5 +1,5 @@
 import { webTurnTrace } from "./web-turn-trace";
-import { useEffect, useLayoutEffect, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { useReducedMotion } from "motion/react";
 
 // 到达节奏不稳（中转站成批转发、服务端事件循环停顿）时，按观测到的到达间隔把积压均匀放出：
@@ -76,7 +76,12 @@ export class StreamPacer {
     return { shown: this.shown, settled: this.shown >= this.target.length };
   }
 
+  get backlog(): number {
+    return this.target.length - this.shown;
+  }
+
   flush(): number {
+    this.lastTick = this.lastArrival = 0;
     this.shown = this.target.length;
     this.budget = 0;
     return this.shown;
@@ -106,29 +111,43 @@ export function usePacedText(text: string, active: boolean, turnId?: string): st
   const pacing = active && !reducedMotion;
   const [pacer] = useState(() => new StreamPacer(text));
   const [shown, setShown] = useState(text.length);
-  // 只在换草稿、停止放字或卸载时清零。每个增量都清零会漏掉持续积压。
-  useLayoutEffect(() => () => {
-    if (turnId) webTurnTrace.pace(turnId, 0, false);
-  }, [turnId, pacing]);
-  // 必要 effect：放字跟随显示帧（requestAnimationFrame），只在新文本到达后挂一个帧循环。
-  useEffect(() => {
-    let previous = pacer.update(text, performance.now());
-    if (!pacing) {
+  const frame = useRef<number | null>(null);
+  // 隐藏时 rAF 可无限期挂起。回来直接显示最新快照，后台间隔不参与下一批的字速估计。
+  useLayoutEffect(() => {
+    const stop = () => {
+      if (frame.current !== null) cancelAnimationFrame(frame.current);
+      frame.current = null;
       if (turnId) webTurnTrace.pace(turnId, 0, false);
+    };
+    const visibility = () => {
+      stop();
+      const length = pacer.flush();
+      if (!document.hidden) setShown(length);
+    };
+    if (pacing) document.addEventListener("visibilitychange", visibility);
+    return () => {
+      document.removeEventListener("visibilitychange", visibility);
+      stop();
+    };
+  }, [pacer, pacing, turnId]);
+
+  // 到达只更新目标，不能在每个增量提交时取消仍在排队的显示帧。
+  useLayoutEffect(() => {
+    pacer.update(text, performance.now());
+    if (!pacing || document.hidden) {
       pacer.flush();
       return;
     }
-    if (turnId) webTurnTrace.pace(turnId, text.length - previous, false);
-    let frame = 0;
+    if (turnId) webTurnTrace.pace(turnId, pacer.backlog, false);
+    if (frame.current !== null) return;
     const step = (now: number) => {
+      const before = pacer.backlog;
       const next = pacer.tick(now);
-      if (turnId) webTurnTrace.pace(turnId, text.length - next.shown, next.shown > previous);
-      previous = next.shown;
+      if (turnId) webTurnTrace.pace(turnId, pacer.backlog, pacer.backlog < before);
       setShown(next.shown);
-      frame = next.settled ? 0 : requestAnimationFrame(step);
+      frame.current = next.settled ? null : requestAnimationFrame(step);
     };
-    frame = requestAnimationFrame(step);
-    return () => cancelAnimationFrame(frame);
+    frame.current = requestAnimationFrame(step);
   }, [pacer, text, pacing, turnId]);
   return pacing ? text.slice(0, Math.min(shown, text.length)) : text;
 }

@@ -313,17 +313,23 @@ async function readJson(request) {
   return JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
 }
 
+// 首跑探测和窄屏设置使用同一份夹具，兼容合并状态接口和逐步读取。
+const onboarding = {
+  catalog: {
+    groups: [{ key: "models", title: "模型", required: true, pitch: "选择对话模型", benefit: "开始对话", preview: [] }],
+    steps: [{ id: "models", title: "模型", group: "models", group_title: "模型", route: "models" }],
+  },
+  statuses: { models: { enabled: true, ready: true } },
+};
+
 function fixtureApiResponse(url, messageCount) {
   const { pathname } = url;
   if (pathname === "/api/shell/state") return { status: "ready", configured: true, chatReady: true };
   if (pathname === "/api/chat/sessions") return desktopSessions(messageCount);
   if (pathname === "/api/chat/navigation/pins") return { pins: [], sessions: [] };
-  // 通过真实设置路由嵌入模型页，允许窄屏验收从设置重新进入引导。
-  if (pathname === "/api/dashboard/onboarding/catalog") return {
-    groups: [{ key: "models", title: "模型", required: true, pitch: "选择对话模型", benefit: "开始对话", preview: [] }],
-    steps: [{ id: "models", title: "模型", group: "models", group_title: "模型", route: "models" }],
-  };
-  if (pathname === "/api/dashboard/onboarding/status/models") return { enabled: true, ready: true };
+  if (pathname === "/api/dashboard/onboarding/status") return onboarding;
+  if (pathname === "/api/dashboard/onboarding/catalog") return onboarding.catalog;
+  if (pathname === "/api/dashboard/onboarding/status/models") return onboarding.statuses.models;
   if (pathname === "/api/dashboard/models/catalog") return desktopModelCatalog();
   if (pathname === "/api/chat/plugin-ui/catalog") return pluginUiCatalog;
   if (pathname === "/api/runtime/host-bridge") return { state: "healthy" };

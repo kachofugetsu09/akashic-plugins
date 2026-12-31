@@ -175,7 +175,68 @@ async function verifyPrepend() {
   await page.close();
 }
 
+// 真实会话页的草稿、响应式断点和切回核对。冻结与强排另用 Chromium 性能跟踪复核。
+async function verifyLiveReply() {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  page.setDefaultTimeout(10000);
+  await page.addInitScript(() => localStorage.setItem("akashic.onboarding.seen", "1"));
+  let socket;
+  await page.routeWebSocket("**/ws*", route => {
+    route.connectToServer();
+    socket = route;
+  });
+  await page.goto(server.origin);
+  await page.locator(".conversation-session:visible").filter({ hasText: "性能基线会话" }).first().click();
+  await page.locator('[data-message-seq="99"]').waitFor({ state: "attached" });
+  const session_id = "perf-session";
+  let revision = 0;
+  const draft = (message_id, text, thinking = "") => socket.send(JSON.stringify({
+    type: "reply.status", version: 2, session_id, available: true, snapshot_id: String(++revision),
+    items: [{ session_id, handle: "live", source: "akashic", active: true, preview: { message_id, text, thinking } }],
+  }));
+  const tail = page.locator(".reply-activity .is-tail");
+  draft("first", "", "思考".repeat(100));
+  await page.locator(".reply-activity .is-tail.is-clipped").waitFor();
+  draft("first", "", "短句");
+  await page.locator(".reply-activity .is-tail:not(.is-clipped)").waitFor();
+  assert.equal(await tail.textContent(), "短句");
+  draft("first", "正文");
+  for (let i = 1; i <= 40; i++) draft("first", "正文" + "字".repeat(i));
+  const body = page.locator(".reply-activity .plain-message-response");
+  await page.waitForFunction(() => document.querySelector(".reply-activity .plain-message-response")?.textContent?.length === 42);
+  assert.equal(await body.textContent(), "正文" + "字".repeat(40));
+  draft("second", "换稿");
+  await page.locator('[data-preview-message-id="second"]').waitFor();
+  await body.filter({ hasText: "换稿" }).waitFor();
+  assert.equal(await body.textContent(), "换稿");
+
+  const changes = await page.evaluate(() => {
+    const observer = new MutationObserver(() => {});
+    observer.observe(document.documentElement, { attributes: true });
+    let events = 0;
+    const count = () => events++;
+    window.addEventListener("akashic-theme-change", count);
+    window.dispatchEvent(new Event("focus"));
+    window.removeEventListener("akashic-theme-change", count);
+    const writes = observer.takeRecords().length;
+    observer.disconnect();
+    return { writes, events };
+  });
+  assert.deepEqual(changes, { writes: 0, events: 0 });
+  await page.context().addCookies([{ name: "akashic_theme", value: "dark", url: server.origin }]);
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await page.locator('html.dark[data-theme="dark"]').waitFor({ state: "attached" });
+  await page.setViewportSize({ width: 610, height: 900 });
+  const frame = page.locator(".conversation-page-chat .akashic-chat").first();
+  await page.locator('.conversation-page-chat [data-chat-width="820"]').waitFor();
+  await page.evaluate(() => { document.documentElement.style.fontSize = "20px"; });
+  await page.locator('.conversation-page-chat [data-chat-width~="32rem"]').waitFor();
+  assert.equal(await frame.getAttribute("data-chat-width"), "820 36rem 32rem");
+  await page.close();
+}
+
 try {
+  await verifyLiveReply();
   await verifyPrepend();
   for (const status of [200, 404, 405]) await verify(status);
   console.log("chat history regression checks passed");

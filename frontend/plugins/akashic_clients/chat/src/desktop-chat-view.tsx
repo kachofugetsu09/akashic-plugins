@@ -17,7 +17,7 @@ import {
   type TimelineReply,
 } from "./message-timeline";
 import { isGeneratingChatStatus } from "./web-chat-status";
-import { sameActivitySources, DesktopConversationMessages, DesktopTimelineMessages, messageDayKey, withoutOrphanResults } from "./desktop-conversation";
+import { DesktopConversationMessages, DesktopTimelineMessages, messageDayKey, withoutOrphanResults } from "./desktop-conversation";
 import { useAssistantName } from "./assistant-name";
 import { SessionHeadingTitle, useDocumentTitle } from "./session-heading";
 import { useComposerClearance } from "./composer-clearance";
@@ -65,15 +65,9 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
   // 查找跳到很早的位置时显示那一段窗口：实时尾部（进行中的回复、本地消息）留在时间线里，回到最新时再出现。
   const historyWindow = controller.historyWindow.window;
   const shownTimeline = historyWindow?.items ?? controller.timelineMessages;
-  // Keep history indexes stable while ReplyActivityView receives every preview.
-  const activitySources = useMemo(() => {
-    let previous = NO_ACTIVITIES;
-    return (next: ReplyActivity[]) => {
-      if (!sameActivitySources(previous, next)) previous = next;
-      return previous;
-    };
-  }, []);
-  const shownActivities = historyWindow ? NO_ACTIVITIES : activitySources(controller.replyActivities);
+  const { replyFeed } = controller;
+  const replyActivities = replyFeed.sources;
+  const shownActivities = historyWindow ? NO_ACTIVITIES : replyActivities;
   const replyGroups = useMemo(() => timelineReplyGroups(shownTimeline, shownActivities), [shownTimeline, shownActivities]);
   const inputStarts = useMemo(() => timelineInputStarts(shownTimeline), [shownTimeline]);
   const refreshTokens = useMemo(() => timelineSourceRefreshTokens(shownTimeline, shownActivities, controller.timelineRefresh),
@@ -81,7 +75,7 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
   const toolResults = useMemo(() => timelineToolResults(shownTimeline), [shownTimeline]);
   const inlineImages = useMemo(() => collectInlineImageHandles(shownTimeline), [shownTimeline]);
   const {
-    surface, sidebarSessions, activeSessionId, pendingSessionId, chatReady, messages, timelineMessages, replyActivities, replyAvailable, status,
+    surface, sidebarSessions, activeSessionId, pendingSessionId, chatReady, messages, timelineMessages, replyAvailable, status,
     streamStore, messageElementsRef, copiedMessageId, shellState, stopPending, liveToolToken,
     replyTarget, error, steers, steerMessage, withdrawSteer, reclaimSteers,
     canSend, sendProblem, draftKey,
@@ -232,8 +226,8 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
                     messageElementsRef={messageElementsRef}
                     onCopied={handleCopiedMessage} onError={reportError}
                   />
-                  {replyActivities.map((activity) => <ReplyActivityView key={activity.handle}
-                    activity={activity} committed={committed} inputStarts={inputStarts} refreshToken={refreshTokens.get(timelineSourceKey(activity))} processMessages={replyGroups.active.get(activity.handle)} toolResults={toolResults} inlineImages={inlineImages} onError={reportError} onStop={stopTurn} />)}</>}
+                  <ReplyPreviews feed={replyFeed}>{items => items.map((activity) => <ReplyActivityView key={activity.handle}
+                    activity={activity} committed={committed} inputStarts={inputStarts} refreshToken={refreshTokens.get(timelineSourceKey(activity))} processMessages={replyGroups.active.get(activity.handle)} toolResults={toolResults} inlineImages={inlineImages} onError={reportError} onStop={stopTurn} />)}</ReplyPreviews></>}
                 </ToolMessageContext.Provider>
               </MessageRendererErrorBoundary>
             )}
@@ -273,7 +267,8 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
           <SteerCards items={steers} onWithdraw={withdrawToDraft} />
           {/* 状态签挂在输入卡左上方：零高锚点，出现与淡出都不改变输入区高度。 */}
           <div className="composer-status-anchor">
-            <ComposerStatsLine sessionId={activeSessionId} messages={timelineMessages} activities={replyActivities} connected={replyAvailable !== null} status={status} stopping={stopPending} />
+            <ReplyPreviews feed={replyFeed}>{items => <ComposerStatsLine sessionId={activeSessionId} messages={timelineMessages}
+              activities={items} connected={replyAvailable !== null} status={status} stopping={stopPending} />}</ReplyPreviews>
           </div>
           <DesktopComposer
             ref={composerApi}
@@ -314,6 +309,13 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
       </div>
     </main>
   );
+}
+
+function ReplyPreviews({ feed, children }: {
+  feed: DesktopChatController["replyFeed"];
+  children: (items: ReplyActivity[]) => React.ReactNode;
+}) {
+  return children(React.useSyncExternalStore(feed.subscribe, feed.read));
 }
 
 const NO_ACTIVITIES: ReplyActivity[] = [];

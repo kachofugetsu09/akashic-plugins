@@ -29,7 +29,7 @@ import {
 } from "./web-chat-data";
 import { groupKey, type GroupRef, type NavigationGroupsState, useNavigationGroupSections } from "./navigation-groups";
 import { loadWebPluginCatalogPatiently, recheckWebPluginCatalog, usePluginUiCatalogVersion } from "./plugin-ui-catalog";
-import { StreamProjectionStore } from "./stream-projection";
+import { createReplyFeed, StreamProjectionStore } from "./stream-projection";
 import type { ChatMessage } from "./chat-message";
 import { mergeTimelineMessages, readMessageLogFrame, toolPreview, type ReplyActivity, type TimelineMessage, type TimelineReply } from "./message-timeline";
 import { canProjectWebStreamWithoutRoot, publishWebStreamChanges } from "./web-stream-projection";
@@ -131,8 +131,13 @@ export function useDesktopChatController() {
     followAfterRef.current = next;
     setFollowAfterState(next);
   }, []);
-  const [replyActivities, setReplyActivities] = useState<ReplyActivity[]>([]);
-  const replyActivitiesRef = useRef<ReplyActivity[]>([]);
+  const [replyFeed, setReplyFeed] = useState(() => createReplyFeed([]));
+  const replyFeedRef = useRef(replyFeed);
+  const setReplyActivities = useCallback((items: ReplyActivity[]) => {
+    const feed = createReplyFeed(items);
+    replyFeedRef.current = feed;
+    setReplyFeed(feed);
+  }, []);
   const [replyAvailable, setReplyAvailableState] = useState<boolean | null>(null);
   const replyAvailableRef = useRef<boolean | null>(null);
   const setReplyAvailable = useCallback((next: boolean | null) => {
@@ -417,7 +422,7 @@ export function useDesktopChatController() {
       setTimelineMessages(page.items);
       setActiveSessionDeleted(page.deleted);
       setTimelineRefresh((revision) => revision + 1);
-      if (statusLiveRef.current !== "uploading") setStatusLive(replyChatStatus(replyActivitiesRef.current, messagesRef.current.length,
+      if (statusLiveRef.current !== "uploading") setStatusLive(replyChatStatus(replyFeedRef.current.read(), messagesRef.current.length,
         page.items, replyAvailableRef.current));
       setFollowAfter(page.throughSeq);
       setHistoryThroughSeq(page.throughSeq);
@@ -670,16 +675,15 @@ export function useDesktopChatController() {
               const saved = new Set(frame.items.map((item) => item.id));
               for (const id of saved) ackWaitersRef.current.get(id)?.();
               setMessages((currentMessages) => currentMessages.filter((item) => !saved.has(item.id)));
-              if (statusLiveRef.current !== "uploading") setStatusLive(replyChatStatus(replyActivitiesRef.current, messagesRef.current.length + Number(sendRequestRef.current !== null), timelineRef.current, replyAvailableRef.current));
+              if (statusLiveRef.current !== "uploading") setStatusLive(replyChatStatus(replyFeedRef.current.read(), messagesRef.current.length + Number(sendRequestRef.current !== null), timelineRef.current, replyAvailableRef.current));
               scheduleSessionsRefresh([frame.session_id]);
             } else if (frame.type === "reply.status") {
               // 这一轮可能装了带界面的插件：回复结束时核对目录，附件随后换成插件卡片。
-              const settled = replyActivitiesRef.current.length > 0 && frame.items.length === 0;
+              const settled = replyFeedRef.current.read().length > 0 && frame.items.length === 0;
               for (const activity of frame.items) webTurnTrace.preview(activity);
-              replyActivitiesRef.current = frame.items;
               cacheReplySnapshot(frame.session_id, frame.items, frame.available);
               if (settled) recheckWebPluginCatalog();
-              setReplyActivities(frame.items);
+              if (!replyFeedRef.current.update(frame.items)) setReplyActivities(frame.items);
               setReplyAvailable(frame.available);
               if (statusLiveRef.current !== "uploading") setStatusLive(replyChatStatus(frame.items, messagesRef.current.length + Number(sendRequestRef.current !== null), timelineRef.current, frame.available));
             }
@@ -770,7 +774,6 @@ export function useDesktopChatController() {
         switching.current?.end("failed");
         webTurnTrace.leave("failed");
         // 对应原 Effect.catchAll：退避预算耗尽后退出陈旧的活动态，不再长期保留失效的停止按钮与草稿。
-        replyActivitiesRef.current = [];
         setReplyActivities([]);
         setReplyAvailable(null);
         setStatusLive(replyChatStatus([], messagesRef.current.length, timelineRef.current, false));
@@ -785,7 +788,7 @@ export function useDesktopChatController() {
     });
     return first;
   }, [cacheReplySnapshot, cacheSessionTail, closeConnection, disconnectSessionActivity, loadMessagesSafely, scheduleSessionsRefresh,
-    receiveSessionActivity, reportError, setFollowAfter, setMessages, setReplyAvailable, setStatusLive, setTimelineMessages]);
+    receiveSessionActivity, reportError, setFollowAfter, setMessages, setReplyActivities, setReplyAvailable, setStatusLive, setTimelineMessages]);
 
   // 手机从后台回来或网络切换后，旧连接常常已经半开；立刻探测一次，不等下一轮心跳。
   // 已断开、正在退避等待时直接重连并重置退避：网络回来了不必再等最长 30 秒。
@@ -1192,7 +1195,6 @@ export function useDesktopChatController() {
     setTimelineMessages([]);
     setActiveSessionDeleted(false);
     setFollowAfter(null);
-    replyActivitiesRef.current = [];
     setReplyActivities([]);
     setReplyAvailable(null);
     setHistoryThroughSeq(null);
@@ -1206,7 +1208,7 @@ export function useDesktopChatController() {
     setNewChatGroup(null);
     // 空白页仍订阅侧栏摘要；旧会话已清空，重连不会继续跟随旧正文。
     if (!keepSocket) connect();
-  }, [closeConnection, connect, setFollowAfter, setMessages, setReplyAvailable, setTimelineMessages]);
+  }, [closeConnection, connect, setFollowAfter, setMessages, setReplyActivities, setReplyAvailable, setTimelineMessages]);
 
   const startGroupChat = useCallback((ref: GroupRef) => {
     startNewChat();
@@ -1261,7 +1263,6 @@ export function useDesktopChatController() {
     const reuseReply = replyFresh && (knownRunning || !cachedReply.activities.some((item) => item.active));
     const initialActivities = reuseReply ? cachedReply.activities : [];
     const initialAvailable = reuseReply ? cachedReply.available : null;
-    replyActivitiesRef.current = initialActivities;
     const showSession = () => {
       setNewChatGroup(null);
       setSurface("chat");
@@ -1301,7 +1302,7 @@ export function useDesktopChatController() {
       const requestId = followSession(socketRef.current ?? connectRef.current?.() ?? null, sessionId, cached.throughSeq, trace);
       if (requestId) followRequestsRef.current.set(requestId, sessionId);
     }
-  }, [loadMessages, rememberTail, reportError, reportHistoryError, setFollowAfter, setMessages, setTimelineMessages, setReplyAvailable, setStatusLive, surface, sessions, navigationPins.sessions]);
+  }, [loadMessages, rememberTail, reportError, reportHistoryError, setFollowAfter, setMessages, setTimelineMessages, setReplyActivities, setReplyAvailable, setStatusLive, surface, sessions, navigationPins.sessions]);
 
   // 直达会话的尾页先于 chatReady 到达时立即显示。
   useEffect(() => {
@@ -1428,17 +1429,16 @@ export function useDesktopChatController() {
   const retry = useCallback(() => {
     setError("");
     closeConnection();
-    replyActivitiesRef.current = [];
     setReplyActivities([]);
     setReplyAvailable(null);
     const sessionId = activeSessionRef.current;
     if (sessionId && timelineRef.current.length) void loadMessagesSafely(sessionId);
     else connect();
     void loadSessionsSafely();
-  }, [closeConnection, connect, loadMessagesSafely, loadSessionsSafely, setReplyAvailable]);
+  }, [closeConnection, connect, loadMessagesSafely, loadSessionsSafely, setReplyActivities, setReplyAvailable]);
 
   return {
-    surface, sidebarSessions, activeSessionId, pendingSessionId, chatReady, messages, timelineMessages, timelineRefresh, liveToolToken, replyActivities, replyAvailable, status, uploadPercent,
+    surface, sidebarSessions, activeSessionId, pendingSessionId, chatReady, messages, timelineMessages, timelineRefresh, liveToolToken, replyFeed, replyAvailable, status, uploadPercent,
     streamStore, messageElementsRef, copiedMessageId, shellState, stopPending,
     canSend, sendProblem, draftKey: activeSessionId || `new:${newChatGroup ? groupKey(newChatGroup) : ""}`,
     replaceToolMessage, historyHasMore, historyLoading, historyLoadingOlder, loadOlderMessages, historyWindow, sessionRequested: requestedSessionId !== "",

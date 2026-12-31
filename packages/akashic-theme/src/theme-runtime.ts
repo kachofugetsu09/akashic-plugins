@@ -578,22 +578,25 @@ function applySelection(
   const theme = themeById.get(next.effectiveThemeId);
   if (!theme) throw new Error(`Theme catalog 缺少有效主题: ${next.effectiveThemeId}`);
   const settled = Boolean(options.settled);
-  document.documentElement.dataset.theme = theme.id;
+  const root = document.documentElement;
+  if (root.dataset.theme !== theme.id) root.dataset.theme = theme.id;
   // markstream/shiki 与 tailwind darkMode:["class"] 都按根元素 .dark 判暗色；
   // 与 data-theme 同步切换，否则暗色下代码块与 dark: 工具类永远落在亮色分支。
-  document.documentElement.classList.toggle("dark", theme.colorScheme === "dark");
-  document.documentElement.style.colorScheme = theme.colorScheme;
+  const dark = theme.colorScheme === "dark";
+  if (root.classList.contains("dark") !== dark) root.classList.toggle("dark", dark);
+  if (root.style.colorScheme !== theme.colorScheme) root.style.colorScheme = theme.colorScheme;
   if (!next.unavailable || settled) {
-    document.documentElement.style.removeProperty("--ak-splash-bg");
-    document.documentElement.style.removeProperty("--ak-splash-ink");
-    document.documentElement.style.removeProperty("--ak-color-bg-canvas");
+    for (const name of ["--ak-splash-bg", "--ak-splash-ink", "--ak-color-bg-canvas"]) {
+      if (root.style.getPropertyValue(name)) root.style.removeProperty(name);
+    }
   } else {
-    const splashBg = document.documentElement.style.getPropertyValue("--ak-splash-bg").trim();
-    if (splashBg && HEX_COLOR_PATTERN.test(splashBg)) {
-      document.documentElement.style.setProperty("--ak-color-bg-canvas", splashBg);
+    const splashBg = root.style.getPropertyValue("--ak-splash-bg").trim();
+    if (splashBg && HEX_COLOR_PATTERN.test(splashBg) && root.style.getPropertyValue("--ak-color-bg-canvas") !== splashBg) {
+      root.style.setProperty("--ak-color-bg-canvas", splashBg);
     }
   }
-  document.querySelector('meta[name="color-scheme"]')?.setAttribute("content", theme.colorScheme);
+  const meta = document.querySelector('meta[name="color-scheme"]');
+  if (meta && meta.getAttribute("content") !== theme.colorScheme) meta.setAttribute("content", theme.colorScheme);
   if (!options.preserveSplash) {
     syncSplashCache(next, theme, settled);
   }
@@ -799,10 +802,13 @@ export function useTheme(): ThemeDefinition {
 }
 
 export function startCrossPortThemeSync(): () => void {
-  const refresh = () => applySelection(
-    resolveSelection(readCookieTheme() ?? BUILTIN_CATALOG.defaultThemeId),
-    { settled: externalCatalogSettled },
-  );
+  const refresh = () => {
+    // 不同端口只共享 cookie。重新解析跟随系统和缺失主题的回退，但同一选择不重发主题事件。
+    const next = resolveSelection(readCookieTheme() ?? BUILTIN_CATALOG.defaultThemeId);
+    if (next.requestedThemeId === selection.requestedThemeId && next.effectiveThemeId === selection.effectiveThemeId
+      && next.unavailable === selection.unavailable) return;
+    applySelection(next, { settled: externalCatalogSettled });
+  };
   window.addEventListener("focus", refresh);
   return () => window.removeEventListener("focus", refresh);
 }
