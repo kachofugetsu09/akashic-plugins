@@ -27,7 +27,7 @@ def _line_end(stream: BinaryIO, bound: int) -> int:
     return 0
 
 
-def read_records(path: str, limit: int, *, offset: int | None = None, before: int = -1) -> dict[str, Any]:
+def read_records(path: str, limit: int, *, offset: int | None = None, before: int = -1, stamps: bool = False) -> dict[str, Any]:
     """有 offset 时顺读一页，否则逆读 before 之前的一页。未写完的末行留到下次。"""
     target = Path(path)
     if not target.is_file():
@@ -46,7 +46,9 @@ def read_records(path: str, limit: int, *, offset: int | None = None, before: in
                 if len(data) > _MAX_RECORD:
                     raise OverflowError("单条会话记录超过 16 MiB")
             data = data[: data.rfind(b"\n") + 1]
-            return {"exists": True, "size": size, "offset": start + len(data), "data": data}
+            end = start + len(data)
+            extra = _cursors(stream, start, end) if stamps else {}
+            return {"exists": True, "size": size, "offset": end, "data": data, **extra}
 
         # 2. 逆读先对齐末尾。多看一个字节，保留恰好从页首开始的完整记录。
         end = _line_end(stream, size if before < 0 else min(before, size))
@@ -73,5 +75,65 @@ def read_records(path: str, limit: int, *, offset: int | None = None, before: in
             raise OSError("会话记录在读取时发生变化")
         return {
             "exists": True, "size": size, "start_offset": start, "end_offset": end,
-            "has_older": start > 0, "data": data,
+            "has_older": start > 0, "data": data, **(_cursors(stream, start, end) if stamps else {}),
         }
+
+
+def _cursors(stream: BinaryIO, start: int, end: int) -> dict[str, str]:
+    """Append-stable cursor. Detect replacement and truncate/regrow between polls."""
+    import hashlib
+
+    stat = os.fstat(stream.fileno())
+    stream.seek(0)
+    source = f"{stream.name}:{stat.st_dev}:{stat.st_ino}".encode()
+    head = stream.read(512)
+
+    def stamp(offset: int) -> str:
+        position = max(0, offset - 512)
+        stream.seek(position)
+        tail = stream.read(offset - position)
+        return hashlib.blake2s(source + str(offset).encode() + head[:offset] + tail, digest_size=16).hexdigest()
+
+    cursor = stamp(end)
+    return {"cursor": cursor, "previous": cursor if end == start else stamp(start)}
+
+
+def _projection(line: bytes) -> bytes:
+    """Keep structural outputs intact. Only shorten plain, non-structured text on the wire."""
+    import json
+
+    if len(line) < 4096:
+        return line
+    try:
+        row = json.loads(line)
+    except (ValueError, RecursionError):
+        return line
+    if not isinstance(row, dict):
+        return line
+    payload = row.get("payload")
+    if row.get("type") == "response_item" and isinstance(payload, dict) and payload.get("type") == "function_call_output":
+        value = payload.get("output")
+        if (isinstance(value, str) and len(value) > 2048 and value[0].isalnum()
+                and not value.startswith(("Script ", "Chunk ID:")) and "\x1b" not in value and "[akashic-" not in value):
+            payload["output"] = value[:512] + "…"
+            return json.dumps(row, ensure_ascii=False).encode() + b"\n"
+    return line
+
+
+def read_chat_block(path: str, *, before: int = -1, offset: int | None = None,
+                    limit: int = 256 * 1024) -> dict[str, Any]:
+    """Bounded transport for GUI reads. Lengths always refer to the original JSONL."""
+    page = read_records(path, limit, before=before, offset=offset, stamps=True)
+    if not page["exists"]:
+        return page
+    lines = page["data"].splitlines(keepends=True)
+    lengths: dict[str, int] = {}
+    for i, line in enumerate(lines):
+        projected = _projection(line)
+        if projected is not line:
+            lengths[str(i)] = len(line)
+            lines[i] = projected
+    if lengths:
+        page["data"] = b"".join(lines)
+        page["lengths"] = lengths
+    return page

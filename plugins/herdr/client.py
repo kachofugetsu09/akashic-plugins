@@ -28,7 +28,7 @@ from .protocol import (
     is_topology_resubscribe_candidate,
     resolve_local_socket,
 )
-from .transcript_io import read_records
+from .transcript_io import read_chat_block, read_records
 from .workspace_ops import (
     browse_workspace_local,
     git_diff_local,
@@ -74,10 +74,10 @@ def _safe_filename(raw: str) -> str:
     return base[:160]
 
 
-async def _read_records(path: str, limit: int, **position: int) -> dict[str, Any]:
+async def _read_records(path: str, limit: int, *, offset: int | None = None, before: int = -1) -> dict[str, Any]:
     """磁盘读取和大行定位放在线程中，避免阻塞订阅。"""
     try:
-        return await asyncio.to_thread(read_records, path, limit, **position)
+        return await asyncio.to_thread(read_records, path, limit, offset=offset, before=before)
     except OverflowError as exc:
         raise HerdrError("too_large", str(exc)) from exc
 
@@ -285,6 +285,13 @@ class LocalHerdrClient:
         if not stat.S_ISREG(info.st_mode):
             raise ValueError("需要普通文件")
         return info.st_mtime_ns // 1_000_000
+
+    async def chat_block(self, path: str, *, before: int = -1, offset: int | None = None,
+                         limit: int = 256 * 1024) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(read_chat_block, path, before=before, offset=offset, limit=limit)
+        except OverflowError as exc:
+            raise HerdrError("too_large", str(exc)) from exc
 
     async def read_file_slice(self, path: str, offset: int = 0, limit: int = 512 * 1024) -> dict[str, Any]:
         return await _read_records(path, limit, offset=offset)
