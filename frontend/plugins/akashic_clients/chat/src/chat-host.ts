@@ -17,8 +17,9 @@ export function inChat(target: EventTarget | null): boolean {
   return !(target instanceof Node) || target === document.body || keyScope.contains(target);
 }
 
-// 外壳换页（display:none）与工作台铺满（visibility:hidden）都保留聊天挂载；visibility 会继承，读根节点即可。
+// 外壳换页与工作台铺满都保留聊天挂载。先检查祖先是否跳过了整列布局。
 function shown(scope: HTMLElement): boolean {
+  if (scope.checkVisibility) return scope.checkVisibility({ visibilityProperty: true });
   return scope.isConnected && scope.getClientRects().length > 0 && getComputedStyle(scope).visibility !== "hidden";
 }
 
