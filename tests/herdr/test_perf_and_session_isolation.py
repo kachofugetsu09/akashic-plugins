@@ -147,9 +147,11 @@ def test_remote_client_uses_tail_mode_in_get_chat(tmp_path: Path) -> None:
             calls.append("locate_transcript")
             return "/remote/transcript.jsonl"
 
-        async def read_file_tail(self, path: str, before_offset: int = -1, max_bytes: int = 512 * 1024) -> dict[str, Any]:
-            calls.append(f"read_file_tail:{before_offset}")
-            row = json.dumps({"step_index": 1, "type": "USER_INPUT", "content": "hello"}).encode("utf-8") + b"\n"
+        async def chat_block(self, path: str, *, before: int = -1, offset: int | None = None, limit: int = 256 * 1024) -> dict[str, Any]:
+            calls.append(f"chat_block:{before}")
+            data = b"".join(json.dumps({"step_index": i, "type": "USER_INPUT", "content": "hello"}).encode() + b"\n"
+                            for i in range(60))
+            row = data.rjust(50_000)
             return {
                 "exists": True,
                 "size": 900_000,
@@ -190,7 +192,7 @@ def test_remote_client_uses_tail_mode_in_get_chat(tmp_path: Path) -> None:
     }
 
     res = asyncio.run(svc.get_chat("arch-dev", "w8:p70", mode="tail", limit=60))
-    assert any(c.startswith("read_file_tail:") for c in calls)
+    assert any(c.startswith("chat_block:") for c in calls)
     assert "read_file_slice" not in calls
     assert res["has_older"] is True
     assert res["start_offset"] == 850_000
@@ -304,7 +306,7 @@ def test_remote_bridge_session_metas_and_service_enrichment(tmp_path: Path, monk
     exec(compile(script_body, "<remote_bridge>", "exec"), ns)
     handle_fn = ns["handle"]
     assert callable(handle_fn)
-    res = handle_fn(
+    res: Any = handle_fn(
         {
             "op": "session_metas",
             "params": {
@@ -415,7 +417,7 @@ def test_remote_codex_locate_by_terminal_title_when_proc_has_no_open_fd(
     ns["_scan_proc"] = lambda agent, pane_id: (None, True)
     handle_fn = ns["handle"]
     assert callable(handle_fn)
-    res = handle_fn(
+    res: Any = handle_fn(
         {
             "op": "locate_transcript",
             "params": {

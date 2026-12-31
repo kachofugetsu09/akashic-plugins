@@ -147,9 +147,10 @@ export function toTimeline(items: readonly ChatItem[], sessionId: string, runnin
         { kind: "output", finish: "continue", parts: [{ kind: "herdr.thinking", display: "thinking", text: item.text ?? null }] },
         "model",
       );
-    } else if (item.steps) {
-      const row = add(item, { kind: "output", finish: "quiet", parts: [{ kind: "artifact_ref", value: "herdr-steps:" + item.id }] }, "host");
-      row.attachments = [{ artifact_id: "herdr-steps:" + item.id, kind: "file", filename: item.text ?? null,
+    } else if (item.steps || item.history_gap) {
+      const reference = item.history_gap ? "herdr-history" : "herdr-steps:" + item.id;
+      const row = add(item, { kind: "output", finish: "quiet", parts: [{ kind: "artifact_ref", value: reference }] }, "host");
+      row.attachments = [{ artifact_id: reference, kind: "file", filename: item.text ?? null,
         media_type: null, size_bytes: 0, sha256: "" }];
     } else if (item.kind === "notice") {
       add(item, { kind: "output", finish: "quiet", parts: [{ kind: "context.notice", value: { text: item.text ?? "" } }] }, "host");

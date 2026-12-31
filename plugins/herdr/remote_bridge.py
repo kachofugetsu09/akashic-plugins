@@ -1704,7 +1704,7 @@ def respond(req):
 start_sub_thread()
 start_mcp_socket_server()
 emit({"kind": "hello", "home": str(Path.home()), "mcp_socket": str(_mcp_sock_path())})
-_ASYNC_OPS = {"model_catalog", "task_inputs", "list_files", "browse_workspace", "read_workspace_file", "read_workspace_binary", "git_status", "git_diff", "sync_agent_assets"}
+_ASYNC_OPS = {"chat_block", "model_catalog", "task_inputs", "list_files", "browse_workspace", "read_workspace_file", "read_workspace_binary", "git_status", "git_diff", "sync_agent_assets"}
 _ASYNC_SEM = threading.BoundedSemaphore(16)
 
 def _run_async_req(req):

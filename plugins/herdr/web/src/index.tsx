@@ -211,6 +211,31 @@ interface PaneCacheEntry {
   pendingPermission?: string | null;
 }
 
+// When a call spans the hard history boundary its output arrives alone.
+// Once both halves are visible, retain the original call's identity and slot.
+function pairResults(items: ChatItem[]): ChatItem[] {
+  const calls = new Map<string, number>();
+  const paired = new Set<ChatItem>();
+  items.forEach((item, index) => {
+    const tool = item.tool;
+    if (!tool) return;
+    if (!item.orphan) {
+      calls.set(tool.id, index);
+      return;
+    }
+    const slot = calls.get(tool.id);
+    if (slot === undefined) return;
+    const call = items[slot];
+    if (!call.tool) return;
+    paired.add(item);
+    if (call.tool.done) return;
+    const detail = call.call_offset !== undefined && item.result_offset !== undefined
+      ? [call.call_offset, item.result_offset] as const : undefined;
+    items[slot] = { ...call, detail, tool: { ...call.tool, done: tool.done, result: tool.result, is_error: tool.is_error } };
+  });
+  return paired.size ? items.filter((item) => !paired.has(item)) : items;
+}
+
 function mergeChatItems(prev: ChatItem[], incoming: readonly ChatItem[], prepend = false): ChatItem[] {
   if (!incoming.length) return prev;
   if (prepend) {
@@ -221,7 +246,7 @@ function mergeChatItems(prev: ChatItem[], incoming: readonly ChatItem[], prepend
       return true;
     });
     if (!freshOlder.length) return prev;
-    return [...freshOlder, ...prev];
+    return pairResults([...freshOlder, ...(prev[0]?.history_gap ? prev.slice(1) : prev)]);
   }
   const next = [...prev];
   const indexById = new Map<string, number>();
@@ -235,7 +260,7 @@ function mergeChatItems(prev: ChatItem[], incoming: readonly ChatItem[], prepend
       next.push(item);
     }
   }
-  return next;
+  return incoming.some((item) => item.orphan) ? pairResults(next) : next;
 }
 
 function fleetSignature(snap: FleetSnapshot): string {
@@ -499,7 +524,12 @@ function HerdrSpaceApp({
         endOffsetRef.current = Math.max(endOffsetRef.current, nextEnd);
       }
 
-      const incoming = res.items ?? [];
+      // An all-filtered window must not keep the shared intersection
+      // observer draining gigabytes of history without user interaction.
+      const page = res.items ?? [];
+      const incoming: readonly ChatItem[] = res.has_older && page.every((item) => item.kind === "notice" && !item.steps)
+        ? [{ id: "history:" + nextStart, kind: "notice", text: "继续加载更早的消息", history_gap: true }, ...page]
+        : page;
       const shouldReplace = mode === "tail" || Boolean(res.reset) || pathSwitched;
       const previous = paneCacheRef.current.get(key);
       const next = shouldReplace ? mergeChatItems([], incoming)
@@ -1334,6 +1364,11 @@ function HerdrSpaceApp({
   );
   const renderAttachment = useCallback<NonNullable<ConversationSurfaceState["renderAttachment"]>>(
     ({ artifact_id, filename }) => {
+      if (artifact_id === "herdr-history") {
+        return <button type="button" className="herdr-steps" disabled={loadingOlder} onClick={() => {
+          void handleLoadOlder().catch(() => setActionErr("历史读取失败，请重试。"));
+        }}>{filename}</button>;
+      }
       if (artifact_id.startsWith("herdr-steps:")) {
         return <button type="button" className="herdr-steps" onClick={() => {
           void loadDetail(artifact_id.slice("herdr-steps:".length)).catch(() => setActionErr("步骤读取失败，请重试。"));
@@ -1356,7 +1391,7 @@ function HerdrSpaceApp({
         <HerdrImage api={api} machineId={machineIdForAttachment} path={artifact_id} onOpen={(url) => openLightbox(url, false)} />
       ) : null;
     },
-    [activePaneKeyForAttachment, api, loadDetail, caps.visuals, handleVisualPrompt, machineIdForAttachment, openLightbox],
+    [activePaneKeyForAttachment, api, loadDetail, handleLoadOlder, loadingOlder, caps.visuals, handleVisualPrompt, machineIdForAttachment, openLightbox],
   );
 
   const emptyHero = useMemo(
@@ -1707,6 +1742,7 @@ function HerdrSpaceApp({
     !changing &&
     (active ? machineOnline && !(paneStatus === "blocked" && Boolean(approval)) && readState !== "unavailable" : canStart);
 
+  const manualHistory = items[0]?.history_gap;
   const surfaceState = useMemo<ConversationSurfaceState>(
     () => ({
       id: surfaceId,
@@ -1719,7 +1755,7 @@ function HerdrSpaceApp({
       stop: active && paneStatus === "working" ? handleStop : undefined,
       hasOlder: Boolean(active && hasOlder),
       loadingOlder,
-      onLoadOlder: active ? handleLoadOlder : undefined,
+      onLoadOlder: active && !manualHistory ? handleLoadOlder : undefined,
       turns: active ? turnAnchors : undefined,
       findOpen: Boolean(active && findOpen),
       onCloseFind: handleCloseFind,
@@ -1748,6 +1784,7 @@ function HerdrSpaceApp({
       findOpen,
       handleCloseFind,
       handleLoadOlder,
+      manualHistory,
       handleSteer,
       handleStop,
       hasOlder,
