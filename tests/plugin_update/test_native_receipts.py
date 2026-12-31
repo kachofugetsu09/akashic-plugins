@@ -355,6 +355,35 @@ async def test_disabled_package_reports_only_the_host_decision_and_replays_no_su
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(not hasattr(PluginUpdates, "change_batches"), reason="需要增量回执接口")
+async def test_transient_origin_read_failure_does_not_kill_subscription(tmp_path, monkeypatch):
+    prepare(tmp_path, monkeypatch, "failure")
+    async with runtime(tmp_path) as host:
+        ctx = host.generation("plugin_update").fiber.context
+        async with ctx.runtime_scope():
+            store = type(ctx.require(OWNER_STATE).open_scoped(ctx, "native-updates"))
+        transient = asyncio.Event()
+        read = store.read_committed_async
+
+        async def interrupted(owner, key):
+            if key == identity and not transient.is_set() and host.read_update(key).state == "failed":
+                transient.set()
+                raise OSError("transient origin read failure")
+            return await read(owner, key)
+
+        async with host.live_root.context.require(MATERIALS_V4).bind():
+            identity = await invoke(host, tmp_path, "failure")
+            monkeypatch.setattr(store, "read_committed_async", interrupted)
+        await asyncio.wait_for(transient.wait(), 8)
+        await host.reconcile_changed(plugin_ids=frozenset())
+        await receive(host, identity, "failed")
+        (tmp_path / "ws/reject").unlink()
+        await host.retry_runtime_recovery(TARGET)
+        await receive(host, identity, "active")
+        assert len((tmp_path / "ws/sent.jsonl").read_text().splitlines()) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not hasattr(PluginUpdates, "change_batches"), reason="需要增量回执接口")
 async def test_boot_pages_orphan_origins_once_then_real_failure_and_recovery(tmp_path, monkeypatch):
     prepare(tmp_path, monkeypatch, "failure")
     async with runtime(tmp_path) as prior:

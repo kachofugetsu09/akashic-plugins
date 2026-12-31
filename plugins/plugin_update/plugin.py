@@ -152,6 +152,7 @@ async def apply(ctx: Context) -> None:
         read_many = getattr(updates, "read_many", None)
         recover: dict[str, set[str]] = {}
         retry: set[str] = set()
+        resume_pending = True
         # 同一请求的等待提醒、失败、恢复依次交付。限制积压任务数，慢发送者不占读取许可。
         running: dict[str, asyncio.Task[None]] = {}
         slots = asyncio.Semaphore(8)
@@ -161,11 +162,14 @@ async def apply(ctx: Context) -> None:
             previous = running.get(identity)
 
             async def deliver() -> None:
+                nonlocal resume_pending
                 try:
                     if previous is not None:
                         await previous
                     await work()
                 except Exception:
+                    # 本次可能已经提交原选路。下次有变化时还要查原效果，即使此时安装已恢复。
+                    resume_pending = True
                     retry.add(identity)
                     logger.exception("插件更新来源未完成 update=%s", identity)
                     _ = ctx.report_incident("update.report", f"更新 {identity} 报告未完成")
@@ -236,7 +240,6 @@ async def apply(ctx: Context) -> None:
 
         async with asyncio.TaskGroup() as group:
             first = True
-            resume_pending = True
             async for batch in changes(ctx):
                 async with ctx.runtime_scope():
                     state = ctx.require(OWNER_STATE)
@@ -263,8 +266,14 @@ async def apply(ctx: Context) -> None:
                     for native, store in zip((False, True), stores, strict=True):
                         stop = "\U0010ffff"
                         while True:
-                            async with ctx.runtime_scope():
-                                rows = await run_file_io(partial(store.scan, start="", stop=stop, limit=limit))
+                            try:
+                                async with ctx.runtime_scope():
+                                    rows = await run_file_io(partial(store.scan, start="", stop=stop, limit=limit))
+                            except Exception:
+                                first = True
+                                logger.exception("插件更新来源分页读取失败")
+                                _ = ctx.report_incident("update.read", "更新来源读取中断，将在下次变化时补查")
+                                break
                             await process({key: (native, row) for key, row in rows})
                             if len(rows) < limit:
                                 break
@@ -282,10 +291,15 @@ async def apply(ctx: Context) -> None:
                         records: dict[str, tuple[bool, OwnerRecord]] = {}
                         async with ctx.runtime_scope():
                             for key in page:
-                                for native, store in zip((False, True), stores, strict=True):
-                                    if (row := await store.read_committed_async(key)) is not None:
-                                        records[key] = (native, row)
-                                        break
+                                try:
+                                    for native, store in zip((False, True), stores, strict=True):
+                                        if (row := await store.read_committed_async(key)) is not None:
+                                            records[key] = (native, row)
+                                            break
+                                except Exception:
+                                    retry.add(key)
+                                    logger.exception("插件更新来源读取失败 update=%s", key)
+                                    _ = ctx.report_incident("update.read", f"更新 {key} 来源读取失败")
                         await process(records)
 
     async def start(_event: object) -> None:
