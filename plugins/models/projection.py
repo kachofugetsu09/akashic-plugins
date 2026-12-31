@@ -592,6 +592,9 @@ class MessageProjection:
         call_count = sum(isinstance(part, ToolCall) for part in message.body.parts) if isinstance(message.body, Output) else 0
         result_limit = batch_limit // max(1, call_count)
 
+        # 工具结果跟随发起调用的 Output。中途插入 Input 或迟到的回执都不改变调用所属回合。
+        active_call = message.source == self._source and message.seq > fold.closed_through
+
         def render(message: Message, index: int,
                    out_refs: list[tuple[str, int]]) -> tuple[Mapping[str, Any], ...]:
             nonlocal changed_content, transformed_output
@@ -612,6 +615,17 @@ class MessageProjection:
                     and blocks[0].get("text") == part.value
                 )
                 rendered = RenderedContent(blocks, complete=complete)
+            # agy-tui 重放时会把历史媒体重新附在本次输入上。趁这里还能区分宿主附件、
+            # 用户输入与工具回执，按引用处理，不能改写按 artifact ID 共享的图片块。
+            if (part.kind == "artifact_ref"
+                    and (isinstance(message.body, Output) or isinstance(message.body, ToolResult) and not active_call)
+                    and any(block.get("type") == "image_url" for block in rendered.blocks)
+                    and self._model.descriptor.driver_id == "openai-compatible"
+                    and self._model.descriptor.model.startswith("agy-tui/")):
+                return tuple(
+                    {"type": "text", "text": "历史图片，本次仅保留附件信息。"} if block.get("type") == "image_url" else block
+                    for block in rendered.blocks
+                )
             if rendered.blocks and rendered.complete:
                 out_refs.append((message.message_id, index))
             return rendered.blocks
@@ -924,9 +938,15 @@ class MessageProjection:
         fold.prefix = messages
 
     def _fold_meta(self, fold: _Fold, message: Message) -> None:
-        if isinstance(message.body, Input) and message.source == self._source:
+        if message.source != self._source:
+            return
+        if isinstance(message.body, Input):
             fold.inputs.add(message.message_id)
             fold.latest_input = message.message_id
+        elif isinstance(message.body, Output) and message.body.finish != "continue":
+            fold.closed_through = message.seq
+        elif isinstance(message.body, Control) and message.body.action == "abandon":
+            fold.closed_through = max(fold.closed_through, message.body.through_seq)
 
     def _fold_facts(
         self,
@@ -1064,7 +1084,7 @@ class _Fold:
     """render 编排层的不可变前缀折叠；字段即原三趟预扫描的终态。"""
 
     __slots__ = (
-        "count", "prefix", "has_summary", "inputs", "latest_input",
+        "count", "prefix", "has_summary", "inputs", "latest_input", "closed_through",
         "abandoned", "abandoned_calls", "rejected", "facts", "recorded", "results",
         "receipts", "response_metadata", "content_refs", "token_calibration",
         "continuation", "cont_summary", "cont_seq", "cont_transformed",
@@ -1076,6 +1096,7 @@ class _Fold:
         self.has_summary = False
         self.inputs: set[str] = set()
         self.latest_input: str | None = None
+        self.closed_through = -1
         self.abandoned: set[str] = set()
         self.abandoned_calls: set[CallRef] = set()
         self.rejected: frozenset[str] = frozenset()
