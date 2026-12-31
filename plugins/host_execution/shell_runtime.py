@@ -227,9 +227,17 @@ def cached_shell_snapshot(shell: ResolvedShell, env: Mapping[str, str] | None = 
     return False, None
 
 
+def shared_shell_env(env: Mapping[str, str]) -> dict[str, str]:
+    """登录快照和常驻进程不继承第一条命令的调用身份。"""
+    shared = dict(env)
+    for key in ("AKASHIC_CALL_CONTEXT", "AKASHIC_CALL_PROOF"):
+        shared.pop(key, None)
+    return shared
+
+
 def build_shell_snapshot(shell: ResolvedShell, env: Mapping[str, str] | None = None) -> Path | None:
     """在线程中构建快照；失败时记为 None，调用方退回 login shell。"""
-    environment = dict(os.environ if env is None else env)
+    environment = shared_shell_env(os.environ if env is None else env)
     key = _snapshot_key(shell, environment)
     if key in _snapshots:
         return _snapshots[key]

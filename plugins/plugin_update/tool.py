@@ -32,11 +32,14 @@ class InstallInput(BaseModel):
     sparse: list[str] = Field(default_factory=list)
 
 
-class Request(BaseModel):
+class Destination(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    install: InstallInput
     session_id: str = Field(min_length=1)
     sink: SinkInput | None
+
+
+class Request(Destination):
+    install: InstallInput
 
 
 _RETIRED_INSTALL_FIELDS = frozenset({
@@ -77,9 +80,10 @@ class InstallPlugin:
 
     idempotent = False
 
-    def __init__(self, ctx: Context, senders: Mapping[str, str]):
+    def __init__(self, ctx: Context, senders: Mapping[str, str], *, legacy: set[str] | None = None):
         self._ctx = ctx
         self._senders = senders
+        self._legacy = legacy
 
     async def prepare(self, arguments: Mapping[str, object], source: CallSource | None = None) -> Mapping[str, object] | str:
         """固定实际发起消息的 Session 与发送者，不读取后续输入改变通知地址。"""
@@ -112,6 +116,8 @@ class InstallPlugin:
         if store.read(identity) is not None or updates.read(ctx, identity) is not None:
             raise RuntimeError("已有插件更新请求只能查询")
         _ = await store.transact_async(lambda tx: tx.save(identity, request.model_dump(mode="json"), expected_version=None))
+        if self._legacy is not None:
+            self._legacy.add(identity)
         install = request.install
         try:
             status = await updates.install(ctx, identity, source=install.source,
@@ -121,6 +127,8 @@ class InstallPlugin:
             failed = updates.read(ctx, identity)
             if failed is not None:
                 return receipt(failed)
+            if self._legacy is not None:
+                self._legacy.discard(identity)
             return Result("error", (ContentPart("text", f"插件安装失败: {error}"),))
         return receipt(status)
 

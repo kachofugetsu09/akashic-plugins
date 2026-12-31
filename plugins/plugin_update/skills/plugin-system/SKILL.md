@@ -70,9 +70,10 @@ Host Bridge 的 Shell 会提供固定版本启动器 `AKASHIC_RUNTIME_CLI`，并
                                            └→ 失败保留真实状态和错误
 ```
 
-- `accepted`：选择已接纳，不等于可用。等待原渠道 active/failed 通知，或适度查询原 `update_id`。
-- `active`：核对该请求的 `input_ref`、`selection_state`、当前 `archive_ref` 与 `fiber_state`；确认是目标输入，不是其他更新留下的 ACTIVE。
-- `failed` 或选择已被后续更新替代：如实报告错误及当前选择。自动恢复旧代码不保证数据兼容，不能伪称回滚。
+- `accepted` 表示已受理。若 `handoff` 显示在等调用结束，告诉用户阻塞插件、已等时长和更新 ID，**先结束本次回复**。本轮可能正持有工具、内容或技能材料，留在同一轮等会阻止它们释放。不要重复安装、循环查状态或为此重启。
+- `handoff.blockers` 列出阻塞 Fiber、外层来源、直接调用方、许可类型和持有毫秒数。`overdue` 表示超过等待预算，`timed_out` 表示已关闭准入后排空超时。只要状态仍为 `accepted`，宿主就会继续处理。
+- `active` 时核对 `selection=selected`、`input_ref=active_input_ref` 和 `fiber_state=active`。`previous_error` 是恢复前的错误。
+- `failed` 时报告失败阶段和当前选择，避免转述敏感异常正文。`superseded` 表示这次请求已被后来选择取代，`restart_required` 表示等待下次启动。`unknown` 不足以判断成功或授权重试。不要声称已经回滚。
 - 最后做与需求相关的能力检查：Skill 要能出现在目录且可由 `load_skill` 读出新正文；MCP 要能列出所需工具；业务功能另验真实结果。ACTIVE 不替代这些检查。
 
 新 Skill/工具在新取得的 prompt/tool binding 中可见，旧绑定仍读原归档。先确认更新 ACTIVE，再在后续新绑定中检查，不承诺固定“下一轮必定成功”。当前架构不再使用 `plugin_latest run/revert`、候选晋升或父 Turn 结束发布。
@@ -96,6 +97,12 @@ Host Bridge 的 Shell 会提供固定版本启动器 `AKASHIC_RUNTIME_CLI`，并
 ```
 
 用户说「更新插件」就是不带参数的 `pkg upgrade`；说「只更新官方的」「只更新 fleet」就加 `--source`。每个包只从原来的来源升级；某个私有源连不上只影响它自己的包，如实汇报。
+
+在线执行 `pkg upgrade` 或 `pkg install` 时加 `--json`，保留每个包的 `result` 和 `update_id`。带 ID 的 `in-progress` 可正常退出，表示仍需等待。CLI 的 `--timeout` 只限制本次等待，宿主会独立检查前置条件、完成选择和应用。后续用上面的 `plugin-status` 查原 ID。若同一版本已在等待，重复查询只显示原 ID，不新增通知。旧宿主无法接管声明的前置条件时，新命令会在提交前提示升级宿主或离线安装。
+
+`notification=bound` 表示已经登记原会话。有固定发送者时也会按原地址报告，超出等待预算和最终结算分别去重。没有可核对的原生调用、旧宿主或接收插件不可用时，不要承诺通知。`unbound` 或没有绑定信息时，把 ID 和查询命令交给用户。不要自己设置或打印调用环境变量。
+
+`landed=true` 只表示制品已安装。回执含 `disabled_reason` 时告诉用户缺少什么，即便 `result` 是 `installed` 或 `upgraded`，也应报告“已安装但未启用”。若还在等旧调用，结束持有调用的回复。宿主完成停用后，原 ID 的 `superseded` 会保留当时的原因，以后重新启用要看当前插件状态。没有原因的 `superseded` 表示原选择已被取代。已落地仍可能应用或清理失败，`failed` 要如实报告，确认恢复后再说已激活。
 
 不带 `--remote` 的 `pkg list` 不联网，看不出有没有新版本。
 

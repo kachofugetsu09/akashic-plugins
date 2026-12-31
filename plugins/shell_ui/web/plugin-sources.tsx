@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { call, type Http, type Task } from "./plugin-installable";
+import { BAD, call, pendingText, type Http, type Task } from "./plugin-installable";
 import { kickInstallHold } from "./install-hold";
 
 interface Update { plugin_id: string; name: string; source: string; version: string; head: string; remote_head: string }
@@ -7,7 +7,6 @@ interface Updates { updates: Update[]; unreachable: string[]; official: string }
 interface Source { name: string; url: string; official: boolean }
 
 const message = (reason: unknown) => reason instanceof Error ? reason.message : String(reason);
-const OUTCOME_FAILED = new Set(["failed", "in-progress", "inactive"]);
 
 // 插件更新条：打开插件页时联网检查一次；按范围更新（全部、只官方、只某个私有源、单个），与安装共用一个任务位。
 export function PluginUpdates({ http, active, onDone }: { http: Http; active: boolean; onDone: () => Promise<void> }): React.ReactElement | null {
@@ -47,8 +46,10 @@ export function PluginUpdates({ http, active, onDone }: { http: Http; active: bo
   if (!data && !error) return null;
   const updates = data?.updates ?? [];
   const sources = [...new Set(updates.map((item) => item.source))];
-  const failed = task && !running ? task.outcomes.filter((item) => OUTCOME_FAILED.has(item.result)) : [];
-  if (!updates.length && !running && !error && !failed.length && !data?.unreachable.length) return null;
+  const outcomes = task && !running ? task.outcomes : [];
+  const failed = outcomes.filter((item) => BAD.has(item.result));
+  const pending = pendingText(outcomes);
+  if (!updates.length && !running && !error && !failed.length && !pending && !data?.unreachable.length) return null;
   const disabled = running || busy;
   return <section className="shell-inventory-group shell-updates" aria-label="插件更新">
     {updates.length > 0 && <div className="shell-updates__bar">
@@ -61,6 +62,7 @@ export function PluginUpdates({ http, active, onDone }: { http: Http; active: bo
       </div>
     </div>}
     {running && <p className="shell-installable-note" role="status">正在更新{task?.name ? `：${task.name}` : ""}。更新在后台进行，装完自动换上，不打断正在进行的对话。</p>}
+    {pending && <p className="shell-installable-note" role="status">{pending}</p>}
     {error && <p className="shell-inventory-error" role="alert">{error}</p>}
     {failed.length > 0 && <p className="shell-inventory-error" role="alert">
       {failed.map((item) => `${item.name}：${item.detail || item.result}`).join("；")}</p>}

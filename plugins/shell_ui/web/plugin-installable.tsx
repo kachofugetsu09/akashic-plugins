@@ -13,7 +13,12 @@ export interface Task {
 export type Http = WebHostContextV1["http"];
 
 const UNMET = "已安装但未启用";
-export const BAD = new Set(["failed", "in-progress", "needs-switch", "inactive"]);
+export const BAD = new Set(["failed", "needs-switch", "inactive"]);
+// 进程退出后看到的是提交时的回执，不能据退出码判断换代结果。
+export function pendingText(items: Outcome[]): string {
+  const pending = items.filter((item) => item.result === "in-progress");
+  return pending.map((item) => `${item.name} ${outcomeText(item) || "提交时仍在处理，请稍后在已装列表查看结果。"}`).join(" ");
+}
 export const needText = (need: string) => need === "docker" ? "Docker" : `命令 ${need.replace(/^command:/, "")}`;
 export const sizeText = (bytes: number) => bytes <= 0 ? "" : bytes < 52429 ? "小于 0.1 MB" : `${(bytes / 1048576).toFixed(1)} MB`;
 // 一包的结果说明：装上但因前置条件保持关闭时，给出原因。
@@ -32,11 +37,15 @@ function Result({ task }: { task: Task }): React.ReactElement {
   const held = outcome ? outcomeText(outcome) : "";
   const note = (text: string) => <p className="shell-installable-note" role="status">{text}</p>;
   if (task.state === "unknown") return note(`${task.name}：结果未知，请查看已装列表。`);
-  if (task.state === "failed" && outcome?.result === "in-progress") return note(`${task.name}：仍在进行，稍后查看已装列表。`);
+  const pending = pendingText(task.outcomes);
+  const failed = task.outcomes.filter((item) => BAD.has(item.result));
+  if (pending && !failed.length) return note(pending);
   if (task.state === "succeeded") {
     if (outcome?.result === "restart-required") return note(`${task.name} 已安装，需要重启实例后生效。`);
     return note(held ? `${task.name}：${held}。满足条件后在上方启用。` : `${task.name} 已安装，在上方列表里。`);
   }
+  if (pending) return <>{note(pending)}<p className="shell-inventory-error" role="alert">
+    {failed.map((item) => `${item.name}：${item.detail || item.result}`).join("；")}</p></>;
   return <div role="alert"><p className="shell-inventory-error">{task.name} 安装失败（退出码 {task.exit_code ?? "无"}）</p>
     <pre className="shell-installable-log">{task.tail.join("\n")}</pre></div>;
 }

@@ -21,9 +21,9 @@ from plugins.host_execution.contract import (
     ExecutionCleanupFailure, ExecutionCleanupReport, ExecutionResult, ExecutionState, UnknownExecutionError
 )
 
-# 宿主只接纳执行级展示与诊断字段；Core 的其余环境不会改变宿主身份。
+# 宿主只接纳本次执行的来源证明、展示与诊断字段，不能据此改变宿主身份。
 EXECUTION_ENV_NAMES = (
-    "AKASHIC_PLUGIN_ROLLOUT_OWNER_TURN", "AKASHIC_CALL_CONTEXT", "NO_COLOR",
+    "AKASHIC_PLUGIN_ROLLOUT_OWNER_TURN", "AKASHIC_CALL_CONTEXT", "AKASHIC_CALL_PROOF", "NO_COLOR",
     "TERM", "COLORTERM", "PAGER", "GIT_PAGER", "GH_PAGER",
 )
 
