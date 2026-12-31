@@ -8,7 +8,7 @@ from typing import cast
 from agent.plugin_composition import Context
 from agent.plugin_composition.runtime_catalog import RUNTIME_CATALOG
 from plugins.assistant_identity.contract import ASSISTANT_IDENTITY, DEFAULT_ASSISTANT_NAME
-from plugins.ledger.contract import Input, Message, json_value
+from plugins.ledger.contract import Input, Message, is_user_input, json_value
 from plugins.context.contract import (
     MATERIALS_V4 as MATERIALS,
 )
@@ -16,7 +16,7 @@ from plugins.context.contract import (
 from plugins.runtime_inspection.contract import DOCUMENTS, Document
 
 from .persona import read_veda_file, initialize_veda_if_missing
-from .text import build_behavior_rules, build_identity, build_telegram_rendering_prompt
+from .text import build_behavior_rules, build_identity, build_telegram_rendering_prompt, build_work_commentary_prompt
 
 api_version = 3
 name = "prompt"
@@ -39,18 +39,22 @@ async def apply(ctx: Context) -> None:
     cached: list[tuple[tuple[tuple[int, int, int] | None, str], str]] = []
     last_assistant_name: list[str] = []
 
-    def current_name() -> str:
+    def current_identity() -> tuple[str, bool]:
+        # 只在组装时短借，设置换代不必等待在途回复释放材料视图；
+        # 换代空档仅沿用最近显示名称，进度偏好保守关闭，避免连续换代短暂复活旧值。
         with ctx.borrow(ASSISTANT_IDENTITY) as identity:
             if identity is not None:
                 resolved = identity.name()
                 last_assistant_name[:] = [resolved]
-                return resolved
+                # 分包升级时，旧版身份服务尚未提供进度开关。
+                commentary = identity.work_commentary() if hasattr(identity, "work_commentary") else False
+                return resolved, commentary
         if last_assistant_name:
             with ctx.borrow(RUNTIME_CATALOG) as read_catalog:
                 if read_catalog is not None and bool(read_catalog(ctx).get("updating")):
-                    return last_assistant_name[0]
+                    return last_assistant_name[0], False
         last_assistant_name.clear()
-        return DEFAULT_ASSISTANT_NAME
+        return DEFAULT_ASSISTANT_NAME, False
 
     def persona(assistant_name: str) -> str:
         try:
@@ -68,7 +72,8 @@ async def apply(ctx: Context) -> None:
 
     async def prepare(snapshot: tuple[Message, ...], source: str) -> Mapping[str, object]:
         # 1. 文件是人格唯一真源；签名变化时重读，已返回字符串在本次请求中保持不变。
-        prompt = persona(current_name())
+        assistant_name, commentary = current_identity()
+        prompt = persona(assistant_name)
         values: dict[str, object] = {"architecture": platform.machine()}
         latest = next((item for item in reversed(snapshot)
                        if item.source == source and isinstance(item.body, Input)), None)
@@ -89,6 +94,8 @@ async def apply(ctx: Context) -> None:
                 channel = cast(Mapping[str, str], origin.value)["channel"]
                 if channel == "telegram" or channel.startswith("telegram_"):
                     prompt += build_telegram_rendering_prompt()
+                elif commentary and source == "conversation" and channel == "akashic" and is_user_input(latest):
+                    prompt += build_work_commentary_prompt()
         text = "## 当前环境\n" + "\n".join(f"- {key}: {value}" for key, value in values.items())
         environment: Mapping[str, object] = {
             "name": "environment", "text": text, "priority": 100,
