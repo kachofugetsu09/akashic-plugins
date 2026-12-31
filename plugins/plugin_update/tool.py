@@ -32,11 +32,14 @@ class InstallInput(BaseModel):
     sparse: list[str] = Field(default_factory=list)
 
 
-class Request(BaseModel):
+class Destination(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    install: InstallInput
     session_id: str = Field(min_length=1)
     sink: SinkInput | None
+
+
+class Request(Destination):
+    install: InstallInput
 
 
 _RETIRED_INSTALL_FIELDS = frozenset({

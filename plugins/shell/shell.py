@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import os
 import time
 from collections.abc import AsyncGenerator, Mapping
 from contextlib import asynccontextmanager
@@ -16,6 +15,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from plugins.host_execution.contract import PROCESSES
 from core.common.frozen_json import freeze_json
 from agent.plugin_composition import CompositionError, Context
+from agent.plugin_composition.host import HOST_INFO
+from agent.plugin_composition.plugin_updates import PLUGIN_UPDATES
 from plugins.host_execution.contract import (
     DEFAULT_HARD_TIMEOUT_S, DEFAULT_INITIAL_YIELD_TIME_MS, DEFAULT_MAX_OUTPUT_TOKENS, ExecutionCleanupReport, ExecutionResult, ExecutionState, UnknownExecutionError, clamp_initial_yield_time, clamp_write_stdin_yield_time
 )
@@ -270,7 +271,7 @@ class ShellTool:
                 "session_id": source.messages[-1].session_id,
                 "call_message_id": source.call_ref.message_id,
                 "call_part_index": source.call_ref.part_index,
-                "boot_id": os.environ.get("AKASHIC_BOOT_ID", ""),
+                "boot_id": self._ctx.require(HOST_INFO).boot_id,
             },
         ).model_dump()
 
@@ -340,6 +341,11 @@ class ShellTool:
         log("shell.execution_admitted")
         env = _shell_env()
         env["AKASHIC_CALL_CONTEXT"] = json.dumps(command.call_context)
+        # 只在实际执行时证明已固定的原生调用。旧宿主仍沿用原四字段上下文。
+        env.pop("AKASHIC_CALL_PROOF", None)
+        attest = getattr(self._ctx.require(PLUGIN_UPDATES), "attest_origin", None)
+        if command.call_context and attest is not None:
+            env["AKASHIC_CALL_PROOF"] = attest(self._ctx, env["AKASHIC_CALL_CONTEXT"])
         started_at_ms = time.time_ns() // 1_000_000
         result = await processes.exec_command(
             self._ctx, command.owner_key, command=command.command, argv=command.argv,

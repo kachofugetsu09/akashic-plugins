@@ -1,6 +1,8 @@
 
 from agent.plugin_composition import Context, ServiceKey
+from agent.plugin_composition.host import HOST_INFO
 from agent.plugin_composition.plugin_config import PLUGIN_CONFIG
+from agent.plugin_composition.plugin_updates import PLUGIN_UPDATES
 from plugins.context.contract import MATERIALS_V4
 from plugins.host_execution.contract import PROCESSES
 from plugins.ui.contract import UI_SLOTS, Configuration, ModelSettings, PluginUiDefinition, PluginUiRpcInvalidRequest, mount_settings
@@ -12,7 +14,7 @@ api_version = 3
 name = "shell"
 version = "1.0.0"
 desc = "执行命令并管理其进程"
-inject = (PLUGIN_CONFIG, TOOLS, PROCESSES, MATERIALS_V4)
+inject = (PLUGIN_CONFIG, TOOLS, PROCESSES, MATERIALS_V4, HOST_INFO, PLUGIN_UPDATES)
 SETTINGS = ServiceKey[Configuration]("shell.settings.v1")
 
 

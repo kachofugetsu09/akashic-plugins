@@ -1,0 +1,285 @@
+"""临时 Git 发行分支、实际 Shell 子进程、会话账本与有回执的本地发送者。"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+from collections.abc import Mapping
+from contextlib import asynccontextmanager, nullcontext
+from pathlib import Path
+
+import pytest
+
+from agent.plugin_composition import ServiceKey
+from agent.plugin_composition.config_input import save_config
+from agent.plugin_composition.plugin_updates import PluginUpdates
+from agent.plugins import manager
+from agent.plugins.install import install_git_plugin
+from agent.plugins.manifest import workspace_plugin_data_dir
+from bootstrap.init_workspace import init_workspace
+from bootstrap.local_management import mount
+from bootstrap.workspace_lock import WorkspaceMaintenanceLock
+from plugins.content.contract import CONTENT
+from plugins.context.contract import MATERIALS_V4
+from plugins.conversation.contract import CHECK_ORIGIN
+from plugins.delivery.contract import DELIVERY_GUARDED_START
+from plugins.ledger.contract import (
+    BINDINGS, MESSAGE_CATALOG, MESSAGE_WRITERS, OWNER_STATE, CallRef, ContentPart, Input, Output, ToolCall,
+)
+from plugins.tools.api import MessageReply
+from plugins.tools.contract import ALL_TOOLS, TOOLS
+from tests.test_plugin_install import _commit
+
+CORE = Path(manager.__file__).resolve().parents[2]
+PLUGINS = Path(__file__).resolve().parents[2] / "plugins"
+TARGET = "skills@release"
+PROBE = '''
+import asyncio
+import json
+from contextlib import asynccontextmanager
+from agent.plugin_composition import ServiceKey
+from plugins.ledger.contract import BINDINGS, MESSAGE_CATALOG, MESSAGE_WRITERS
+from plugins.tools.contract import TOOLS, ALL_TOOLS
+from plugins.content.contract import CONTENT
+from plugins.conversation.contract import CHECK_ORIGIN
+from plugins.delivery.contract import DELIVERY_SENDERS
+from plugins.delivery.api import Receipt
+
+api_version = 3
+name = "probe"
+version = "1.0.0"
+inject = (BINDINGS, MESSAGE_CATALOG, MESSAGE_WRITERS, CONTENT, TOOLS, ALL_TOOLS, CHECK_ORIGIN, DELIVERY_SENDERS)
+sent = asyncio.Queue()
+waiting = asyncio.Event()
+
+
+async def apply(ctx):
+    class Sender:
+        idempotent = True
+
+        async def send(self, key, address, message):
+            row = (message.message_id, address, message.session_id)
+            with (ctx.runtime.workspace / "sent.jsonl").open("a") as stream:
+                stream.write(json.dumps(row) + "\\n")
+            sent.put_nowait(row)
+            if message.message_id.endswith(":result-waiting"):
+                waiting.set()
+                await barrier.wait()
+            return Receipt(status="delivered", provider_ids=(key,))
+
+        async def query(self, key, address):
+            return None
+
+    @asynccontextmanager
+    async def sender():
+        yield Sender()
+
+    barrier = asyncio.Event()
+    await ctx.provide(ServiceKey("probe.barrier"), barrier)
+    await ctx.require(DELIVERY_SENDERS).register(ctx, name="local", idempotent=True, open=sender)
+'''
+
+
+def prepare(tmp_path, monkeypatch, case):
+    ws, repo, home = tmp_path / "ws", tmp_path / "repo", tmp_path / "home"
+    for key in tuple(os.environ):
+        if key.startswith("AKASHIC_") and key != "AKASHIC_AGENT_ROOT":
+            monkeypatch.delenv(key)
+    for key, value in {"AKASHIC_PLUGIN_HOME": home, "AKASHIC_EXTRA_REPO": repo, "AKASHIC_WORKSPACE": ws,
+                       "AKASHIC_CONFIG": ws / "config.toml", "HOME": tmp_path}.items():
+        monkeypatch.setenv(key, str(value))
+    init_workspace(workspace=ws, config_path=ws / "config.toml")
+    save_config(workspace_plugin_data_dir(ws, "context", "builtin"), {"prompt_sources": {"skills": TARGET}})
+    built = tmp_path / "built"
+    ignore = shutil.ignore_patterns("__pycache__", ".git", "node_modules")
+    for name in ("assets", "content", "ledger", "delivery", "delivery_policy", "tools", "context", "shell",
+                 "host_execution", "plugin_update", "commands", "sources", "conversation", "turn_projection"):
+        shutil.copytree(PLUGINS / name, built / name, ignore=ignore)
+    (built / "probe").mkdir()
+    (built / "probe" / "plugin.py").write_text(PROBE)
+    shutil.copytree(PLUGINS / "skills", repo, ignore=ignore)
+    _commit(repo)
+    install_git_plugin(workspace=ws, source=str(repo), marketplace="release", plugins_home=home)
+    src = repo / "plugin.py"
+    newer = src.read_text().replace('version = "1.0.0"', 'version = "2.0.0"')
+    if case in ("failure", "timeout"):
+        gate = """
+        from agent.plugin_composition import ServiceKey
+        with ctx.borrow(ServiceKey("probe.barrier")) as barrier:
+            await barrier.wait()
+""" if case == "timeout" else ""
+        newer += f"""
+    if (ctx.runtime.workspace / "reject").exists():
+{gate}
+        raise ValueError("private runtime detail")
+"""
+        (ws / "reject").touch()
+    src.write_text(newer)
+    _commit(repo)
+    subprocess.run(["git", "branch", "release/skills"], cwd=repo, check=True)
+
+
+@asynccontextmanager
+async def runtime(tmp_path):
+    ws = tmp_path / "ws"
+    lock = WorkspaceMaintenanceLock(ws)
+    lock.acquire()
+    try:
+        host = manager.PluginManager([tmp_path / "built"], workspace=ws, installed_cache_root=tmp_path / "home/cache")
+        try:
+            await host.load_all()
+            assert host.live_root is not None
+            await mount(host.live_root, ws)
+            yield host
+        finally:
+            await host.terminate_all()
+    finally:
+        lock.release()
+
+
+async def invoke(host, tmp_path, case):
+    ctx = host.generation("probe").fiber.context
+    ws = tmp_path / "ws"
+    name = "plugin_install" if case == "tool" else "shell"
+    async with ctx.runtime_scope():
+        bindings = ctx.require(BINDINGS)
+        ref = next(item for item in ctx.require(ALL_TOOLS)().refs if item.name == name)
+        binding = await ctx.require(TOOLS).bind(ref, bindings)
+        writer = ctx.require(MESSAGE_WRITERS).bind(
+            ctx, author="probe", source="lab", body_types=(Input, Output),
+            content={"text": ctx.require(CONTENT).check_text, "channel.origin": ctx.require(CHECK_ORIGIN)},
+            check_call=lambda call: bindings.describe(call.binding_id, TOOLS),
+        )("session-a")
+        reader = ctx.require(MESSAGE_CATALOG).reader("session-a")
+
+        def prompt(address):
+            origin = ContentPart("channel.origin", {"channel": "local", "chat_id": address, "sender": "tester"})
+            return Input((origin, ContentPart("text", "upgrade")))
+
+        try:
+            await writer.append_async("first", prompt("original"))
+            if case == "tool":
+                arguments = {"source": str(tmp_path / "repo"), "marketplace": "release", "ref": "release/skills"}
+            else:
+                cmd = shlex.join([sys.executable, "-B", str(CORE / "main.py"), "pkg", "upgrade", "skills",
+                                  "--timeout", "0.05" if case == "timeout" else "50", "--json",
+                                  "--workspace", str(ws), "--config", str(ws / "config.toml")])
+                if case == "tamper":
+                    cmd = 'export AKASHIC_CALL_CONTEXT="{}"; ' + cmd
+                arguments = {"command": cmd, "description": "integration", "login": False, "yield_time_ms": 20000}
+            call = ToolCall(binding, arguments)
+            await writer.append_async("call", Output((ContentPart("text", "action"), call), "continue"))
+            await writer.append_async("newer", prompt("other"))
+            reply = MessageReply("result", CallRef("call", 1), reader, writer, lambda _: None)
+            source = reply.source()
+            async with bindings.open(binding, TOOLS) as (tools, metadata), tools.open(metadata) as tool:
+                prepared = await tool.prepare(reply.request().arguments, source)
+                assert not isinstance(prepared, str), prepared
+                response = await tool.invoke(source.effect_key, prepared)
+                assert response.outcome == "success", response
+                value = json.loads(response.parts[0].value)
+                if case == "tool":
+                    assert value["state"] in ("accepted", "active")
+                    return value["update_id"]
+                result, = json.loads(value["output"])
+                assert value["exit_code"] == 0 and result["result"] == "in-progress"
+                assert result["notification"] == ("unbound" if case == "tamper" else "bound")
+                if case != "timeout":
+                    blocker = result["handoff"]["blockers"][0]
+                    assert blocker["plugin_id"] == TARGET and blocker["origin"] == "context"
+                return result["update_id"]
+        finally:
+            writer.expire()
+
+
+async def receive(host, identity, event):
+    sent = host.generation("probe").instance.module.sent
+    mid = identity + ":result-" + event
+    assert await asyncio.wait_for(sent.get(), 5) == (mid, "original", "session-a")
+    ctx = host.generation("plugin_update").fiber.context
+    async with ctx.runtime_scope():
+        reader = ctx.require(MESSAGE_CATALOG).reader
+        message = reader("session-a").get(mid)
+        assert message.author == "plugin_update" and reader("session-b").get(mid) is None
+        assert identity in message.body.parts[0].value and "private runtime detail" not in message.body.parts[0].value
+        deliveries = ctx.require(DELIVERY_GUARDED_START).open(ctx)
+        await asyncio.wait_for(deliveries.wait_idle("local", "original"), 5)
+        assert deliveries.receipt(mid, "local").status == "delivered"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["tool", "failure", "timeout", "restart", "tamper", "waiting"])
+async def test_update_receipts(tmp_path, monkeypatch, case):
+    if case != "tool" and not hasattr(PluginUpdates, "register_origin"):
+        pytest.skip("固定的旧 Core 尚未提供原生调用来源，仍运行 plugin_install 兼容场景")
+    prepare(tmp_path, monkeypatch, case)
+    ws = tmp_path / "ws"
+    expected = []
+    async with runtime(tmp_path) as host:
+        old = host.generation(TARGET)
+        if case == "waiting":
+            monkeypatch.setattr(host, "POST_PUBLISH_TIMEOUT_SECONDS", 4.0)
+        hold = case in ("failure", "restart", "tamper", "waiting")
+        scope = host.live_root.context.require(MATERIALS_V4).bind() if hold else nullcontext()
+        async with asyncio.timeout(30), scope:
+            identity = await invoke(host, tmp_path, case)
+            if hold:
+                assert not old.scope.closed and host.read_update(identity).state == "accepted"
+            ctx = host.generation("plugin_update").fiber.context
+            async with ctx.runtime_scope():
+                state = ctx.require(OWNER_STATE)
+                store = state.open(ctx) if case == "tool" else state.open_scoped(ctx, "native-updates")
+                record = store.read(identity)
+                if case == "tamper":
+                    assert record is None
+                else:
+                    assert record.value["session_id"] == "session-a"
+                    sink = record.value["sink"]
+                    assert isinstance(sink, Mapping) and sink["address"] == "original"
+            if case == "waiting":
+                # 提醒投递仍在进行时由宿主切到 active，不能漏掉第二份回执。
+                await asyncio.wait_for(host.generation("probe").instance.module.waiting.wait(), 6)
+                assert host.read_update(identity).state == "accepted"
+            if case == "restart":
+                stop = asyncio.create_task(host.terminate_all())
+                await asyncio.sleep(0)
+                assert not stop.done()
+        if case == "restart":
+            await asyncio.wait_for(stop, 8)
+        elif case == "waiting":
+            await asyncio.wait_for(host.wait_idle(), 6)
+            assert host.read_update(identity).state == "active"
+            host.live_root.context.require(ServiceKey("probe.barrier")).set()
+            await receive(host, identity, "waiting")
+            expected.append("waiting")
+        elif case in ("failure", "timeout"):
+            if case == "timeout":
+                assert host.read_update(identity).state == "accepted"
+                host.live_root.context.require(ServiceKey("probe.barrier")).set()
+            await receive(host, identity, "failed")
+            expected.append("failed")
+            assert host.read_update(identity).state == "failed"
+            (ws / "reject").unlink()
+            await host.retry_runtime_recovery(TARGET)
+        if case not in ("tamper", "restart"):
+            await receive(host, identity, "active")
+            expected.append("active")
+        if case != "restart":
+            await asyncio.wait_for(host.wait_idle(), 6)
+            assert host.read_update(identity).state == "active"
+
+    async with runtime(tmp_path) as boot:
+        if case == "restart":
+            await receive(boot, identity, "active")
+            expected.append("active")
+        assert boot.generation(TARGET).instance.version == "2.0.0"
+        assert boot.read_update(identity).state == "active"
+        for _ in range(3):
+            await boot.reconcile_changed(plugin_ids=frozenset({TARGET}))
+    sent = ws / "sent.jsonl"
+    rows = [json.loads(line) for line in sent.read_text().splitlines()] if sent.exists() else []
+    assert rows == [[identity + ":result-" + event, "original", "session-a"] for event in expected]

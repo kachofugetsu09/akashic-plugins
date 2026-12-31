@@ -23,7 +23,7 @@ from plugins.host_execution.contract import (
 
 # 宿主只接纳执行级展示与诊断字段；Core 的其余环境不会改变宿主身份。
 EXECUTION_ENV_NAMES = (
-    "AKASHIC_PLUGIN_ROLLOUT_OWNER_TURN", "AKASHIC_CALL_CONTEXT", "NO_COLOR",
+    "AKASHIC_PLUGIN_ROLLOUT_OWNER_TURN", "AKASHIC_CALL_CONTEXT", "AKASHIC_CALL_PROOF", "NO_COLOR",
     "TERM", "COLORTERM", "PAGER", "GIT_PAGER", "GH_PAGER",
 )
 
