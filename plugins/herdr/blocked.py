@@ -193,13 +193,44 @@ def has_empty_composer(agent: str, screen: str) -> bool:
     return False
 
 
+_AGY_SPINNER = re.compile(
+    r"^[⣾⣽⣻⢿⡿⣟⣯⣷]\s*(?:\d+\s*/\s*\d+\s+steps?\b"
+    r"|(?:Working|Thinking|Running|Searching|Reading|Editing|Executing|Planning)\b|\S.*(?:…|\.\.\.)$)",
+    re.IGNORECASE,
+)
+_AGY_QUEUE = re.compile(r"^▸\s+.*\(alt\+m\s+to\s+send\s+immediately\)$", re.IGNORECASE)
+_AGY_STEP_ROW = re.compile(r"^\s+(?:⎿|[✓✔●○◦•]\s|\.\.\.|…)")
+
+
+def is_agy_working_screen(visible_text: str) -> bool:
+    """只认紧贴最后一个输入框的进度区。正文或中断提示隔开后，旧步骤不再有效。"""
+    lines = [line.rstrip() for line in strip_ansi(visible_text).rstrip().splitlines()[-24:] if line.strip()]
+    for i in range(len(lines) - 1, -1, -1):
+        if not re.match(r"^>(?:\s|$)", lines[i].strip()):
+            continue
+        # 裁剪的屏幕可能只剩历史提问和进度行，没有底部输入框。
+        if i == len(lines) - 1 or _INPUT_EDGE.fullmatch(lines[i + 1].strip()):
+            lines = lines[:i]
+            if lines and _INPUT_EDGE.fullmatch(lines[-1].strip()):
+                lines.pop()
+        break
+    if lines and (_AGY_QUEUE.fullmatch(lines[-1].strip()) or _AGY_QUEUE.fullmatch(" ".join(lines[-2:]).strip())):
+        return True
+    for line in reversed(lines):
+        if _AGY_SPINNER.match(line.strip()):
+            return True
+        if not _AGY_STEP_ROW.match(line):
+            break
+    return False
+
+
 def classify_visible_screen(visible_text: str) -> Literal["working", "idle", "unknown"]:
     """当未解析出明确审批菜单时，识别屏幕是否实际处于运行中（Working / esc to interrupt）或空闲提示符。"""
     clean = strip_ansi(visible_text)
     if not clean.strip():
         return "unknown"
-    tail = "\n".join(clean.splitlines()[-24:])
-    if _WORKING_RE.search(tail):
+    tail = "\n".join(clean.rstrip().splitlines()[-24:])
+    if _WORKING_RE.search(tail) or is_agy_working_screen(tail):
         return "working"
     if _is_idle_prompt_ready(tail) or _GENERIC_IDLE_RE.search(tail):
         return "idle"

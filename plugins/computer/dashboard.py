@@ -232,24 +232,28 @@ def register(app: FastAPI, context: DashboardContext) -> httpx.Client:
 
     async def _pump(view: _View, upstream: ClientConnection) -> None:
         if view.mode == "websockets":
-            tasks = {_display_up(view, upstream), _display_down(view, upstream)}
+            tasks = [_display_up(view, upstream), _display_down(view, upstream)]
         else:
             lan = context.require(STREAM_CONFIG).config.lan_address
             headers = view.socket.headers
             lan = lan or http_lan_address(headers.get("origin", ""), headers.get("host", ""))
-            tasks = {_signal_up(view, upstream), _signal_down(view, upstream, lan)}
-        tasks.add(view.watch_input(upstream))
+            tasks = [_signal_up(view, upstream), _signal_down(view, upstream, lan)]
+        tasks.append(view.watch_input(upstream))
         if view.mode == "websockets":
-            tasks.add(view.renew_while_used())
-        running = {asyncio.create_task(task) for task in tasks}
-        done, pending = await asyncio.wait(running, return_when=asyncio.FIRST_COMPLETED)
-        for task in pending:
-            _ = task.cancel()
-        for task in pending:
-            with suppress(asyncio.CancelledError):
-                await task
-        for task in done:
-            await task
+            tasks.append(view.renew_while_used())
+        running = [asyncio.create_task(task) for task in tasks]
+        try:
+            done, _ = await asyncio.wait(running, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            # 父任务被取消时也要等所有转发和续期任务退出，再释放连接和令牌。
+            for task in running:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*running, return_exceptions=True)
+        # 先报告触发断开的异常。正常断开时，清理期间的异常也要交给 _serve。
+        for task in sorted(running, key=lambda task: task not in done):
+            if not task.cancelled():
+                task.result()
 
     return client
 

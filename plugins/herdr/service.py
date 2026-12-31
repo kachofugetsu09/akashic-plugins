@@ -48,6 +48,7 @@ from .blocked import (
     classify_visible_screen,
     detect_missed_blocker,
     has_empty_composer,
+    is_agy_working_screen,
     is_startup_waiting_screen,
     multiselect_keys,
     parse_blocked_screen,
@@ -721,6 +722,12 @@ class HerdrService:
                         )
                 elif is_startup_waiting_screen(vis_text):
                     sess["launch_pending"] = True
+                elif (
+                    w and not queued and sess.get("agent") == "agy"
+                    and sess["agent_status"] in ("idle", "done") and is_agy_working_screen(vis_text)
+                ):
+                    # 同一快照先纠正误报，再决定是否封存对话和推进稳定计时。审批优先。
+                    sess["agent_status"] = "working"
                 elif queued:
                     visible = classify_visible_screen(vis_text)
                     if visible == "working":
