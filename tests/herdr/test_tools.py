@@ -1077,3 +1077,36 @@ async def test_agent_latest_is_completion_even_when_call_is_old(fleet: Fleet, tm
     assert tool["done"] and tool["result"] == "done" and last["truncated"]
     preview = (await fleet.call("list", preview=True))["panes"][0]
     assert preview["latest"]["role"] == "tool" and preview["latest"]["done"]
+
+
+@pytest.mark.asyncio
+async def test_agy_watch_freezes_only_after_visible_work_ends(fleet: Fleet, tmp_path: Path) -> None:
+    await fleet.register()
+    log = tmp_path / "transcript.jsonl"
+
+    def row(step: int, text: str) -> str:
+        return json.dumps({"type": "PLANNER_RESPONSE", "step_index": step, "content": text}) + "\n"
+
+    log.write_text(row(1, "before"), encoding="utf-8")
+    fleet.client.snapshot.return_value["panes"][0].update(
+        agent="agy", agent_session={"agent": "agy", "kind": "path", "value": str(log)},
+    )
+    fleet.client.foreground_profile = AsyncMock(return_value={})
+    fleet.agent.update(agent_status="working")
+    receipt = await fleet.call("follow", pane_id="p", settle_seconds=0)
+    wid = receipt["watch_id"]
+    fleet.agent.update(agent_status="done", state_change_seq=4)
+    box = "\n──────────\n>\n──────────"
+    fleet.client.call.return_value = {"read": {"text": "⣾ 1/7 steps · Example 1m 1s" + box}}
+    await fleet.svc.refresh_machine("local")
+    assert (await fleet.call("read", pane_id="p", watch_id=wid, fail=True))["code"] == "watch_not_settled"
+    with log.open("a", encoding="utf-8") as stream:
+        stream.write(row(2, "current"))
+    fleet.client.call.return_value = {"read": {"text": "Finished" + box}}
+    await fleet.svc.refresh_machine("local")
+    result = await asyncio.wait_for(fleet.jobs[0].settled(), 1)
+    assert result and result.detail == "agy · done"
+    with log.open("a", encoding="utf-8") as stream:
+        stream.write(row(3, "later"))
+    result = await fleet.call("read", pane_id="p", watch_id=wid)
+    assert result["items"] == [{"role": "assistant", "text": "current"}]
