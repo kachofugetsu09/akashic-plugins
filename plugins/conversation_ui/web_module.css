@@ -80,9 +80,9 @@
   background: var(--ak-paper-sheet);
 }
 
-/* 铺满：对话列收起但保留挂载，不丢草稿与滚动位置 */
-.conversation-page.tools-maximized {
-  grid-template-columns: 0 0 minmax(0, 1fr);
+/* 工具跨过原有分栏，聊天列保持原宽和滚动几何。 */
+.conversation-page.tools-maximized .conversation-tools {
+  grid-column: 1 / -1;
 }
 
 .conversation-page.tools-maximized .conversation-page-chat,

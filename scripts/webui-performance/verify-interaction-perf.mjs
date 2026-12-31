@@ -462,6 +462,13 @@ async function run(page, mobile, file) {
     if (mobile) await measure("more", one(".conversation-heading__more"));
     await measure("workbench", one('[data-header-action="workbench"]'));
     if (!mobile) {
+      await one(".composer__textarea").fill("保留草稿");
+      const chat = page.locator(".conversation-page-chat [data-chat-width]").first();
+      const initialWidth = await chat.evaluate(el => el.clientWidth);
+      await measure("maximize", one('[aria-label="铺满"]'));
+      assert.equal(await chat.evaluate(el => el.clientWidth), initialWidth);
+      await measure("restore", one('[aria-label="还原"]'));
+      assert.equal(await one(".composer__textarea").inputValue(), "保留草稿");
       await measure("toolsCloseWide", one(".conversation-tools-close"));
       assert.equal(results.toolsCloseWide.chatWidth, 922);
       assert.equal(results.toolsCloseWide.breakpoints, "");
