@@ -20,6 +20,8 @@ import { ReplyActivityView } from "./message-view";
 import { MarkdownImageSource } from "./markdown-images";
 import { PaperTooltipLayer } from "./paper-tooltip";
 import { timelineReplyGroups, collectInlineImageHandles, timelineToolResults, type ReplyActivity } from "./message-timeline";
+import { HistoryBoundary } from "./history-paging";
+import { SurfaceToolLoader } from "./tool-preview";
 import { WebUiErrorBoundary } from "./webui-error-boundary";
 
 const noAction = () => {};
@@ -52,7 +54,6 @@ function ConversationSurface({ state }: { state: ConversationSurfaceState }) {
   const composerWrap = useRef<HTMLDivElement>(null);
   const sectionRef = useRef<HTMLElement>(null);
   const messageElements = useRef(new Map<string, HTMLDivElement>());
-  const olderAnchorRef = useRef<{ scrollHeight: number; scrollTop: number; firstId: string } | null>(null);
   useComposerClearance(composerWrap);
 
   const active = useMemo<ReplyActivity[]>(() => busy && messages.length ? [{
@@ -79,33 +80,6 @@ function ConversationSurface({ state }: { state: ConversationSurfaceState }) {
     );
   };
   const fresh = id.startsWith("new:") && !busy && messages.length === 0;
-
-  // 向上加载更早历史后，在绘制前同步补偿 scrollTop，确保当前阅读行 0px 跳动。
-  const firstMessageId = messages[0]?.id ?? "";
-  useLayoutEffect(() => {
-    const anchor = olderAnchorRef.current;
-    if (!anchor || firstMessageId === anchor.firstId) return;
-    olderAnchorRef.current = null;
-    const scroller = sectionRef.current?.querySelector<HTMLElement>(".conversation > div")
-      ?? sectionRef.current?.querySelector<HTMLElement>(".conversation");
-    if (!scroller) return;
-    const delta = scroller.scrollHeight - anchor.scrollHeight;
-    if (delta > 0) scroller.scrollTop = anchor.scrollTop + delta;
-  }, [firstMessageId, messages.length]);
-
-  const handleLoadOlder = async () => {
-    if (!onLoadOlder || loadingOlder) return;
-    const scroller = sectionRef.current?.querySelector<HTMLElement>(".conversation > div")
-      ?? sectionRef.current?.querySelector<HTMLElement>(".conversation");
-    if (scroller) {
-      olderAnchorRef.current = {
-        scrollHeight: scroller.scrollHeight,
-        scrollTop: scroller.scrollTop,
-        firstId: firstMessageId,
-      };
-    }
-    await onLoadOlder();
-  };
 
   // 会话内查找（⌘F）匹配逻辑
   const findMatches = useMemo(() => {
@@ -157,16 +131,12 @@ function ConversationSurface({ state }: { state: ConversationSurfaceState }) {
         </div>
       ) : null}
       <MarkdownImageSource.Provider value={state.markdownImages}>
+      <SurfaceToolLoader.Provider value={state.loadToolResult}>
       <Conversation key={id} className="conversation" resize="instant" onClickCapture={openMarkdownImage}>
         <ConversationContent className={fresh ? "conversation-content empty" : "conversation-content"}>
-          {hasOlder && onLoadOlder ? (
-            <div className="surface-load-older">
-              <button type="button" className="surface-load-older__btn" disabled={loadingOlder} onClick={() => void handleLoadOlder()}>
-                {loadingOlder ? "正在读取更早对话…" : "加载更早对话"}
-              </button>
-            </div>
-          ) : null}
-          {messages.length ? <DesktopTimelineMessages standalone messages={messages} activities={active} replySynced
+          {onLoadOlder && messages.length > 0 ? <HistoryBoundary direction="older" edgeId={messages[0].id}
+            hasMore={hasOlder} loading={loadingOlder} onLoad={onLoadOlder} /> : null}
+          {messages.length ? <DesktopTimelineMessages standalone hasHistoryBoundary={Boolean(onLoadOlder)} findMessageId={findMatches[findIndex]} messages={messages} activities={active} replySynced
             actionsEnabled={false} copiedMessageId={copied} messageElementsRef={messageElements}
             renderAttachment={state.renderAttachment} onCopied={setCopied} onError={onError}
             onEditInput={(text) => editor.current?.insertDraft(text, { append: true })}
@@ -188,11 +158,12 @@ function ConversationSurface({ state }: { state: ConversationSurfaceState }) {
         />
         <TurnRail revision={`${id}:${messages.length}:${messages[0]?.id ?? ""}`} />
       </Conversation>
+      </SurfaceToolLoader.Provider>
       </MarkdownImageSource.Provider>
       <div ref={composerWrap} className={`composer-wrap${fresh ? " home" : ""}`}>
         {aboveComposer}
         {sendProblem ? <p className="chat-send-notice" role="status">{sendProblem}</p> : null}
-        <DesktopComposer ref={editor} standalone surfaceSuggest={suggestProviders} attachmentAccept={state.attachmentAccept} chatReady canSend={canSend}
+        <DesktopComposer ref={editor} standalone surfaceSuggest={suggestProviders} attachmentAccept={state.attachmentAccept} attachmentMaxBytes={state.attachmentMaxBytes} chatReady canSend={canSend}
           sendProblem={sendProblem} draftKey={id} fresh={fresh} status={busy ? "streaming" : "idle"} stopPending={stopping}
           replyTarget={null} onCancelReply={noAction} onSteer={onSteer} onSend={async (text, files) => {
             setLocalError("");

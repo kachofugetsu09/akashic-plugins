@@ -131,6 +131,10 @@ export function toTimeline(items: readonly ChatItem[], sessionId: string, runnin
         { kind: "output", finish: "continue", parts: [{ kind: "herdr.thinking", display: "thinking", text: item.text ?? null }] },
         "model",
       );
+    } else if (item.steps) {
+      const row = add(item, { kind: "output", finish: "quiet", parts: [{ kind: "artifact_ref", value: "herdr-steps:" + item.id }] }, "host");
+      row.attachments = [{ artifact_id: "herdr-steps:" + item.id, kind: "file", filename: item.text ?? null,
+        media_type: null, size_bytes: 0, sha256: "" }];
     } else if (item.kind === "notice") {
       add(item, { kind: "output", finish: "quiet", parts: [{ kind: "context.notice", value: { text: item.text ?? "" } }] }, "host");
     } else if (item.tool) {
@@ -232,6 +236,7 @@ export function toTimeline(items: readonly ChatItem[], sessionId: string, runnin
             item,
             {
               kind: "tool_result",
+              truncated: Boolean(item.detail),
               parts: resultText ? [text(resultText)] : [],
               call_ref: { message_id: call.id, part_index: 0 },
               outcome: tool.is_error ? "error" : "success",

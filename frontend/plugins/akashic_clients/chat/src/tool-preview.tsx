@@ -4,6 +4,7 @@ import { saveToolMessage } from "./tail-storage";
 import { ChatRequestError, fetchChatJson } from "./web-chat-data";
 
 export const ToolMessageContext = createContext<(message: TimelineMessage) => void>(() => {});
+export const SurfaceToolLoader = createContext<((message: TimelineMessage) => Promise<void>) | undefined>(undefined);
 const requests = new WeakMap<TimelineMessage, Promise<TimelineMessage>>();
 
 async function fetchFull(preview: TimelineMessage) {
@@ -27,17 +28,22 @@ async function fetchFull(preview: TimelineMessage) {
 
 // 只在展开时挂载。预读、悬停和查找摘要不触发下载。
 export function LoadToolResult({ preview }: { preview: TimelineMessage }) {
+  const load = useContext(SurfaceToolLoader);
   const replace = useContext(ToolMessageContext);
   const [failed, setFailed] = useState(false);
   useEffect(() => {
     if (failed) return;
+    if (load) {
+      void load(preview).catch(() => setFailed(true));
+      return;
+    }
     const request = requests.get(preview) ?? fetchFull(preview);
     requests.set(preview, request);
     void request.then(replace, () => {
       requests.delete(preview);
       setFailed(true);
     });
-  }, [preview, failed, replace]);
+  }, [preview, failed, replace, load]);
   return failed ? <button type="button" onClick={() => setFailed(false)}>读取工具结果失败，重试</button>
     : <span role="status">正在读取完整工具结果…</span>;
 }

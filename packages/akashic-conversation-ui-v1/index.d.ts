@@ -28,7 +28,7 @@ export type OwnerPart = { kind: string; display: "part"; value: unknown };
 export type TimelineBody =
   | { kind: "input"; parts: TimelinePart[] }
   | { kind: "output"; parts: TimelinePart[]; finish: "continue" | "complete" | "quiet"; truncated?: boolean }
-  | { kind: "tool_result"; parts: TimelinePart[]; call_ref: { message_id: string; part_index: number }; outcome: "success" | "denied" | "error" | "interrupted" }
+  | { kind: "tool_result"; truncated?: boolean; parts: TimelinePart[]; call_ref: { message_id: string; part_index: number }; outcome: "success" | "denied" | "error" | "interrupted" }
   | { kind: "control"; action: "pause" | "resume" | "abandon" | "failure"; through_seq: number; reason: string | null };
 
 /** 两端共用的展示合同；不把正文类型当作作者身份。 */
@@ -87,7 +87,9 @@ export interface ConversationSurfaceState {
   readonly afterMessages?: ReactNode;
   /** 输入框上方统一状态/审批/队列托盘，由宿主 useComposerClearance 自动预留底部安全距。 */
   readonly aboveComposer?: ReactNode;
-  /** 历史向上分页（参考 Alma hdcOlderMeasure）：由宿主在 pre-pend 后同步补偿滚动偏移，确保 0px 跳动。 */
+  /** 展开工具摘要时由会话提供方获取详情并替换对应消息。 */
+  readonly loadToolResult?: (message: TimelineMessage) => Promise<void>;
+  /** 预读历史时保持当前阅读位置。 */
   readonly hasOlder?: boolean;
   readonly loadingOlder?: boolean;
   readonly onLoadOlder?: () => Promise<void>;
@@ -99,6 +101,7 @@ export interface ConversationSurfaceState {
   /** 外部对话面的补全源（如 Codex `$skill`、`/` 命令、`@file`），复用宿主原生建议浮层。 */
   readonly suggestProviders?: readonly SurfaceSuggestProvider[];
   readonly attachmentAccept?: string;
+  readonly attachmentMaxBytes?: number;
   /** 只接管当前会话认可的 Markdown 图片和图片链接。其余地址交给浏览器，URL 由提供方管理。 */
   readonly markdownImages?: {
     readonly resolve: (source: string) => string | null;
