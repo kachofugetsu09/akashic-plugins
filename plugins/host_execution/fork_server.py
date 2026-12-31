@@ -14,6 +14,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from core.common.diagnostic_log import log_event
+from .shell_runtime import shared_shell_env
 
 logger = logging.getLogger(__name__)
 
@@ -397,7 +398,8 @@ class ShellForkPool:
                 self._note_fallback("max", f"server 数量已达上限 {_MAX_SERVERS}", logging.WARNING)
                 return None
             self._noted.discard("max")
-            server = ShellForkServer(shell_path, snapshot, dict(env))
+            # 首条命令也走下方的按次环境差量，调用身份不得留在常驻进程。
+            server = ShellForkServer(shell_path, snapshot, shared_shell_env(env))
             self._servers[snapshot] = server
             try:
                 await server.start()
