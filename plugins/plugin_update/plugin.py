@@ -115,6 +115,12 @@ async def apply(ctx: Context) -> None:
             message_id = result_message_id(identity, status)
             delivery = ctx.require(DELIVERY).open(ctx)
             reader = ctx.require(MESSAGE_CATALOG).reader(request.session_id)
+            if event == "superseded" and not getattr(status, "disabled_reason", ""):
+                # 已经交付成功的安装以后也会被换版或停用。历史查询反映当前选择，
+                # 原会话不再为后续操作收到另一份终态。未完成的原选路由 pending() 补投。
+                success = await reader.read_async(lambda snapshot: snapshot.get(identity + ":result-active"))
+                if success is not None and success.author == "plugin_update" and isinstance(success.body, Output):
+                    return
             previous = await reader.read_async(lambda snapshot: snapshot.get(message_id))
             if previous is None:
                 body = Output((ContentPart("text", _text(identity, event, status)),), "complete")

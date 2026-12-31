@@ -142,7 +142,7 @@ async def runtime(tmp_path):
         lock.release()
 
 
-async def invoke(host, tmp_path, case):
+async def invoke(host, tmp_path, case, *, turn=""):
     ctx = host.generation("probe").fiber.context
     ws = tmp_path / "ws"
     name = "plugin_install" if case == "tool" else "shell"
@@ -162,7 +162,7 @@ async def invoke(host, tmp_path, case):
             return Input((origin, ContentPart("text", "upgrade")))
 
         try:
-            await writer.append_async("first", prompt("original"))
+            await writer.append_async("first" + turn, prompt("original"))
             if case == "tool":
                 arguments = {"source": str(tmp_path / "repo"), "marketplace": "release", "ref": "release/skills"}
             else:
@@ -173,9 +173,9 @@ async def invoke(host, tmp_path, case):
                     cmd = 'export AKASHIC_CALL_CONTEXT="{}"; ' + cmd
                 arguments = {"command": cmd, "description": "integration", "login": False, "yield_time_ms": 20000}
             call = ToolCall(binding, arguments)
-            await writer.append_async("call", Output((ContentPart("text", "action"), call), "continue"))
-            await writer.append_async("newer", prompt("other"))
-            reply = MessageReply("result", CallRef("call", 1), reader, writer, lambda _: None)
+            await writer.append_async("call" + turn, Output((ContentPart("text", "action"), call), "continue"))
+            await writer.append_async("newer" + turn, prompt("other"))
+            reply = MessageReply("result" + turn, CallRef("call" + turn, 1), reader, writer, lambda _: None)
             source = reply.source()
             async with bindings.open(binding, TOOLS) as (tools, metadata), tools.open(metadata) as tool:
                 prepared = await tool.prepare(reply.request().arguments, source)
@@ -289,6 +289,31 @@ async def test_update_receipts(tmp_path, monkeypatch, case):
     sent = ws / "sent.jsonl"
     rows = [json.loads(line) for line in sent.read_text().splitlines()] if sent.exists() else []
     assert rows == [[identity + ":result-" + event, "original", "session-a"] for event in expected]
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not hasattr(PluginUpdates, "change_batches"), reason="需要原 ID 的取代记录")
+async def test_later_install_changes_selection_without_publishing_a_second_terminal_result(tmp_path, monkeypatch):
+    prepare(tmp_path, monkeypatch, "tool")
+    repo = tmp_path / "repo"
+    ids = []
+    for phase in ("first", "reopen"):
+        async with runtime(tmp_path) as host:
+            if phase == "first":
+                ids.append(await invoke(host, tmp_path, "tool"))
+                await receive(host, ids[-1], "active")
+            else:
+                assert host.read_update(ids[0]).state == "superseded"
+            path = repo / "plugin.py"
+            path.write_text(path.read_text() + f"\nREVISION = {phase!r}\n")
+            _commit(repo)
+            subprocess.run(["git", "branch", "-f", "release/skills"], cwd=repo, check=True)
+            ids.append(await invoke(host, tmp_path, "tool", turn=phase))
+            await receive(host, ids[-1], "active")
+            assert len(set(ids)) == len(ids)
+            assert host.read_update(ids[-2]).state == "superseded"
+    rows = (tmp_path / "ws/sent.jsonl").read_text().splitlines()
+    assert [json.loads(row) for row in rows] == [[key + ":result-active", "original", "session-a"] for key in ids]
 
 
 @pytest.mark.asyncio
