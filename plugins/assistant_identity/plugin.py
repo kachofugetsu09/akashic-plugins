@@ -23,11 +23,11 @@ from .contract import ASSISTANT_IDENTITY, DEFAULT_ASSISTANT_NAME
 api_version = 3
 name = "assistant_identity"
 version = "1.0.0"
-desc = "自定义助手显示名称与外壳身份"
+desc = "自定义助手名称、登录页显示和工作进度偏好"
 inject = (PLUGIN_CONFIG,)
 
 SETTINGS = ServiceKey[Configuration]("assistant_identity.settings.v1")
-_FIELDS = ("name", "expose_on_login")
+_FIELDS = ("name", "expose_on_login", "work_commentary")
 
 
 class Config(BaseModel):
@@ -35,6 +35,7 @@ class Config(BaseModel):
 
     name: str = Field(default=DEFAULT_ASSISTANT_NAME, max_length=40)
     expose_on_login: bool = False
+    work_commentary: bool = Field(default=False, strict=True)
 
     @field_validator("name", mode="before")
     @classmethod
@@ -56,6 +57,9 @@ class _Identity:
 
     def expose_on_login(self) -> bool:
         return self._config.expose_on_login
+
+    def work_commentary(self) -> bool:
+        return self._config.work_commentary
 
 
 def normalize_identity_values(raw: Mapping[str, object]) -> dict[str, object]:
