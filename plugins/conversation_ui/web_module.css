@@ -81,8 +81,12 @@
 }
 
 /* 工具跨过原有分栏，聊天列保持原宽和滚动几何。 */
-.conversation-page.tools-maximized .conversation-tools {
-  grid-column: 1 / -1;
+@media (width > 68rem) {
+  .conversation-page.tools-maximized .conversation-tools {
+    grid-column: 1 / -1;
+    /* 与仍保有几何的聊天列按 DOM 顺序叠放。 */
+    position: relative;
+  }
 }
 
 .conversation-page.tools-maximized .conversation-page-chat,

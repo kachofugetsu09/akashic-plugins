@@ -463,12 +463,29 @@ async function run(page, mobile, file) {
     await measure("workbench", one('[data-header-action="workbench"]'));
     if (!mobile) {
       await one(".composer__textarea").fill("保留草稿");
-      const chat = page.locator(".conversation-page-chat [data-chat-width]").first();
+      const chat = page.locator(".conversation-page-chat").first();
       const initialWidth = await chat.evaluate(el => el.clientWidth);
+      const scroll = chat.locator(".conversation-scroll").first();
+      const top = await scroll.evaluate(el => el.scrollTop);
       await measure("maximize", one('[aria-label="铺满"]'));
       assert.equal(await chat.evaluate(el => el.clientWidth), initialWidth);
+      assert(await page.evaluate(() => Boolean(document.elementFromPoint(100, 300)?.closest(".conversation-tools"))));
+      const launch = one(".conversation-tools-new");
+      await launch.click();
+      const activeTab = one('.conversation-tools-tab[aria-selected="true"]');
+      await activeTab.press("Home");
+      assert(await one(".conversation-tools-tab").evaluate(el => el.getAttribute("aria-selected") === "true"));
+      await activeTab.press("End");
+      assert(await activeTab.evaluate(el => {
+        const strip = el.closest(".conversation-tools-tabs").getBoundingClientRect();
+        const box = el.getBoundingClientRect();
+        return box.left >= strip.left && box.right <= strip.right;
+      }));
+      await one('[aria-label="上下分屏"]').click();
+      await one('[aria-label="取消分屏"]').click();
       await measure("restore", one('[aria-label="还原"]'));
       assert.equal(await one(".composer__textarea").inputValue(), "保留草稿");
+      assert(Math.abs(await scroll.evaluate(el => el.scrollTop) - top) <= 2);
       await measure("toolsCloseWide", one(".conversation-tools-close"));
       assert.equal(results.toolsCloseWide.chatWidth, 922);
       assert.equal(results.toolsCloseWide.breakpoints, "");
