@@ -98,11 +98,11 @@ Host Bridge 的 Shell 会提供固定版本启动器 `AKASHIC_RUNTIME_CLI`，并
 
 用户说「更新插件」就是不带参数的 `pkg upgrade`；说「只更新官方的」「只更新 fleet」就加 `--source`。每个包只从原来的来源升级；某个私有源连不上只影响它自己的包，如实汇报。
 
-在线执行 `pkg upgrade` 或 `pkg install` 时加 `--json`，保留每个包的 `result` 和 `update_id`。带 ID 的 `in-progress` 可正常退出，表示仍需等待。CLI 的 `--timeout` 只限制本次等待，后续用上面的 `plugin-status` 查原 ID。若同一版本已在等待，重复查询只显示原 ID，不新增通知。
+在线执行 `pkg upgrade` 或 `pkg install` 时加 `--json`，保留每个包的 `result` 和 `update_id`。带 ID 的 `in-progress` 可正常退出，表示仍需等待。CLI 的 `--timeout` 只限制本次等待，宿主会独立检查前置条件、完成选择和应用。后续用上面的 `plugin-status` 查原 ID。若同一版本已在等待，重复查询只显示原 ID，不新增通知。旧宿主无法接管声明的前置条件时，新命令会在提交前提示升级宿主或离线安装。
 
 `notification=bound` 表示已经登记原会话。有固定发送者时也会按原地址报告，超出等待预算和最终结算分别去重。没有可核对的原生调用、旧宿主或接收插件不可用时，不要承诺通知。`unbound` 或没有绑定信息时，把 ID 和查询命令交给用户。不要自己设置或打印调用环境变量。
 
-若等待回执同时写着“已安装但未启用”，前置条件检查已要求停用该输入。告诉用户缺少什么，结束持有旧调用的回复。之后查到 `superseded` 时以当前启停选择为准，不能向用户承诺新版本会自动启动。
+`landed=true` 只表示制品已安装。回执含 `disabled_reason` 时告诉用户缺少什么，即便 `result` 是 `installed` 或 `upgraded`，也应报告“已安装但未启用”。若还在等旧调用，结束持有调用的回复。宿主完成停用后，原 ID 的 `superseded` 会保留当时的原因，以后重新启用要看当前插件状态。没有原因的 `superseded` 表示原选择已被取代。已落地仍可能应用或清理失败，`failed` 要如实报告，确认恢复后再说已激活。
 
 不带 `--remote` 的 `pkg list` 不联网，看不出有没有新版本。
 

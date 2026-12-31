@@ -13,7 +13,7 @@ from .tool import Destination, SinkInput
 ORIGINS = "native-updates"
 
 
-async def register_origin(ctx: Context) -> None:
+async def register_origin(ctx: Context, *, legacy: set[str] | None = None) -> None:
     """只有支持调用证明的宿主提供登记口；旧宿主的工具安装照常工作。"""
     register = getattr(ctx.require(PLUGIN_UPDATES), "register_origin", None)
     if register is None:
@@ -46,6 +46,8 @@ async def register_origin(ctx: Context) -> None:
         target = Destination(session_id=session, sink=sink).model_dump(mode="json")
         store = ctx.require(OWNER_STATE).open_scoped(ctx, ORIGINS)
         _ = await store.transact_async(lambda tx: tx.save(identity, target, expected_version=None))
+        if legacy is not None:
+            legacy.add(identity)
         return True
 
     await register(ctx, bind)

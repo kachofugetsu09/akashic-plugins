@@ -8,6 +8,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 from collections.abc import Mapping
 from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
@@ -186,6 +187,11 @@ async def invoke(host, tmp_path, case):
                     assert value["state"] in ("accepted", "active")
                     return value["update_id"]
                 result, = json.loads(value["output"])
+                if case == "disabled":
+                    assert value["exit_code"] == 0 and result["result"] == "upgraded"
+                    assert result["landed"] and result["notification"] == "bound"
+                    assert "已安装但未启用" in result["detail"] and result["disabled_reason"]
+                    return result["update_id"]
                 assert value["exit_code"] == 0 and result["result"] == "in-progress"
                 assert result["notification"] == ("unbound" if case == "tamper" else "bound")
                 if case != "timeout":
@@ -283,3 +289,84 @@ async def test_update_receipts(tmp_path, monkeypatch, case):
     sent = ws / "sent.jsonl"
     rows = [json.loads(line) for line in sent.read_text().splitlines()] if sent.exists() else []
     assert rows == [[identity + ":result-" + event, "original", "session-a"] for event in expected]
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not hasattr(PluginUpdates, "change_batches"), reason="需要宿主包决定和增量通知")
+async def test_disabled_package_reports_only_the_host_decision_and_replays_no_success(tmp_path, monkeypatch):
+    prepare(tmp_path, monkeypatch, "disabled")
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "switch", "--orphan", "index"], cwd=repo, check=True)
+    (repo / "index.json").write_text(json.dumps({
+        "schema_version": 1,
+        "groups": {"lab": {"title": "Lab", "description": "", "required": False, "members": ["skills"]}},
+        "packages": {"skills": {"group": "lab", "desc": "", "requires": [],
+                                "needs": ["command:private-absent-command"], "images": [], "size_bytes": 1}},
+    }))
+    _commit(repo)
+    subprocess.run(["git", "switch", "release/skills"], cwd=repo, check=True)
+    async with runtime(tmp_path) as host:
+        identity = await invoke(host, tmp_path, "disabled")
+        await host.wait_idle()
+        await receive(host, identity, "superseded")
+        status = host.read_update(identity)
+        assert status.state == "superseded" and status.landed and status.disabled_reason
+        assert host.generation(TARGET) is None
+        ctx = host.generation("plugin_update").fiber.context
+        async with ctx.runtime_scope():
+            reader = ctx.require(MESSAGE_CATALOG).reader("session-a")
+            text = reader.get(identity + ":result-superseded").body.parts[0].value
+            assert isinstance(text, str)
+            assert "已安装但未启用" in text and "前置条件" in text
+            assert "private-absent-command" not in text and "已激活" not in text
+            assert reader.get(identity + ":result-active") is None
+    async with runtime(tmp_path) as boot:
+        assert boot.read_update(identity).disabled_reason == status.disabled_reason
+        assert boot.generation(TARGET) is None
+        await boot.reconcile_changed()
+    rows = (tmp_path / "ws/sent.jsonl").read_text().splitlines()
+    assert [json.loads(row) for row in rows] == [[identity + ":result-superseded", "original", "session-a"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not hasattr(PluginUpdates, "change_batches"), reason="需要增量回执接口")
+async def test_boot_pages_orphan_origins_once_then_real_failure_and_recovery(tmp_path, monkeypatch):
+    prepare(tmp_path, monkeypatch, "failure")
+    async with runtime(tmp_path) as prior:
+        ctx = prior.generation("plugin_update").fiber.context
+        async with ctx.runtime_scope():
+            origins = ctx.require(OWNER_STATE).open_scoped(ctx, "native-updates")
+
+            def seed(tx):
+                for i in range(1000):
+                    tx.save(f"orphan{i:04d}", {"session_id": "session-a", "sink": None}, expected_version=None)
+
+            await origins.transact_async(seed)
+
+    loop = asyncio.get_running_loop()
+    loaded = asyncio.Event()
+    pages = []
+    read = manager.ReloadJournal.updates
+
+    def observed(journal, identities):
+        result = read(journal, identities)
+        if any(key.startswith("orphan") for key in identities):
+            pages.append((identities, threading.get_ident()))
+            if "orphan0000" in identities:
+                loop.call_soon_threadsafe(loaded.set)
+        return result
+
+    monkeypatch.setattr(manager.ReloadJournal, "updates", observed)
+    async with runtime(tmp_path) as host:
+        await asyncio.wait_for(loaded.wait(), 8)
+        async with host.live_root.context.require(MATERIALS_V4).bind():
+            identity = await invoke(host, tmp_path, "failure")
+        await receive(host, identity, "failed")
+        for _ in range(3):
+            await host.reconcile_changed(plugin_ids=frozenset())
+        (tmp_path / "ws/reject").unlink()
+        await host.retry_runtime_recovery(TARGET)
+        await receive(host, identity, "active")
+        assert host.read_update(identity).previous_error
+        assert all(len(keys) <= 64 and worker != threading.get_ident() for keys, worker in pages)
+        assert sorted(key for keys, _ in pages for key in keys) == [f"orphan{i:04d}" for i in range(1000)]
