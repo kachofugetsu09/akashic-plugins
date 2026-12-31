@@ -225,7 +225,14 @@ def _chat(chat: dict[str, Any], a: Read) -> dict[str, Any]:
     seen: set[str] = set()
     left = a.max_chars
     truncated = False
-    for item in reversed(chat.get("items", [])):
+    forward = bool(a.offset and not chat.get("reset"))
+    items = chat.get("items", [])
+    next_offset = chat["offset"]
+    consumed = a.offset
+    # Tail spends the budget newest first. For continuation, never advance
+    # over unread records just because they shared the same physical block.
+    ordered = sorted(items, key=lambda row: row.get("_end", 0)) if forward else reversed(items)
+    for item in ordered:
         role = item.get("role") or item.get("kind") or "notice"
         if role == "thinking":
             continue
@@ -238,7 +245,11 @@ def _chat(chat: dict[str, Any], a: Read) -> dict[str, Any]:
             seen.add(uid)
         if left <= 0 or len(rows) >= a.limit:
             truncated = True
+            if forward and consumed > a.offset:
+                next_offset = consumed
             break
+        consumed = item.get("_end", consumed)
+        truncated |= bool(item.get("_oversized"))
         truncated |= len(text) > left
         summary = _clip_chat_text(text, left, first=not rows)
         row: dict[str, Any] = {"role": role, "text": summary}
@@ -254,13 +265,15 @@ def _chat(chat: dict[str, Any], a: Read) -> dict[str, Any]:
                 output = strip_ansi(str(tool["result"])).strip()
                 budget = min(1200, left)
                 row["result"] = _clip_chat_text(output, budget, first=True)
-                row["result_truncated"] = len(output) > budget
+                row["result_truncated"] = len(output) > budget or bool(item.get("_oversized"))
                 truncated |= row["result_truncated"]
                 left -= len(row["result"])
         rows.append(row)
+    if chat.get("has_older") and len(rows) >= a.limit:
+        truncated = True
     return {
-        "items": rows[::-1],
-        "next_offset": chat["offset"],
+        "items": rows if forward else rows[::-1],
+        "next_offset": next_offset,
         "has_older": bool(chat.get("has_older") or truncated),
         "truncated": truncated,
     }
@@ -697,10 +710,22 @@ class HerdrTool:
             text = strip_ansi(screen["text"]).rstrip()
             result.update(text=text[-a.max_chars :], truncated=bool(screen.get("truncated") or len(text) > a.max_chars))
         else:
-            chat = await self.service.get_chat(
-                a.machine_id, a.pane_id, from_offset=a.offset, mode="since" if a.offset else "tail", limit=a.limit
-            )
-            result.update(_chat(chat, a))
+            offset = a.offset
+            cursor = ""
+            for _ in range(8):
+                chat = await self.service.get_chat(
+                    a.machine_id, a.pane_id, from_offset=offset, mode="since" if offset else "tail",
+                    limit=a.limit, tool_read=True, cursor=cursor,
+                )
+                page = _chat(chat, a)
+                if (not offset or page["items"] or chat.get("reset")
+                        or not offset < chat["offset"] < chat.get("size", 0)):
+                    break
+                offset = chat["offset"]
+                cursor = chat.get("cursor", "")
+            if not page["items"] and a.offset and page["next_offset"] > a.offset:
+                page["items"] = [{"role": "notice", "text": "此段没有可显示的消息"}]
+            result.update(page)
             result.update(_profile(chat["settings"]))
             if chat.get("approval"):
                 result["approval"] = _approval(chat["approval"])

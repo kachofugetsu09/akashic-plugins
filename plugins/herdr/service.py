@@ -38,7 +38,10 @@ from .adapters import (
     parse_transcript_chunk,
     search_transcript_snippet,
 )
-from .turn_pages import Record, display_blocks, fold_rows, parse_display, prepare_detail, preview_rows, prune_completed, records, turn_page
+from .turn_pages import (
+    Record, fold_rows, missing_calls, parse_display, prepare_detail, preview_rows, prune_completed, records,
+    seed_results, turn_page,
+)
 from .blocked import (
     agy_write_in_ready,
     build_answer_steps,
@@ -239,12 +242,6 @@ class HerdrService:
     async def file_mtime(self, machine: str, path: str) -> int | None:
         return await self._client_for(machine).file_mtime(path)
 
-    @staticmethod
-    def _chat_stamp(data: bytes) -> str:
-        """用最后一行的尾段检查历史是否已被重写，无需在监听记录里保存正文。"""
-        tail = data[-129:-1].rsplit(b"\n", 1)[-1]
-        return hashlib.sha256(tail).hexdigest()
-
     async def chat_cursor(self, pane: dict[str, Any]) -> ChatCursor | None:
         """冷窗格也找一次真实日志。没有可确认的游标时，保留通知但不猜测结果范围。"""
         try:
@@ -253,11 +250,9 @@ class HerdrService:
                 if not path:
                     return None
                 client = self._client_for(pane["machine_id"])
-                sample = await client.read_file_tail(path, max_bytes=16 * 1024)
-                if not sample["data"] and sample["size"]:
-                    sample = await client.read_file_tail(path, max_bytes=512 * 1024)
-                if sample["exists"] and (sample["data"] or not sample["size"]):
-                    return ChatCursor(hashlib.sha256(path.encode()).hexdigest(), sample["end_offset"], self._chat_stamp(sample["data"]))
+                sample = await client.chat_block(path, limit=0)
+                if sample["exists"] and (sample["end_offset"] or not sample["size"]):
+                    return ChatCursor(hashlib.sha256(path.encode()).hexdigest(), sample["end_offset"], "v2:" + sample["cursor"])
         except (OSError, HerdrError, TimeoutError):
             logger.debug("无法确定监听的对话范围", exc_info=True)
         return None
@@ -1819,6 +1814,7 @@ class HerdrService:
         limit: int = 60,
         watch: AgentWatch | None = None,
         compact: bool = False,
+        tool_read: bool = False,
         cursor: str = "",
         expand: int = 0,
         detail: tuple[int, int, str] | None = None,
@@ -1850,10 +1846,9 @@ class HerdrService:
         next_offset = max(0, from_offset)
         has_older = False
         file_size = 0
-        reset_stream = False
         next_cursor = ""
         q_key = f"{machine_id}/{pane_id}"
-        settings = {} if watch or mode == "preview" else self._pane_settings.setdefault(q_key, {})
+        settings = {} if watch or tool_read or mode == "preview" else self._pane_settings.setdefault(q_key, {})
 
         async def _parse_data(data_bytes: bytes, pending_map: dict[str, dict[str, Any]],
                               lines: list[Record] | None = None) -> list[dict[str, Any]]:
@@ -1881,7 +1876,7 @@ class HerdrService:
                     full_map_override = await asyncio.to_thread(load_agy_full_map, Path(transcript_path), set(trunc_steps))
             current = settings if before < 0 and not detail else None
             if lines is not None:
-                parsed = await asyncio.to_thread(parse_display, agent, lines, pending_map, current, full_map_override)
+                parsed = await asyncio.to_thread(parse_display, agent, lines, pending_map, current, full_map_override, compact)
             else:
                 parsed = await asyncio.to_thread(parse_transcript_chunk, agent, data_bytes, pending_map,
                                                  local_path_obj, current, full_map_override)
@@ -1889,7 +1884,7 @@ class HerdrService:
 
         cached_tail: dict[str, Any] | None = None
         if transcript_path:
-            key = f"{machine_id}/{pane_id}:{transcript_path}" + (":gui" if compact else "")
+            key = f"{machine_id}/{pane_id}:{transcript_path}" + (":gui" if compact else ":agent" if tool_read else "")
             use_tail = mode in ("tail", "preview") or before >= 0
             if compact and cursor and through and (detail or before >= 0):
                 sample = await client.chat_block(transcript_path, offset=through, limit=0)
@@ -1935,68 +1930,45 @@ class HerdrService:
                 next_cursor = cached_tail["cursor"]
                 items = cached_tail["items"]
                 self._chat_tails.move_to_end(key)
-            elif use_tail and not watch and mode != "preview":
-                sl = await turn_page(client, transcript_path, agent, before, limit, compact)
+            elif use_tail:
+                preview = mode == "preview" and not watch
+                floor = from_offset if watch else 0
+                try:
+                    align = bool(watch.first_prompt) if watch else not (preview or tool_read)
+                    sl = await turn_page(client, transcript_path, agent, before, limit, align=align, floor=floor)
+                except HerdrError as exc:
+                    if watch:
+                        raise HerdrError("result_unavailable", "委托对应的历史已缺失") from exc
+                    raise
                 start_offset = sl["start_offset"]
                 next_offset = sl["end_offset"]
-                if compact and before >= 0 and before != next_offset:
-                    raise HerdrError("conflict", "会话游标已失效")
                 file_size = sl["size"]
                 next_cursor = sl.get("cursor", "")
                 has_older = sl["has_older"]
+                if watch and (not sl["exists"] or next_offset < floor or (
+                    watch.chat_stamp != "v2:" + next_cursor and watch.chat_stamp != sl.get("stamp")
+                )):
+                    raise HerdrError("result_unavailable", "委托记录已变化，请检查现场")
                 temp_pending: dict[str, dict[str, Any]] = {}
-                by_id: dict[str, dict[str, Any]] = {}
-                async for lines in display_blocks(client, transcript_path, sl):
-                    data = b"".join(line for _, _, line in lines) if not compact or agent == "agy" else b""
-                    for row in await _parse_data(data, temp_pending, lines if compact else None):
-                        by_id[row["id"]] = row
-                    if compact:
-                        prune_completed(temp_pending)
-                items = list(by_id.values())
-                if before < 0:
-                    if compact:
-                        temp_pending["__cursor__"] = {"value": next_cursor}
-                    self._pending_tools[key] = temp_pending
-                    if "__agy_last_step__" in temp_pending:
-                        temp_pending["__agy_last_step__"]["offset"] = next_offset
-            elif use_tail:
-                # 工具预览与已封存的 watch 必须保留原始字节、摘要和范围校验。
-                target_before = before if before >= 0 else -1
-                win = max(256 * 1024, min(2 * 1024 * 1024, limit * 12 * 1024))
-                chosen_sl: dict[str, Any] = {}
-                chosen_items: list[dict[str, Any]] = []
-                for _ in range(4):
-                    temp_pending = {}
-                    sl = await client.read_file_tail(transcript_path, before_offset=target_before, max_bytes=win)
-                    if watch:
-                        if not sl["exists"] or sl["end_offset"] != before:
-                            raise HerdrError("result_unavailable", "委托对应的历史已缺失")
-                        if sl["start_offset"] <= from_offset:
-                            sl["data"] = sl["data"][from_offset - sl["start_offset"]:]
-                            sl["start_offset"] = from_offset
-                            sl["has_older"] = False
-                    chosen_sl = sl
-                    chosen_items = await _parse_data(sl.get("data") or b"", temp_pending)
-                    if mode == "preview" or len(chosen_items) >= limit or not sl.get("has_older") or win >= 8 * 1024 * 1024:
-                        break
-                    win = min(8 * 1024 * 1024, win * 4)
-                file_size = int(chosen_sl.get("size") or 0)
-                start_offset = int(chosen_sl.get("start_offset") or 0)
-                next_offset = int(chosen_sl.get("end_offset") or 0)
-                has_older = bool(chosen_sl.get("has_older"))
-                items = chosen_items
-                if mode == "preview":
-                    # 工具输出可能盖住本轮问题。只补用户输入，不改实时工具、会话设置或排队操作。
+                seed_results(temp_pending, sl["unresolved"])
+                lines = sl["records"]
+                data = b"".join(line for _, _, line in lines) if agent == "agy" else b""
+                items = await _parse_data(data, temp_pending, lines)
+                if preview or tool_read or watch:
+                    # A late result belongs at the call in the GUI, but is
+                    # recent evidence when the agent asks for the last N items.
+                    items.sort(key=lambda row: row.get("_end", 0))
+                if preview:
                     if has_older and agent in ("codex", "agy", "claude") and not any(i["kind"] == "user" for i in items):
-                        raw = await client.task_inputs(transcript_path, agent, next_offset)
+                        raw = await client.task_inputs(transcript_path, agent, start_offset)
                         inputs = parse_transcript_chunk(agent, raw, {}, full_map_override={})
                         task = next((i for i in reversed(inputs) if i["kind"] == "user"), None)
                         if task:
                             items.insert(0, task)
                     return {"items": items, "settings": settings}
                 if watch:
-                    if before > from_offset and self._chat_stamp(chosen_sl["data"]) != watch.chat_stamp:
-                        raise HerdrError("result_unavailable", "委托记录已变化或超出读取范围，请检查现场")
+                    if not items and has_older:
+                        raise HerdrError("result_unavailable", "封存范围内未找到可显示内容")
                     if watch.first_prompt:
                         # Codex 可能到第一条消息才创建日志。找不到原指令时不能回传其他轮次。
                         for i in range(len(items) - 1, -1, -1):
@@ -2012,44 +1984,51 @@ class HerdrService:
                         else:
                             raise HerdrError("result_unavailable", "无法定位本轮首条指令，请检查现场")
                     return {"items": items, "offset": next_offset, "has_older": has_older}
+                if before < 0:
+                    prune_completed(temp_pending)
+                    temp_pending["__cursor__"] = {"value": next_cursor}
+                    self._pending_tools[key] = temp_pending
+                    if "__agy_last_step__" in temp_pending:
+                        temp_pending["__agy_last_step__"]["offset"] = next_offset
             else:
-                if from_offset <= 0:
-                    self._pending_tools[key] = {}
-                pending = self._pending_tools.setdefault(key, {})
-                if compact:
-                    sl = await client.chat_block(transcript_path, offset=from_offset)
-                    next_cursor = sl.get("cursor", "")
-                    if from_offset > sl["size"] or (cursor and cursor != sl.get("previous")):
-                        settings.clear()
-                        fresh = await self.get_chat(machine_id, pane_id, mode="tail", limit=limit, compact=True)
-                        fresh["reset"] = True
-                        return fresh
-                else:
-                    sl = await client.read_file_slice(transcript_path, offset=from_offset, limit=1024 * 1024)
-                file_size = int(sl.get("size") or 0)
-                if from_offset > file_size:
-                    self._pending_tools[key] = {}
-                    pending = self._pending_tools[key]
-                    sl = await client.read_file_slice(transcript_path, offset=0, limit=1024 * 1024)
-                    file_size = int(sl.get("size") or 0)
-                    reset_stream = True
-                start_offset = 0 if reset_stream else max(0, from_offset)
-                next_offset = int(sl.get("offset") or 0)
-                has_older = False
-                if compact and sl["data"]:
-                    # A FIFO has one owner. Concurrent followers reconstruct from
-                    # their own cursor instead of racing the same mutable parser.
-                    pending = self._pending_tools.pop(key, {})
-                if compact and from_offset and sl["data"] and pending.get("__cursor__", {}).get("value") != sl.get("previous"):
-                    # On reconnect or after another reader advanced, reconstruct the exact
-                    # prefix for this cursor. In particular Agy's FIFO is destructive.
-                    prior = await turn_page(client, transcript_path, agent, from_offset, 1, True)
-                    pending = {}
-                    async for lines in display_blocks(client, transcript_path, prior):
+                sl = await client.chat_block(transcript_path, offset=from_offset)
+                next_cursor = sl.get("cursor", "")
+                if sl.get("misaligned") or from_offset > sl["size"] or (cursor and cursor != sl.get("previous")):
+                    settings.clear()
+                    fresh = await self.get_chat(machine_id, pane_id, mode="tail", limit=limit,
+                                                compact=compact, tool_read=tool_read)
+                    fresh["reset"] = True
+                    return fresh
+                file_size = sl["size"]
+                next_offset = sl["offset"]
+                # A FIFO has one owner. A concurrent reader recovers at its
+                # own cursor. Defer recovery until a record needs a prior call.
+                pending = self._pending_tools.get(key, {})
+                delta = records(sl)
+                if delta:
+                    pending = self._pending_tools.pop(key, {}) if from_offset else {}
+                    cold = from_offset and pending.get("__cursor__", {}).get("value") != sl.get("previous")
+                    if cold:
+                        pending = {}
+                    missing = await asyncio.to_thread(missing_calls, agent, delta, pending)
+                    # Agy has a FIFO instead of explicit ids. CommandExecution
+                    # can also refer to an earlier Bash process by command.
+                    context = cold and (agent == "agy" or b'"CommandExecution"' in sl["data"]
+                                        or b"<task-notification>" in sl["data"] or b'"wait"' in sl["data"])
+                    if from_offset and (missing or context):
+                        prior = await turn_page(client, transcript_path, agent, from_offset, 1,
+                                                align=bool(context) and agent != "codex", wanted=missing)
+                        if prior.get("cursor") != sl.get("previous"):
+                            raise HerdrError("conflict", "会话记录已变化")
+                        restored: dict[str, dict[str, Any]] = {}
+                        lines = prior["records"]
                         data = b"".join(line for _, _, line in lines) if agent == "agy" else b""
-                        await _parse_data(data, pending, lines)
-                items = await _parse_data(sl.get("data") or b"", pending, records(sl) if compact else None)
-                if compact and (sl["data"] or not from_offset):
+                        await _parse_data(data, restored, lines)
+                        pending = {**restored, **pending}
+                    if missing:
+                        seed_results(pending, await asyncio.to_thread(missing_calls, agent, delta, pending))
+                items = await _parse_data(sl["data"], pending, delta)
+                if sl["data"] or not from_offset:
                     prune_completed(pending)
                     pending["__cursor__"] = {"value": next_cursor}
                     self._pending_tools[key] = pending
@@ -2057,7 +2036,7 @@ class HerdrService:
                     if stream.pop("rewound", False) and stream.get("offset") == from_offset:
                         # 旧分支可能比新分支长。整页替换让下游移除已经撤回的回答。
                         settings.clear()
-                        fresh = await self.get_chat(machine_id, pane_id, mode="tail", limit=limit, compact=compact)
+                        fresh = await self.get_chat(machine_id, pane_id, mode="tail", limit=limit, compact=compact, tool_read=tool_read)
                         fresh["reset"] = True
                         return fresh
                     stream["offset"] = next_offset
@@ -2065,6 +2044,10 @@ class HerdrService:
         if mode == "preview":
             return {"items": [], "settings": {}}
 
+        if not items and has_older:
+            items = [{"kind": "notice", "id": f"gap:{start_offset}", "text": "此段没有可显示的消息"}]
+        if not compact and not tool_read:
+            items = [{k: v for k, v in item.items() if not k.startswith("_")} for item in items]
         if compact and transcript_path and not cached_tail:
             items = preview_rows(items)
             if mode == "tail":
@@ -2127,7 +2110,7 @@ class HerdrService:
             "end_offset": next_offset,
             "has_older": has_older,
             "size": file_size,
-            "reset": reset_stream,
+            "reset": False,
             "items": items,
             "approval": approval,
             "settings": dict(settings),

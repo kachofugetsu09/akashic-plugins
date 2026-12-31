@@ -53,3 +53,71 @@ async def test_transcript_pages_preserve_a_large_record_across_writes(tmp_path: 
     finally:
         if isinstance(client, RemoteHerdrClient):
             await client.close()
+
+
+def test_chunked_snapshot_and_no_rescan_of_incomplete_record(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import hashlib
+    import json
+    from typing import BinaryIO
+
+    from plugins.herdr import transcript_io as reader
+
+    path = tmp_path / "rollout.jsonl"
+    prefix = b'{"type":"compacted","payload":{"replacement_history":"'
+    with path.open("wb") as out:
+        out.write(b"{}\r\n" + prefix)
+        for _ in range(20):
+            out.write(b"x" * 1048576)
+        out.write(b'"}}')
+    sizes: list[int] = []
+    read = reader._read_at
+
+    def measured(stream: BinaryIO, start: int, end: int) -> bytes:
+        sizes.append(end - start)
+        return read(stream, start, end)
+
+    monkeypatch.setattr(reader, "_read_at", measured)
+    tail = reader.read_chat_block(str(path))
+    assert tail["end_offset"] == 4 and tail["data"] == b"{}\r\n"
+    assert max(sizes) <= 256 * 1024
+    sizes.clear()
+    assert reader.read_chat_block(str(path), offset=4)["offset"] == 4
+    assert sum(sizes) < 1024
+    with path.open("ab") as out:
+        out.write(b"\n")
+    for kwargs in ({"offset": 4}, {"before": -1}):
+        sizes.clear()
+        block = reader.read_chat_block(str(path), **kwargs)
+        assert max(sizes) <= 256 * 1024 and len(block["data"]) < 160
+        assert json.loads(block["data"])["payload"]["id"] == "compact:4"
+        assert block["previous"] == tail["cursor"]
+        assert block["stamp"] == hashlib.sha256(b"x" * 125 + b'"}}').hexdigest()
+
+
+def test_multiblock_records_are_reversible(tmp_path: Path) -> None:
+    from plugins.herdr.transcript_io import read_chat_block
+    from plugins.herdr.turn_pages import records
+
+    path = tmp_path / "rows.jsonl"
+    expected = []
+    with path.open("wb") as out:
+        for size in [0, 1, 15, 131071, 262143, 262144, 262145, 400000, 999, 0]:
+            start = out.tell()
+            line = b"x" * size + b"\n"
+            out.write(line)
+            expected.append((start, out.tell(), line))
+    before = path.stat().st_size
+    backward = []
+    while before:
+        page = read_chat_block(str(path), before=before)
+        assert page["start_offset"] < before == page["end_offset"]
+        before = page["start_offset"]
+        backward[:0] = records(page)
+    offset = 0
+    forward = []
+    while offset < path.stat().st_size:
+        page = read_chat_block(str(path), offset=offset)
+        assert page["offset"] > offset
+        offset = page["offset"]
+        forward.extend(records(page))
+    assert backward == expected == forward

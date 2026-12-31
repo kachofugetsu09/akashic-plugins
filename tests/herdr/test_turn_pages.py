@@ -248,3 +248,150 @@ async def test_followup_input_while_call_in_flight(tmp_path: Path) -> None:
         assert page["items"][1]["tool"]["result"] == "end1"
     finally:
         await svc.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bridge", [False, True])
+async def test_snapshot_at_both_edges_and_unfinished_tail(tmp_path: Path, bridge: bool) -> None:
+    from plugins.herdr.remote_bridge import RemoteHerdrClient
+
+    path = tmp_path / "rollout.jsonl"
+    head = msg(1) + call(1)
+    ts = "2026-01-01T12:34:56Z"
+    prefix = f'{{"timestamp":"{ts}","ordinal":17,"type":"compacted","payload":{{"message":"'.encode()
+    with path.open("wb") as out:
+        out.write(head + prefix)
+        for _ in range(18):
+            out.write(b"x" * 1048576)
+        out.write(b'"}}')
+    svc = service(tmp_path, path)
+    if bridge:
+        cfg = svc.registry.get("local")
+        assert cfg
+        svc._clients["local"] = RemoteHerdrClient(cfg, local_on_host=True, mcp_socket_path=str(tmp_path / "test.sock"))
+
+    async def read(**kwargs: Any) -> dict[str, Any]:
+        return await svc.get_chat("local", "p", compact=True, **kwargs)
+
+    try:
+        page = await read(mode="tail")
+        assert page["offset"] == len(head)
+        assert not page["items"][-1]["tool"]["done"]
+        opts = {"from_offset": page["offset"], "cursor": page["cursor"]}
+        assert (await read(**opts))["offset"] == len(head)
+        with path.open("ab") as out:
+            out.write(b"\n")
+            edge = out.tell()
+            out.write(result(1, 12000) + msg(2, "assistant"))
+        block = await svc._client_for("local").chat_block(str(path), before=edge)
+        assert block["start_offset"] == len(head) and len(block["data"]) < 180
+        assert block["lengths"] == {"0": edge - len(head)}
+        delta = await read(**opts)
+        assert delta["offset"] == edge and block["cursor"] == delta["cursor"]
+        assert delta["items"] == [{"id": f"compact:{len(head)}", "kind": "notice", "time": ts, "text": "上下文已压缩"}]
+        svc._pending_tools.clear()
+        update = await read(from_offset=edge, cursor=delta["cursor"])
+        assert [row["id"] for row in update["items"]] == ["t1", "m2"]
+        assert update["items"][0]["detail"] == [len(msg(1)), edge]
+        page = await read(mode="tail")
+        assert [i["kind"] for i in page["items"]] == ["user", "tool", "notice", "assistant"]
+        assert page["items"][1]["tool"]["done"]
+        replacement = tmp_path / "replacement"
+        replacement.write_bytes(msg(7) + b"\n" * page["offset"])
+        replacement.replace(path)
+        assert (await read(from_offset=page["offset"], cursor=page["cursor"]))["reset"]
+    finally:
+        await svc.close()
+
+
+@pytest.mark.asyncio
+async def test_long_turn_bounded_prepend_and_evicted_fold(tmp_path: Path) -> None:
+    path = tmp_path / "rollout.jsonl"
+    with path.open("wb") as out:
+        out.write(msg(0) + msg(1))
+        for i in range(1200):
+            out.write(call(i) + result(i))
+            if i == 1030:
+                out.write(msg(2, "assistant"))
+        out.write(call(1200))
+    svc = service(tmp_path, path)
+
+    async def read(**kwargs: Any) -> dict[str, Any]:
+        return await svc.get_chat("local", "p", compact=True, mode="tail", **kwargs)
+
+    try:
+        pages = []
+        page = await read()
+        assert page["start_offset"] > len(msg(0) + msg(1))
+        assert "m2" in {i["id"] for i in page["items"]}
+        assert not page["items"][-1]["tool"]["done"]
+        tail = page
+        with path.open("ab") as out:
+            out.write(result(1200))
+        while True:
+            items = list(page["items"])
+            while step := next((i for i in items if i.get("steps")), None):
+                svc._folded_pages.clear()
+                end, limit, skip, cursor = step["steps"]
+                part = await read(before=end, limit=limit, expand=skip, cursor=cursor)
+                index = items.index(step)
+                items[index:index + 1] = part["items"]
+            assert len(items) <= 800
+            pages[:0] = [r["id"] for r in items]
+            if not page["has_older"]:
+                break
+            before = page["start_offset"]
+            page = await read(before=before, limit=120, cursor=tail["cursor"], through=tail["offset"])
+            assert page["end_offset"] == before > page["start_offset"]
+        assert pages == ["m0", "m1", *(f"t{i}" for i in range(1031)), "m2", *(f"t{i}" for i in range(1031, 1201))]
+        delta = await svc.get_chat("local", "p", compact=True, from_offset=tail["offset"], cursor=tail["cursor"])
+        assert delta["items"][0]["tool"]["done"]
+    finally:
+        await svc.close()
+
+
+@pytest.mark.asyncio
+async def test_hard_cut_with_filtered_history_and_missing_call(tmp_path: Path) -> None:
+    path = tmp_path / "rollout.jsonl"
+    prefix = msg(1) + call(1)
+    path.write_bytes(prefix + b'{"ignored":true}\n' * 22000 + result(1) + msg(2, "assistant"))
+    svc = service(tmp_path, path)
+    try:
+        page = await svc.get_chat("local", "p", compact=True, mode="tail")
+        orphan, reply = page["items"]
+        assert orphan["orphan"] and orphan["tool"]["id"] == "c1" and orphan["tool"]["done"]
+        assert reply["id"] == "m2"
+        assert page["start_offset"] > len(prefix)
+        before = page["start_offset"]
+        middle = await svc.get_chat("local", "p", compact=True, mode="tail", before=before)
+        assert middle["items"][0]["kind"] == "notice" and 0 < middle["start_offset"] < before
+        oldest = await svc.get_chat("local", "p", compact=True, mode="tail", before=middle["start_offset"])
+        assert oldest["items"][1]["tool"]["id"] == "c1"
+        assert oldest["items"][1]["call_offset"] == len(msg(1))
+        assert not oldest["has_older"]
+    finally:
+        await svc.close()
+
+
+@pytest.mark.asyncio
+async def test_large_non_snapshot_preserves_user_status_and_following_text(tmp_path: Path) -> None:
+    path = tmp_path / "rollout.jsonl"
+    with path.open("wb") as out:
+        out.write(b'{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"start')
+        for _ in range(17):
+            out.write(b"x" * 1048576)
+        out.write(b'"}],"id":"human"}}\n' + call(3))
+        out.write(b'{"type":"response_item","payload":{"type":"function_call_output","output":"failed')
+        for _ in range(17):
+            out.write(b"y" * 1048576)
+        out.write(b'","call_id":"c3","is_error":true}}\n' + msg(4, "assistant"))
+    svc = service(tmp_path, path)
+    try:
+        page = await svc.get_chat("local", "p", compact=True, mode="tail")
+        assert page["offset"] == path.stat().st_size and len(json.dumps(page["items"])) < 10000
+        rows = {row["id"]: row for row in page["items"]}
+        assert rows["human"]["text"].startswith("start") and "截断" in rows["human"]["text"]
+        assert rows["t3"]["tool"]["done"] and rows["t3"]["tool"]["is_error"] and "detail" not in rows["t3"]
+        assert "m4" in rows and any("16 MiB" in row.get("text", "") for row in rows.values())
+    finally:
+        await svc.close()

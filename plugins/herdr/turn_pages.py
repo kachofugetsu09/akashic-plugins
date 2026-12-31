@@ -4,11 +4,11 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-from collections.abc import AsyncIterator
 from typing import Any
 
-from .adapters import _agy_record, parse_transcript_chunk
+from .adapters import _agy_record, _running_cell, parse_transcript_chunk
 from .protocol import HerdrError
+from .transcript_io import _MAX_RECORD
 
 Row = dict[str, Any]
 Record = tuple[int, int, bytes]
@@ -16,7 +16,7 @@ Record = tuple[int, int, bytes]
 
 def records(block: Row) -> list[Record]:
     position = block.get("start_offset", block.get("offset", 0))
-    lines = block["data"].splitlines(keepends=True)
+    lines = [line + b"\n" for line in block["data"].split(b"\n")[:-1]]
     lengths = block.get("lengths", {})
     if "start_offset" not in block:
         position -= sum(lengths.get(str(i), len(line)) for i, line in enumerate(lines))
@@ -53,8 +53,17 @@ def _track_results(agent: str, line: bytes, unresolved: set[str]) -> None:
         if not isinstance(key, str) or not key:
             return
         if payload.get("type") in ("function_call_output", "custom_tool_call_output"):
+            if running := _running_cell(payload.get("output")):
+                unresolved.discard("__running__:" + running)
             unresolved.add(key)
         elif payload.get("type") in ("function_call", "custom_tool_call", "local_shell_call"):
+            if payload.get("name") == "wait" and key in unresolved:
+                try:
+                    args = json.loads(payload.get("arguments") or "{}")
+                    if isinstance(args, dict) and args.get("cell_id"):
+                        unresolved.add("__running__:" + str(args["cell_id"]))
+                except (TypeError, ValueError):
+                    pass
             unresolved.discard(key)
     else:
         message = record.get("message")
@@ -70,106 +79,119 @@ def _track_results(agent: str, line: bytes, unresolved: set[str]) -> None:
                 unresolved.discard(str(part.get("id")))
 
 
-def _select(agent: str, block: Row, remaining: int, minimum: int | None,
-            unresolved: set[str]) -> tuple[list[Record], int, int | None, bool]:
-    lines = records(block)
-    for index in range(len(lines) - 1, -1, -1):
-        line = lines[index][2]
-        if agent == "agy":
-            record = _agy_record(line)
-            if not record:
-                continue
-            step = record["step_index"]
-            if minimum is not None and step >= minimum:
-                lines[index] = (lines[index][0], lines[index][1], b"")
-                continue
-            minimum = step
-        _track_results(agent, line, unresolved)
-        # Count displayed calls, not their output records. The adapter also filters system
-        # injections, task notifications and Claude user envelopes containing only results.
-        if agent == "codex" and ((remaining <= 0 and b'"user"' not in line)
-                                 or (b'"function_call_output"' in line and b'"message"' not in line)):
-            continue
-        rows = parse_transcript_chunk(agent, line, {}, full_map_override={})
-        remaining -= len(rows)
-        if remaining <= 0 and not unresolved and any(row["kind"] == "user" for row in rows):
-            return lines[index:], remaining, minimum, True
-    return lines, remaining, minimum, False
+class _Window:
+    """One backwards walk. Bytes on disk, projected bytes and visible rows
+    have different costs. An orphan result may defer a cut, never cancel it.
+    """
+
+    def __init__(self, agent: str, limit: int, align: bool, floor: int) -> None:
+        self.agent = agent
+        self.remaining = limit
+        self.align = align
+        self.floor = floor
+        self.minimum: int | None = None
+        self.unresolved: set[str] = set()
+        self.lines: list[Record] = []
+        self.retained = 0
+        self.visible = 0
+        self.safe = 0
+        # Derive the budget from the requested limit, so a fold can be
+        # reconstructed at its original end even after eviction and appends.
+        self.scale = 2 if limit >= 100 else 1
+
+    def add(self, block: Row) -> bool:
+        for start, end, line in reversed(records(block)):
+            if start < self.floor:
+                raise HerdrError("result_unavailable", "起始游标不在记录边界")
+            if self.agent == "agy" and (step := _agy_record(line)):
+                if self.minimum is not None and step["step_index"] >= self.minimum:
+                    line = b""
+                else:
+                    self.minimum = step["step_index"]
+            self.lines.append((start, end, line))
+            self.retained += len(line)
+            _track_results(self.agent, line, self.unresolved)
+            # Count only displayable events. Tool results update the original
+            # call and system injections are filtered by the adapter.
+            if self.agent == "codex" and b'"function_call_output"' in line[:512] and b'"message"' not in line:
+                rows = []
+            else:
+                rows = parse_transcript_chunk(self.agent, line, {}, full_map_override={})
+            self.visible += len(rows)
+            self.remaining -= sum(row["kind"] not in ("notice", "thinking") for row in rows)
+            if not self.unresolved and self.remaining <= 0:
+                self.safe = len(self.lines)
+            if start == self.floor:
+                return True
+            if self.remaining <= 0 and not self.unresolved and (
+                not self.align or any(row["kind"] == "user" for row in rows)
+            ):
+                return True
+            if self.visible >= 320 * self.scale and not self.unresolved:
+                return True
+            if (self.visible >= 400 * self.scale or len(self.lines) >= 8192 * self.scale
+                    or self.retained >= 4 * 1024 * 1024 * self.scale
+                    or self.lines[0][1] - start >= 128 * 1024 * 1024 * self.scale):
+                return True
+        return False
 
 
-async def turn_page(client: Any, path: str, agent: str, before: int, limit: int, compact: bool) -> Row:
-    """Walk disjoint blocks to the first real user input beyond the target."""
-    chunks: list[list[Record]] = []
-    retained = 0
-    start = 0
+async def turn_page(client: Any, path: str, agent: str, before: int, limit: int, *,
+                    align: bool = True, floor: int = 0, wanted: set[str] | None = None) -> Row:
+    """Select a contiguous suffix without replaying it or reading past a seal."""
+    selection = _Window(agent, limit, align, floor)
+    selection.unresolved.update(wanted or ())
     head: Row = {}
     previous = None
-    # Agy may supersede old steps across a block boundary. Remember only
-    # the byte offsets of superseded steps if a second pass is needed.
-    discarded: set[int] = set()
-    minimum = None
-    # Keep the usual tail cheap. Amortise bridge round trips inside large turns.
-    unresolved: set[str] = set()
-    window = 256 * 1024
-    while True:
-        if compact:
-            block = await client.chat_block(path, before=before, limit=window)
-            window = min(window * 2, 2 * 1024 * 1024)
-        else:
-            block = await client.read_file_tail(path, before_offset=before, max_bytes=256 * 1024)
+    window = 0 if before == floor else 256 * 1024
+    for _ in range(64 * selection.scale):
+        block = await client.chat_block(path, before=before, limit=window)
         if not head:
             head = {k: v for k, v in block.items() if k not in ("data", "lengths")}
-        elif not compact and block["start_offset"] == before and block["end_offset"] > before:
-            # Some older bridges repeat their last page at EOF. Only accept
-            # a complete prefix, never silently keep an orphaned process.
-            if chunks and chunks[-1] and any(row["kind"] == "user" for row in
-                    parse_transcript_chunk(agent, chunks[-1][0][2], {}, full_map_override={})):
+            if before >= 0 and block["end_offset"] != before:
+                raise HerdrError("conflict", "会话游标已失效")
+            if block["end_offset"] <= floor:
                 break
-            raise HerdrError("conflict", "历史游标没有前进")
-        elif block["end_offset"] != before or (compact and block.get("cursor") != previous):
+        elif block["end_offset"] != before or block.get("cursor") != previous:
             raise HerdrError("conflict", "会话记录已变化，请重新读取")
-        lines, limit, minimum, aligned = await asyncio.to_thread(_select, agent, block, limit, minimum, unresolved)
-        previous = block.get("previous")
-        if agent == "agy":
-            discarded.update(begin for begin, _, line in lines if not line)
-        retained += len(block["data"])
-        if retained > 2 * 1024 * 1024:
-            # No ever-growing raw buffer for a huge turn. Re-read this range forward
-            # in bounded blocks after locating the boundary.
-            chunks.clear()
-        else:
-            chunks.append(lines)
-        start = lines[0][0] if lines else block["start_offset"]
-        if aligned or not start or not block["has_older"] or before == start:
+        if block["start_offset"] >= block["end_offset"]:
+            raise HerdrError("conflict", "历史游标没有前进")
+        if await asyncio.to_thread(selection.add, block):
             break
-        before = start
-    return {**head, "start_offset": start, "has_older": start > 0,
-            "discarded": discarded, "compact": compact,
-            "records": [record for chunk in reversed(chunks) for record in chunk]}
+        before = block["start_offset"]
+        previous = block.get("previous")
+        window = min(window * 2, 2 * 1024 * 1024)
+    # Prefer a complete group if at least half of the scanned records fit.
+    # Otherwise deliver the orphan explicitly and keep the byte range contiguous.
+    if selection.unresolved and selection.safe * 2 >= len(selection.lines) and selection.safe:
+        del selection.lines[selection.safe:]
+        selection.unresolved.clear()
+    selection.lines.reverse()
+    start = selection.lines[0][0] if selection.lines else head["end_offset"]
+    return {**head, "start_offset": start, "has_older": start > floor, "records": selection.lines, "unresolved": selection.unresolved}
 
 
-async def display_blocks(client: Any, path: str, page: Row) -> AsyncIterator[list[Record]]:
-    if page["records"]:
-        yield page["records"]
-        return
-    offset = page["start_offset"]
-    end = page["end_offset"]
-    while offset < end:
-        limit = min(1024 * 1024, end - offset)
-        if page["compact"]:
-            block = await client.chat_block(path, offset=offset, limit=limit)
-        else:
-            block = await client.read_file_slice(path, offset=offset, limit=limit)
-        if not offset < block["offset"] <= end:
-            raise HerdrError("conflict", "会话记录已变化")
-        offset = block["offset"]
-        if page["compact"] and block["offset"] == end and block.get("cursor") != page.get("cursor"):
-            raise HerdrError("conflict", "会话记录已变化")
-        yield [r for r in records(block) if r[0] not in page["discarded"]]
+def missing_calls(agent: str, lines: list[Record], pending: Row) -> set[str]:
+    """Recover just the calls needed by this delta, including after a cold poll."""
+    missing: set[str] = set()
+    for _, _, line in reversed(lines):
+        _track_results(agent, line, missing)
+    return {key for key in missing if key not in pending and "__cell__:" + key not in pending
+            and "__wait__:" + key not in pending}
+
+
+def seed_results(pending: Row, missing: set[str]) -> None:
+    # The hard boundary can fall inside one very long parallel operation.
+    # Keep its terminal event visible and bind it by tool id on prepend.
+    for key in missing:
+        if key.startswith("__running__:"):
+            continue
+        pending[key] = {"id": "result:" + key, "kind": "tool", "orphan": True,
+                        "tool": {"id": key, "name": "tool", "summary": "更早调用的结果", "input": {}, "done": False}}
 
 
 def parse_display(agent: str, lines: list[Record], pending: Row, settings: Row | None,
-                  full_map: dict[int, Row] | None) -> list[Row]:
+                  full_map: dict[int, Row] | None, compact: bool) -> list[Row]:
     """Keep call order while later records update the very same item."""
     rows: dict[str, Row] = {}
     if not lines:
@@ -177,14 +199,30 @@ def parse_display(agent: str, lines: list[Record], pending: Row, settings: Row |
     for start, end, line in lines:
         if not line:
             continue
-        for row in parse_transcript_chunk(agent, line, pending, settings=settings, full_map_override=full_map):
+        parsed = parse_transcript_chunk(agent, line, pending, settings=settings, full_map_override=full_map)
+        oversized = end - start > _MAX_RECORD and not line.startswith(b'{"type":"compacted",')
+        if oversized and not parsed:
+            notice: Row = {"kind": "notice", "id": f"oversize:{start}", "_end": end, "_oversized": True,
+                           "text": "单条记录超过 16 MiB，内容可能不完整，请查看源日志"}
+            rows[notice["id"]] = notice
+        for row in parsed:
+            if oversized:
+                row["_oversized"] = True
+                label = "（单条记录超过 16 MiB，内容已截断）"
+                if tool := row.get("tool"):
+                    tool["summary"] = (tool.get("summary") or tool["name"]) + label
+                elif label not in row.get("text", ""):
+                    row["text"] = row.get("text", "") + label
+            if not compact:
+                row["_end"] = end
             if row.get("tool"):
                 row.setdefault("_call", start)
                 row["_last"] = start
                 tool = row["tool"]
                 row.pop("_short", None)
                 value = tool.get("result") or ""
-                if tool.get("done") and (len(line) < end - start or len(value) > 512) and not tool.get("visual"):
+                if (compact and not row.get("_oversized") and tool.get("done")
+                        and len(value) > 512 and not tool.get("visual")):
                     row["_short"] = True
                     tool["result"] = value[:160] + "…"
             rows[row["id"]] = row
@@ -228,10 +266,14 @@ def preview_rows(rows: list[Row]) -> list[Row]:
     for row in rows:
         tool = row.get("tool")
         if not tool:
-            result.append(row)
+            result.append({k: v for k, v in row.items() if not k.startswith("_")})
             continue
         item = {k: v for k, v in row.items() if not k.startswith("_")}
-        if row.get("_short"):
+        if not tool.get("done") and not row.get("_oversized"):
+            item["call_offset"] = row.get("_call")
+        if row.get("orphan") and not row.get("_oversized"):
+            item["result_offset"] = row.get("_last")
+        elif row.get("_short"):
             item["detail"] = [row["_call"], row["_last"]]
         item["tool"] = dict(tool)
         if "input" in tool:
@@ -242,7 +284,11 @@ def preview_rows(rows: list[Row]) -> list[Row]:
 
 def fold_rows(rows: list[Row], end: int, limit: int, cursor: str, skip: int = 0) -> list[Row]:
     """Fold the middle of long processes. Preserve prompts, tails and running calls."""
+    last_reply = next((row for row in reversed(rows) if row["kind"] == "assistant"), None)
+
     def foldable(row: Row) -> bool:
+        if row is last_reply or row.get("orphan"):
+            return False
         tool = row.get("tool") or {}
         return row["kind"] in ("assistant", "thinking") or bool(tool.get("done") and not (tool.get("visual") or tool.get("diff") or tool.get("task_summary")))
 

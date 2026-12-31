@@ -32,6 +32,7 @@ class Fleet:
         self.svc.watches.bind(self.notices)
         self.ctx.borrow.side_effect = lambda key: nullcontext(self.notices if key == JOB_NOTICES else None)
         self.client = Mock(machine=self.svc.registry.get("local"), ensure_server=AsyncMock())
+        self.client.chat_block = LocalHerdrClient(self.client.machine).chat_block
         self.client.file_mtime = AsyncMock(return_value=None)
         self.svc._clients["local"] = self.client
         self.agent = {"pane_id": "p", "agent_status": "idle", "state_change_seq": 3, "name": "agent"}
@@ -102,7 +103,6 @@ async def test_roster_finds_task_behind_long_tool_output(fleet: Fleet, tmp_path:
     pane = fleet.client.snapshot.return_value["panes"][0]
     pane["agent_session"] = {"kind": "path", "value": str(log)}
     client = LocalHerdrClient(fleet.client.machine)
-    fleet.client.read_file_tail = client.read_file_tail
     fleet.client.task_inputs = client.task_inputs
     row = (await fleet.call("list", preview=True))["panes"][0]
     assert row["task"] == "定位回归" and row["latest"]["text"] == "正在验证"
@@ -409,7 +409,7 @@ async def test_working_send_preserves_watch_and_done_file(
     assert original["watching"] and not original["watch_reused"] and original["delivery"] == "queue"
     watch = fleet.svc.watches.records[original["watch_id"]]
     fleet.client.file_mtime.return_value = 20
-    send = {"pane_id": "p", "text": "correction", "when_busy": "steer"}
+    send: dict[str, Any] = {"pane_id": "p", "text": "correction", "when_busy": "steer"}
     conflict = await fleet.call("send", fail=True, done_file="/new", **send)
     assert "done_file" in conflict["error"] and sent == ["agent.send_keys"]
     receipt = await fleet.call("send", notify=notify, **send)
@@ -449,7 +449,7 @@ async def test_watch_replaced_while_sampling_cannot_be_cancelled_by_a_stale_send
 @pytest.mark.parametrize("mode", ["steer", "queue"])
 async def test_busy_mode_rejects_blocked_shell_and_unsupported_agent(fleet: Fleet, mode: str) -> None:
     await fleet.register()
-    send = {"pane_id": "p", "text": "do this", "when_busy": mode}
+    send: dict[str, Any] = {"pane_id": "p", "text": "do this", "when_busy": mode}
     fleet.agent["agent_status"] = "blocked"
     assert "herdr_answer" in (await fleet.call("send", fail=True, **send))["error"]
     fleet.agent["agent_status"] = "working"
@@ -721,7 +721,6 @@ async def test_first_receipt_only_lists_pending_peers_in_its_own_session(fleet: 
     log = tmp_path / "rollout.jsonl"
     log.touch()
     snap["panes"][0]["agent_session"] = {"kind": "path", "value": str(log)}
-    fleet.client.read_file_tail = LocalHerdrClient(fleet.client.machine).read_file_tail
     fleet.agent["agent_status"] = "working"
     first = await fleet.call("follow", pane_id="p", settle_seconds=0)
     second = await fleet.call("follow", pane_id="q")
@@ -757,7 +756,6 @@ async def test_watch_result_is_bounded_to_the_original_session_and_interval(
     log.write_text(row("previous"), encoding="utf-8")
     pane = fleet.client.snapshot.return_value["panes"][0]
     pane["agent_session"] = {"kind": "path", "value": str(log)}
-    fleet.client.read_file_tail = LocalHerdrClient(fleet.client.machine).read_file_tail
     fleet.client.call.return_value = {"read": {"text": "› \n─────────"}}
     receipt = await fleet.call("send", pane_id="p", text="go", settle_seconds=0)
     wid = receipt["watch_id"]
@@ -797,7 +795,6 @@ async def test_first_send_before_rollout_creation_requires_the_matching_user_mes
     await fleet.register()
     log = tmp_path / "new.jsonl"
     fleet.client.snapshot.return_value["panes"][0]["agent_session"] = {"kind": "path", "value": str(log)}
-    fleet.client.read_file_tail = LocalHerdrClient(fleet.client.machine).read_file_tail
     fleet.client.call.return_value = {"read": {"text": "› \n─────────"}}
     receipt = await fleet.call("send", pane_id="p", text="first request", settle_seconds=0)
     with log.open("w", encoding="utf-8") as f:
@@ -994,3 +991,89 @@ async def test_close_skips_busy_watching_and_bg_children_unless_forced(fleet: Fl
     res_forced = await fleet.call("close", machine_id="local", pane_ids=["p_bg"], force=True)
     assert res_forced["closed"] == ["p_bg"]
     fleet.client.call.assert_any_await("pane.close", {"pane_id": "p_bg"}, timeout=8.0)
+
+
+@pytest.mark.asyncio
+async def test_agent_tail_offset_preview_and_sealed_giant(fleet: Fleet, tmp_path: Path) -> None:
+    await fleet.register()
+    log = tmp_path / "rollout.jsonl"
+    pane = fleet.client.snapshot.return_value["panes"][0]
+    pane["agent_session"] = {"kind": "path", "value": str(log)}
+    fleet.client.task_inputs = LocalHerdrClient(fleet.client.machine).task_inputs
+    fleet.agent.update(agent_status="working")
+
+    def row(**payload: Any) -> bytes:
+        return json.dumps({"type": "response_item", "payload": payload}).encode() + b"\n"
+
+    def message(text: str, role: str = "assistant") -> bytes:
+        return row(type="message", role=role, content=[{"type": "output_text", "text": text}])
+
+    log.write_bytes(message("previous"))
+    args: dict[str, Any] = {"machine_id": "local", "pane_id": "p", "mode": "chat", "limit": 15, "max_chars": 16000}
+    watch = await fleet.call("follow", pane_id="p", settle_seconds=0)
+    with log.open("ab") as stream:
+        stream.write(message("task", "user") + row(type="function_call", name="read", arguments="{}", call_id="c"))
+    pending = await fleet.call("read", **args)
+    assert not pending["items"][-1]["done"]
+    with log.open("ab") as stream:
+        stream.write(b'{"type":"compacted","payload":{"message":"')
+        for _ in range(18):
+            stream.write(b"x" * 1048576)
+        stream.write(b'"}}\n')
+        edge = stream.tell()
+        stream.write(row(type="function_call_output", call_id="c", output="start" + "x" * 70000 + "end", is_error=True))
+        stream.write(message("done"))
+    fleet.agent.update(agent_status="done", state_change_seq=4)
+    await fleet.svc.refresh_machine("local")
+    sealed = log.stat().st_size
+    tail = await fleet.call("read", **args, include_tool_results=True)
+    assert tail["next_offset"] == sealed and tail["truncated"]
+    tool, = [r for r in tail["items"] if r["role"] == "tool"]
+    assert tool["done"] and tool["failed"] and tool["result_truncated"]
+    assert tool["result"].startswith("start") and tool["result"].endswith("end")
+    assert len(tool["result"]) <= 1200
+    assert all("steps" not in item for item in tail["items"])
+    assert tail["items"][-1]["text"] == "done"
+    assert not fleet.svc._chat_tails and all(not key.endswith(":gui") for key in fleet.svc._pending_tools)
+    page = await fleet.call("read", **args, offset=pending["next_offset"])
+    assert page["next_offset"] == edge and page["items"][0]["role"] == "notice"
+    fleet.svc._pending_tools.clear()
+    more = await fleet.call("read", **args, offset=edge, include_tool_results=True)
+    assert more["items"] == [tool, {"role": "assistant", "text": "done"}]
+    preview = (await fleet.call("list", preview=True))["panes"][0]
+    assert preview["task"] == "task" and preview["latest"]["text"] == "done"
+    with log.open("ab") as stream:
+        for i in range(36):
+            stream.write(message(f"later-{i}"))
+    receipt = await fleet.call("read", pane_id="p", watch_id=watch["watch_id"], include_tool_results=True)
+    assert receipt["next_offset"] == sealed and receipt["items"][0]["text"] == "task"
+    assert "previous" not in str(receipt) and "later" not in str(receipt)
+    assert tool in receipt["items"]
+    consumed = sealed
+    seen = []
+    while consumed < log.stat().st_size:
+        chunk = await fleet.call("read", **args, offset=consumed)
+        assert chunk["next_offset"] > consumed
+        consumed = chunk["next_offset"]
+        seen.extend(r["text"] for r in chunk["items"])
+    assert seen == [f"later-{i}" for i in range(36)]
+
+
+@pytest.mark.asyncio
+async def test_agent_latest_is_completion_even_when_call_is_old(fleet: Fleet, tmp_path: Path) -> None:
+    await fleet.register()
+    log = tmp_path / "late.jsonl"
+    fleet.client.snapshot.return_value["panes"][0]["agent_session"] = {"kind": "path", "value": str(log)}
+    fleet.client.task_inputs = LocalHerdrClient(fleet.client.machine).task_inputs
+    with log.open("wb") as out:
+        out.write(b'{"type":"response_item","payload":{"type":"function_call","call_id":"x","name":"read"}}\n')
+        for i in range(30):
+            out.write(json.dumps({"type": "response_item", "payload": {
+                "type": "message", "role": "assistant", "id": f"a{i}", "content": [{"type": "output_text", "text": "work"}],
+            }}).encode() + b"\n")
+        out.write(b'{"type":"response_item","payload":{"type":"function_call_output","call_id":"x","output":"done"}}\n')
+    last = await fleet.call("read", pane_id="p", limit=1, include_tool_results=True)
+    tool, = last["items"]
+    assert tool["done"] and tool["result"] == "done" and last["truncated"]
+    preview = (await fleet.call("list", preview=True))["panes"][0]
+    assert preview["latest"]["role"] == "tool" and preview["latest"]["done"]
