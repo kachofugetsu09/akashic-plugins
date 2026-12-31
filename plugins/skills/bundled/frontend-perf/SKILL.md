@@ -28,6 +28,14 @@ python3 scripts/query_perf.py --db /tmp/telemetry.sqlite3 health
 - hotspots 在同端、插件、类型与动作内满 30 条才给分位数。query、mount、request 和插件激活与渲染只采慢或失败样本，单独标注。单次 ≥1000 ms、重复 ≥500 ms、失败操作及查询失败或超时单列，每组最多 3 条，默认合计 20 条。--client 和 --plugin 精确筛选，嵌套插件按 nested_plugin_id 归组。快输入按 8 ms 桶合并，不能与慢输入明细直接平均。浏览器 Event Timing 还有最低观测阈值。
 - 没查到时先看 health。常规批次最多等 15 秒，严重卡顿或错误约 2 秒快发，服务端另有 1.5 秒缓冲。dropped、send_failed 按页取累计最大值后求和。clock_offset_median_ms 是接收减发送的中位数，含网络延迟。服务端写失败和丢弃数见 GET /api/client/diagnostics 的 server_health。旧页面的交互仍在 diagnostics/client 的 JSONL 里。
 
+## 语音和跟读字幕一起停顿
+
+先对齐录屏、客户端动作和服务端时间。用同页的 `received_ms - sent_wall_ms` 估计时钟差，留出网络延迟。角色继续动、朗读高亮停住时，核对音轨和分段合成耗时。麦克风点击耗时只反映那次交互，`turn_view` 测的是文字回合。两者都不能衡量连续播放。
+
+对于 akashic-m5-balance，可将同一时间窗的合成服务日志通过标准输入交给 `python3 scripts/check_tts.py`。脚本只输出数值。按当前引擎每帧 80 ms、末尾扣除 100 ms 计算音频时长，不计额外尾静音。忽略主动取消和不足 2 秒的短句。任一有效段低于 1 倍实时速度或出现未正常结束的合成时退出码为 1，缺少可判定样本时为 2，通过为 0。应分别检查预热后、长时间空闲后及负载下的连续多句，避免平均值掩盖慢段。
+
+整段达标仍可能有分块延迟。核对 PCM 到达间隔、可播余量和段内 `STARVED`，单独排除主动暂停、段间等待和音源静音。在插件源码仓库可用 `node scripts/webui-performance/verify-voice-playback.mjs /path/to/live2d-companion` 离线验证独立舞台的 Web Audio 排程，按需设置 `CHROMIUM_PATH`。
+
 ## 只读钻取
 
 用 `sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)` 读取实际库，保留同目录 WAL。每天按接收时间清理超过 14 天的记录，每天及每写入 2000 行检查性能表和索引占用，超过约 128 MiB 裁旧。空闲页会复用，文件大小可能更大。
