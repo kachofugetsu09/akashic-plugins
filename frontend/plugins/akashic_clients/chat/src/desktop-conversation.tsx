@@ -15,7 +15,7 @@ import { PluginUiSlot } from "./plugin-ui-runtime";
 import type { ChatMessage } from "./chat-message";
 import { ChatMessageView, TimelineMessageView } from "./message-view";
 import { Disclosure } from "./tool-result-view";
-import { StreamProjectionStore } from "./stream-projection";
+import { sameActivitySources, StreamProjectionStore } from "./stream-projection";
 import type { ChatStatus } from "./web-chat-status";
 import { chatLayout } from "./chat-layout";
 import { webTurnTrace } from "./web-turn-trace";
@@ -328,19 +328,6 @@ function startOfDay(date: Date): number {
 
 function DaySeparator({ label }: { label: string }) {
   return <div className="day-separator" role="separator" aria-label={label}><span>{label}</span></div>;
-}
-
-/** Preview text changes on every delta. Only these fields affect history grouping. */
-export function sameActivitySources(previous: ReplyActivity[], next: ReplyActivity[]) {
-  return previous.length === next.length
-    && previous.every((activity, index) => {
-      const other = next[index];
-      return activity.handle === other.handle
-        && activity.session_id === other.session_id
-        && activity.source === other.source
-        && activity.active === other.active
-        && activity.preview?.message_id === other.preview?.message_id;
-    });
 }
 
 interface TimelineProps {

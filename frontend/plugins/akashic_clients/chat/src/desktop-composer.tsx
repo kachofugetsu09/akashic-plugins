@@ -142,11 +142,11 @@ export const DesktopComposer = memo(function DesktopComposer({
   useEffect(() => {
     const textarea = textareaRef.current;
     if (!textarea) return;
-    let width = textarea.clientWidth;
-    const observer = new ResizeObserver(() => {
-      if (textarea.clientWidth === width) return;
-      width = textarea.clientWidth;
-      syncExpanded(textarea, textarea.value);
+    let width: number | undefined;
+    const observer = new ResizeObserver(([entry]) => {
+      if (entry.contentRect.width === width) return;
+      width = entry.contentRect.width;
+      if (textarea.value) syncExpanded(textarea, textarea.value);
     });
     observer.observe(textarea);
     return () => observer.disconnect();

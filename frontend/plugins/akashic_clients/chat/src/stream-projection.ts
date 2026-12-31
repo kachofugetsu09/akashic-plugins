@@ -1,3 +1,5 @@
+import type { ReplyActivity } from "./message-timeline";
+
 type ScheduleFrame = (callback: FrameRequestCallback) => number;
 type CancelFrame = (handle: number) => void;
 
@@ -103,4 +105,38 @@ export class StreamProjectionStore<T extends { id: string }> {
       for (const listener of [...listeners]) listener();
     }
   }
+}
+
+/** Preview text changes on every delta. Only these fields affect history grouping. */
+export function sameActivitySources(previous: ReplyActivity[], next: ReplyActivity[]) {
+  return previous.length === next.length
+    && previous.every((activity, index) => {
+      const other = next[index];
+      return activity.handle === other.handle
+        && activity.session_id === other.session_id
+        && activity.source === other.source
+        && activity.active === other.active
+        && activity.preview?.message_id === other.preview?.message_id;
+    });
+}
+
+// reply.status 是整组快照。增量只通知草稿与状态签，换来源、换消息或结束则随控制器
+// 提交新的分组。旧树在会话切换过渡期间仍读自己的快照，不会订到新会话。
+export function createReplyFeed(sources: ReplyActivity[]) {
+  let current = sources;
+  const listeners = new Set<() => void>();
+  return {
+    sources,
+    read: () => current,
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+    update(next: ReplyActivity[]) {
+      if (!sameActivitySources(sources, next)) return false;
+      current = next;
+      for (const listener of listeners) listener();
+      return true;
+    },
+  };
 }
