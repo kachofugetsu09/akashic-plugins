@@ -21,7 +21,8 @@ if [ "${1:-}" != "--runtime" ]; then
   node /opt/computer/gateway.mjs &
   gateway_pid=$!
   cleanup_control() {
-    trap - TERM INT EXIT
+    trap '' TERM INT
+    trap - EXIT
     kill -TERM "$gateway_pid" 2>/dev/null || true
     wait "$gateway_pid" 2>/dev/null || true
     kill -TERM "$daemon_pid" 2>/dev/null || true
@@ -41,6 +42,27 @@ mkdir -p \
   /data/profile \
   /data/state
 
+# Do not unlink another server's socket or lock. Xvnc handles stale files
+# under its own display lock. Refuse a live RFB listener even without X99.
+python3 - <<'PYTHON'
+import socket
+
+with socket.socket() as probe:
+    probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        probe.bind(("127.0.0.1", 5999))
+    except OSError as error:
+        raise SystemExit(f"Browser RFB port unavailable: {error}") from error
+with socket.socket(socket.AF_UNIX) as probe:
+    probe.settimeout(1)
+    try:
+        probe.connect("/tmp/.X11-unix/X99")
+    except (FileNotFoundError, ConnectionRefusedError):
+        pass
+    else:
+        raise SystemExit("Browser display already in use")
+PYTHON
+
 # Lifecycle guarantees no previous runtime owner remains before --runtime starts;
 # clean up host-named Chromium singleton links if an earlier runtime took SIGKILL.
 rm -f \
@@ -58,22 +80,18 @@ cleanup_children() {
   kill -TERM "${xvnc_pid:-}" 2>/dev/null || true
   wait 2>/dev/null || true
 }
-on_signal() {
-  trap - TERM INT EXIT
-  cleanup_children
-  exit 0
-}
 cleanup() {
-  rc=$?
-  trap - TERM INT EXIT
+  # The gateway may send TERM while EXIT is waiting for the stream.
+  trap '' TERM INT
+  trap - EXIT
   cleanup_children
-  exit "$rc"
+  exit "$1"
 }
-trap on_signal TERM INT
-trap cleanup EXIT
+# An interrupted browser wait cannot confirm a successful profile flush.
+trap 'cleanup 143' TERM INT
+trap 'cleanup "$?"' EXIT
 
 # 屏幕尺寸跟随观看面板（selkies 按 RandR 调整），这里只是还没人看时的初始值。
-rm -f /tmp/.X11-unix/X99 /tmp/.X99-lock
 Xvnc :99 \
   -geometry 1280x800 \
   -depth 24 \
@@ -84,7 +102,9 @@ Xvnc :99 \
 xvnc_pid=$!
 
 attempt=0
-while [ ! -S /tmp/.X11-unix/X99 ]; do
+# A stale socket may still exist after SIGKILL. Wait for this Xvnc's lock.
+while [ ! -S /tmp/.X11-unix/X99 ] || [ "$(tr -d '[:space:]' 2>/dev/null </tmp/.X99-lock || true)" != "$xvnc_pid" ]; do
+  kill -0 "$xvnc_pid" 2>/dev/null || exit 1
   attempt=$((attempt + 1))
   if [ "$attempt" -ge 100 ]; then
     echo "Browser display did not create its X socket" >&2
@@ -156,4 +176,7 @@ chromium $proxy_args \
   about:blank &
 browser_pid=$!
 
-wait "$browser_pid"
+rc=0
+wait "$browser_pid" || rc=$?
+browser_pid=""
+exit "$rc"

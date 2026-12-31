@@ -94,7 +94,7 @@ const computer = new ComputerLifecycle({
     if (driver === owner) forgetDriver();
   },
   async abandon() {
-    // 3. 只由人工重启调用：正常收尾失败或超时时强制结束 driver 的子进程。
+    // 3. 从 failed 恢复时调用：正常收尾失败或超时时强制结束 driver 的子进程。
     const owner = driver;
     try {
       await owner?.abandon();
