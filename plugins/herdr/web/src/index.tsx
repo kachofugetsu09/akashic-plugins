@@ -5,7 +5,7 @@ import type { WebHostContextV1, WebUiDisposer } from "@akashic/web-ui-v1";
 import "./style.css";
 import { HerdrApi, machineImagePath } from "./api";
 import { bindSpaceFactories, SpaceFactories, useSpaceFactories } from "./factories";
-import type { ConversationSurfaceState, SurfaceSuggestProvider } from "@akashic/conversation-ui-v1";
+import type { ConversationSurfaceState, HistoryRequest, SurfaceSuggestProvider } from "@akashic/conversation-ui-v1";
 import type { SpaceHeaderActionItem } from "@akashic/space-ui-v1";
 import { ApprovalCard, ChangedFilesBar, HerdrImage, HerdrVisualCard, PendingModelBanner, PendingPermissionBanner } from "./chat-view";
 import { extractChangedFiles, extractTurnAnchors, toTimeline } from "./timeline";
@@ -326,6 +326,7 @@ function HerdrSpaceApp({
   const commandsCacheRef = useRef(new Map<string, readonly CommandItem[]>());
   const cursorRef = useRef("");
   const startOffsetRef = useRef(0);
+  const transcriptGeneration = useRef(0);
   const endOffsetRef = useRef(0);
   const transcriptPathRef = useRef<string | null>(null);
   const activeKeyRef = useRef("");
@@ -487,6 +488,7 @@ function HerdrSpaceApp({
       const nextStart = res.start_offset ?? startOffsetRef.current;
 
       if (mode === "tail" || res.reset || pathSwitched) {
+        transcriptGeneration.current++;
         startOffsetRef.current = res.start_offset ?? 0;
         endOffsetRef.current = nextEnd;
         setHasOlder(Boolean(res.has_older));
@@ -647,16 +649,19 @@ function HerdrSpaceApp({
     [api, applyChatDelta],
   );
 
-  const handleLoadOlder = useCallback(async () => {
+  const handleLoadOlder = useCallback(async (request?: HistoryRequest) => {
     const target = activeRef.current;
     if (!target || loadingOlder || !hasOlder || startOffsetRef.current <= 0) return;
     const key = `${target.machineId}/${target.paneId}`;
     const gen = pollGenRef.current;
     const before = startOffsetRef.current;
+    const transcript = transcriptGeneration.current;
     setLoadingOlder(true);
     try {
-      const res = await api.chatOlder(target.machineId, target.paneId, before, endOffsetRef.current, cursorRef.current);
-      if (activeKeyRef.current !== key || gen !== pollGenRef.current || before !== startOffsetRef.current) return;
+      const res = await api.chatOlder(target.machineId, target.paneId, before, endOffsetRef.current, cursorRef.current, undefined, request?.signal);
+      await request?.waitForCommit();
+      if (request?.signal.aborted || activeKeyRef.current !== key || gen !== pollGenRef.current
+        || transcript !== transcriptGeneration.current || before !== startOffsetRef.current) return;
       if (res.start_offset === undefined || res.start_offset >= before) throw new Error("历史游标没有前进");
       applyChatDelta(key, res, "older");
     } finally {

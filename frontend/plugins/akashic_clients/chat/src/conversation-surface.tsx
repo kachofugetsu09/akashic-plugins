@@ -135,7 +135,7 @@ function ConversationSurface({ state }: { state: ConversationSurfaceState }) {
       <Conversation key={id} className="conversation" resize="instant" onClickCapture={openMarkdownImage}>
         <ConversationContent className={fresh ? "conversation-content empty" : "conversation-content"}>
           {onLoadOlder && messages.length > 0 ? <HistoryBoundary direction="older" edgeId={messages[0].id}
-            hasMore={hasOlder} loading={loadingOlder} onLoad={onLoadOlder} /> : null}
+            hasMore={hasOlder} loading={loadingOlder} onLoad={(_, request) => onLoadOlder(request)} /> : null}
           {messages.length ? <DesktopTimelineMessages standalone hasHistoryBoundary={Boolean(onLoadOlder)} findMessageId={findMatches[findIndex]} messages={messages} activities={active} replySynced
             actionsEnabled={false} copiedMessageId={copied} messageElementsRef={messageElements}
             renderAttachment={state.renderAttachment} onCopied={setCopied} onError={onError}

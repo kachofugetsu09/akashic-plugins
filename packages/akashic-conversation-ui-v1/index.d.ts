@@ -68,6 +68,13 @@ export interface SurfaceTurnAnchor {
   readonly label: string;
 }
 
+/** Optional for adapters built against earlier hosts. After waiting, recheck
+ * the signal and cursor, then merge with the latest live state. */
+export interface HistoryRequest {
+  readonly signal: AbortSignal;
+  waitForCommit(signal?: AbortSignal): Promise<void>;
+}
+
 export interface ConversationSurfaceState {
   /** Adapter-namespaced identity; never interpreted as a Core session ID. */
   readonly id: string;
@@ -92,7 +99,7 @@ export interface ConversationSurfaceState {
   /** 预读历史时保持当前阅读位置。 */
   readonly hasOlder?: boolean;
   readonly loadingOlder?: boolean;
-  readonly onLoadOlder?: () => Promise<void>;
+  readonly onLoadOlder?: (request?: HistoryRequest) => Promise<void>;
   /** 右侧极简轮次标尺（Turn Ruler）。 */
   readonly turns?: readonly SurfaceTurnAnchor[];
   /** 对话内查找栏开关（⌘F）。 */

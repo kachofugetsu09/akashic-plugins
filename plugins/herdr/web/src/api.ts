@@ -220,7 +220,7 @@ export class HerdrApi {
   }
 
   /** 向上分页加载更早对话（before = 当前窗口 start_offset）。 */
-  chatOlder(machineId: string, paneId: string, before: number, through: number, cursor = "", limit = 60): Promise<ChatResponse> {
+  chatOlder(machineId: string, paneId: string, before: number, through: number, cursor = "", limit = 60, signal?: AbortSignal): Promise<ChatResponse> {
     const q = new URLSearchParams({
       machine_id: machineId,
       pane_id: paneId,
@@ -228,7 +228,7 @@ export class HerdrApi {
       before: String(before), through: String(through), cursor,
       limit: String(limit),
     });
-    return this.json(`/chat?${q.toString()}`);
+    return this.json(`/chat?${q.toString()}`, { signal });
   }
 
   screen(machineId: string, paneId: string, lines = 160, fmt: "text" | "ansi" = "text"): Promise<ScreenReadResponse> {

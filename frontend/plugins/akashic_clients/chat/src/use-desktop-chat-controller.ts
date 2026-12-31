@@ -1,3 +1,4 @@
+import type { HistoryRequest } from "@akashic/conversation-ui-v1";
 import { appendTailSnapshot, removeTailSnapshot, writeTailSnapshot } from "./tail-storage";
 import { prioritizeHistory } from "./plugin-ui-queries";
 import { hostLink } from "./chat-host";
@@ -442,7 +443,7 @@ export function useDesktopChatController() {
     }
   }, [readSessionTail, rememberTail, setFollowAfter, setMessages, setStatusLive, setTimelineMessages, streamStore]);
 
-  const loadOlderMessages = useCallback(async (preloadSize?: number) => {
+  const loadOlderMessages = useCallback(async (preloadSize?: number, request?: HistoryRequest) => {
     const sessionId = activeSessionRef.current;
     // 切换会话或补页的并发渲染还没提交时，旧页面可能仍有一次排队中的观察器回调。
     if (!sessionId || activeSessionId !== sessionId || historyBeforeSeq === null || historyThroughSeq === null
@@ -452,15 +453,18 @@ export function useDesktopChatController() {
     olderMessagesRequestRef.current?.abort();
     const controller = new AbortController();
     olderMessagesRequestRef.current = controller;
+    const signal = request ? AbortSignal.any([controller.signal, request.signal]) : controller.signal;
     setHistoryLoadingOlder(true);
     const endpoint = `/api/chat/sessions/${encodeURIComponent(sessionId)}/messages`;
     try {
       let characters = 0;
       const page = chatHistoryPage(await fetchChatJson<unknown>(
         `${endpoint}?page_size=${preloadSize ?? 200}&align_turns=true&compact_tools=true&before_seq=${historyBeforeSeq}&through_seq=${historyThroughSeq}`,
-        { signal: controller.signal, priority: preloadSize ? "low" : "auto" }, (length) => { characters = length; },
+        { signal, priority: preloadSize ? "low" : "auto" }, (length) => { characters = length; },
       ), endpoint);
-      if (controller.signal.aborted || activeSessionRef.current !== sessionId) return;
+      await request?.waitForCommit(signal);
+      if (signal.aborted || olderMessagesRequestRef.current !== controller || activeSessionRef.current !== sessionId
+        || timelineRef.current[0]?.seq !== historyBeforeSeq) return;
       if (page.throughSeq !== historyThroughSeq || page.items.some((row) => row.session_id !== sessionId || row.seq >= historyBeforeSeq)) {
         throw new Error("历史页范围或会话发生变化");
       }
@@ -478,7 +482,7 @@ export function useDesktopChatController() {
         historyCharacters: cached.historyCharacters + characters });
     } catch (error) {
       if (olderMessagesRequestRef.current === controller
-        && !controller.signal.aborted && activeSessionRef.current === sessionId) throw error;
+        && !signal.aborted && activeSessionRef.current === sessionId) throw error;
     } finally {
       if (olderMessagesRequestRef.current === controller) {
         olderMessagesRequestRef.current = null;

@@ -1,4 +1,4 @@
-import { observeReadingScroll } from "./reading-scroll";
+import { observeReadingScroll, releaseHistoryPin, requestReadingSample } from "./reading-scroll";
 import { afterLayout } from "./after-layout";
 import { useChatFactories } from "./chat-factories";
 import { showHistoryMessage } from "./history-row";
@@ -449,6 +449,7 @@ function useTurnRoom(contentRef: React.RefObject<HTMLElement | null>, scrollRef:
 function anchorNewTurn(scroller: HTMLElement, content: HTMLElement, answer: { current: string }) {
   const start = latestTurnStart(scroller);
   if (!start) return;
+  releaseHistoryPin(scroller);
   if (start.dataset.messageId) answer.current = start.dataset.messageId;
   afterLayout(content, () => {
     const current = latestTurnStart(scroller);
@@ -557,6 +558,7 @@ export function ReadingReturnButton({ generating, inHistory = false, onReturn }:
       const jump = () => {
         const scroller = scrollRef.current;
         if (!scroller) return;
+        releaseHistoryPin(scroller);
         const start = latestTurnStart(scroller);
         if (toTurnStart && start) {
           stopScroll();
@@ -685,6 +687,7 @@ export function NarrowReadingChrome({ sessionId }: { sessionId?: string } = {}) 
 
 /** 目录和回到最新都能跨过占位行。等附近消息排完版再结束定位，期间用户一操作就让出滚动。 */
 function settleAtReadingTop(scroller: HTMLElement, anchor: HTMLElement) {
+  releaseHistoryPin(scroller);
   const input = new AbortController();
   const stop = () => input.abort();
   for (const type of ["wheel", "touchmove", "keydown", "pointerdown"]) {
@@ -732,8 +735,8 @@ function turnSegments(scroller: HTMLElement, timeline?: TimelineMessage[]): Turn
 
 // 读到哪一轮：贴底时是最后一轮；否则是顶缘已越过阅读区上方三分之一的最后一轮提问。
 // 锚点在收集时取好，每个滚动帧只读几何，不再查询 DOM。
-function activeTurn(scroller: HTMLElement, segments: TurnSegment[]): string {
-  if (scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2) return segments.at(-1)?.id ?? "";
+function activeTurn(scroller: HTMLElement, segments: TurnSegment[], gap: number): string {
+  if (gap <= 2) return segments.at(-1)?.id ?? "";
   const line = scroller.getBoundingClientRect().top + scroller.clientHeight / 3;
   // 锚点按文档顺序排列、顶缘单调递增：二分找最后一个越过阅读线的，每帧只读 log n 次几何。
   let low = 0;
@@ -763,24 +766,18 @@ export function TurnRail({ revision, timeline }: { revision: string; timeline?: 
   useEffect(() => {
     const scroller = scrollRef.current;
     if (!scroller || !wide) return;
-    let frame = 0;
-    let current: TurnSegment[] = [];
-    const sync = () => {
-      frame = 0;
-      setActive(activeTurn(scroller, current));
-    };
-    const collect = window.requestAnimationFrame(() => {
-      current = turnSegments(scroller, timeline);
-      setSegments(current);
-      sync();
+    const current = turnSegments(scroller, timeline);
+    let initial = true;
+    const unsubscribe = observeReadingScroll(scroller, ({ gap }) => {
+      const id = activeTurn(scroller, current, gap);
+      return () => {
+        if (initial) setSegments(current);
+        initial = false;
+        setActive(id);
+      };
     });
-    const onScroll = () => { if (!frame) frame = window.requestAnimationFrame(sync); };
-    scroller.addEventListener("scroll", onScroll, { passive: true });
-    return () => {
-      window.cancelAnimationFrame(collect);
-      window.cancelAnimationFrame(frame);
-      scroller.removeEventListener("scroll", onScroll);
-    };
+    requestReadingSample(scroller);
+    return unsubscribe;
   }, [revision, scrollRef, timeline, wide]);
   useEffect(() => () => window.clearTimeout(closeTimer.current), []);
   const listRef = useRef<HTMLOListElement>(null);
@@ -931,7 +928,7 @@ export function SessionReadingMemory({ sessionId, ready, loading = false }: { se
       const found = find();
       if (found) {
         // 3. 第一次找到锚点时离开贴底跟随，之后的内容增长不再把视图拉回底部。
-        if (!located) stopScroll();
+        if (!located) { releaseHistoryPin(found.scroller); stopScroll(); }
         located = true;
         const delta = target.kind === "saved"
           ? found.anchor.getBoundingClientRect().top - found.scroller.getBoundingClientRect().top - target.position.offset
@@ -964,18 +961,23 @@ export function SessionReadingMemory({ sessionId, ready, loading = false }: { se
     return () => finish(false);
   }, [contentRef, loading, ready, scrollRef, stopScroll]);
 
-  // 必要 effect：随滚动记录阅读位置（合并到每帧一次）；等待恢复与逐帧恢复期间都不覆盖。
-  // 切换期间旧消息被清空时会话 id 可能还没变；只在消息确实属于当前会话（ready）时记录，免得清空引起的滚动抹掉旧位置。
+  // 记忆只需定期取样，跟随与中断仍实时响应。停滚取最后一帧，切换前同步保存尚未取样的位置。
   useEffect(() => {
     const scroller = scrollRef.current;
     if (!scroller || !sessionId || !ready) return;
-    return observeReadingScroll(scroller, ({ gap }) => {
+    const head = scroller.querySelector(".web-message-anchor");
+    let pending = false;
+    let last = 0;
+    let timer = 0;
+    let settled = false;
+    const save = (gap: number) => {
+      pending = false;
+      last = performance.now();
       if (restoringRef.current || applyingRef.current) return;
       if (gap <= 80) {
         readingPositions.delete(sessionId);
         return;
       }
-      // 停留在默认锚定的最后一轮用户消息顶部时不覆写手动阅读记录，免得后台来新一轮后仍锁在旧一轮。
       if (scroller.dataset.turnAnchored === "true") {
         const start = latestTurnStart(scroller);
         if (start && Math.abs(offsetToReadingTop(scroller, start)) <= 16) {
@@ -985,7 +987,35 @@ export function SessionReadingMemory({ sessionId, ready, loading = false }: { se
       }
       const position = readingPosition(scroller);
       if (position?.id) rememberReading(sessionId, position);
+    };
+    const flush = () => {
+      if (pending && scroller.isConnected) save(scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop);
+    };
+    const finish = () => {
+      window.clearTimeout(timer);
+      settled = true;
+      if (pending) requestReadingSample(scroller);
+    };
+    const moved = () => {
+      pending = true;
+      settled = false;
+      window.clearTimeout(timer);
+      timer = window.setTimeout(finish, 150);
+    };
+    const unsubscribe = observeReadingScroll(scroller, ({ gap }) => {
+      if (pending && (settled || performance.now() - last >= 100)) save(gap);
     });
+    const listeners = new AbortController();
+    const options = { capture: true, passive: true, signal: listeners.signal };
+    scroller.addEventListener("scroll", moved, { signal: listeners.signal, passive: true });
+    scroller.addEventListener("scrollend", finish, { signal: listeners.signal, passive: true });
+    for (const type of ["pointerdown", "keydown", "click"]) document.addEventListener(type, flush, options);
+    return () => {
+      listeners.abort();
+      window.clearTimeout(timer);
+      unsubscribe();
+      if (head?.isConnected) flush();
+    };
   }, [ready, scrollRef, sessionId]);
 
   return null;
