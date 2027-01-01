@@ -683,6 +683,7 @@ class WorkloadControllerServer:
         if len(containers) > 1:
             raise RuntimeError(f"Workload stable key 出现多个容器: {key}")
         adopted_from: str | None = None
+        container_id: str | None = None
         if containers:
             container = containers[0]
             container_id = _text(container, "Id")
@@ -695,14 +696,14 @@ class WorkloadControllerServer:
                     raise
                 # Recheck inside stop: a transient inspect failure must not force removal.
                 await _finish_effect(self._stop(previous))
-                containers = []
+                container_id = None
             else:
                 assert detail is not None
                 labels = _labels(detail)
                 if previous is not None and previous.spec_digest != request.spec_digest:
                     self._check_lease_labels(previous, labels)
                     await _finish_effect(self._stop(previous))
-                    containers = []
+                    container_id = None
                 else:
                     self._check_existing(request, detail, labels)
                     if not _running(detail):
@@ -712,14 +713,12 @@ class WorkloadControllerServer:
                         if previous is not None
                         else labels.get("com.akashic.generation")
                     )
-        if not containers:
-            container_id = await self._create(request)
-        lease = _request_lease(request, container_id)
-        if not containers:
+        if container_id is None:
+            lease = _request_lease(request, await self._create(request))
             self._leases[key] = asdict(lease)
             self._save_leases()
             try:
-                await _finish_effect(self._start_container(container_id))
+                await _finish_effect(self._start_container(lease.container_id))
             except BaseException as start_error:
                 try:
                     await asyncio.shield(self._stop(lease))
@@ -729,6 +728,8 @@ class WorkloadControllerServer:
                         [start_error, cleanup_error],
                     ) from start_error
                 raise
+        else:
+            lease = _request_lease(request, container_id)
         self._leases[key] = asdict(lease)
         self._save_leases()
         name = _container_name(request)
@@ -762,15 +763,15 @@ class WorkloadControllerServer:
         force = False
         try:
             detail = await self._inspect(lease.container_id, allow_missing=True)
-        except _MissingRWLayer:
+        except _MissingRWLayer as error:
             # List has top-level labels and mounts even when inspect is broken.
             entries = await self._find(lease)
             if len(entries) != 1 or entries[0].get("Id") != lease.container_id:
-                raise RuntimeError("Workload 损坏容器 identity 不一致")
+                raise RuntimeError("Workload 损坏容器 identity 不一致") from error
             entry = entries[0]
             mounts = entry.get("Mounts")
             if not isinstance(mounts, list):
-                raise TypeError("Workload 损坏容器缺少 mounts")
+                raise TypeError("Workload 损坏容器缺少 mounts") from error
             _mount_profile(mounts)
             detail = {"Config": entry, "Mounts": mounts}
             force = True
