@@ -20,7 +20,7 @@ import time
 from uuid import uuid4
 from dataclasses import asdict
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from functools import cache
 from pathlib import Path, PurePosixPath
 from collections.abc import Coroutine, Mapping
@@ -53,6 +53,10 @@ logger = logging.getLogger(__name__)
 # 启动失败且已核实没有留下容器或 lease；回包带 residual=none，Core 据此不再挂起这次请求。
 class _NoResidualStart(Exception):
     pass
+
+
+class _MissingRWLayer(RuntimeError):
+    """Docker still lists this container but cannot inspect its writable layer."""
 
 
 class _UnixHttpConnection(http.client.HTTPConnection):
@@ -114,9 +118,15 @@ class DockerEngine:
             raw = response.read()
             if response.status not in expected:
                 detail = raw.decode("utf-8", errors="replace")[:4096]
-                raise RuntimeError(
-                    f"Docker API {method} {path} -> {response.status}: {detail}"
-                )
+                error = f"Docker API {method} {path} -> {response.status}: {detail}"
+                match = re.fullmatch(r"/containers/([0-9a-f]{64})/json", path)
+                if method == "GET" and response.status == 500 and match:
+                    with suppress(json.JSONDecodeError):
+                        payload = json.loads(detail)
+                        message = f"RWLayer of container {match[1]} is unexpectedly nil"
+                        if isinstance(payload, dict) and payload.get("message") == message:
+                            raise _MissingRWLayer(error)
+                raise RuntimeError(error)
             if response.status == 404:
                 return None
             if not raw:
@@ -570,9 +580,12 @@ class WorkloadControllerServer:
                 + b"\n"
             )
             await writer.drain()
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # The effect has settled even if the client left before the reply.
         finally:
             writer.close()
-            await writer.wait_closed()
+            with suppress(BrokenPipeError, ConnectionResetError):
+                await writer.wait_closed()
 
     async def _dispatch(self, action: object, body: dict[str, object]) -> dict[str, object]:
         """Keep accepted effects ordered by plugin, with exclusive maintenance."""
@@ -657,6 +670,15 @@ class WorkloadControllerServer:
     async def _start(self, request: WorkloadStartRequest) -> dict[str, object]:
         self._check_request(request)
         key = _lease_key(request)
+        previous_raw = self._leases.get(key)
+        previous = _lease(previous_raw) if previous_raw is not None else None
+        if previous is not None and _lease_key(previous) != key:
+            raise RuntimeError("已保存 Workload lease identity 不一致")
+        # DELETE may have succeeded before mount verification failed. Never
+        # overwrite that lease on retry just because the container list is empty.
+        if previous is not None and _stop_key(previous) in self._stopped:
+            await _finish_effect(self._stop(previous))
+            previous = None
         containers = await self._find(request)
         if len(containers) > 1:
             raise RuntimeError(f"Workload stable key 出现多个容器: {key}")
@@ -664,43 +686,35 @@ class WorkloadControllerServer:
         if containers:
             container = containers[0]
             container_id = _text(container, "Id")
-            detail = await self._inspect(container_id)
-            assert detail is not None
-            labels = _labels(detail)
-            previous_raw = self._leases.get(key)
-            previous = _lease(previous_raw) if previous_raw is not None else None
-            if previous is not None and (
-                _lease_key(previous) != key or previous.container_id != container_id
-            ):
+            if previous is not None and previous.container_id != container_id:
                 raise RuntimeError("已保存 Workload lease 与现有容器不一致")
-            if previous is not None and previous.spec_digest != request.spec_digest:
-                # A new generation may declare a new immutable spec. Replace only
-                # the exact Controller-owned lease; unrelated drift still fails.
-                self._check_lease_labels(previous, labels)
-                _ = await _finish_effect(self._stop(previous))
+            try:
+                detail = await self._inspect(container_id)
+            except _MissingRWLayer:
+                if previous is None:
+                    raise
+                # Recheck inside stop: a transient inspect failure must not force removal.
+                await _finish_effect(self._stop(previous))
                 containers = []
-                container_id = await self._create(request)
             else:
-                self._check_existing(request, detail, labels)
-                if not _running(detail):
-                    await self._start_existing(request, key, container_id)
-                adopted_from = (
-                    previous.generation_id
-                    if previous is not None
-                    else labels.get("com.akashic.generation")
-                )
-        else:
+                assert detail is not None
+                labels = _labels(detail)
+                if previous is not None and previous.spec_digest != request.spec_digest:
+                    self._check_lease_labels(previous, labels)
+                    await _finish_effect(self._stop(previous))
+                    containers = []
+                else:
+                    self._check_existing(request, detail, labels)
+                    if not _running(detail):
+                        await self._start_existing(request, key, container_id)
+                    adopted_from = (
+                        previous.generation_id
+                        if previous is not None
+                        else labels.get("com.akashic.generation")
+                    )
+        if not containers:
             container_id = await self._create(request)
-        lease = WorkloadLease(
-            workspace_id=request.workspace_id,
-            plugin_id=request.plugin_id,
-            workload=request.workload,
-            mode=request.mode,
-            transaction_id=request.transaction_id,
-            generation_id=request.generation_id,
-            container_id=container_id,
-            spec_digest=request.spec_digest,
-        )
+        lease = _request_lease(request, container_id)
         if not containers:
             self._leases[key] = asdict(lease)
             self._save_leases()
@@ -745,7 +759,21 @@ class WorkloadControllerServer:
             if not absent or not released:
                 raise RuntimeError("Workload completed stop 证据已失效")
             return _stop_receipt(lease)
-        detail = await self._inspect(lease.container_id, allow_missing=True)
+        force = False
+        try:
+            detail = await self._inspect(lease.container_id, allow_missing=True)
+        except _MissingRWLayer:
+            # List has top-level labels and mounts even when inspect is broken.
+            entries = await self._find(lease)
+            if len(entries) != 1 or entries[0].get("Id") != lease.container_id:
+                raise RuntimeError("Workload 损坏容器 identity 不一致")
+            entry = entries[0]
+            mounts = entry.get("Mounts")
+            if not isinstance(mounts, list):
+                raise TypeError("Workload 损坏容器缺少 mounts")
+            _mount_profile(mounts)
+            detail = {"Config": entry, "Mounts": mounts}
+            force = True
         saved_stop = self._stopped.get(stop_key)
         saved_sources = (
             saved_stop.get("sources") if isinstance(saved_stop, dict) else None
@@ -773,7 +801,7 @@ class WorkloadControllerServer:
                 "complete": False,
             }
             self._save_state(self._stopped_path, self._stopped)
-            if _running(detail):
+            if not force and _running(detail):
                 await self._engine.request(
                     "POST",
                     f"/containers/{quote(lease.container_id)}/stop?t=30",
@@ -781,7 +809,7 @@ class WorkloadControllerServer:
                 )
             await self._engine.request(
                 "DELETE",
-                f"/containers/{quote(lease.container_id)}?v=1",
+                f"/containers/{quote(lease.container_id)}?v=1" + ("&force=1" if force else ""),
                 expected=frozenset({204, 404}),
             )
         absent = await self._inspect(lease.container_id, allow_missing=True) is None
@@ -950,7 +978,7 @@ class WorkloadControllerServer:
             expected=frozenset({204, 304}),
         )
 
-    async def _find(self, request: WorkloadStartRequest) -> list[dict[str, object]]:
+    async def _find(self, request: WorkloadStartRequest | WorkloadLease) -> list[dict[str, object]]:
         labels = [
             f"{_OWNER_LABEL}=true",
             f"com.akashic.workspace={request.workspace_id}",
