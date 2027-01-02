@@ -22,5 +22,5 @@ SETTINGS = ServiceKey[Configuration]("vision.settings.v1")
 async def apply(ctx: Context) -> None:
     await mount_settings(ctx, SETTINGS, ModelSettings(ctx, Config, ("model",),
                          status=model_options(ctx, {"model": VISION_MODEL})))
-    _ = await ctx.require(TOOLS).declare_group(ctx, always_on=True, description=desc)
+    _ = await ctx.require(TOOLS).declare_group(ctx, always_on=False, description="图片兜底：已有图片直接看，本地图片先用 read_file；仅当结果明确未提供图片内容时加载。")
     await register_vision(ctx, Config.model_validate(ctx.config))
