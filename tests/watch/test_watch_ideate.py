@@ -167,6 +167,13 @@ def test_ideate_and_meta_prompts_have_guardrails_and_no_personal_hardcoding(tmp_
     explore_body = by_name["explore"].body
     assert "显式兴趣" in curate_body
     assert "显式兴趣" in explore_body
+    assert "curated_events" in curate_body
+    assert "curated_events" in explore_body
+    assert "不要用实验代码巡视无关文件系统" not in curate_body
+    skill_text = (Path(loops.__file__).resolve().parent / "skills" / "watch" / "SKILL.md").read_text(encoding="utf-8")
+    assert "只用来看这台机器自己的状态" not in skill_text
+    assert "curated_events" in skill_text
     for forbidden in ("花月", "c2562f95", "kachofugetsu09", "飞书", "5900XT"):
         assert forbidden not in curate_body
         assert forbidden not in explore_body
+        assert forbidden not in skill_text
