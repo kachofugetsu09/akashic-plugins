@@ -124,7 +124,7 @@ async def run_reply(
     if history != "own" and history_start is not None:
         covered = await history_start(reader.session_id)
         if covered is not None:
-            window = await run_file_io(lambda: _clamp_window(reader, source, covered, through_seq))
+            window = await run_file_io(lambda: _clamp_window(reader, source, covered, through_seq, source_head))
 
     def read_history() -> tuple[MessageSnapshot, tuple[Message, ...], tuple[str, ...]]:
         view = reader.committed_window(window, through_seq=through_seq)
@@ -134,7 +134,9 @@ async def run_reply(
     chosen = selection.read(opened)
     if chosen is None:
         chosen = selection.read_saved(saved_selection or {})
-    from_seq = min((message.seq for message in opened), default=source_head + 1)
+    # 新来源尚无自己的序号，清理范围从入口快照之后开始。
+    boundary = through_seq if source_head < 0 else source_head
+    from_seq = min((message.seq for message in opened), default=boundary + 1)
     del opened
     mark("reply.selection.end", counts={"messages": len(history_view)})
     # 请求只看可见历史：其他来源未完成的轮次不进入请求；own 时只看本来源，不带会话摘要也不压缩整个会话。
@@ -150,12 +152,16 @@ async def run_reply(
         if max_output_tokens is None:
             max_output_tokens = model.descriptor.capabilities.max_output_tokens or 32768
         mark("tools.menu.begin")
+        # 新来源的首个工具调用也没有前一轮闭合边界。旧版工具菜单不接收窗口。
+        menu_options = {}
+        if source_head < 0 and window is not None and "window" in signature(tool_program.create_menu).parameters:
+            menu_options["window"] = window
         menu = await tool_program.create_menu(
             reader, source, content=view.checks,
             check_start=check,
             authorize=authorize, view=tool_view, limit=model.max_tool_schemas,
             fixed_bindings=fixed_bindings, presentation=presentation,
-            child_permit=task.child_permit if task.has_external_permit else None,
+            child_permit=task.child_permit if task.has_external_permit else None, **menu_options,
         )
         mark("tools.menu.end", counts={"tools": len(menu.names)})
         if terminal_tools - menu.names:
@@ -314,7 +320,13 @@ def _attachment_candidates(
 
 # 摘要覆盖的前缀之外，窗口还要容下本来源进行中的一轮和最近一条输入（恢复、reminder 与召回都从这里读）。
 # 窗口内本来源的 abandon 可能放弃窗口前仍缺回执的调用，结算要看完整历史，这时不用窗口。
-def _clamp_window(reader: MessageReader, source: str, covered: HistoryWindow, through_seq: int) -> HistoryWindow | None:
+def _clamp_window(
+    reader: MessageReader, source: str, covered: HistoryWindow, through_seq: int, source_head: int,
+) -> HistoryWindow | None:
+    # 两个 head 来自同一入口快照。新来源没有需要恢复的本轮记录，保留至少一条消息供材料定位会话。
+    if source_head < 0:
+        after = min(covered.after_seq, through_seq - 1)
+        return HistoryWindow(after, covered.revision) if after >= 0 else None
     finished = reader.latest_finished_output_seq(source, after_seq=-1, through_seq=through_seq)
     latest_input = reader.latest_input_seq(source, through_seq=through_seq)
     after = min(covered.after_seq, -1 if finished is None else finished,

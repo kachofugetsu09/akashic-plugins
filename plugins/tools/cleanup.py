@@ -11,7 +11,7 @@ from agent.plugin_composition import CompositionError, Context
 from agent.plugin_composition.context import RuntimeScope
 from agent.plugin_composition.tasks import Task, TaskAdmission, TaskSlot
 from core.common.file_io import run_file_io
-from plugins.ledger.contract import BINDINGS, Bindings, CallRef, Control, Message, MessageReader, Output, ToolCall
+from plugins.ledger.contract import BINDINGS, Bindings, CallRef, Control, MessageReader, Output, ToolCall
 from plugins.tools.contract import TOOLS, ToolRelease
 
 Drain = Callable[[tuple[CallRef, ...]], Awaitable[None]]
@@ -34,13 +34,6 @@ class _Plan:
     end: int
 
 
-def _abandon_before(messages: tuple[Message, ...], source: str, through_seq: int) -> str | None:
-    """只从已持久化边界区分新旧资源集合，暂停和新输入不改变 owner 分区。"""
-    return next((message.message_id for message in reversed(messages)
-                 if message.source == source and message.seq <= through_seq
-                 and isinstance(message.body, Control) and message.body.action == "abandon"), None)
-
-
 # 入口固定各 release owner 的调用许可：回合期间 owner 卸载会等待收尾，清理 Task 接手后持有到释放完成。
 async def _retain_owners(releases: Mapping[str, Release]) -> list[RuntimeScope]:
     owners = {entry.owner: entry.context for entry in releases.values()}
@@ -57,27 +50,24 @@ async def _retain_owners(releases: Mapping[str, Release]) -> list[RuntimeScope]:
 
 # 放弃后到达的新输入与调用不属于旧程序；更早历史只贡献最后一个 abandon 的 owner 分区。
 def _plan(reader: MessageReader, source: str, from_seq: int) -> _Plan:
-    messages = reader.snapshot(after_seq=from_seq - 1)
-    through = from_seq - 1
-    while through >= 0:
-        control = reader.latest_control(source, through_seq=through)
-        if control is None:
+    messages = reader.scan(tuple, source=source, after_seq=from_seq - 1)
+    prior = reader.latest_control(source, through_seq=from_seq - 1, action="abandon") if from_seq > 0 else None
+    boundary = None if prior is None else prior.message_id
+    abandoned = next((message.body.through_seq for message in messages
+                      if isinstance(message.body, Control) and message.body.action == "abandon"
+                      and message.body.through_seq >= from_seq), None)
+    end = reader.head() if abandoned is None else abandoned
+    calls: list[tuple[CallRef, str, str | None]] = []
+    for message in messages:
+        if message.seq > end:
             break
-        if isinstance(control.body, Control) and control.body.action == "abandon":
-            messages = (control, *messages)
-            break
-        through = control.seq - 1
-    abandoned = next((message for message in messages
-                      if message.source == source and isinstance(message.body, Control)
-                      and message.body.action == "abandon" and message.body.through_seq >= from_seq), None)
-    end = reader.head() if abandoned is None else cast(Control, abandoned.body).through_seq
-    calls = tuple(
-        (CallRef(message.message_id, index), part.binding_id, _abandon_before(messages, source, message.seq))
-        for message in messages
-        if message.source == source and from_seq <= message.seq <= end and isinstance(message.body, Output)
-        for index, part in enumerate(message.body.parts) if isinstance(part, ToolCall)
-    )
-    return _Plan(calls, abandoned is not None, end)
+        # 迟到的 abandon 可能只覆盖旧程序，之后的调用仍要切换资源分区。
+        if isinstance(message.body, Control) and message.body.action == "abandon":
+            boundary = message.message_id
+        elif isinstance(message.body, Output):
+            calls.extend((CallRef(message.message_id, index), part.binding_id, boundary)
+                         for index, part in enumerate(message.body.parts) if isinstance(part, ToolCall))
+    return _Plan(tuple(calls), abandoned is not None, end)
 
 
 # 规划要读本程序的全部消息：放进文件 worker，磁盘繁忙时不卡住事件循环。收尾不能被取消截断，

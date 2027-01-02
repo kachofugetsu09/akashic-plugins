@@ -1,6 +1,6 @@
 """跨来源唤醒时，摘要覆盖按会话核对，原文按来源可见性投影。"""
 from datetime import UTC, datetime
-from types import SimpleNamespace
+from typing import NamedTuple
 from unittest.mock import Mock
 
 import pytest
@@ -15,6 +15,12 @@ from plugins.ledger.contract import (
 from plugins.models.contract import ModelRequest
 from plugins.models.projection import MessageProjection
 from plugins.reply_program.program import RequestHistory, _clamp_window, visible_messages
+
+
+class _Prefix(NamedTuple):
+    messages: tuple[Message, ...]
+    session_id: str
+    revision: int
 
 
 def _history() -> tuple[Message, ...]:
@@ -47,10 +53,8 @@ def _options(coverage):
 def test_wake_with_partially_covered_unfinished_job(source):
     rows = _history()
     reader = Mock()
-    reader.latest_finished_output_seq.return_value = None
-    reader.latest_input_seq.return_value = None
     if source != "conversation":
-        assert _clamp_window(reader, source, HistoryWindow(1, 1), 5) is None
+        assert _clamp_window(reader, source, HistoryWindow(1, 1), 5, -1) == HistoryWindow(1, 1)
     coverage = SummaryCoverage(4, "m4", 3, (2, 3))
     options = _options(coverage)
     history = RequestHistory(ContextBuilder(), source, own=False)
@@ -70,7 +74,7 @@ def test_hidden_anchor_and_real_window():
     options = _options(SummaryCoverage(1, "m1", 2))
     history.build(rows, **options)
     assert options["model"].render.call_args.args[0] == rows[:2] + rows[4:]
-    prefix = SimpleNamespace(messages=rows, session_id="session", revision=1)
+    prefix = _Prefix(messages=rows, session_id="session", revision=1)
     history.build(MessageSnapshot(prefix, 6, 5, 1, 2), **options)
     assert options["model"].render.call_args.args[0] == rows[4:]
     with pytest.raises(ValueError, match="窗口读面省略"):
@@ -102,11 +106,11 @@ def test_real_projection_emits_only_checkpoint_for_unfinished_job():
     model.descriptor.capabilities.context_window = None
     model.estimate_context_tokens.return_value = 10
     options = _options(SummaryCoverage(1, "m1", 2))
-    options["model"] = MessageProjection(
+    projection = MessageProjection(
         model, source="job:new", render_content=Mock(), tool_name=Mock(),
-        read_call=lambda ref: None, check_summary=history.check_summary,
+        read_call=lambda ref: {}, check_summary=history.check_summary,
     )
-    request = history.build(_history()[:4], **options)
+    request = history.build(_history()[:4], **{**options, "model": projection})
     assert [row["role"] for row in request.messages] == ["system", "user"]
     assert "conversation-checkpoint" in request.messages[1]["content"]
     assert "result" not in str(request.messages)
@@ -117,3 +121,22 @@ def test_own_history_stays_isolated_without_summary():
     options = _options(None)
     RequestHistory(ContextBuilder(), "job:old", own=True).build(rows, **options)
     assert options["model"].render.call_args.args[0] == rows[:4]
+
+
+def test_window_preserves_unfinished_source_and_latest_input():
+    reader = Mock()
+    covered = HistoryWindow(20, 3)
+    reader.latest_finished_output_seq.return_value = None
+    reader.latest_input_seq.return_value = None
+    # 已有工具调用但没有 Input 或终态的旧来源，仍需要完整的结算历史。
+    assert _clamp_window(reader, "job:old", covered, 30, 2) is None
+    reader.latest_finished_output_seq.return_value = 18
+    reader.latest_input_seq.return_value = 12
+    reader.scan_controls.return_value = False
+    assert _clamp_window(reader, "conversation", covered, 30, 25) == HistoryWindow(11, 3)
+    reader.scan_controls.return_value = True
+    assert _clamp_window(reader, "conversation", covered, 30, 25) is None
+
+
+def test_new_source_keeps_session_anchor_when_summary_reaches_head():
+    assert _clamp_window(Mock(), "job:new", HistoryWindow(20, 3), 20, -1) == HistoryWindow(19, 3)

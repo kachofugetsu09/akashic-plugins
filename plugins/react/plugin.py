@@ -4,7 +4,7 @@ import logging
 import asyncio
 import json
 from collections import deque
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, asynccontextmanager
 from dataclasses import dataclass, replace
 from functools import partial
@@ -955,6 +955,16 @@ async def react(
         async def commit(message_id: str, body: Output, metadata: Mapping[str, object] | None = None) -> Message:
             """检查与追加同事务；竞争 Output、新边界或读集内结果都取代旧草稿。"""
             related = history.related()
+
+            # 草稿基于固定会话快照。新来源的 CAS 前提仍是 -1，竞争检查只看快照之后的同源追加。
+            def check_newer(messages: Iterable[Message]) -> int | None:
+                latest = None
+                for message in messages:
+                    if _competing(message, writer.source, related):
+                        raise _Superseded
+                    latest = message.seq
+                return latest
+
             if state is None:
                 current_head = head
                 for _ in range(4):
@@ -964,15 +974,11 @@ async def react(
                             expected_source_head=current_head, metadata=metadata,
                         )
                     except MessageConflict:
-                        newer = [
-                            m for m in reader.snapshot(after_seq=current_head)
-                            if m.source == writer.source
-                        ]
-                        if any(_competing(m, writer.source, related) for m in newer):
-                            raise _Superseded from None
-                        if not newer:
+                        newer = reader.scan(check_newer, source=writer.source,
+                                            after_seq=max(current_head, snapshot.through_seq))
+                        if newer is None:
                             raise
-                        current_head = max(m.seq for m in newer)
+                        current_head = newer
                 raise MessageConflict("来源 head 持续变化，提交前提无法稳定")
 
             # 准备留在调用方 scope：内容引用与 metadata owner 回调属于插件
@@ -986,9 +992,7 @@ async def react(
                     return existing
                 if check_start is not None:
                     check_start(transaction)
-                for message in reader.snapshot(after_seq=head):
-                    if _competing(message, writer.source, related):
-                        raise _Superseded
+                reader.scan(check_newer, source=writer.source, after_seq=snapshot.through_seq)
                 return transaction.append_prepared(prepared_append)
 
             return await state.transact_async(narrow)

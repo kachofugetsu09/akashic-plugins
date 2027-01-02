@@ -72,13 +72,11 @@ def _latest_input(messages: Sequence[Message], source: str) -> Message | None:
 
 # Automatic goal inputs do not reset a user's budget or replace their channel.
 def _latest_user_input(reader: MessageReader, through_seq: int) -> Message | None:
-    def latest(messages: Iterable[Message]) -> Message | None:
-        found = None
-        for message in messages:
-            if is_user_input(message):
-                found = message
-        return found
-    return reader.scan(latest, source=_CONVERSATION, through_seq=through_seq)
+    while (message := reader.latest_input(_CONVERSATION, through_seq=through_seq)) is not None:
+        if is_user_input(message):
+            return message
+        through_seq = message.seq - 1
+    return None
 
 
 def _origin(message: Message | None) -> tuple[str, str] | None:
@@ -93,15 +91,17 @@ def _origin(message: Message | None) -> tuple[str, str] | None:
 
 async def _finished_wake(reader: MessageReader, source: str) -> Message | None:
     """检查该后台任务唤醒来源是否已有终态记录，避免崩溃恢复后重复执行。"""
-    messages = await reader.snapshot_async(through_seq=reader.head())
-    return next(
-        (item for item in reversed(messages)
-         if item.source == source and (
-             (isinstance(item.body, Output) and item.body.finish in {"complete", "quiet"})
-             or (isinstance(item.body, Control) and item.body.action == "failure")
-         )),
-        None,
-    )
+    def finished(current: MessageReader) -> Message | None:
+        head = current.head(source=source)
+        if head < 0:
+            return None
+        output = current.latest_finished_output_seq(source, after_seq=-1, through_seq=head)
+        failure = current.latest_control(source, through_seq=head, action="failure")
+        if output is None or (failure is not None and failure.seq > output):
+            return failure
+        return current.read(source=source, after_seq=output - 1, through_seq=output, limit=1)[0]
+
+    return await reader.read_async(finished)
 
 
 class Jobs:
