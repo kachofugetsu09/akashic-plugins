@@ -1,3 +1,4 @@
+import { usage, usageSource } from "./usage-telemetry";
 import { measureClick } from "./chat-host";
 import { useEffect } from "react";
 import { claimActiveMedia, releaseActiveMedia } from "./audio-attachment";
@@ -99,6 +100,8 @@ export function useReplyImagePopup(): void {
       if (!(node instanceof HTMLImageElement) || !node.closest(REPLY_IMAGE_SCOPE) || node.closest("a, button, dialog")) return;
       event.preventDefault();
       if (!node.closest("[data-perf]")) measureClick("chat.attachment.open");
+      const source = usageSource(node);
+      if (source) usage({ ...source, kind: "inspect", action: "attachment_open" });
       openMediaPopup({ url: node.currentSrc || node.src, kind: "image", label: node.alt || "图片" });
     };
     document.addEventListener("click", onClick);

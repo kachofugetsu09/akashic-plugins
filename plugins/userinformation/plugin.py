@@ -14,6 +14,11 @@ from plugins.tools.contract import TOOLS, CallSource, Result
 from plugins.ui.contract import UI_SLOTS, PluginUiDefinition, PluginUiRpcInvalidRequest
 from .contract import USER_INFORMATION, USER_INFORMATION_READ, InformationProvider
 
+try:
+    from plugins.akashic_clients.contract import CLIENT_USAGE, ClientUsagePort
+except ImportError:
+    CLIENT_USAGE = None
+
 logger = logging.getLogger(__name__)
 RESULT_LIMIT = 131072
 
@@ -36,6 +41,30 @@ class Empty(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
 
+class UsageParams(Empty):
+    after_cursor: int = Field(default=0, ge=0)
+    limit: int = Field(default=100, ge=1, le=200)
+
+
+class ClientUsage:
+    def __init__(self, read: ClientUsagePort):
+        self.read = read
+
+    async def describe(self) -> Mapping[str, object]:
+        return {"queries": {"client_usage": {
+            "description": "按入库顺序读取端内使用记录。用 next_cursor 续读，gap_detected 表示可能有缺口。行为不代表态度。",
+            "parameters": UsageParams.model_json_schema()}}}
+
+    async def query(self, query: str, arguments: Mapping[str, object]) -> Mapping[str, object]:
+        if query != "client_usage":
+            return {"error": "Use client_usage"}
+        try:
+            params = UsageParams.model_validate(dict(arguments))
+        except ValidationError as error:
+            return {"error": str(error)}
+        return await self.read(after_cursor=params.after_cursor, limit=params.limit)
+
+
 class Providers:
     def __init__(self, ctx: Context):
         self.ctx = ctx
@@ -44,7 +73,8 @@ class Providers:
     async def register(self, ctx: Context, provider: InformationProvider):
         if ctx.root_instance_token is not self.ctx.root_instance_token or ctx.require(USER_INFORMATION) is not self:
             raise ValueError("Information provider must belong to this composition")
-        identity = ctx.runtime.plugin_id
+        # 内置来源在本地与 @release 下使用相同的查询名。外部来源保留完整插件身份。
+        identity = name if ctx.runtime.plugin_id == self.ctx.runtime.plugin_id else ctx.runtime.plugin_id
         def setup():
             if identity in self.entries:
                 raise ValueError(f"Duplicate information provider: {identity}")
@@ -116,6 +146,10 @@ async def apply(ctx: Context) -> None:
     providers = Providers(ctx)
     await ctx.provide(USER_INFORMATION, providers)
     await ctx.provide(USER_INFORMATION_READ, providers)
+    usage_key = CLIENT_USAGE
+    if usage_key is not None:
+        _ = await ctx.inject((usage_key,), lambda child: providers.register(child, ClientUsage(child.require(usage_key))),
+                             name="client-usage")
     catalog = ctx.require(TOOLS)
     await catalog.declare_group(ctx, description=desc, icon="user-round-search")
     for tool_name, listing, description in (

@@ -1,3 +1,4 @@
+import { trackCopy, usageSource } from "./usage-telemetry";
 import { LoadToolResult } from "./tool-preview";
 import { copyText } from "./copy-text";
 import type { AgentBlock, ToolBlock } from "./chat-message";
@@ -47,11 +48,12 @@ export function ToolDetailSurface({ block, open, onCopyDetail, className = "", o
     const timer = window.setTimeout(() => setCopiedDetail(null), 1600);
     return () => window.clearTimeout(timer);
   }, [copiedDetail]);
-  const copy = (section: "parameters" | "result", text: string) => () => {
+  const copy = (section: "parameters" | "result", text: string) => (event: React.MouseEvent) => {
+    const source = usageSource(event.currentTarget);
     setCopyFailed(false);
     const done = () => setCopiedDetail({ section, text });
     if (onCopyDetail) { onCopyDetail(text); done(); }
-    else void copyText(text).then(done, () => setCopyFailed(true));
+    else void copyText(text).then(() => { trackCopy(source, "tool"); done(); }, () => setCopyFailed(true));
   };
   const error = block.status === "output-error";
   return (
@@ -104,7 +106,7 @@ function ToolDetailHeading({
   label: string;
   meta?: string;
   copied: boolean;
-  onCopy?: () => void;
+  onCopy?: (event: React.MouseEvent) => void;
 }) {
   return (
     <div className="tool-detail-heading">

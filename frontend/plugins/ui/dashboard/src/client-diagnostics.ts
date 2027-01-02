@@ -10,6 +10,8 @@ export const pageContext: Record<string, string> = {};
 export const owners = new WeakMap<Element, Owner>();
 const recent: Input[] = [];
 const queue: Sample[] = [];
+const usageQueue: Sample[] = [];
+const usageLeave = new Set<() => void>();
 const health = { dropped: 0, send_failed: 0 };
 let size = 0, timer = 0, fast = 0;
 let started = false, requested = false;
@@ -84,15 +86,20 @@ export function flushNow(leaving = false) {
   window.clearTimeout(fast);
   timer = fast = size = 0;
   requested = false;
-  if (supported === false) queue.length = 0;
-  if (!queue.length) return;
+  if (supported === false) queue.length = usageQueue.length = 0;
+  flushBatch("usage", usageQueue, leaving);
+  flushBatch("diag", queue, leaving);
+}
+
+function flushBatch(channel: "diag" | "usage", records: Sample[], leaving: boolean) {
+  if (!records.length) return;
   const header = JSON.stringify({
-    v: 2, channel: "diag", page_id, context: pageContext, sent_wall_ms: Date.now(),
-    health: { ...health, queue_len: queue.length },
+    v: 2, channel, page_id, context: pageContext, sent_wall_ms: Date.now(),
+    health: { ...health, queue_len: records.length },
   }).slice(0, -1) + ',"records":[';
   const limit = 46080 - bytes(header) - 2;
   let batch: string[] = [], used = 0;
-  for (const item of queue.splice(0)) {
+  for (const item of records.splice(0)) {
     const json = encode(item);
     if (!json) continue;
     const n = bytes(json);
@@ -147,8 +154,21 @@ function captureError(error: unknown, ctx: WebDimensions = {}) {
 // 每次激活持有独立的未结集合，同名插件换代后旧回调不能结束新操作。
 export function telemetryFor(plugin_id: string): WebTelemetry & { dispose(): void } {
   const open = new Set<WebOperation>();
+  const hooks = new Set<() => void>();
   let disposed = false;
   return {
+    get lastInputAt() { return recent.at(-1)?.time; },
+    usage(event) {
+      if (disposed || supported === false) return;
+      if (usageQueue.length >= 256) { usageQueue.shift(); health.dropped++; }
+      usageQueue.push({ ...event, at: Date.now(), event_id: uid() });
+      if (!timer) timer = window.setTimeout(flushNow, 15000);
+    },
+    onUsageLeave(settle) {
+      hooks.add(settle);
+      usageLeave.add(settle);
+      return () => { hooks.delete(settle); usageLeave.delete(settle); };
+    },
     begin(action, dims) {
       const id = uid(), start = performance.now(), at = Date.now();
       const info = { ...dims };
@@ -185,6 +205,8 @@ export function telemetryFor(plugin_id: string): WebTelemetry & { dispose(): voi
     },
     flushNow: () => flushNow(),
     dispose() {
+      for (const settle of hooks) { settle(); usageLeave.delete(settle); }
+      hooks.clear();
       disposed = true;
       for (const op of open) op.end("disposed");
     },
@@ -198,7 +220,11 @@ export function startClientDiagnostics() {
     { source: `${event.filename}:${event.lineno}:${event.colno}` }));
   window.addEventListener("unhandledrejection", (event) => captureError(event.reason));
   const settle = watchPerformance(owners, recent, record);
-  const leave = () => { settle(); flushNow(true); };
+  const leave = () => {
+    for (const finish of usageLeave) finish();
+    settle();
+    flushNow(true);
+  };
   document.addEventListener("visibilitychange", () => { if (document.hidden) leave(); });
   window.addEventListener("pagehide", leave);
   const timeout = window.setTimeout(() => {

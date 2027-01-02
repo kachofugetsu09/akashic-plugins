@@ -36,7 +36,7 @@ def test_v1_v2_and_shutdown(tmp_path, caplog, monkeypatch):
                      recent_actions=["open"], count=3, first_at=1, last_at=2)
         assert client.post(URL, json={**PAGE, "records": [error]}).status_code == 204
         assert caplog.text.count("render failed") == 1
-        usage = {**PAGE, "channel": "usage", "records": [{"name": "test", "event_id": "u"}]}
+        usage = {**PAGE, "channel": "usage", "records": [{"kind": "view", "session_id": "s", "event_id": "u"}]}
         for _ in range(2):
             assert client.post(URL, json=usage).status_code == 204
         for invalid in [{"v": 3}, {"channel": "usage"}, {"channel": "bad"}]:
@@ -173,7 +173,7 @@ def test_capacity_excludes_usage_and_checks_by_volume(tmp_path, monkeypatch):
     store = diag.TelemetryStore(tmp_path / "telemetry.sqlite3")
     monkeypatch.setattr(diag, "MAX_BYTES", 32768)
     perf = diag.BatchV2.model_validate({**PAGE, "records": [{"kind": "op"}]})
-    usage = diag.BatchV2.model_validate({**PAGE, "channel": "usage", "records": [{"event_id": "id", "x": "x" * 40000}]})
+    usage = diag.BatchV2.model_validate({**PAGE, "channel": "usage", "records": [{"kind": "view", "session_id": "s", "event_id": "id", "x": "x" * 40000}]})
 
     async def run():
         await store.append(usage, "web", "")
@@ -245,3 +245,91 @@ def test_window_and_bounded_examples(tmp_path):
     assert "page_id=" not in run("hotspots", "--client", "missing")
     stats = run("health")
     assert "turn_view=703" in stats and "clock_offset_median_ms=" in stats
+
+
+def test_usage_read_migration_and_retention(tmp_path, monkeypatch):
+    path = tmp_path / "telemetry.sqlite3"
+    empty = {"items": [], "next_cursor": 7, "oldest_cursor": None, "gap_detected": False, "has_more": False}
+    assert diag.read_usage_events(path, after_cursor=7) == empty
+    assert not path.exists()
+    now = int(time.time() * 1000)
+    with closing(sqlite3.connect(path)) as db:
+        assert diag.read_usage_events(path, after_cursor=7) == empty
+        db.execute("CREATE TABLE usage_events(event_id TEXT PRIMARY KEY, received_ms INTEGER, page_id TEXT, payload TEXT)")
+        with db:
+            db.executemany("INSERT INTO usage_events VALUES (?, ?, 'old', '{}')",
+                           [("expired", 0), ("b", now), ("a", now)])
+    assert diag.read_usage_events(path, after_cursor=7) == empty
+
+    def append(event_id):
+        async def run():
+            store = diag.TelemetryStore(path)
+            record = {"kind": "use", "session_id": "chat", "event_id": event_id}
+            await store.append(diag.BatchV2.model_validate({**PAGE, "channel": "usage", "records": [record]}), "shell", "")
+            await store.close()
+        asyncio.run(run())
+
+    append("new")
+    first = diag.read_usage_events(path, limit=2)
+    assert first["items"] == [{"seq": n, "received_ms": now, "client": None, "page_id": "old", "event": {}}
+                              for n in (2, 3)]
+    assert first["has_more"] and first["next_cursor"] == 3 and first["oldest_cursor"] == 2
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("SELECT event_id FROM usage_events ORDER BY seq").fetchall() == [("b",), ("a",), ("new",)]
+    page = diag.read_usage_events(path, after_cursor=3, limit=0)
+    assert page["items"][0]["event"]["event_id"] == "new" and page["items"][0]["client"] == "shell"
+    assert page["next_cursor"] == 4 and not page["has_more"] and not page["gap_detected"]
+    monkeypatch.setattr(diag, "USAGE_ROWS", 2)
+    append("next")
+    page = diag.read_usage_events(path, after_cursor=1)
+    assert page["gap_detected"] and page["oldest_cursor"] == 4 and page["next_cursor"] == 5
+    assert not diag.read_usage_events(path, after_cursor=3)["gap_detected"]
+    assert diag.read_usage_events(path, after_cursor=5)["next_cursor"] == 5
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("DELETE FROM usage_events")
+    append("again")
+    assert diag.read_usage_events(path, after_cursor=5)["next_cursor"] == 6
+
+
+def test_usage_provider(tmp_path):
+    from unittest.mock import AsyncMock
+
+    from agent.plugin_composition import CompositionRoot, PluginRuntime
+    from plugins.akashic_clients import plugin as clients
+    from plugins.channels.contract import CHANNELS
+    from plugins.tools.contract import TOOLS
+    from plugins.userinformation import plugin as information
+    from plugins.userinformation.contract import USER_INFORMATION_READ
+
+    with TestClient(create_chat_app(workspace=tmp_path, channel=WebChatChannel())) as client:
+        event = {"kind": "view", "event_id": "v1", "session_id": "s"}
+        for invalid in ({"kind": "other"}, {"event_id": ""}, {"session_id": ""}, {"session_id": None}):
+            assert client.post(URL, json={**PAGE, "channel": "usage", "records": [{**event, **invalid}]}).status_code == 422
+        assert client.post(URL, json={**PAGE, "channel": "usage", "records": [event]}).status_code == 204
+
+    async def run():
+        root = CompositionRoot("usage")
+
+        def runtime(name):
+            return PluginRuntime(name, "1", tmp_path, tmp_path, tmp_path, {})
+
+        async def services(ctx):
+            await ctx.provide(TOOLS, AsyncMock())
+            await ctx.provide(CHANNELS, AsyncMock())
+
+        async def query(ctx):
+            read = ctx.require(USER_INFORMATION_READ)
+            page = await read.query("userinformation", "client_usage", {"limit": 1})
+            assert page["result"]["items"][0]["event"] == event
+            tail = await read.query("userinformation", "client_usage", {"after_cursor": page["result"]["next_cursor"]})
+            assert tail["result"]["items"] == []
+
+        try:
+            await root.mount(services, name="services")
+            await root.mount(information.apply, name="userinformation", runtime=runtime("userinformation@release"), inject=(TOOLS,))
+            await root.mount(clients.apply, name="akashic_clients", runtime=runtime("akashic_clients"), inject=(CHANNELS,))
+            await root.mount(query, name="reader", inject=(USER_INFORMATION_READ,))
+        finally:
+            await root.dispose()
+
+    asyncio.run(run())

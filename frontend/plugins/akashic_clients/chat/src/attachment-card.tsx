@@ -1,3 +1,4 @@
+import { trackCopy, usageSource } from "./usage-telemetry";
 import { AudioLines, Copy, Download, FileVideo, ImageIcon, Pencil, Play, X } from "lucide-react";
 import { openMediaPopup } from "./media-popup";
 import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
@@ -103,7 +104,7 @@ export interface AttachmentCardProps {
   pending?: boolean;
   compact?: boolean;
   /** 点开：媒体在页内弹窗里看大图，文件交给调用方的预览。 */
-  onOpen?: () => void;
+  onOpen?: (event: React.MouseEvent<HTMLButtonElement>) => void;
   /** 读屏名里点开动作的动词：预览文本、下载其它文件。 */
   openVerb?: string;
   onRemove?: () => void;
@@ -247,7 +248,7 @@ function SentAttachment({ item, pending, onPreview }: {
   };
   return <AttachmentCard pending={pending}
     data={{ id: item.id, name: item.name, kind, mediaType: item.mediaType, url: item.url, sizeBytes: item.sizeBytes }}
-    onOpen={textual ? () => onPreview({ name: item.name, url: item.url, sizeBytes: item.sizeBytes }) : download}
+    onOpen={textual ? (event) => onPreview({ source: usageSource(event.currentTarget), name: item.name, url: item.url, sizeBytes: item.sizeBytes }) : download}
     openVerb={textual ? "预览" : "下载"} />;
 }
 
@@ -312,7 +313,7 @@ const PREVIEW_BYTE_LIMIT = 512 * 1024;
 // 复制全文要整份读进内存再写剪贴板：太大的文件只给下载。
 const COPY_BYTE_LIMIT = 8 * 1024 * 1024;
 
-type PreviewTarget = { name: string; url: string; sizeBytes?: number };
+type PreviewTarget = { source?: ReturnType<typeof usageSource>; name: string; url: string; sizeBytes?: number };
 type PreviewText = { lines: string[]; truncated: boolean; size: number; full?: string; totalLines?: number; table?: { columns: string[]; rows?: number } };
 type PreviewState = { target: PreviewTarget; text: PreviewText | null; error: string };
 
@@ -428,6 +429,7 @@ function AttachmentPreviewContent({ state, onCloseAutoFocus }: { state: PreviewS
     setCopied(false);
     setCopyError("");
     void (text.full !== undefined ? copyText(text.full) : copyLarge(target.url)).then(() => {
+      trackCopy(target.source, "attachment");
       setCopied(true);
       window.setTimeout(() => setCopied(false), 2000);
     }, (error: unknown) => setCopyError(error instanceof Error ? `复制失败：${error.message}` : "复制失败，请重试或下载文件。"));

@@ -6,6 +6,7 @@ import logging
 import re
 import sqlite3
 import time
+from contextlib import closing
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Literal, Self
@@ -21,6 +22,8 @@ from .static import current_runtime_commit
 logger = logging.getLogger("akashic.web.client")
 
 RETAIN_DAYS = 14
+USAGE_DAYS = 30
+USAGE_ROWS = 100_000
 DAY_FILE_LIMIT = 32 * 1024 * 1024
 _SHELL_UA = re.compile(r"AkashicShell/([\w.+-]{1,32})")
 _CHROME_UA = re.compile(r"Chrome/(\d+)")
@@ -131,6 +134,7 @@ class Event(BaseModel):
     event_id: Identifier | None = None
     action: Identifier | None = None
     plugin_id: Identifier | None = None
+    session_id: str | None = None
     op_id: Identifier | None = None
     duration: float | None = Field(default=None, ge=0, le=86_400_000)
     buckets: list[Annotated[int, Field(ge=0, le=10_000_000)]] | None = Field(default=None, max_length=10)
@@ -153,8 +157,9 @@ class BatchV2(BaseModel):
     def validate_batch(self) -> Self:
         for item in self.records:
             if self.channel == "usage":
-                if not item.event_id:
-                    raise ValueError("usage requires event_id")
+                if not (item.event_id and item.event_id.strip() and item.session_id and item.session_id.strip()
+                        and item.kind in ("view", "use", "inspect", "control")):
+                    raise ValueError("usage requires event_id, session_id and a valid kind")
             elif not item.kind or (item.kind == "input_hist" and not any(item.buckets or [])):
                 raise ValueError("invalid diagnostic event")
         return self
@@ -169,10 +174,54 @@ CREATE TABLE IF NOT EXISTS perf_events (
 CREATE INDEX IF NOT EXISTS perf_received ON perf_events(received_ms);
 CREATE INDEX IF NOT EXISTS perf_time ON perf_events(at);
 CREATE INDEX IF NOT EXISTS perf_op ON perf_events(op_id) WHERE op_id IS NOT NULL;
-CREATE TABLE IF NOT EXISTS usage_events (
-    event_id TEXT PRIMARY KEY, received_ms INTEGER NOT NULL, page_id TEXT, payload TEXT NOT NULL
-);
 """
+
+_USAGE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS usage_events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE,
+    received_ms INTEGER NOT NULL, page_id TEXT, client TEXT, payload TEXT NOT NULL
+)
+"""
+
+
+def _init_usage(db: sqlite3.Connection) -> None:
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        columns = {row[1] for row in db.execute("PRAGMA table_info(usage_events)")}
+        if columns and not {"seq", "client"} <= columns:
+            db.execute("ALTER TABLE usage_events RENAME TO old_usage")
+            db.execute(_USAGE_SCHEMA)
+            client = "client" if "client" in columns else "NULL"
+            db.execute(f"""
+                INSERT INTO usage_events(seq, event_id, received_ms, page_id, client, payload)
+                SELECT rowid, event_id, received_ms, page_id, {client}, payload FROM old_usage ORDER BY rowid
+            """)
+            db.execute("DROP TABLE old_usage")
+        else:
+            db.execute(_USAGE_SCHEMA)
+        db.execute("CREATE INDEX IF NOT EXISTS usage_time ON usage_events(received_ms)")
+
+
+def read_usage_events(path: Path, *, after_cursor: int = 0, limit: int = 100) -> dict[str, object]:
+    limit = min(200, max(1, limit))
+    empty: dict[str, object] = {"items": [], "next_cursor": after_cursor, "has_more": False,
+                                "oldest_cursor": None, "gap_detected": False}
+    if not path.is_file():
+        return empty
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        db.execute("BEGIN")
+        if not {"seq", "client"} <= {row[1] for row in db.execute("PRAGMA table_info(usage_events)")}:
+            return empty
+        oldest = db.execute("SELECT MIN(seq) FROM usage_events").fetchone()[0]
+        rows = db.execute("""
+            SELECT seq, received_ms, client, page_id, payload FROM usage_events
+            WHERE seq > ? ORDER BY seq LIMIT ?
+        """, (after_cursor, limit + 1)).fetchall()
+    items = [{"seq": seq, "received_ms": ts, "client": client, "page_id": page, "event": json.loads(payload)}
+             for seq, ts, client, page, payload in rows[:limit]]
+    return {"items": items, "next_cursor": items[-1]["seq"] if items else after_cursor,
+            "has_more": len(rows) > limit, "oldest_cursor": oldest,
+            "gap_detected": oldest is not None and 0 < after_cursor < oldest - 1}
 
 
 class TelemetryStore:
@@ -200,7 +249,7 @@ class TelemetryStore:
             for item in batch.records:
                 payload = item.model_dump_json(exclude_unset=True)
                 if batch.channel == "usage":
-                    self._usage.append((item.event_id, now, batch.page_id, payload))
+                    self._usage.append((item.event_id, now, batch.page_id, client, payload))
                 else:
                     self._perf.append((
                         now, item.at if item.at is not None else now, client, release, batch.page_id,
@@ -260,6 +309,7 @@ class TelemetryStore:
             db = sqlite3.connect(self.path, check_same_thread=False)
             try:
                 _ = db.executescript("PRAGMA busy_timeout=2000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;" + _SCHEMA)
+                _init_usage(db)
             except sqlite3.Error:
                 db.close()
                 raise
@@ -274,10 +324,18 @@ class TelemetryStore:
                     health, kind, action, plugin_id, op_id, duration, payload)
                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """, perf)
-            _ = db.executemany("INSERT OR IGNORE INTO usage_events VALUES (?,?,?,?)", usage)
+            _ = db.executemany("""
+                INSERT OR IGNORE INTO usage_events(event_id, received_ms, page_id, client, payload) VALUES (?,?,?,?,?)
+            """, usage)
             if self._pruned != today:
                 cutoff = int(time.time() - RETAIN_DAYS * 86400) * 1000
                 _ = db.execute("DELETE FROM perf_events WHERE received_ms < ?", (cutoff,))
+                db.execute("DELETE FROM usage_events WHERE received_ms < ?", (int(time.time() - USAGE_DAYS * 86400) * 1000,))
+                db.execute("""
+                    DELETE FROM usage_events WHERE seq <= (
+                        SELECT seq FROM usage_events ORDER BY seq DESC LIMIT 1 OFFSET ?
+                    )
+                """, (USAGE_ROWS,))
             if check_size:
                 self._trim(db)
         self._since_check = 0 if check_size else written
@@ -291,7 +349,7 @@ class TelemetryStore:
             return
         other = db.execute("""
             SELECT coalesce(sum(pgsize),0) FROM dbstat
-            WHERE name IN ('sqlite_schema', 'usage_events', 'sqlite_autoindex_usage_events_1')
+            WHERE name IN ('sqlite_schema', 'sqlite_sequence', 'usage_time', 'usage_events', 'sqlite_autoindex_usage_events_1')
         """).fetchone()[0]
         while db.execute(used).fetchone()[0] - other > MAX_BYTES:
             if not db.execute("""

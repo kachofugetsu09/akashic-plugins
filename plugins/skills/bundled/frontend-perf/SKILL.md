@@ -42,7 +42,7 @@ python3 scripts/query_perf.py --db /tmp/telemetry.sqlite3 health
 
 - `perf_events` 的 at、sent_wall_ms、received_ms 分别为事件、发送、接收的 Unix 毫秒。client、release、page_id 描述来源。context 是含 host_build、chat_build、catalog_id、epoch 的 JSON。health 每批只在一行保存。
 - kind、action、plugin_id、op_id、duration 可直接筛选，payload 是原始事件 JSON。op 的 marks 为相对开始的毫秒。error 的 count 按页和指纹跨批累计，首次详报，之后按 60 秒节流，增量看 delta_count。input_hist 的 first_at、last_at 给出覆盖范围，buckets 下标乘 8 得桶下界，汇总 p50 和 max 取桶下界。
-- `usage_events(event_id, received_ms, page_id, payload)` 是独立预留表，以 event_id 去重。这一期没有行为采集。
+- `usage_events(seq, event_id, received_ms, page_id, client, payload)` 独立记录端内行为，按 event_id 去重，按 seq 增量读取，不计入性能预算。
 
 ```sql
 SELECT at, client, action, op_id, json_extract(payload, '$.marks') AS stages

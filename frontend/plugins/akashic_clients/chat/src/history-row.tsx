@@ -1,4 +1,5 @@
-import { startTransition, useCallback, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
+import { observeReply } from "./usage-telemetry";
+import { startTransition, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { flushSync } from "react-dom";
 import { userInput, type TimelineMessage } from "./message-timeline";
 import { useMessageSelectionActive } from "./message-selection";
@@ -112,13 +113,14 @@ export function useHistoryRows() {
 }
 
 /** 保留消息顺序和锚点，只有阅读区附近的消息需要创建 Markdown、工具面板和插件。 */
-export function HistoryRow({ watch, message, partOnly, eager, isolated, historical, copied, messageElementsRef, children }: {
+export function HistoryRow({ watch, message, partOnly, eager, isolated, historical, trackView, copied, messageElementsRef, children }: {
   watch: ReturnType<typeof useHistoryRows>;
   message: TimelineMessage;
   partOnly: boolean;
   eager: boolean;
   isolated: boolean;
   historical: boolean;
+  trackView: boolean;
   copied: boolean;
   messageElementsRef: RefObject<Map<string, HTMLDivElement>>;
   children: () => ReactNode;
@@ -134,6 +136,10 @@ export function HistoryRow({ watch, message, partOnly, eager, isolated, historic
   const completed = historical && message.body.kind === "output" && message.body.finish === "complete";
   const placeholder = eager || selecting ? null : height;
   const mounted = placeholder === null;
+  useEffect(() => {
+    if (!mounted || !trackView || !anchor.current) return;
+    return observeReply(anchor.current, message);
+  }, [mounted, trackView, message]);
   useLayoutEffect(() => {
     const row = anchor.current;
     if (!row || !completed || isolated || selecting) return;

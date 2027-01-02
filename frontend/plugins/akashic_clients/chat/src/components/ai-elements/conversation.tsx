@@ -2,6 +2,7 @@
 
 import { cn } from "@/lib/utils";
 import { createContext, useContext, useLayoutEffect, useMemo, useRef, type ComponentProps } from "react";
+import { watchUsage } from "@/usage-telemetry";
 import { observeReadingScroll } from "@/reading-scroll";
 
 function useScrollControls() {
@@ -41,6 +42,7 @@ export function ConversationContent({ className, sessionId, ...props }: Componen
     // 会话复用滚动节点，跟随与方向基准只属于当前会话。阅读位置恢复随后可接管。
     followingRef.current = true;
     let lastTop = 0;
+    const stopUsage = sessionId ? watchUsage(scroller, sessionId) : undefined;
     const unsubscribe = observeReadingScroll(scroller, ({ top, gap }) => {
       if (top < lastTop && gap > 1) stopScroll();
       else if (top > lastTop && gap <= 70 && !scroller.dataset.turnAnchored) followingRef.current = true;
@@ -80,6 +82,7 @@ export function ConversationContent({ className, sessionId, ...props }: Componen
     resize.observe(contentRef.current!, { box: "border-box" });
     return () => {
       resize.disconnect();
+      stopUsage?.();
       unsubscribe();
       scroller.removeEventListener("touchstart", touchStart);
       scroller.removeEventListener("touchmove", touchMove);
@@ -87,7 +90,7 @@ export function ConversationContent({ className, sessionId, ...props }: Componen
     };
   }, [contentRef, followingRef, scrollRef, sessionId, stopScroll]);
 
-  return <div ref={scrollRef} className="conversation-scroll">
+  return <div ref={scrollRef} className="conversation-scroll" data-usage-session={sessionId}>
     <div ref={contentRef} className={cn("flex flex-col", className)} {...props} />
   </div>;
 }

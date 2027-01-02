@@ -4,6 +4,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 
 from agent.plugin_composition import Context
+from core.common.file_io import run_file_io
 from plugins.channels.contract import CHANNELS, ChannelCapability, ChannelDefinition, InboundIdentity
 
 from .capabilities import CLIENT_CAPABILITIES, CHANNEL_STEER, REPLY_STATUS
@@ -11,7 +12,8 @@ from .channel import build_akashic_channel_factory
 from plugins.channels.contract import CHANNEL_INPUT_V2 as CHANNEL_INPUT
 from .chat_service import ChatSlot
 from .config import AkashicClientsConfig
-from .services import CHAT_SESSIONS
+from .services import CHAT_SESSIONS, CLIENT_USAGE
+from .client_diagnostics import read_usage_events
 from .navigation import NavigationPreferences
 from .read_marks import ReadMarks
 from plugins.ledger.contract import OWNER_STATE, SESSION_ADMISSION, OwnerStore
@@ -43,6 +45,13 @@ async def apply(ctx: Context) -> None:
     # 聊天目录领域操作随当代通道 binding 发布；其他插件经 CHAT_SESSIONS 调用同一实现。
     chat_slot = ChatSlot()
     _ = await ctx.provide(CHAT_SESSIONS, chat_slot)
+
+    path = ctx.runtime.workspace / "diagnostics" / "telemetry.sqlite3"
+
+    async def usage(*, after_cursor: int, limit: int) -> dict[str, object]:
+        return await run_file_io(lambda: read_usage_events(path, after_cursor=after_cursor, limit=limit))
+
+    _ = await ctx.provide(CLIENT_USAGE, usage)
 
     await ctx.require(CHANNELS).register(
         ctx,

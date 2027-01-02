@@ -63,7 +63,18 @@ function recordWidthSample(samples, width, at, t = SNAP_TUNING) {
 // 聊天由 Host SDK 挂进同一文档（ADR 0126）。聊天发来的事件经 hooks 转给工作台，没有工作台时取默认值。
 function connectChat(mountChat, chatHost, railActions, initialAssistantName, spaces) {
   const hooks = { session() {}, overlay() {}, headerAction() {}, intent: async () => "unhandled" };
+  let covered = false;
+  let visibilityListener;
+  function visibility() {
+    const active = spaces?.snapshot?.().activeId;
+    visibilityListener?.(!covered && (!active || active === "conversation"));
+  }
   const handle = mountChat(chatHost, {
+    onChatVisibility(listener) {
+      visibilityListener = listener;
+      visibility();
+      return () => { visibilityListener = undefined; };
+    },
     activateRailAction: (id) => railActions.find((entry) => entry.id === id)?.onActivate(),
     activateHeaderAction: (id) => hooks.headerAction(id),
     activateSpace: (id, geometry) => spaces?.activate?.(id, geometry),
@@ -79,6 +90,12 @@ function connectChat(mountChat, chatHost, railActions, initialAssistantName, spa
   return {
     handle,
     hooks,
+    visibility,
+    cover(value) {
+      if (covered === value) return;
+      covered = value;
+      visibility();
+    },
     // 收起工具区后焦点回到输入框；聊天还没渲染出输入框时不移动焦点。
     focusTarget: () => chatHost.querySelector("textarea") ?? undefined,
     // 点按钮收起时回到标题行的工作台按钮；紧凑外壳里它收在「⋯」菜单中，回到菜单按钮。
@@ -1111,6 +1128,7 @@ function mountTools(root, chat, tools, entries) {
   function updateToggle() {
     const pending = [...new Set([...records.singles(), ...allTabs()])].find((record) => record.attention || record.indicator?.busy);
     const sharedDesktopHeader = state.open && !narrow.matches && !state.maximized;
+    chat.cover(state.open && !sharedDesktopHeader);
     if (sharedDesktopHeader) {
       chat.handle.setHeaderActions([]);
       return;
@@ -1640,7 +1658,7 @@ function renderConversation(ctx, host, view, props) {
   const spaces = props?.spaces;
   const chat = connectChat((host, link) => mountChat(host, { ...link, telemetry: ctx.telemetry }, ctx.factories), chatHost, railActions, ctx.branding?.assistantName, spaces);
   const stopSpaces = spaces?.subscribe
-    ? spaces.subscribe(() => chat.handle.setSpaces?.(spaces.snapshot()))
+    ? spaces.subscribe(() => { chat.handle.setSpaces?.(spaces.snapshot()); chat.visibility(); })
     : () => {};
   const stopBranding = ctx.branding?.subscribe
     ? ctx.branding.subscribe(() => chat.handle.setAssistantName?.(ctx.branding.assistantName))

@@ -92,7 +92,7 @@ export const StaticMessageResponse = memo(function StaticMessageResponse({
       ?.querySelector("code")
       ?.textContent;
     if (code === null || code === undefined) return;
-    void copyReadingCode(code).then(() => {
+    void copyReadingCode(code, button).then(() => {
       const lines = copiedCodeLineLabel(code);
       button.dataset.copied = "true";
       if (lines) button.dataset.copyLines = lines;

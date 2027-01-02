@@ -219,4 +219,9 @@ class ChatSessionsHost(Protocol):
     def current(self) -> ChatSessions: ...
 
 
+class ClientUsagePort(Protocol):
+    async def __call__(self, *, after_cursor: int, limit: int) -> dict[str, object]: ...
+
+
+CLIENT_USAGE = ServiceKey[ClientUsagePort]("akashic_clients.usage.v1")
 CHAT_SESSIONS = ServiceKey[ChatSessionsHost]("akashic_clients.chat_sessions.v1")

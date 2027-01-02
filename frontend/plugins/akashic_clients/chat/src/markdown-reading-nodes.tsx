@@ -1,3 +1,4 @@
+import { trackCopy, usageSource } from "./usage-telemetry";
 import { getOrCreateWorkerPoolSingleton, type WorkerPoolManager } from "@pierre/diffs/worker";
 import { CheckIcon, CopyIcon } from "lucide-react";
 import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
@@ -185,7 +186,7 @@ function PlainCodeCopy({ code, header = false }: { code: string; header?: boolea
     data-copied={status === "copied" ? "true" : undefined}
     data-copy-lines={status === "copied" && lines ? lines : undefined}
     onClick={() => {
-      void copyReadingCode(code).then(() => {
+      void copyReadingCode(code, buttonRef.current).then(() => {
         setLines(copiedCodeLineLabel(code));
         setStatus("copied");
         highlightCopiedBlock(buttonRef.current?.closest<HTMLElement>(".reading-plain-text, .code-block-container") ?? null, buttonRef.current);
@@ -475,6 +476,7 @@ function HighlightedCode(props: NodeComponentProps<CodeData> & { snapshotKey: st
       codeBlockOptions={ctx?.codeBlockOptions}
       onCopy={(copiedCode) => {
         ctx?.events.onCopy?.(copiedCode);
+        trackCopy(usageSource(ref.current), "code");
         const host = ref.current;
         const container = host?.querySelector<HTMLElement>(".code-block-container") ?? host;
         const btn = container?.querySelector<HTMLElement>(".code-action-btn") ?? null;

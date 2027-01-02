@@ -1,3 +1,4 @@
+import { usage, usageSource } from "./usage-telemetry";
 import { Quote } from "lucide-react";
 import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
@@ -52,10 +53,13 @@ export function SelectionQuote({ onQuote }: { onQuote: (markdown: string) => voi
     // 按下时不能让按钮抢走焦点、清掉选区，否则点击时已经读不到选中的文字。
     onMouseDown={(event) => event.preventDefault()}
     onClick={() => {
-      const text = window.getSelection()?.toString().trim() ?? "";
+      const selection = window.getSelection();
+      const text = selection?.toString().trim();
       setAnchor(null);
-      if (!text) return;
-      window.getSelection()?.removeAllRanges();
+      if (!text || !selection?.rangeCount) return;
+      const source = usageSource(closestComposed(selection.getRangeAt(0).startContainer, MESSAGE));
+      if (source) usage({ ...source, kind: "use", action: "quote_insert", target: "selection" });
+      selection.removeAllRanges();
       onQuote(`${text.split(/\r?\n/u).map((line) => `> ${line}`.trimEnd()).join("\n")}\n\n`);
     }}>
     <Quote size={14} aria-hidden="true" />
