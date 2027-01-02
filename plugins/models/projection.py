@@ -1057,7 +1057,7 @@ class _FoldStale(Exception):
     """放弃控制或调用账变化使已折叠的前缀失效。"""
 
 
-_MAX_USAGE_RATIO = 8
+_MAX_USAGE_RATIO = 4
 
 
 class _Fold:
