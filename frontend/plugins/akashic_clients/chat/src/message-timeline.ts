@@ -405,7 +405,7 @@ export function isPartOnlyMessage(message: TimelineMessage): boolean {
   const visible = message.body.parts.filter(isTimelinePartVisible);
   return visible.length > 0 && visible.every((part) => "display" in part && part.display === "part");
 }
-function hasReplyBody(message: TimelineMessage): boolean {
+export function hasReplyBody(message: TimelineMessage): boolean {
   if (message.attachments.length > 0) return true;
   return message.body.kind !== "control" && message.body.parts.some((part) =>
     !PROCESS_PARTS.has(part.kind) && !("display" in part && (part.display === "thinking" || part.display === "part"))

@@ -1,3 +1,4 @@
+import { usage } from "./usage-telemetry";
 import type { HistoryRequest } from "@akashic/conversation-ui-v1";
 import { appendTailSnapshot, removeTailSnapshot, writeTailSnapshot } from "./tail-storage";
 import { prioritizeHistory } from "./plugin-ui-queries";
@@ -1037,6 +1038,7 @@ export function useDesktopChatController() {
       await deliverMessage(clientMessageId, payload, controller.signal, () => markDelivery("retrying"));
       controller.signal.throwIfAborted();
       submission.ack = performance.now();
+      if (reply) usage({ kind: "use", action: "reply_sent", session_id: sessionId, message_id: reply.id });
       op?.mark("ack");
       op?.end();
       markDelivery(undefined);
@@ -1083,6 +1085,7 @@ export function useDesktopChatController() {
       await deliverMessage(requestId, {
         type: "message.send", request_id: requestId, session_id: sessionId, text: "", media: [], retry_of: inputId,
       }, controller.signal, () => undefined);
+      usage({ kind: "control", action: "retry", session_id: sessionId, message_id: inputId });
     } catch (error) {
       if (sendRequestRef.current === controller) setStatusLive("idle");
       if (!isAbortError(error)) reportError(error, "error");
@@ -1105,6 +1108,7 @@ export function useDesktopChatController() {
       await deliverMessage(requestId, {
         type: "message.send", request_id: requestId, session_id: sessionId, text: "/abandon", media: [],
       }, controller.signal, () => undefined);
+      usage({ kind: "control", action: "abandon", session_id: sessionId });
       // 放弃不会产生模型回答，也没有后续终态帧：提交成功即回到可输入状态。
       if (sendRequestRef.current === controller) setStatusLive("idle");
     } catch (error) {
@@ -1121,6 +1125,7 @@ export function useDesktopChatController() {
 
   const stopTurn = useCallback(() => {
     if (sendRequestRef.current) {
+      usage({ kind: "control", action: "stop", session_id: activeSessionId, phase: "pending_send" });
       sendRequestRef.current.abort();
       if (socketRef.current?.readyState === WebSocket.CONNECTING) {
         closeConnection();
@@ -1140,6 +1145,7 @@ export function useDesktopChatController() {
       session_id: activeSessionId,
     }, controller.signal)
       .then(() => {
+        usage({ kind: "control", action: "stop", session_id: activeSessionId, phase: "streaming" });
         console.debug("[chat-ui] stop request sent", { activeSessionId });
       })
       .catch((error: unknown) => {

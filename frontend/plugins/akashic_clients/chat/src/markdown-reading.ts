@@ -1,3 +1,4 @@
+import { trackCopy, usageSource } from "./usage-telemetry";
 import type { MouseEvent as ReactMouseEvent } from "react";
 import type { MarkdownIt, MarkdownToken } from "stream-markdown-parser";
 
@@ -84,8 +85,10 @@ function alignNumericTableTokens(tokens: MarkdownToken[]) {
 }
 
 /** 异步边界统一报告 Clipboard API 缺失与浏览器拒绝复制。 */
-export async function copyReadingCode(code: string) {
+export async function copyReadingCode(code: string, button: Element | null) {
+  const source = usageSource(button);
   await copyText(code);
+  trackCopy(source, "code");
 }
 
 /** 一次溢出测量的读相快照：渐隐状态与滚动元素（无横向溢出时为 null）。 */

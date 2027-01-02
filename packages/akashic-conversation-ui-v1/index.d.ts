@@ -1,3 +1,4 @@
+export type { WebUsageEvent } from "@akashic/web-ui-v1";
 import type { WebTelemetry } from "@akashic/web-ui-v1";
 import type { ReactNode } from "react";
 import type { ComposerSuggestion, ToolIconSpec, ToolTaskSummary, WorkbenchIntentStatus } from "@akashic/chat-ui-v1";
@@ -124,6 +125,8 @@ export interface ConversationSurfaceState {
 /** 聊天到宿主：会话、遮罩、底栏与标题行动作激活、工具区意图。 */
 export interface ChatHostLink {
   readonly telemetry?: WebTelemetry;
+  /** 空间切换或工作台覆盖聊天时，挂载不变但应暂停阅读计时。 */
+  onChatVisibility?(listener: (visible: boolean) => void): () => void;
   activateRailAction(id: string): void;
   activateHeaderAction(id: string): void;
   activateSpace?(id: string, geometry?: unknown): void;

@@ -230,7 +230,19 @@ export interface WebOperation {
   mark(stage: string, extra?: WebDimensions): void;
   end(outcome?: string, extra?: WebDimensions): void;
 }
+/** 行为事实只传稳定 ID、枚举和数值，不含正文或选区内容。 */
+export interface WebUsageEvent extends WebDimensions {
+  kind: "view" | "use" | "inspect" | "control";
+  session_id: string;
+  message_id?: string;
+  message_seq?: number;
+  action?: string;
+}
 export interface WebTelemetry {
+  /** 与 performance.now() 同一时间基准。 */
+  readonly lastInputAt?: number;
+  usage?(event: WebUsageEvent): void;
+  onUsageLeave?(settle: () => void): () => void;
   begin(action: string, dims?: WebDimensions): WebOperation;
   track(name: string, props?: WebDimensions): void;
   captureError(error: unknown, ctx?: WebDimensions): void;

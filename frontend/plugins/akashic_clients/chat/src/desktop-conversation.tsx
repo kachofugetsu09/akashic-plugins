@@ -1,10 +1,11 @@
+import { trackCopy, usage, usageSource } from "./usage-telemetry";
 import { watchRowSpacing } from "./history-paging";
 import { focusMessagePart } from "./message-actions";
 import { HistoryRow, showHistoryMessage, useHistoryRows } from "./history-row";
 import { registerFindNavigation } from "./thread-find";
 import { copyText } from "./copy-text";
 import { timelineDeliversAttachment, timelineVisibleMessages, timelineFailureRetries, timelineToolResults, timelineReplyGroups, timelineAnchorIndexes, timelineInputStarts, timelineSourceKey, timelineSourceRefreshTokens, needsBeforeReasoningFallback, isPartOnlyMessage, type ReplyActivity } from "./message-timeline";
-import { userInput, toolPreview, timelineReply, timelineReplyText, timelineText, type TimelineMessage, type TimelineReply } from "./message-timeline";
+import { hasReplyBody, userInput, toolPreview, timelineReply, timelineReplyText, timelineText, type TimelineMessage, type TimelineReply } from "./message-timeline";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { type ConversationScroll, useConversationScroll } from "./components/ai-elements/conversation";
 
@@ -206,7 +207,8 @@ const DesktopMessageRow = React.memo(function DesktopMessageRow({
                 />
               ) : undefined}
               onCopyToolDetail={(text) => {
-                void copyText(text).catch(onError);
+                const source = usageSource(anchorRef.current);
+                void copyText(text).then(() => trackCopy(source, "tool")).catch(onError);
               }}
               onError={onError}
             />
@@ -214,9 +216,14 @@ const DesktopMessageRow = React.memo(function DesktopMessageRow({
               message={message}
               copied={copied}
               canReply={canReply}
-              onReply={() => onReply?.(message)}
+              onReply={() => {
+                const source = usageSource(anchorRef.current);
+                if (source) usage({ ...source, kind: "use", action: "quote_insert", target: "message" });
+                onReply?.(message);
+              }}
               onCopy={() => {
-                void copyText(message.content).then(() => onCopied(message.id)).catch(onError);
+                const source = usageSource(anchorRef.current);
+                void copyText(message.content).then(() => { trackCopy(source, "message"); onCopied(message.id); }).catch(onError);
               }}
             />
           </>
@@ -464,6 +471,9 @@ const TimelineRows = React.memo(function TimelineRows({
       {dayBreaks.has(message.id) ? <DaySeparator label={dayBreaks.get(message.id)!} /> : null}
       <HistoryRow watch={watch} message={message} partOnly={partOnly} isolated={isolated} eager={eager}
         historical={index < visibleMessages.length - 1}
+        trackView={!standalone && message.actor === "model" && message.body.kind === "output" && message.body.finish === "complete" && hasReplyBody(message)
+          && !groups.hiddenBodies.has(message.id) && !groups.moved.has(message.id) && !groups.joined.has(message.id)
+          && !groups.unsettled.has(message.id)}
         copied={copiedMessageId === message.id} messageElementsRef={messageElementsRef}>
         {() => <>
           <TimelineMessageView message={message} turnStartedAt={turnStarts.get(message.id)} hideBody={groups.hiddenBodies.has(message.id) || groups.moved.has(message.id)} processMessages={groups.completed.get(message.id)} turnOpen={groups.unsettled.has(message.id)}
@@ -484,10 +494,18 @@ const TimelineRows = React.memo(function TimelineRows({
             lead={<time dateTime={message.timestamp}>{formatMessageTime(message.timestamp)}</time>}
             slots={!standalone && message.body.kind === "output" && message.body.finish === "complete" ? { sessionId: message.session_id, messageId: message.id } : undefined}
             copied={copiedMessageId === message.id}
-            onReply={!standalone && actionsEnabled && (message.body.kind === "input" || message.body.kind === "output") ? () => onReply(timelineReply(message)) : undefined}
+            onReply={!standalone && actionsEnabled && (message.body.kind === "input" || message.body.kind === "output") ? () => {
+              usage({ kind: "use", action: "quote_insert", target: "message", session_id: message.session_id, message_id: message.id, message_seq: message.seq });
+              onReply(timelineReply(message));
+            } : undefined}
             onEdit={!standalone && userInput(message) && timelineText(message) ? () => onEditInput(timelineText(message)) : undefined}
             hideMoreMenu={Boolean(standalone)}
-            onCopy={!toolPreview(message) && timelineText(message) ? () => { void copyText(timelineReplyText(messages, message)).then(() => onCopied(message.id)).catch(onError); } : undefined} /> : null}
+            onCopy={!toolPreview(message) && timelineText(message) ? () => {
+              void copyText(timelineReplyText(messages, message)).then(() => {
+                if (!standalone) trackCopy({ session_id: message.session_id, message_id: message.id, message_seq: message.seq }, "message");
+                onCopied(message.id);
+              }).catch(onError);
+            } : undefined} /> : null}
           {!standalone && userInput(message) && !hostedInputs.has(message.id) ? <div className="message-row agent-row">
             <div className="agent-content">{recallSlot(message)}</div>
           </div> : null}

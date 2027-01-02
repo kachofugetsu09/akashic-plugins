@@ -245,7 +245,7 @@ export const TaskCard = memo(function TaskCard({ block, task, member = false, on
     <div className={`delegated-card${member ? " is-member" : " is-single"}${view.tone === "error" ? " is-error" : ""}${settled ? " is-settled" : ""}`}>
       {hasDetails ? (
         <div ref={rowRef} className={`tool-step-sticky${sticky ? " is-open" : ""}`}>
-          <button type="button" className="delegated-row-trigger" aria-expanded={open}
+          <button type="button" data-perf="chat.tool.toggle" className="delegated-row-trigger" aria-expanded={open}
             aria-describedby={hover.anchor ? tooltipId : undefined} {...hoverProps}
             onFocus={(event) => { if (!open && event.currentTarget.matches(":focus-visible")) hover.show(event.currentTarget); }}
             onBlur={hover.hide}
@@ -297,7 +297,7 @@ export function TaskBatchCard({ members, onCopyToolDetail }: {
   return (
     <div className={`delegated-group${sticky ? " is-open" : ""}${counts.failed ? " has-error" : ""}${settled ? " is-settled" : ""}`}>
       <div ref={rowRef} className={`tool-step-sticky${sticky ? " is-open" : ""}`}>
-        <button type="button" className="delegated-group-summary" aria-expanded={open}
+        <button type="button" data-perf="chat.tool.toggle" className="delegated-group-summary" aria-expanded={open}
           onPointerEnter={prefetch} onFocus={prefetch} onClick={() => { setMounted(true); toggle(); }}>
           <span className="delegated-dot-stack" aria-hidden="true">
             {views.slice(0, 3).map((view, index) => <span key={members[index].item.key} className={`delegated-dot is-${view.tone}`} />)}
