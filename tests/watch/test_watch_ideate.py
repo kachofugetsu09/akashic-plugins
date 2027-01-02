@@ -162,3 +162,11 @@ def test_ideate_and_meta_prompts_have_guardrails_and_no_personal_hardcoding(tmp_
     for forbidden in ("花月", "c2562f95", "kachofugetsu09", "飞书", "5900XT"):
         assert forbidden not in ideate_body
         assert forbidden not in meta_body
+
+    curate_body = by_name["curate"].body
+    explore_body = by_name["explore"].body
+    assert "显式兴趣" in curate_body
+    assert "显式兴趣" in explore_body
+    for forbidden in ("花月", "c2562f95", "kachofugetsu09", "飞书", "5900XT"):
+        assert forbidden not in curate_body
+        assert forbidden not in explore_body
