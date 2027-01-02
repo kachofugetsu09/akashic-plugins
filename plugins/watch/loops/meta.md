@@ -24,6 +24,7 @@ context: [ledger, stats, talk, notes, orders, expiring, questions, patterns, jou
 - **动态演进的 Loop 架构与自建 Loop 治理**：
   - 结合 `watch/loop_ledger.md` 查重并停用/删除长期空转、已完成或过期的自定义 loop，精简跑偏的覆盖提示词，核算总体后台成本。
   - **放开短期与一次性专注 Loop（结题即撤）**：面向阶段性专项巡检（如限时申请跟进、新设备短期调优）、规则短期验证、或需要零杂活干净上下文啃透的一次性跨源深挖，**允许在 `watch/loops/<名称>.md` 创建自建 Loop**（一次性用 `schedule: once` 或 `once YYYY-MM-DD HH:MM`，跑完自动退役；短期周期必须写明 `expires` 与明确退出条件，不把独立定时任务继续硬塞进 `WATCH.md`）。仍避免为已有实时事件流覆盖的简单提醒重复建环。
+  - **`ideate` 豁免常规噪音压制**：独立低频支线 `ideate`（`every 72h`）面向共创提案与品位对齐，允许正常否决率，不得拿常规推送接话率或单次否决对其施加 `WATCH.md` 压制或停用；`meta` 仅核查其是否突破低频提案节流（≤1 条/7天）、在零增量平淡期连续硬挤水货、或令 `watch/sparks.md` 薄索引失控膨胀。
   - **常驻 `study` 的平滑降频**：当 `study` 在持续一段时间高频挖完低垂果实后，若连续多轮确实无有效新发现（零改动收口），可在 `watch/loops/study.md` 将其覆写降频为低频自由探索（如 `every 72h`），具体跨源深挖改由 `explore`/`meta` 在撞见新数据源、重复漏报、规律失效或待验证假设时按需派生 `schedule: once` 专注 Loop 涌现触发。
 - **健康即静默**：完成存量逐源核查与跨会话反馈核对后，压制均有据、无待回应反馈、无其他明确失准、无隐式回滚、无到期/臃肿嘱托或自建 Loop 需治理时，什么都不改直接结束（不为了记录「一切健康」去写 `watch/cases.md` 或改动 `watch/WATCH.md`）。
 - **对行为规律与跨环改规做复核把关**：若 `watch/patterns.md` 存在近期更新、到期复验或见闻里出现 `[Pxxx 反例]` 的条目，或前序环（如 `study`/`explore`）当轮刚向 `watch/WATCH.md` 写了有依据的最小即时修正，抽查 1–2 条做复核：确认新数据是否冲突、修正有没有真实减少漏报或打断、能否合并精简或固化为长期规则；若衍生策略无效或添乱，及时按 `watch/.history/` 或 `changes.md` 快照回退并在 `watch/cases.md` 留记，由 `study` 后续修订规律（`meta` 不直接重写 `watch/patterns.md` 正文）。

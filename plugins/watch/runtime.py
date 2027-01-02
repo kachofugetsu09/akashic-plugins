@@ -939,6 +939,7 @@ class Runtime:
             "watch/cases.md",
             "watch/questions.md",
             "watch/patterns.md",
+            "watch/sparks.md",
             "watch/notes.md",
             f"watch/journal/{now:%Y-%m-%d}.md",
             self.config.memory_file,
@@ -962,6 +963,15 @@ class Runtime:
                     continue
                 try:
                     result[f"watch/loops/{path.name}"] = hashlib.sha256(path.read_bytes()).hexdigest()
+                except OSError:
+                    continue
+        sparks_dir = self.root / "sparks"
+        if sparks_dir.is_dir():
+            for path in sorted(sparks_dir.glob("*.md")):
+                if not path.is_file() or path.name.startswith("."):
+                    continue
+                try:
+                    result[f"watch/sparks/{path.name}"] = hashlib.sha256(path.read_bytes()).hexdigest()
                 except OSError:
                     continue
         topics_dir = workspace_root / "memory" / "topics"
@@ -1079,6 +1089,7 @@ class Runtime:
                 notes=(self.files.read_bounded("watch/notes.md") or "") if "notes" in ctx_set else "",
                 questions=(self.files.read_bounded("watch/questions.md") or "") if "questions" in ctx_set else "",
                 patterns=(self.files.read_bounded("watch/patterns.md") or "") if "patterns" in ctx_set else "",
+                sparks=(self.files.read_bounded("watch/sparks.md") or "") if "sparks" in ctx_set else "",
                 side=raw_side,
                 journal=raw_journal,
                 today=now.date(),
@@ -1096,6 +1107,7 @@ class Runtime:
                 notes_text=fitted["notes"],
                 questions_text=fitted["questions"],
                 patterns_text=fitted["patterns"],
+                sparks_text=fitted["sparks"],
                 journal_text=fitted["journal"],
                 journal_label=journal_label,
                 manual=manual,
@@ -1897,6 +1909,7 @@ def _fit_loop_context(
     notes: str = "",
     questions: str = "",
     patterns: str = "",
+    sparks: str = "",
     side: str = "",
     journal: str = "",
     budget: int = LOOP_CONTEXT_BUDGET,
@@ -1908,6 +1921,7 @@ def _fit_loop_context(
         "journal": lambda t, n: _clip_lines(t, n, from_tail=True),
         "questions": _clip_questions,
         "patterns": lambda t, n: watch_patterns.clip_patterns_for_context(t, n, today),
+        "sparks": lambda t, n: _clip_lines(t, n, from_tail=False),
         "orders": _clip_orders,
         "inbox": lambda t, n: _clip_lines(t, n, from_tail=True),
         "notes": lambda t, n: _clip_lines(t, n, from_tail=True),
@@ -1920,6 +1934,7 @@ def _fit_loop_context(
         "notes": notes.strip(),
         "questions": questions.strip(),
         "patterns": patterns.strip(),
+        "sparks": sparks.strip(),
         "side": side.strip(),
         "journal": journal.strip(),
     }
@@ -1928,6 +1943,7 @@ def _fit_loop_context(
         "orders": 6500,
         "questions": 5500,
         "patterns": 2500,
+        "sparks": 6000,
         "journal": 3500,
         "inbox": 5000,
         "notes": 2500,
@@ -1938,6 +1954,7 @@ def _fit_loop_context(
         ("orders", 4500),
         ("questions", 3500),
         ("patterns", 1800),
+        ("sparks", 3500),
         ("journal", 2200),
         ("side", 5500),
         ("inbox", 2500),
@@ -1946,6 +1963,7 @@ def _fit_loop_context(
         ("orders", 3500),
         ("questions", 2500),
         ("patterns", 1200),
+        ("sparks", 2000),
         ("journal", 1500),
         ("side", 3500),
         ("inbox", 1500),
