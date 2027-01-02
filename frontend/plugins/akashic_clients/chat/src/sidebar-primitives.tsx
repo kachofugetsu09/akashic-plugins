@@ -73,7 +73,7 @@ export function SidebarSpaceDock({
           title={item.summary ? `${item.label} · ${item.summary}` : item.label}
           aria-label={item.alert ? `${item.label}，有待处理提醒` : `切换至 ${item.label}`}
           onClick={(event) => {
-            onActivate(item.id, {
+            onActivate(item.id, event.currentTarget.closest(".compact-navigation-dialog") ? {} : {
               heroRect: toSpaceRect(heroRef?.current),
               tileRect: toSpaceRect(event.currentTarget.querySelector(".chat-space-dock__icon")),
             });

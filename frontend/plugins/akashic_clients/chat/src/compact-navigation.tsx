@@ -20,7 +20,14 @@ export const CompactNavigation = memo(function CompactNavigation(props: DesktopS
   const assistantName = useAssistantName();
   const floating = useSyncExternalStore(subscribeChatLayout, () => chatLayout().floatingRail);
   const [railOpen, setRailOpen] = useState(false);
-  const [open, setOpen] = useState(false);
+  const [open, setDrawerOpen] = useState(false);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const setOpen = useCallback((next: boolean) => {
+    // 先释放格位焦点，否则 Chromium 会拒绝在退场抽屉上应用 aria-hidden。
+    const active = document.activeElement;
+    if (!next && active instanceof HTMLElement && dialogRef.current?.contains(active)) active.blur();
+    setDrawerOpen(next);
+  }, []);
   const drawer = useExitPresence(open, 260);
   const [formRequest, setFormRequest] = useState<GroupFormRequest | null>(null);
   const [destinationForm, setDestinationForm] = useState<DestinationForm | null>(null);
@@ -68,12 +75,12 @@ export const CompactNavigation = memo(function CompactNavigation(props: DesktopS
   const closeThen = useCallback((action: () => void) => {
     setOpen(false);
     action();
-  }, []);
+  }, [setOpen]);
   // 抽屉关完（焦点回到打开按钮）再执行：插件面板、功能设置这类压在页面上的层要等模态遮罩撤掉才能点。
   const afterClose = useCallback((action: () => void) => {
     actionAfterClose.current = action;
     setOpen(false);
-  }, []);
+  }, [setOpen]);
   const overlayOpen = open || formRequest !== null || destinationForm !== null;
   // Preload during dismissal. The controller shares the request with activation.
   const { onPrefetchSession, onSelectSession } = props;
@@ -83,12 +90,12 @@ export const CompactNavigation = memo(function CompactNavigation(props: DesktopS
     window.requestAnimationFrame(() => {
       if (triggerRef.current) startTransition(() => onSelectSession(sessionId));
     });
-  }, [onPrefetchSession, onSelectSession]);
+  }, [onPrefetchSession, onSelectSession, setOpen]);
   // 必要 effect：平板旋转、分屏拖宽时视口离开紧凑断点，抽屉藏了但模态遮罩还压着整页，必须跟着关掉。
   useEffect(() => {
     if (!open) return;
     return subscribeChatLayout(() => { if (!chatLayout().compact || chatLayout().floatingRail) setOpen(false); });
-  }, [open]);
+  }, [open, setOpen]);
   useEffect(() => {
     if (!overlayOpen) return;
     reportShellOverlay(true);
@@ -114,7 +121,7 @@ export const CompactNavigation = memo(function CompactNavigation(props: DesktopS
     onNewChat={() => closeThen(props.onNewChat)}
     onOpenPanels={afterClose}
     onRailAction={afterClose}
-  />, [props, navigationGroups, closeThen, afterClose, selectSession]);
+  />, [props, navigationGroups, closeThen, afterClose, selectSession, setOpen]);
 
   return <>
     <button ref={triggerRef} data-perf="chat.nav.toggle" className="compact-navigation-trigger" type="button" data-alert={panelAlert || undefined}
@@ -128,19 +135,21 @@ export const CompactNavigation = memo(function CompactNavigation(props: DesktopS
     </button>
     <Dialog open={open} onOpenChange={setOpen}>
       {drawer.present ? <DialogContent
+        ref={dialogRef}
         forceMount
         animated={false}
         className="compact-navigation-dialog"
         overlayClassName="compact-navigation-overlay"
         showCloseButton={false}
-        inert={!open ? true : undefined}
+        aria-hidden={!open || undefined}
+        onFocusCapture={!open ? event => event.target.blur() : undefined}
         onTransitionEnd={drawer.onTransitionEnd}
         onOpenAutoFocus={(event) => {
           event.preventDefault();
           const dialog = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
           if (!dialog) return;
           afterLayout(dialog, () => {
-            if (dialog.inert || dialog.contains(document.activeElement)) return;
+            if (dialog.dataset.state !== "open" || dialog.contains(document.activeElement)) return;
             const target = keyboardFocus.current ? dialog.querySelector<HTMLElement>(".chat-sidebar__new") : dialog;
             (target ?? dialog).focus({ preventScroll: true });
           });

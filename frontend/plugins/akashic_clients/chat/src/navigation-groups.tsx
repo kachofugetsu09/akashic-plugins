@@ -192,9 +192,9 @@ export function useNavigationGroupSections(enabled: boolean, catalogVersion: num
   useEffect(() => {
     if (!enabled) return;
     const stopSlot = onPluginUiSlotInvalidated("navigation.groups", reload);
-    const stopShown = onPageShown(reload);
-    return () => { stopSlot(); stopShown(); };
-  }, [enabled, reload]);
+    const stopShown = sources.length ? onPageShown(reload) : undefined;
+    return () => { stopSlot(); stopShown?.(); };
+  }, [enabled, reload, sources.length]);
   return { sections, revision, ready, settled, reload };
 }
 

@@ -1,6 +1,7 @@
 import type { MouseEvent as ReactMouseEvent } from "react";
 import type { MarkdownIt, MarkdownToken } from "stream-markdown-parser";
 
+import { afterLayout } from "./after-layout";
 import { copyText } from "./copy-text";
 
 /** 只识别显式的纯文本语言，不把未知代码语言降为说明文字。 */
@@ -20,6 +21,7 @@ export function isNumericColumn(values: readonly string[]) {
  * 它会禁用稳定节点复用，并在每次追加时克隆全部 token、重复转换整个正文。
  */
 export function configureReadingMarkdown(markdown: MarkdownIt): MarkdownIt {
+  markdown.inline.ruler.disable("sub");
   markdown.core.ruler.push("akashic_numeric_tables", (state: { tokens: MarkdownToken[] }) => {
     state.tokens = alignNumericTableTokens(state.tokens);
   });
@@ -158,13 +160,15 @@ export function watchOverflowEdges(scroller: HTMLElement): () => void {
 // （job 已从 Set 摘除，失败后等下一次 mutation/resize/scroll 重新调度，自行恢复）。
 export interface OverflowJob { read: () => void; write: () => void }
 const overflowJobs = new Set<OverflowJob>();
-let overflowFrame = 0;
+let overflowPending = false;
 
 export function scheduleOverflowJob(job: OverflowJob): void {
   overflowJobs.add(job);
-  if (overflowFrame) return;
-  overflowFrame = requestAnimationFrame(() => {
-    overflowFrame = 0;
+  if (overflowPending) return;
+  overflowPending = true;
+  // rAF 仍在布局前，挂载代码块的同一帧读 scrollWidth 会抢先排版整列。
+  afterLayout(document.documentElement, () => {
+    overflowPending = false;
     const jobs = [...overflowJobs];
     overflowJobs.clear();
     for (const job of jobs) {

@@ -94,19 +94,24 @@
   }
 
   .shell-view-stack {
+    isolation: isolate;
     flex: 1 1 0;
     position: relative;
     overflow: hidden;
     background: transparent;
   }
 
-  .shell-view {
-    display: none;
+  /* 旧页保留布局树与滚动位置，压在活动页下方。退场面仍须参与棱柱动画。 */
+  .shell-view:not(.is-active, .is-cube-leaving) {
+    position: absolute;
+    inset: 0;
+    z-index: -1;
     overflow: hidden;
+    content-visibility: hidden;
   }
 
   .shell-view.is-active {
-    display: block;
+    overflow-x: hidden;
     /* 页面内容超出视口时在视图内滚动，顶栏保持固定。 */
     overflow-y: auto;
     overscroll-behavior: contain;
@@ -149,7 +154,14 @@
     overflow: visible;
   }
 
-  .shell-view.is-cube-leaving { z-index: 1; pointer-events: none; }
+  /* 透明层压住退场页，避免给整页切换 inert 或继承的 pointer-events。 */
+  .shell-view.is-cube-leaving { z-index: 1; }
+  .shell-view-stack.is-cube-turning::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+  }
   .shell-view.is-cube-entering { z-index: 2; }
 
   .is-prism-face {

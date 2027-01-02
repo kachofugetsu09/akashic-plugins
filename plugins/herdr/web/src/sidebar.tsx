@@ -175,6 +175,7 @@ interface ProjectHoverCardState {
 }
 
 export interface SidebarProps {
+  inDrawer: boolean;
   fleet: FleetSnapshot | null;
   spaces?: SpacesControl;
   railActions: readonly RailActionLike[];
@@ -388,6 +389,12 @@ export const HerdrSidebar = memo(function HerdrSidebar(props: SidebarProps) {
   const machines = fleet?.machines ?? [];
   const primaryRail = railActions[0];
 
+  // 抽屉首屏约 20 行。项目默认露出 5 个窗格，滚近末端再补一屏，搜索始终使用完整目录。
+  const [pages, setPages] = useState(1);
+  const tail = useRef<HTMLDivElement>(null);
+  const limit = props.inDrawer ? pages * 20 : Infinity;
+  const projectLimit = limit / GROUP_SESSION_LIMIT;
+
   const allEntries = useMemo<FlatSessionEntry[]>(() => {
     const out: FlatSessionEntry[] = [];
     for (const m of machines) {
@@ -435,6 +442,20 @@ export const HerdrSidebar = memo(function HerdrSidebar(props: SidebarProps) {
         (session.agent || "").toLowerCase().includes(lowerQuery),
     );
   }, [allEntries, lowerQuery]);
+
+  const more = !searching && (viewMode === "recent" ? recentEntries.length > limit
+    : machines.some(m => m.projects.length > projectLimit));
+  useEffect(() => {
+    const marker = tail.current;
+    // herdr-nav-inner 是 SidebarScrollArea 的直接子节点。
+    const root = marker?.closest(".herdr-nav-inner")?.parentElement;
+    if (!marker || !root) return;
+    const observer = new IntersectionObserver(([entry]) => {
+      if (entry.isIntersecting) setPages(pages + 1);
+    }, { root, rootMargin: "0px 0px 80px" });
+    observer.observe(marker);
+    return () => observer.disconnect();
+  }, [more, pages]);
 
   const closeSearch = (focusTrigger = false) => {
     setQuery("");
@@ -813,7 +834,7 @@ export const HerdrSidebar = memo(function HerdrSidebar(props: SidebarProps) {
                     <span className="herdr-section-title">最近活跃</span>
                   </header>
                   <ul className="herdr-flat-sessions">
-                    {recentEntries.map((e) => renderSessionRow(e.machine, e.project, e.session, "rec:", true))}
+                    {recentEntries.slice(0, limit).map((e) => renderSessionRow(e.machine, e.project, e.session, "rec:", true))}
                   </ul>
                 </section>
               ) : (
@@ -840,7 +861,7 @@ export const HerdrSidebar = memo(function HerdrSidebar(props: SidebarProps) {
                       <p className="herdr-machine-hint">{machine.error || "离线或 Herdr 未启动"}</p>
                     ) : null}
 
-                    {machine.projects.map((proj) => {
+                    {machine.projects.slice(0, projectLimit).map((proj) => {
                       const projKey = `${machine.id}:${proj.workspace_id}`;
                       const activeSessions = proj.sessions.filter((s) => !s.archived);
                       const isOpen = !collapsed[projKey];
@@ -954,6 +975,7 @@ export const HerdrSidebar = memo(function HerdrSidebar(props: SidebarProps) {
                 ))
               )}
 
+              {more && <div ref={tail} aria-hidden="true" />}
               {archivedCount > 0 ? (
                 <section className="herdr-archive-drawer" aria-label="已归档会话">
                   <button

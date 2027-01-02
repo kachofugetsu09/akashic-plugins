@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from "react";
 import { ChevronDown, ChevronUp, Search, X } from "lucide-react";
-import { useStickToBottomContext } from "use-stick-to-bottom";
+import { useConversationScroll } from "./components/ai-elements/conversation";
 import { keyForChat } from "./chat-host";
 import { chatSearchResult, fetchChatJson, type ChatSearchHit } from "./web-chat-data";
 
@@ -463,7 +463,7 @@ function marked(text: string, query: string): React.ReactNode[] {
 type ThreadFindProps = ReturnType<typeof useThreadFind> & { host: FindHost; revision: string };
 
 export function ThreadFind({ session, snapshot, openFind, host, revision }: ThreadFindProps) {
-  const { scrollRef, contentRef, stopScroll } = useStickToBottomContext();
+  const { scrollRef, contentRef, stopScroll } = useConversationScroll();
   const { draft } = snapshot;
   const pending = draft.trim() !== snapshot.query.trim();
   const listRef = useRef<HTMLOListElement>(null);

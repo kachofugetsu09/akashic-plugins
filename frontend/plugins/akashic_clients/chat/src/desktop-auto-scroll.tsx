@@ -3,82 +3,34 @@ import { afterLayout } from "./after-layout";
 import { useChatFactories } from "./chat-factories";
 import { showHistoryMessage } from "./history-row";
 import { ArrowDown } from "lucide-react";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
-import { useStickToBottomContext } from "use-stick-to-bottom";
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useConversationScroll } from "./components/ai-elements/conversation";
 
 import type { ChatMessage } from "./chat-message";
-import type { StreamProjectionStore } from "./stream-projection";
 import { isGeneratingChatStatus, type ChatStatus } from "./web-chat-status";
 import { chatLayout, subscribeChatLayout } from "./chat-layout";
 import { timelineReply, userInput, type ReplyActivity, type TimelineMessage } from "./message-timeline";
 import { useExitPresence } from "./presence";
 
-// 每个滚动容器对应当前锚定回合的释放函数；点击「回到底部 / 还在生成」时解除锁定。
-const turnAnchorReleasers = new WeakMap<HTMLElement, () => void>();
-
 export function DesktopAutoScroll({
   sessionId,
   messages,
   status,
-  streamStore,
   timelineMessages,
   replyActivities,
 }: {
   sessionId: string;
   messages: ChatMessage[];
   status: ChatStatus;
-  streamStore: StreamProjectionStore<ChatMessage>;
   timelineMessages: TimelineMessage[];
   replyActivities: ReplyActivity[];
 }) {
-  const { contentRef, escapedFromLock, isAtBottom, scrollRef, scrollToBottom, stopScroll } = useStickToBottomContext();
+  const { contentRef, scrollRef, stopScroll } = useConversationScroll();
   const lastMessageCountRef = useRef(messages.length);
   const anchoredAnswerRef = useRef("");
-  const turnAnchoredRef = useRef(false);
-  const baselineLastMessage = messages.at(-1);
-  const baselineLastMessageId = baselineLastMessage?.id;
-  const subscribe = useCallback(
-    (listener: () => void) => baselineLastMessageId
-      ? streamStore.subscribe(baselineLastMessageId, listener)
-      : () => {},
-    [baselineLastMessageId, streamStore],
-  );
-  const getSnapshot = useCallback(
-    () => baselineLastMessage
-      ? streamStore.read(baselineLastMessage.id, baselineLastMessage)
-      : undefined,
-    [baselineLastMessage, streamStore],
-  );
-  const lastMessage = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
-  const lastBlock = lastMessage?.blocks.at(-1);
-  const scrollKey = [
-    messages.length,
-    lastMessage?.id ?? "",
-    lastMessage?.content.length ?? 0,
-    lastMessage?.blocks.length ?? 0,
-    lastBlock && lastBlock.kind !== "tool" ? lastBlock.content.length : "",
-    timelineMessages.at(-1)?.id ?? "",
-    // 草稿放字引起的高度变化由 StickToBottom 的 ResizeObserver 跟随。
-    ...replyActivities.map((item) => `${item.handle}:${item.preview?.message_id}`),
-  ].join(":");
-  const lastMessageRole = lastMessage?.role;
+  const lastMessageRole = messages.at(-1)?.role;
 
-  // 必要 effect：登记当前滚动容器的锚定释放函数（纯外部映射同步）
-  useEffect(() => {
-    const scroller = scrollRef.current;
-    if (!scroller) return;
-    const release = () => {
-      turnAnchoredRef.current = false;
-      delete scroller.dataset.turnAnchored;
-    };
-    turnAnchorReleasers.set(scroller, release);
-    return () => {
-      if (turnAnchorReleasers.get(scroller) === release) turnAnchorReleasers.delete(scroller);
-      delete scroller.dataset.turnAnchored;
-    };
-  }, [scrollRef]);
-
-  // 必要 effect：新用户消息发出时把用户消息锚定在阅读区顶缘且后续不自动跟随；其余贴底状态下跟随到底部
+  // 必要 effect：新用户消息发出时锚定在阅读区顶缘，停止贴底跟随
   useEffect(() => {
     const hasNewUserMessage = messages.length > lastMessageCountRef.current && lastMessageRole === "user";
     lastMessageCountRef.current = messages.length;
@@ -88,44 +40,12 @@ export function DesktopAutoScroll({
       const content = contentRef.current;
       if (scroller && content) {
         scroller.closest(".chat-main")?.classList.remove("is-reading");
-        turnAnchoredRef.current = true;
         scroller.dataset.turnAnchored = "true";
         stopScroll();
         anchorNewTurn(scroller, content, anchoredAnswerRef);
       }
-      return;
     }
-
-    if (turnAnchoredRef.current || scrollRef.current?.dataset.turnAnchored === "true") return;
-
-    if (isAtBottom && !escapedFromLock) {
-      void scrollToBottom({ animation: "instant", ignoreEscapes: false });
-    }
-  }, [contentRef, escapedFromLock, isAtBottom, lastMessageRole, messages.length, scrollKey, scrollRef, status, scrollToBottom, stopScroll]);
-
-  // 必要 effect：锚定回合期间阻止 use-stick-to-bottom 因平滑向下滚动重新锁回贴底跟随
-  useLayoutEffect(() => {
-    if ((turnAnchoredRef.current || scrollRef.current?.dataset.turnAnchored === "true") && (isAtBottom || !escapedFromLock)) stopScroll();
-  }, [escapedFromLock, isAtBottom, scrollRef, stopScroll]);
-
-  useEffect(() => {
-    const scroller = scrollRef.current;
-    if (!scroller) return;
-    let timer = 0;
-    const onScroll = () => {
-      if (!turnAnchoredRef.current) return;
-      window.clearTimeout(timer);
-      timer = window.setTimeout(() => {
-        timer = 0;
-        if (turnAnchoredRef.current) stopScroll();
-      }, 1);
-    };
-    scroller.addEventListener("scroll", onScroll, { passive: true });
-    return () => {
-      window.clearTimeout(timer);
-      scroller.removeEventListener("scroll", onScroll);
-    };
-  }, [scrollRef, stopScroll]);
+  }, [contentRef, lastMessageRole, messages.length, scrollRef, stopScroll]);
 
   // 必要 effect：换会话或提问已全部移除时撤掉留白；首条消息获配 ID 不算换会话。
   const roomSessionRef = useRef(sessionId);
@@ -135,7 +55,6 @@ export function DesktopAutoScroll({
     const content = contentRef.current;
     const scroller = scrollRef.current;
     if (previous && previous !== sessionId) {
-      turnAnchoredRef.current = false;
       anchoredAnswerRef.current = "";
       if (scroller) delete scroller.dataset.turnAnchored;
     }
@@ -147,39 +66,13 @@ export function DesktopAutoScroll({
   // 必要 effect：视口尺寸、标题栏收放或上方折叠变化时实时校准留白，避免上方收起后底部留下大片无效空白
   useTurnRoom(contentRef, scrollRef);
 
-  const generating = isGeneratingChatStatus(status);
-  const followingRef = useRef(false);
-  // 必要 effect：把贴底状态同步给滚动监听；用户已经读过回答开头后自己滚开，这条回答不再接管
-  useEffect(() => {
-    followingRef.current = isAtBottom && !escapedFromLock && !turnAnchoredRef.current;
-    const scroller = scrollRef.current;
-    const answer = scroller && !turnAnchoredRef.current && generating && escapedFromLock ? currentAnswer(scroller) : undefined;
-    if (scroller && answer && offsetToReadingTop(scroller, answer.element) <= 0) anchoredAnswerRef.current = answer.key;
-  }, [escapedFromLock, generating, isAtBottom, scrollRef]);
-
-  // 必要 effect：长回答在贴底跟随中把停靠点顶到阅读区顶缘时停下，读者从开头读起。
-  // 正文由逐字动画长出、不经过 React 状态，只能在跟随产生的滚动里检查。
-  useEffect(() => {
-    const scroller = scrollRef.current;
-    if (!scroller || !generating) return;
-    return observeReadingScroll(scroller, ({ top }) => {
-      if (turnAnchoredRef.current || !followingRef.current) return;
-      const answer = anchorableAnswer(scroller, anchoredAnswerRef.current);
-      if (!answer) return;
-      return () => {
-        anchoredAnswerRef.current = answer.key;
-        stopScroll();
-        if (answer.offset) scroller.scrollTop = top + answer.offset;
-      };
-    });
-  }, [generating, scrollRef, stopScroll]);
-
+  useAnswerAnchor(isGeneratingChatStatus(status), anchoredAnswerRef);
   return null;
 }
 
 /**
  * 供外部空间（如 Herdr）经 ConversationSurface 复用的同源回合锚定与自动滚动：
- * 与主聊天 DesktopAutoScroll 共用同一套 holdTurnRoom / offsetToReadingTop / turnAnchorReleasers，
+ * 与主聊天 DesktopAutoScroll 共用同一套 holdTurnRoom / offsetToReadingTop，
  * 保证发出用户输入后立刻将本轮提问平滑锚定至阅读区顶缘、下方预留整屏留白供 AI 回复自然长出。
  */
 export function SurfaceAutoScroll({
@@ -193,7 +86,7 @@ export function SurfaceAutoScroll({
   busy: boolean;
   sendNonce?: number;
 }) {
-  const { contentRef, escapedFromLock, isAtBottom, scrollRef, scrollToBottom, stopScroll } = useStickToBottomContext();
+  const { contentRef, scrollRef, stopScroll } = useConversationScroll();
   const latestUserInputId = (() => {
     for (let i = messages.length - 1; i >= 0; i -= 1) {
       const m = messages[i];
@@ -206,31 +99,6 @@ export function SurfaceAutoScroll({
   const lastSendNonceRef = useRef(sendNonce);
   const pendingSendRef = useRef(false);
   const anchoredAnswerRef = useRef("");
-  const turnAnchoredRef = useRef(false);
-
-  const lastMessage = messages.at(-1);
-  const lastPartsLen = lastMessage && "parts" in lastMessage.body ? lastMessage.body.parts.length : 0;
-  const lastPart = lastMessage && "parts" in lastMessage.body ? lastMessage.body.parts.at(-1) : undefined;
-  const lastTextLen = lastPart && "text" in lastPart && typeof lastPart.text === "string"
-    ? lastPart.text.length
-    : lastPart && "value" in lastPart && typeof lastPart.value === "string"
-      ? lastPart.value.length
-      : 0;
-  const scrollKey = `${messages.length}:${lastMessage?.id ?? ""}:${lastPartsLen}:${lastTextLen}:${busy ? 1 : 0}`;
-
-  useEffect(() => {
-    const scroller = scrollRef.current;
-    if (!scroller) return;
-    const release = () => {
-      turnAnchoredRef.current = false;
-      delete scroller.dataset.turnAnchored;
-    };
-    turnAnchorReleasers.set(scroller, release);
-    return () => {
-      if (turnAnchorReleasers.get(scroller) === release) turnAnchorReleasers.delete(scroller);
-      delete scroller.dataset.turnAnchored;
-    };
-  }, [scrollRef]);
 
   useEffect(() => {
     const sessionChanged = lastSessionRef.current !== sessionId;
@@ -239,7 +107,6 @@ export function SurfaceAutoScroll({
       lastUserIdRef.current = latestUserInputId;
       lastSendNonceRef.current = sendNonce;
       pendingSendRef.current = false;
-      turnAnchoredRef.current = false;
       anchoredAnswerRef.current = "";
       const scroller = scrollRef.current;
       const content = contentRef.current;
@@ -268,70 +135,37 @@ export function SurfaceAutoScroll({
       const content = contentRef.current;
       if (scroller && content) {
         scroller.closest(".chat-main")?.classList.remove("is-reading");
-        turnAnchoredRef.current = true;
         scroller.dataset.turnAnchored = "true";
         stopScroll();
         anchorNewTurn(scroller, content, anchoredAnswerRef);
       }
-      return;
     }
-
-    if (turnAnchoredRef.current || scrollRef.current?.dataset.turnAnchored === "true") return;
-
-    if (isAtBottom && !escapedFromLock) {
-      void scrollToBottom({ animation: "instant", ignoreEscapes: false });
-    }
-  }, [contentRef, escapedFromLock, isAtBottom, latestUserInputId, scrollKey, scrollRef, sendNonce, sessionId, scrollToBottom, stopScroll]);
-
-  useLayoutEffect(() => {
-    if ((turnAnchoredRef.current || scrollRef.current?.dataset.turnAnchored === "true") && (isAtBottom || !escapedFromLock)) stopScroll();
-  }, [escapedFromLock, isAtBottom, scrollRef, stopScroll]);
-
-  useEffect(() => {
-    const scroller = scrollRef.current;
-    if (!scroller) return;
-    let timer = 0;
-    const onScroll = () => {
-      if (!turnAnchoredRef.current) return;
-      window.clearTimeout(timer);
-      timer = window.setTimeout(() => {
-        timer = 0;
-        if (turnAnchoredRef.current) stopScroll();
-      }, 1);
-    };
-    scroller.addEventListener("scroll", onScroll, { passive: true });
-    return () => {
-      window.clearTimeout(timer);
-      scroller.removeEventListener("scroll", onScroll);
-    };
-  }, [scrollRef, stopScroll]);
+  }, [contentRef, latestUserInputId, scrollRef, sendNonce, sessionId, stopScroll]);
 
   useTurnRoom(contentRef, scrollRef);
 
-  const followingRef = useRef(false);
-  useEffect(() => {
-    followingRef.current = isAtBottom && !escapedFromLock && !turnAnchoredRef.current;
-    const scroller = scrollRef.current;
-    const answer = scroller && busy && escapedFromLock ? currentAnswer(scroller) : undefined;
-    if (scroller && answer && offsetToReadingTop(scroller, answer.element) <= 0) anchoredAnswerRef.current = answer.key;
-  }, [busy, escapedFromLock, isAtBottom, scrollRef]);
-
-  useEffect(() => {
-    const scroller = scrollRef.current;
-    if (!scroller || !busy) return;
-    const onScroll = () => {
-      if (turnAnchoredRef.current) return;
-      const answer = anchorableAnswer(scroller, anchoredAnswerRef.current);
-      if (!answer || !followingRef.current) return;
-      anchoredAnswerRef.current = answer.key;
-      stopScroll();
-      scroller.scrollTop += answer.offset;
-    };
-    scroller.addEventListener("scroll", onScroll, { passive: true });
-    return () => scroller.removeEventListener("scroll", onScroll);
-  }, [busy, scrollRef, stopScroll]);
-
+  useAnswerAnchor(busy, anchoredAnswerRef);
   return null;
+}
+
+// 贴底跟随把回答开头推到阅读区顶缘时停下。读者已经滚过的回答不再接管。
+function useAnswerAnchor(generating: boolean, anchored: React.RefObject<string>) {
+  const { scrollRef, followingRef, stopScroll } = useConversationScroll();
+  useEffect(() => {
+    const scroller = scrollRef.current;
+    if (!scroller || !generating) return;
+    return observeReadingScroll(scroller, ({ top }) => {
+      if (scroller.dataset.turnAnchored) return;
+      const answer = anchorableAnswer(scroller, anchored.current);
+      if (!answer) return;
+      anchored.current = answer.key;
+      if (!followingRef.current) return;
+      return () => {
+        stopScroll();
+        if (answer.offset) scroller.scrollTop = top + answer.offset;
+      };
+    });
+  }, [anchored, followingRef, generating, scrollRef, stopScroll]);
 }
 
 // MediaQueryList 的 matches 是实时的；每个滚动帧重新 matchMedia 会重复解析查询，这里只建一次。
@@ -479,7 +313,7 @@ export function holdTurnRoom(scroller: HTMLElement, content: HTMLElement): void 
 }
 
 function setTurnRoom(scroller: HTMLElement, content: HTMLElement, target: number) {
-  // use-stick-to-bottom 停在离真正底部 1px 的位置，多留 1px 让提问正好落在顶缘。
+  // 留 1px 容纳滚动位置取整。
   const room = Math.ceil(
     target - content.getBoundingClientRect().top + scroller.clientHeight + 1,
   );
@@ -493,7 +327,7 @@ export function ReadingReturnButton({ generating, inHistory = false, onReturn }:
   inHistory?: boolean;
   onReturn?: () => void;
 }) {
-  const { contentRef, scrollRef, scrollToBottom, stopScroll } = useStickToBottomContext();
+  const { contentRef, scrollRef, scrollToBottom, stopScroll } = useConversationScroll();
   const [{ latestBelow, unseenBelow }, setScrollState] = useState({ latestBelow: false, unseenBelow: false });
 
   // 查找窗口与实时尾部相隔时始终提供返回入口。普通阅读按真实正文和输入区边界判断，
@@ -502,8 +336,7 @@ export function ReadingReturnButton({ generating, inHistory = false, onReturn }:
     const scroller = scrollRef.current;
     const content = contentRef.current;
     if (!scroller || !content || inHistory) return;
-    let cancel: (() => void) | undefined;
-    const measure = (gap: number) => {
+    const unsubscribe = observeReadingScroll(scroller, ({ gap }) => {
       const bottom = readingBottomEdge(scroller);
       const start = latestTurnStart(content);
       const last = lastVisibleContentElement(content);
@@ -512,14 +345,8 @@ export function ReadingReturnButton({ generating, inHistory = false, onReturn }:
         && Boolean(last && last.getBoundingClientRect().bottom > bottom + 2);
       setScrollState((state) => state.latestBelow === nextLatest && state.unseenBelow === nextUnseen
         ? state : { latestBelow: nextLatest, unseenBelow: nextUnseen });
-    };
-    const schedule = () => {
-      cancel ??= afterLayout(scroller, () => {
-        cancel = undefined;
-        measure(scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop);
-      });
-    };
-    const unsubscribe = observeReadingScroll(scroller, ({ gap }) => { if (!cancel) measure(gap); });
+    });
+    const schedule = () => requestReadingSample(scroller);
     const resizeObserver = new ResizeObserver(schedule);
     resizeObserver.observe(scroller);
     resizeObserver.observe(content);
@@ -531,7 +358,6 @@ export function ReadingReturnButton({ generating, inHistory = false, onReturn }:
       unsubscribe();
       resizeObserver.disconnect();
       mutationObserver.disconnect();
-      cancel?.();
     };
   }, [contentRef, inHistory, scrollRef]);
 
@@ -571,7 +397,7 @@ export function ReadingReturnButton({ generating, inHistory = false, onReturn }:
             settleAtReadingTop(scroller, start);
           } else scroller.scrollBy({ top: offset, behavior: "smooth" });
         } else {
-          turnAnchorReleasers.get(scroller)?.();
+          delete scroller.dataset.turnAnchored;
           if (inHistory) void scrollToBottom("instant");
           else void scrollToBottom();
         }
@@ -589,7 +415,7 @@ export function ReadingReturnButton({ generating, inHistory = false, onReturn }:
 // 点开或收起折叠行（工具、思考、长提问等）时离开贴底跟随：贴底时内容一变高就被拉回底部，
 // 刚点的那一行从指尖下往上跑，展开的内容还会被吸顶行盖住。离开后由「回到底部」按钮接回。
 export function ToggleKeepsPlace() {
-  const { scrollRef, stopScroll } = useStickToBottomContext();
+  const { scrollRef, stopScroll } = useConversationScroll();
 
   // 必要 effect：折叠行散在各条消息与插件里，只能在 document 捕获阶段统一接点击，赶在展开改变高度之前。
   useEffect(() => {
@@ -616,7 +442,7 @@ function isNarrowSurface(main: HTMLElement): boolean {
 
 /** 窄屏阅读态：向下读时收起浮动标题栏，向上翻或回到顶部时放回；并同步顶栏实测高度给吸顶工具条。 */
 export function NarrowReadingChrome({ sessionId }: { sessionId?: string } = {}) {
-  const { scrollRef } = useStickToBottomContext();
+  const { scrollRef } = useConversationScroll();
 
   const motion = useRef({ last: 0, touchedAt: -Infinity, direction: 0, touchY: 0 });
   // 切会话只复位阅读态，保留标题高度和观察器，避免清空再写入继承变量使整列样式失效。
@@ -756,7 +582,7 @@ function activeTurn(scroller: HTMLElement, segments: TurnSegment[], gap: number)
 /** 宽屏右侧的提问目录：每轮一道刻度，悬停或聚焦展开为提问列表，点选停到那一轮开头。 */
 export function TurnRail({ revision, timeline }: { revision: string; timeline?: TimelineMessage[] }) {
   const { MarqueeText } = useChatFactories();
-  const { scrollRef, stopScroll } = useStickToBottomContext();
+  const { scrollRef, stopScroll } = useConversationScroll();
   const [segments, setSegments] = useState<TurnSegment[]>([]);
   const [active, setActive] = useState("");
   const [open, setOpen] = useState(false);
@@ -877,7 +703,7 @@ type RestoreTarget =
 
 /** 切走再切回会话时：有明确上翻阅读位置则回到原位，否则与发完消息后一致，停留在用户最后一条消息顶部而非对话底部。 */
 export function SessionReadingMemory({ sessionId, ready, loading = false }: { sessionId: string; ready: string; loading?: boolean }) {
-  const { contentRef, scrollRef, stopScroll } = useStickToBottomContext();
+  const { contentRef, scrollRef, stopScroll } = useConversationScroll();
   const restoringRef = useRef<RestoreTarget | null>(null);
   // 逐帧恢复进行中：压回位置产生的滚动不是用户在读，不能记成阅读位置。
   const applyingRef = useRef(false);

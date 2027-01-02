@@ -109,12 +109,33 @@ function createMorphTile(iconSvg: string, width: number, height: number): HTMLDi
  * - 窄屏或侧栏收起时自动降级为单棱柱翻转，减少动态偏好下直接切换。
  */
 export function playSpaceCubeTransition(req: SpaceTransitionRequest): () => void {
-  const { stack, fromView, toView, fromSpace, toSpace, direction, source } = req;
   if (reducedMotion()) return () => {};
+  const { stack, fromView, toView } = req;
+  // 在首次布局前保留旧面，避免提前隐藏转场面。布局后、绘制前一次读完目标几何。
+  stack.classList.add("is-cube-turning");
+  fromView.classList.add("is-cube-leaving");
+  toView.classList.add("is-cube-entering");
+  let cancel: (() => void) | undefined;
+  const observer = new ResizeObserver(([entry]) => {
+    observer.disconnect();
+    cancel = animateSpace(req, entry.contentRect, finish);
+  });
+  observer.observe(stack);
+  function finish() {
+    stack.classList.remove("is-cube-turning", "is-dual-prism-turning");
+    fromView.classList.remove("is-cube-leaving");
+    toView.classList.remove("is-cube-entering");
+  }
+  return () => {
+    observer.disconnect();
+    if (cancel) cancel();
+    else finish();
+  };
+}
 
-  const stackRect = stack.getBoundingClientRect();
-  if (stackRect.width <= 0 || stackRect.height <= 0) return () => {};
-
+function animateSpace(req: SpaceTransitionRequest, stackRect: DOMRectReadOnly, finish: () => void) {
+  const { stack, fromView, toView, fromSpace, toSpace, direction, source } = req;
+  if (stackRect.width <= 0 || stackRect.height <= 0) { finish(); return; }
   const target = source && stackRect.width > 760 ? measureSpace(toView, fromSpace.id) : undefined;
 
   const animations: Animation[] = [];
@@ -129,11 +150,6 @@ export function playSpaceCubeTransition(req: SpaceTransitionRequest): () => void
       hiddenNodes.push(el);
     }
   };
-
-  stack.classList.add("is-cube-turning");
-  fromView.classList.add("is-cube-leaving");
-  fromView.inert = true;
-  toView.classList.add("is-cube-entering");
 
   const timing: KeyframeAnimationOptions = {
     duration: PRISM_DURATION_MS,
@@ -321,10 +337,7 @@ export function playSpaceCubeTransition(req: SpaceTransitionRequest): () => void
       face.classList.remove("is-prism-face", "is-prism-sidebar", "is-prism-main");
     }
     for (const node of tempNodes) node.remove();
-    stack.classList.remove("is-cube-turning", "is-dual-prism-turning");
-    fromView.classList.remove("is-cube-leaving");
-    fromView.inert = false;
-    toView.classList.remove("is-cube-entering");
+    finish();
   };
 
   void Promise.allSettled(animations.map((anim) => anim.finished)).then(cleanup);

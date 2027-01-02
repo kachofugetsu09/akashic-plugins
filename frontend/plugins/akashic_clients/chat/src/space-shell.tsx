@@ -2,7 +2,7 @@ import type { ChatSpaceShellProps } from "@akashic/space-ui-v1";
 import {
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
-  type ReactNode,
+  startTransition,
   useCallback,
   useEffect,
   useMemo,
@@ -12,6 +12,7 @@ import {
 import { useSidebarRail } from "./use-sidebar-rail";
 import { useExitPresence } from "./presence";
 import { ChatPortalContext, observeChatLayout } from "./chat-layout";
+import { afterLayout } from "./after-layout";
 import { Menu } from "lucide-react";
 import { SidebarEdgePull, SidebarExpandButton, SidebarRailResizer } from "./sidebar-rail-controls";
 
@@ -46,40 +47,32 @@ export function ChatSpaceShell({
   const scrimDownRef = useRef(false);
   const wasDrawerPresentRef = useRef(false);
 
+  const closeDrawer = useCallback(() => {
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && dialogRef.current?.contains(active)) active.blur();
+    startTransition(() => setDrawerOpen(false));
+  }, []);
+
   // 同步宿主断点属性到空间根，并在离开紧凑断点时自动收起抽屉（对齐 CompactNavigation）。
   useEffect(() => {
     const root = rootRef.current;
     if (!root) return;
-    const stopLayout = observeChatLayout(root, false);
-    const shortCoarse = window.matchMedia(SHORT_COARSE_QUERY);
-    const syncCompact = () => {
-      const width = root.clientWidth;
-      if (width <= 0) return;
-      const next = width <= 820 || shortCoarse.matches;
+    return observeChatLayout(root, false, next => {
       setCompact(next);
-      if (!next) setDrawerOpen(false);
-    };
-    const ro = new ResizeObserver(syncCompact);
-    ro.observe(root);
-    shortCoarse.addEventListener("change", syncCompact);
-    return () => {
-      ro.disconnect();
-      shortCoarse.removeEventListener("change", syncCompact);
-      stopLayout();
-    };
-  }, []);
+      if (!next) closeDrawer();
+    });
+  }, [closeDrawer]);
 
-  // 抽屉打开后延后一帧聚焦（不阻塞点击当帧）；退场卸载后执行排队弹窗或归还焦点（对齐 CompactNavigation）。
+  // 抽屉布局完成后聚焦（不阻塞点击当帧）；退场卸载后执行排队弹窗或归还焦点（对齐 CompactNavigation）。
   useEffect(() => {
     if (drawerOpen) {
       swipedCloseRef.current = false;
       scrimDownRef.current = false;
-      const raf = window.requestAnimationFrame(() => {
-        const dlg = dialogRef.current;
-        if (!dlg?.isConnected) return;
+      const dlg = dialogRef.current;
+      if (!dlg) return;
+      return afterLayout(dlg, () => {
         (dlg.querySelector<HTMLElement>(".chat-sidebar__new") ?? dlg).focus({ preventScroll: true });
       });
-      return () => window.cancelAnimationFrame(raf);
     }
     return undefined;
   }, [drawerOpen]);
@@ -106,39 +99,33 @@ export function ChatSpaceShell({
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape" && !event.defaultPrevented) {
         event.preventDefault();
-        setDrawerOpen(false);
+        closeDrawer();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [drawerOpen]);
+  }, [closeDrawer, drawerOpen]);
 
-  const openDrawer = useCallback(() => setDrawerOpen(true), []);
-  const closeDrawer = useCallback(() => setDrawerOpen(false), []);
+  const openDrawer = useCallback(() => startTransition(() => setDrawerOpen(true)), []);
   const afterCloseDesktop = useCallback((action: () => void) => {
     action();
   }, []);
   const afterCloseDrawer = useCallback((action: () => void) => {
     setPendingAfterClose(() => action);
-    setDrawerOpen(false);
-  }, []);
+    closeDrawer();
+  }, [closeDrawer]);
 
-  const navigationTrigger = useMemo<ReactNode>(
-    () =>
-      compact ? (
-        <button
-          type="button"
-          data-perf="chat.nav.toggle" className="compact-navigation-trigger"
-          aria-label="打开导航"
-          onClick={openDrawer}
-        >
-          <Menu size={20} aria-hidden="true" />
-        </button>
-      ) : (
-        <SidebarExpandButton rail={rail} />
-      ),
-    [compact, openDrawer, rail],
-  );
+  const drawerTrigger = useMemo(() => (
+    <button
+      type="button"
+      data-perf="chat.nav.toggle" className="compact-navigation-trigger"
+      aria-label="打开导航"
+      onClick={openDrawer}
+    >
+      <Menu size={20} aria-hidden="true" />
+    </button>
+  ), [openDrawer]);
+  const navigationTrigger = compact ? drawerTrigger : <SidebarExpandButton rail={rail} />;
 
   const onDrawerPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (!event.isPrimary || event.pointerType === "mouse") return;
@@ -161,7 +148,7 @@ export function ChatSpaceShell({
     if (swipe.locked && dx <= -56) {
       swipeRef.current = null;
       swipedCloseRef.current = true;
-      setDrawerOpen(false);
+      closeDrawer();
     }
   };
   const onDrawerPointerEnd = (event: ReactPointerEvent<HTMLDivElement>) => {
@@ -183,23 +170,26 @@ export function ChatSpaceShell({
         data-akashic-own-selection=""
       >
         <div className={className ? `chat-shell ${className}` : "chat-shell"}>
-          <SidebarEdgePull rail={rail} />
+          {!compact && <SidebarEdgePull rail={rail} />}
+          {/* 遮罩拦截指针，aria-modal 限定读屏范围，键盘焦点不能进入背景。 */}
           <div
             ref={bodyRef}
             className="chat-shell-body"
             style={rail.style}
             data-rail-collapsed={rail.collapsed || undefined}
-            inert={compact && drawerOpen ? true : undefined}
+            onFocusCapture={drawerOpen ? () => dialogRef.current?.focus({ preventScroll: true }) : undefined}
           >
-            <aside
-              ref={asideRef}
-              className="chat-sidebar chat-sidebar--entry"
-              data-space-region="sidebar"
-              aria-label={sidebarLabel}
-            >
-              {renderSidebar({ inDrawer: false, closeDrawer, afterClose: afterCloseDesktop })}
-              <SidebarRailResizer rail={rail} sidebarRef={asideRef} />
-            </aside>
+            {!compact && (
+              <aside
+                ref={asideRef}
+                className="chat-sidebar chat-sidebar--entry"
+                data-space-region="sidebar"
+                aria-label={sidebarLabel}
+              >
+                {renderSidebar({ inDrawer: false, closeDrawer, afterClose: afterCloseDesktop })}
+                <SidebarRailResizer rail={rail} sidebarRef={asideRef} />
+              </aside>
+            )}
             {children({ rail, compact, drawerOpen, openDrawer, closeDrawer, navigationTrigger })}
           </div>
 
@@ -231,7 +221,8 @@ export function ChatSpaceShell({
                 aria-label={sidebarLabel}
                 tabIndex={-1}
                 data-state={drawerOpen ? "open" : "closed"}
-                inert={!drawerOpen ? true : undefined}
+                aria-hidden={!drawerOpen || undefined}
+                onFocusCapture={!drawerOpen ? event => event.target.blur() : undefined}
                 onTransitionEnd={drawer.onTransitionEnd}
                 onPointerDown={onDrawerPointerDown}
                 onPointerMove={onDrawerPointerMove}

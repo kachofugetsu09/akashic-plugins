@@ -56,13 +56,15 @@ function HostBridgeNotice({ context }: { context: PluginUiContext<"chat.notice">
       pausedAt = null;
       void refresh();
     }
-    document.addEventListener("visibilitychange", onVisibility);
+    // 回到前台统一由宿主 onShown 通知，避免先于首帧发出第二次刷新。
+    const pause = () => { if (document.hidden) onVisibility(); };
+    document.addEventListener("visibilitychange", pause);
     const stopShown = context.onShown(onVisibility);
     onVisibility();
     return () => {
       active = false;
       clearTimeout(timer);
-      document.removeEventListener("visibilitychange", onVisibility);
+      document.removeEventListener("visibilitychange", pause);
       stopShown();
     };
   }, [context]);

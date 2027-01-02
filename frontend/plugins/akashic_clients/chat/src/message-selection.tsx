@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
 import { ArrowDown, ArrowUp } from "lucide-react";
-import { useStickToBottomContext } from "use-stick-to-bottom";
+import { useConversationScroll } from "./components/ai-elements/conversation";
 import type { MessageSelection, MessageSelectionRequest, MessageSelectionStage } from "@akashic/chat-ui-v1";
 import "./message-selection.css";
 
@@ -151,7 +151,7 @@ function stageMessages(scroller: HTMLElement, ids: readonly string[], options: {
 }
 
 export function MessageSelectionLayer({ sessionId }: { sessionId: string }) {
-  const { scrollRef } = useStickToBottomContext();
+  const { scrollRef } = useConversationScroll();
   const current = useSyncExternalStore(subscribe, () => pending);
   useEffect(() => {
     layers += 1;

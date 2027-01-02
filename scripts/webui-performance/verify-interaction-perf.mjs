@@ -1,5 +1,5 @@
 // After npm run build, from the repository root:
-// CHROMIUM_PATH=/path/to/chrome node scripts/webui-performance/verify-interaction-perf.mjs /tmp/interaction [--revisit | --picker | --boundaries]
+// CHROMIUM_PATH=/path/to/chrome node scripts/webui-performance/verify-interaction-perf.mjs /tmp/interaction [--revisit | --picker | --boundaries | --long-tail | --markdown | --hotspots [--invalidations]]
 // Writes observer samples and a gzipped Chromium trace for each viewport. Use a distinct prefix per run.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -10,6 +10,11 @@ import { chromium } from "playwright-core";
 import { startDesktopFixtureServer } from "./desktop-fixture-server.mjs";
 import { createWebUiBootstrap } from "./web-ui-fixtures.mjs";
 
+const sample = "**p50=465~522ms / p90=949~1171ms**\n\n~118ms~\n\n10~20 和 30~40\n\n~~正常删除线~~";
+const richSample = sample + "\n\n~~~txt\nrich\n~~~";
+const markdown = process.argv.includes("--markdown");
+const longTail = process.argv.includes("--long-tail");
+const hotspots = markdown || longTail || process.argv.includes("--hotspots");
 const boundaries = process.argv.includes("--boundaries");
 const sha = data => createHash("sha256").update(data).digest("hex");
 const webUi = createWebUiBootstrap(process.cwd());
@@ -66,14 +71,23 @@ async function fixtures(page) {
           media_type: "image/svg+xml", size_bytes: 128, sha256: "a".repeat(64) });
         row.body.parts.push({ kind: "artifact_ref", value: "preview" });
       }
-      if (boundaries) {
+      if (hotspots && !longTail) {
+        if (row.seq === 99 || row.seq === 97) {
+          row.body.parts[0].value = row.seq === 97 ? richSample : sample;
+        } else if (row.body.kind === "output") {
+          row.body.parts[0].value = ("长消息含 **重点**、`代码` 与[链接](https://example.org)。\n\n").repeat(12)
+            + (row.seq % 4 === 1 ? "~~~ts\nconst a = 1;\n~~~" : "");
+        }
+      } else if (boundaries) {
         if (row.seq === 98) row.body.parts.unshift({ kind: "reply_ref", value: "desktop-rich-90" });
         if (row.seq === 89) row.body.parts[0].value = "## 宽度测试\n\n" + ("测试换行".repeat(24) + "\n\n").repeat(60) + "~~~ts\nconst a = 1;\n~~~";
         if (row.seq === 85) row.body.parts[0].value = "## 历史\n\n" + "历史测试段落\n\n".repeat(80)
           + "[位置](https://example.org)\n\n~~~ts\nlet probeValue = 7;\nprobeValue = 7;\n~~~";
       } else if (row.seq >= 89 && row.seq < 99 && row.body.kind === "output") {
         const code = Array.from({ length: 400 }, (_, i) => `const value${i} = model.read("key", ${i});`).join("\n");
-        row.body.parts[0].value = "## 运行结果\n\n" + "长消息含 **重点**、`代码` 与[链接](https://example.org)。\n\n".repeat(60)
+        // 默认附件回归仍压到 8k–12k 元素。长回答对照与重访沿用原来每条 60 段。
+        const paragraphs = longTail || process.argv.includes("--revisit") ? 60 : 120;
+        row.body.parts[0].value = "## 运行结果\n\n" + "长消息含 **重点**、`代码` 与[链接](https://example.org)。\n\n".repeat(paragraphs)
           + "\n~~~ts\n" + code + "\n~~~";
       }
     }
@@ -87,9 +101,12 @@ async function fixtures(page) {
     const sessions = [1, 2].map(i => ({ pane_id: "p" + i, workspace_id: "w1", title: "测试窗格 " + i,
       agent: "codex", agent_name: "codex", agent_status: "idle", exited: false }));
     if (path.endsWith("/fleet")) return route.fulfill({ json: { machines: [{ id: "local", label: "Local", transport: "local",
-      online: true, session: "demo", projects: [{ workspace_id: "w1", label: "demo", cwd: "/demo", branch: "main", active: true, sessions }] }],
+      online: true, session: "demo", projects: Array.from({ length: hotspots ? 12 : 1 }, (_, i) => ({
+        workspace_id: "w" + (i + 1), label: "demo" + i, cwd: "/demo" + i, branch: "main", active: true,
+        sessions: hotspots ? Array.from({ length: 5 }, (_, j) => ({ ...sessions[0], workspace_id: "w" + (i + 1), pane_id: "p" + (5 * i + j + 1) })) : sessions,
+      })) }],
       harnesses: [], blocked_count: 0, working_count: 0 } });
-    if (path.endsWith("/chat")) return route.fulfill({ json: { items: [{ kind: "user", id: "q", text: "测试窗格正文" }],
+    if (path.endsWith("/chat")) return route.fulfill({ json: { items: Array.from({ length: hotspots ? 60 : 1 }, (_, i) => ({ kind: "user", id: "q" + i, text: "测试窗格正文" })),
       status: "idle", offset: 1, size: 1, approval: null } });
     return route.fulfill({ json: { commands: [], models: [], files: [], items: [] } });
   });
@@ -136,15 +153,21 @@ function traceMetrics(trace, name, frames) {
   const window = trace.filter(e => e.tid === start.tid && e.ts >= start.ts && e.ts <= end.ts);
   const entries = window.filter(e => e.name === "EventTiming" && e.args.data?.interactionId)
     .map(e => e.args.data).filter(e => ["pointerdown", "pointerup", "click", "keydown", "keyup"].includes(e.type));
-  assert(entries.length, "No traced input for " + name);
-  const longest = entries.reduce((a, b) => a.duration >= b.duration ? a : b);
-  const paint = longest.timeStamp + longest.duration;
+  assert(["focus", "scroll", "inert"].includes(name) || entries.length, "No traced input for " + name);
+  const longest = entries.reduce((a, b) => a.duration >= b.duration ? a : b, { duration: 0 });
+  const paint = (longest.timeStamp ?? 0) + longest.duration;
   const events = entries.filter(e => e.interactionId === longest.interactionId && Math.abs(e.timeStamp + e.duration - paint) < 0.1)
     .map(e => ({ ...e, startTime: e.timeStamp })).sort((a, b) => a.startTime - b.startTime);
   const styles = window.filter(e => e.name === "UpdateLayoutTree");
+  const scrolls = window.filter(e => e.name === "EventDispatch" && e.args.data?.type === "scroll");
+  const layout = window.filter(e => ["UpdateLayoutTree", "Layout"].includes(e.name));
   const total = type => sum(window.filter(e => e.name === type), e => e.dur / 1000);
   return {
     ...summarize({ events, frames }), duration: round(longest.duration),
+    scrollForced: sum(layout.filter(e => scrolls.some(s => e.ts >= s.ts && e.ts < s.ts + s.dur)), e => e.dur / 1000),
+    forcedMs: sum(layout.filter(e => e.args.beginData?.stackTrace), e => e.dur / 1000),
+    loafForced: sum(frames.flatMap(f => f.scripts), s => s.forcedStyleAndLayoutDuration),
+    scrolls: scrolls.length,
     recalc: total("UpdateLayoutTree"), layout: total("Layout"), paint: total("Paint"),
     maxRestyled: Math.max(0, ...styles.map(e => e.args.elementCount ?? 0)),
     restyled: sum(styles, e => e.args.elementCount ?? 0), maxRecalc: round(Math.max(0, ...styles.map(e => e.dur / 1000))),
@@ -302,6 +325,8 @@ async function run(page, mobile, file) {
   const errors = [];
   page.on("pageerror", e => errors.push(e.message));
   page.setDefaultTimeout(15000);
+  const cdp = await page.context().newCDPSession(page);
+  if (hotspots && mobile) await cdp.send("Emulation.setCPUThrottlingRate", { rate: 4 });
   await fixtures(page);
   await page.addInitScript(installProbe);
   await page.goto(server.origin);
@@ -338,10 +363,35 @@ async function run(page, mobile, file) {
   } else await page.waitForTimeout(2200);
   await card.scrollIntoViewIfNeeded();
   await page.waitForTimeout(500);
-  const cdp = await page.context().newCDPSession(page);
+  if (markdown) {
+    const check = async (selector, name) => {
+      const row = one(selector);
+      await row.locator("s,del").first().waitFor();
+      await row.evaluate(el => el.scrollIntoView({ block: "center", behavior: "instant" }));
+      await page.waitForTimeout(500);
+      const text = await row.innerText();
+      for (const literal of ["p50=465~522ms / p90=949~1171ms", "~118ms~", "10~20 和 30~40"]) {
+        assert(text.includes(literal), text);
+      }
+      assert.deepEqual(await row.locator("s,del,sub").allTextContents(), ["正常删除线"]);
+      await page.screenshot({ path: file + "-" + name + ".png" });
+      console.log(name, text);
+    };
+    await page.mouse.move(mobile ? 210 : 850, 420);
+    await page.mouse.wheel(0, -120);
+    await check('[data-message-seq="97"] .message-response-markstream', "rich");
+    await check('[data-message-seq="99"] .static-message-response', "static");
+    const stream = new URL("/__fixture/stream", server.origin);
+    stream.search = new URLSearchParams({ count: "1", terminal: "0", delta: richSample }).toString();
+    assert((await fetch(stream, { method: "POST" })).ok);
+    await check(".reply-activity .message-response-markstream.is-streaming", "streaming");
+    assert.deepEqual(errors, []);
+    return;
+  }
   const trace = [];
   cdp.on("Tracing.dataCollected", ({ value }) => trace.push(...value));
-  await cdp.send("Tracing.start", { categories: "devtools.timeline,blink.user_timing,loading,v8.execute,disabled-by-default-devtools.timeline.stack" });
+  await cdp.send("Tracing.start", { categories: "devtools.timeline,blink.user_timing,loading,v8.execute,disabled-by-default-devtools.timeline.stack"
+    + (process.argv.includes("--invalidations") ? ",disabled-by-default-devtools.timeline.invalidationTracking" : "") });
   const results = {};
   const measure = async (name, target, custom) => {
     await target.waitFor();
@@ -369,7 +419,7 @@ async function run(page, mobile, file) {
     }, name);
     if (custom) await custom(target);
     else await tap(target);
-    await page.waitForTimeout(450);
+    await page.waitForTimeout(hotspots && ["space", "return"].includes(name) ? 1150 : 450);
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
     await page.waitForTimeout(120);
     const sample = await page.evaluate(name => {
@@ -402,6 +452,115 @@ async function run(page, mobile, file) {
     assert(await one(".model-picker__trigger").evaluate(el => document.activeElement === el));
   };
   try {
+    if (hotspots) {
+      for (const seq of longTail ? [] : [97, 99]) {
+        const row = one(`[data-message-seq="${seq}"]`);
+        console.log("Markdown", seq, await row.evaluate(el => [el.innerText, ...Array.from(el.querySelectorAll("del,s,sub"), n => n.outerHTML)]));
+        await row.screenshot({ path: file + "-md" + seq + ".png" });
+      }
+      const input = one(".composer__textarea");
+      await input.focus();
+      await measure("type", input, () => page.keyboard.type("abcdefgh", { delay: 65 }));
+      // Playwright keeps background tabs focused by default. Exercise a trusted window focus event.
+      await cdp.send("Emulation.setFocusEmulationEnabled", { enabled: false });
+      const other = await page.context().newPage();
+      await other.bringToFront();
+      assert.equal(await page.evaluate(() => document.hasFocus()), false);
+      await measure("focus", input, () => page.bringToFront());
+      assert(await page.evaluate(() => document.hasFocus()));
+      await other.close();
+      if (longTail) {
+        assert.deepEqual(errors, []);
+        return;
+      }
+      const scroll = one(".conversation-scroll");
+      await measure("scroll", scroll, async () => {
+        if (mobile) {
+          for (let i = 0; i < 10; i++) {
+            const touch = (type, y) => cdp.send("Input.dispatchTouchEvent", { type, touchPoints: y ? [{ x: 210, y }] : [] });
+            await touch("touchStart", 170);
+            for (let y = 220; y <= 670; y += 50) await touch("touchMove", y);
+            await touch("touchEnd");
+            await page.waitForTimeout(150);
+          }
+        } else {
+          await page.mouse.move(850, 420);
+          for (let i = 0; i < 36; i++) {
+            await page.mouse.wheel(0, -320);
+            await page.waitForTimeout(35);
+          }
+        }
+      });
+      const census = () => page.evaluate(() => Array.from(document.querySelectorAll(".shell-view"), view => ({
+        active: view.classList.contains("is-active"), total: view.querySelectorAll("*").length,
+        messages: view.querySelectorAll(".web-message-anchor *").length, rows: view.querySelectorAll(".web-message-anchor:not(:empty)").length,
+        panes: view.querySelectorAll(".herdr-session-open").length,
+      })));
+      await page.waitForTimeout(950);
+      results.scroll.views = await census();
+      results.scroll.position = await scroll.evaluate(el => [el.scrollTop, el.scrollHeight, el.clientHeight]);
+      console.log("After scroll", results.scroll.views, results.scroll.position);
+      if (mobile) await nav.click();
+      await measure("space", one('.chat-space-dock__tile[data-space-id="herdr"]'));
+      await page.waitForTimeout(650);
+      if (mobile) await tap(nav);
+      await tap(one(".herdr-session-open"));
+      await page.getByText("测试窗格正文", { exact: true }).last().waitFor();
+      await page.waitForTimeout(850);
+      results.space.views = await census();
+      console.log("Herdr", results.space.views);
+      if (mobile) {
+        if (process.argv.includes("--invalidations")) {
+          await measure("inert", nav, async () => {
+            const body = one(".herdr-root .chat-shell-body");
+            await body.evaluate(el => { el.inert = true; });
+            await page.waitForTimeout(300);
+            await body.evaluate(el => { el.inert = false; });
+          });
+        }
+        await measure("drawer", nav);
+        results.drawer.views = await census();
+        console.log("Open", results.drawer.views);
+        assert(await page.evaluate(() => !!document.activeElement.closest(".compact-navigation-dialog")));
+        await measure("dismiss", one(".compact-navigation-overlay"), el => el.tap({ position: { x: 440, y: 440 } }));
+        await page.locator(".compact-navigation-dialog").waitFor({ state: "detached" });
+        await tap(nav);
+        await page.waitForTimeout(500);
+      }
+      await measure("return", one('.chat-space-dock__tile[data-space-id="conversation"]'));
+      await page.waitForTimeout(650);
+      await input.waitFor();
+      assert.equal(await input.inputValue(), "abcdefgh");
+      results.return.position = await scroll.evaluate(el => [el.scrollTop, el.scrollHeight, el.clientHeight]);
+      console.log("Return", results.return.position);
+      if (mobile) {
+        // 在计时区间外启用无障碍树。带焦点退场的抽屉会被 Chromium 拒绝隐藏。
+        await cdp.send("Accessibility.enable");
+        page.on("console", msg => {
+          if (msg.text().includes("Blocked aria-hidden")) errors.push(msg.text());
+        });
+        await tap(nav);
+        await tap(one('.chat-space-dock__tile[data-space-id="herdr"]'));
+        await page.waitForTimeout(1300);
+        await tap(nav);
+        const drawer = one(".herdr-root .compact-navigation-dialog");
+        const list = drawer.locator(".chat-sidebar__navigation");
+        await list.waitFor();
+        await page.waitForTimeout(400);
+        await nav.focus();
+        assert(await drawer.evaluate(el => el.contains(document.activeElement)));
+        for (const index of [39, 59]) {
+          await list.evaluate(el => { el.scrollTop = el.scrollHeight; });
+          await list.locator(".herdr-session-open").nth(index).waitFor({ state: "attached" });
+        }
+        await page.keyboard.press("Escape");
+        await drawer.waitFor({ state: "detached" });
+        await page.locator(".herdr-root .compact-navigation-trigger:focus").waitFor();
+        console.log("Herdr lazy panes, background focus, Escape and focus return passed");
+      }
+      assert.deepEqual(errors, []);
+      return;
+    }
     if (process.argv.includes("--picker")) {
       await picker(true);
       assert.deepEqual(errors, []);
@@ -545,14 +704,15 @@ const chat = resolve("static/chat");
 const server = await startDesktopFixtureServer(chat, { dashboardRoot: resolve("static/dashboard"), chatAppRoot: chat, webUi });
 let browser;
 try {
-  browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
+  browser = await chromium.launch({ executablePath: process.env.AKASHIC_PERF_CHROMIUM ?? process.env.CHROMIUM_PATH });
   console.log("Chromium", browser.version());
-  for (const width of [1592, 448]) {
+  for (const width of longTail ? [1440] : hotspots ? [448, 1440] : [1592, 448]) {
     const mobile = width === 448;
     console.log("Viewport width", width);
-    const page = await browser.newPage({ viewport: { width, height: mobile ? 920 : 960 }, hasTouch: mobile, isMobile: mobile });
+    const context = await browser.newContext({ viewport: { width, height: hotspots ? 900 : mobile ? 920 : 960 }, hasTouch: mobile, isMobile: mobile });
+    const page = await context.newPage();
     await run(page, mobile, prefix + "-" + width);
-    await page.close();
+    await context.close();
   }
 } finally {
   await browser?.close();
