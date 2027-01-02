@@ -16,7 +16,7 @@ from .events import read_day, read_routes
 logger = logging.getLogger(__name__)
 
 BUILTIN_DIR = Path(__file__).resolve().parent / "loops"
-BUILTIN_ORDER = ("curate", "explore", "study", "memory", "meta")
+BUILTIN_ORDER = ("curate", "explore", "study", "memory", "meta", "ideate")
 RESERVED_NAMES = frozenset({"wake", "review", "dream", "inbox", "question", "loops"})
 VALID_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 CLOCK_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
@@ -37,6 +37,7 @@ VALID_CONTEXTS = frozenset({
     "orders",
     "questions",
     "patterns",
+    "sparks",
     "ledger",
     "stream_stats",
     "expiring",
@@ -648,6 +649,8 @@ def due_loops(
             continue
         m_every = EVERY_RE.fullmatch(s)
         if m_every:
+            if spec.source == "builtin" and review_at == "off":
+                continue
             val, unit = int(m_every.group(1)), m_every.group(2)
             interval = timedelta(hours=val) if unit == "h" else timedelta(minutes=val)
             last_dt = _parse_iso_dt(loop_last.get(spec.name), now)
@@ -691,6 +694,8 @@ def next_due_at(
         else:
             m_every = EVERY_RE.fullmatch(s)
             if m_every:
+                if spec.source == "builtin" and review_at == "off":
+                    continue
                 val, unit = int(m_every.group(1)), m_every.group(2)
                 interval = timedelta(hours=val) if unit == "h" else timedelta(minutes=val)
                 last_dt = _parse_iso_dt(loop_last.get(spec.name), now)

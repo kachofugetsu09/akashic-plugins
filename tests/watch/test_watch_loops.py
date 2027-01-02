@@ -30,7 +30,7 @@ CST = timezone(timedelta(hours=8))
 def test_load_builtin_loops_order_and_fields(tmp_path: Path) -> None:
     specs, warnings = loops.load_loops(tmp_path, date(2026, 12, 14))
     assert not warnings
-    assert [s.name for s in specs] == ["curate", "explore", "study", "memory", "meta"]
+    assert [s.name for s in specs] == ["curate", "explore", "study", "memory", "meta", "ideate"]
     assert all(s.source == "builtin" and s.enabled and s.body for s in specs)
     by_name = {s.name: s for s in specs}
     assert by_name["study"].schedule == "after:explore"
@@ -39,6 +39,9 @@ def test_load_builtin_loops_order_and_fields(tmp_path: Path) -> None:
     assert by_name["explore"].schedule == "after:curate"
     assert by_name["memory"].schedule == "after:study"
     assert by_name["meta"].schedule == "after:memory"
+    assert by_name["ideate"].schedule == "every 72h"
+    assert by_name["ideate"].reasoning_effort == "high"
+    assert by_name["ideate"].context == ("state", "sparks")
     assert "inbox" not in by_name["explore"].context
     assert "journal" in by_name["explore"].context
     assert "journal" in by_name["memory"].context
@@ -132,15 +135,16 @@ def test_snapshot_workspace_loops_dedup_cap_and_no_prefix_collision(tmp_path: Pa
 def test_due_loops_chain_midnight_review_off_and_after_every(tmp_path: Path) -> None:
     specs, _ = loops.load_loops(tmp_path, date(2026, 12, 14))
     today = "2026-12-14"
+    recent_ideate = {"ideate": datetime(2026, 12, 14, 0, 0, tzinfo=CST).isoformat()}
 
     # 04:20 未到 review_at-30m (04:30)
     assert loops.due_loops(
-        specs, loop_days={}, loop_last={}, now=datetime(2026, 12, 14, 4, 20, tzinfo=CST), review_at="05:00"
+        specs, loop_days={}, loop_last=recent_ideate, now=datetime(2026, 12, 14, 4, 20, tzinfo=CST), review_at="05:00"
     ) == []
 
     # 04:30 curate 到点
     due = loops.due_loops(
-        specs, loop_days={}, loop_last={}, now=datetime(2026, 12, 14, 4, 30, tzinfo=CST), review_at="05:00"
+        specs, loop_days={}, loop_last=recent_ideate, now=datetime(2026, 12, 14, 4, 30, tzinfo=CST), review_at="05:00"
     )
     assert [s.name for s in due] == ["curate"]
 
@@ -148,14 +152,14 @@ def test_due_loops_chain_midnight_review_off_and_after_every(tmp_path: Path) -> 
     due_midnight = loops.due_loops(
         specs,
         loop_days={"curate": today, "explore": today, "study": today, "memory": today},
-        loop_last={},
+        loop_last=recent_ideate,
         now=datetime(2026, 12, 15, 0, 5, tzinfo=CST),
         review_at="23:55",
         chain_day=today,
     )
     assert [s.name for s in due_midnight] == ["meta"]
 
-    # 今天 curate 已完成后把 review_at 改成 off，下游 explore 不应再触发
+    # 今天 curate 已完成后把 review_at 改成 off，下游 explore 与内置 ideate 均不应再触发
     assert loops.due_loops(
         specs,
         loop_days={"curate": today},
@@ -172,7 +176,7 @@ def test_due_loops_chain_midnight_review_off_and_after_every(tmp_path: Path) -> 
     due_relay = loops.due_loops(
         specs_disabled,
         loop_days={},
-        loop_last={},
+        loop_last=recent_ideate,
         now=datetime(2026, 12, 14, 4, 30, tzinfo=CST),
         review_at="05:00",
     )
@@ -192,6 +196,7 @@ def test_due_loops_chain_midnight_review_off_and_after_every(tmp_path: Path) -> 
         specs_every,
         loop_days={"meta": today, "explore": today, "study": today, "memory": today},
         loop_last={
+            **recent_ideate,
             "pulse": datetime(2026, 12, 14, 10, 0, tzinfo=CST).isoformat(),
             "pulse_follow": datetime(2026, 12, 14, 4, 0, tzinfo=CST).isoformat(),
         },
@@ -205,6 +210,7 @@ def test_due_loops_chain_midnight_review_off_and_after_every(tmp_path: Path) -> 
         specs_every,
         loop_days={"meta": today, "explore": today, "study": today, "memory": today},
         loop_last={
+            **recent_ideate,
             "pulse": datetime(2026, 12, 14, 10, 0, tzinfo=CST).isoformat(),
             "pulse_follow": datetime(2026, 12, 14, 10, 6, tzinfo=CST).isoformat(),
         },
@@ -487,7 +493,7 @@ async def test_watch_loop_tool_list_status_run_and_guards(
     res_list = await tool.invoke("k1", {"action": "list"})
     assert res_list.outcome == "success"
     data_list = json.loads(str(res_list.parts[0].value))
-    assert [item["name"] for item in data_list["loops"]] == ["curate", "explore", "study", "memory", "meta"]
+    assert [item["name"] for item in data_list["loops"]] == ["curate", "explore", "study", "memory", "meta", "ideate"]
     assert data_list["busy"] is False
 
     # 后台值班会话内禁止递归触发 run

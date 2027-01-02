@@ -167,11 +167,12 @@ def test_study_daily_chain_and_shorthand_override(tmp_path: Path) -> None:
 
     now = datetime(2026, 12, 16, 5, 10, tzinfo=CST)
     today = "2026-12-16"
+    recent_ideate = {"ideate": now.isoformat()}
     # explore 完成后轮到 study，study 完成后轮到 memory
-    due_study = loops.due_loops(specs, loop_days={"curate": today, "explore": today}, loop_last={}, now=now, review_at="05:00")
+    due_study = loops.due_loops(specs, loop_days={"curate": today, "explore": today}, loop_last=recent_ideate, now=now, review_at="05:00")
     assert [s.name for s in due_study] == ["study"]
     due_memory = loops.due_loops(
-        specs, loop_days={"curate": today, "explore": today, "study": today}, loop_last={}, now=now, review_at="05:00"
+        specs, loop_days={"curate": today, "explore": today, "study": today}, loop_last=recent_ideate, now=now, review_at="05:00"
     )
     assert [s.name for s in due_memory] == ["memory"]
     # review_at=off 时整条日链（含 study）都不自动触发

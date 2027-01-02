@@ -29,7 +29,7 @@ class WatchLoopArgs(BaseModel):
     name: str = Field(
         default="",
         description=(
-            "action=run 时必填：任意已启用的 Loop 名称（如 curate、explore、memory、meta 或自定义 Loop），"
+            "action=run 时必填：任意已启用的 Loop 名称（如 curate、explore、study、memory、meta、ideate 或自定义 Loop），"
             "也可传 loops 按序跑完整条链，或 inbox / question"
         ),
     )
@@ -58,7 +58,7 @@ class WatchLoopTool:
             return f"参数错误：{error}"
         if parsed.action == "run":
             if not parsed.name.strip():
-                return "参数错误：action=run 时必须提供 name（如 curate、explore、memory、meta、loops、inbox 或 question）"
+                return "参数错误：action=run 时必须提供 name（如 curate、explore、study、memory、meta、ideate、loops、inbox 或 question）"
             caller = _caller_session_id(source)
             if caller.startswith("programmatic:watch-"):
                 return "错误：后台值班回合内不可递归触发 Loop"
@@ -276,7 +276,7 @@ async def register_watch_tools(
         name="watch_loop",
         description=(
             "直接管理与调用值班后台 Loop：list 列出全部内置/自定义 Loop 及最近运行统计；"
-            "run 按名称直接后台触发任意已启用 Loop（curate、explore、memory、meta 或自定义 Loop），"
+            "run 按名称直接后台触发任意已启用 Loop（curate、explore、study、memory、meta、ideate 或自定义 Loop），"
             "或传 loops 顺序跑完整条链，或 inbox / question；status 查询当前是否在运行及各 Loop 最新会话与产出。"
         ),
         parameters=cast(Mapping[str, object], WatchLoopArgs.model_json_schema()),

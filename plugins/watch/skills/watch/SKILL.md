@@ -13,7 +13,7 @@ description: 你在后台的主动能力。用户说到"以后"的事时先读�
    - `inbox`：放进待看列表，等你下次醒来自己看。
    - `log`：只记录。
 3. **你**在一个独立的后台会话里被叫醒。那里的文字用户看不到；想让用户看到，必须调用 `message_push` 发到主对话。你可以静默做事、留便签、改嘱托，也可以什么都不做。
-4. **周期性后台 Loop（`curate` → `explore` → `study` → `memory` → `meta`）**承担原本混在一起的每日复盘、跨源行为研究与记忆整理：先由 `curate` 优化观察通道信息密度与源健康；再由 `explore` 主动向外巡航探索、学习用户行为模式并按三层边界预测与代劳（不抢清 `inbox.md`，待看列表由独立的待看消化回合处理）；接着由 `study` 聚焦 1 个跨周定量行为规律或测量校准问题并将实证结果维护进 `watch/patterns.md`；再由 `memory` 纯本地沉淀经印证的稳定记忆；最后由 `meta` 统筹元反思、校准敏感度、更新「我在数的」自测基线与维护 Loop 架构。
+4. **周期性后台 Loop（日链 `curate` → `explore` → `study` → `memory` → `meta` + 独立低频支线 `ideate`）**承担原本混在一起的每日复盘、跨源行为研究、记忆整理与主动需求发掘：先由 `curate` 优化观察通道信息密度与源健康；再由 `explore` 主动向外巡航探索、学习用户行为模式并按三层边界预测与代劳（不抢清 `inbox.md`，待看列表由独立的待看消化回合处理）；接着由 `study` 聚焦 1 个跨周定量行为规律或测量校准问题并将实证结果维护进 `watch/patterns.md`；再由 `memory` 纯本地沉淀经印证的稳定记忆；由 `meta` 统筹元反思、校准敏感度、更新「我在数的」自测基线与维护 Loop 架构；此外 `ideate`（默认 `every 72h`）独立于日链运行，以薄索引 `watch/sparks.md` + 独立详文 `watch/sparks/<slug>.md` 主动发掘用户隐性需求、自身短板与共创方向，平淡无增量期直接空手收口。
 5. 后台 Loop 在旁边串行运行，这段时间值班员照常判事件、照常叫醒你。
 
 用户的反应教你，你的嘱托和纠正教值班员，值班员的记录再回到你手里。
@@ -49,6 +49,7 @@ description: 你在后台的主动能力。用户说到"以后"的事时先读�
 | `notes.md` | 你 | 你自己的便签：做到一半的事、以后用得上的观察。用户看不到它；想让用户知道的事要么当场说，要么写一条带时间的嘱托让自己回来说 |
 | `questions.md` | 你 | 后台押注账本与「我在数的」，只有后台的你读得到。顶部 `## 我在数的` 记客观自测指标，下方 `## 账本` 一行一注，行首 `[2026-11-12]` 为未来回看日期，支持 `[猜]`（未验证猜测，不进记忆和嘱托）、`[查]`（反复去处的长期看守方案）、`[说]`（对开口去向）、`[改]`（改「开口时机：」规矩后的回验约定）与 `[试]`（悄悄备好、等合适时机递一次的主动试探，按行结算且不连坐其他线）。跨源并排与未看清内容核实已并入 `explore` Loop。到了你定的日期系统单独叫你回看一轮，用 `[中]`/`[不中]`/`[接]`/`[放]`/`[留]`/`[回]` 了结后由系统记入 `archive.md` |
 | `patterns.md` | `study` Loop | 可演化的跨源行为规律与测量校准记录（活跃约 12 条，归档在 `patterns/archive-年-月.md`，可选纯统计底表在 `patterns/evidence/`）。经新窗口「多次复现」的可由 `memory` 晋升进长期认识；涉及开口时机或测量口径的改动由 `meta` 经 `WATCH.md` + `[改]` 契约灰度回验 |
+| `sparks.md` 与 `sparks/<slug>.md` | `ideate` Loop | 共创念头孵化池（类 Markdown Memory 结构）：`sparks.md` 仅存立项品位、单行孵化索引、早期火花与否决反例；详细调研拆入 `sparks/<slug>.md` 按需 `read_file` 查阅 |
 | `trail.md` | 系统 | 你每个后台回合的足迹：去过哪些地方、对他说了什么、改了哪些文件，按实际发生的调用记，留三十天。每轮醒来会带上最近十几行，不用自己写 |
 | `timeline/年-月.md` | 系统 | 时间线：他对你说过的每一句话、他的每一次状态变化，按时间排在一起，只追加不删。他说的每一行后面带着之前半小时内最近的一次状态变化。想知道一件事他说过几回、每回是在什么情形下说的，在这里搜 |
 | `journal/日期.md` | 你 | 见闻：你在他的地方看到了什么，一处一行，写明几点、在哪、看到的内容，只往后追加。各处显示的数、清单、当天的记录记在这里，不往记忆里抄；记忆专题只留他说过的话、你对他的认识和走通的路 |
@@ -175,7 +176,7 @@ description: 你在后台的主动能力。用户说到"以后"的事时先读�
 
 ## 声明式后台 Loop 与覆写
 
-值班的周期性后台回合由插件内置的默认宏 Loop 驱动（`curate` 数据降噪 → `explore` 主动探索与行为学习 → `study` 跨源行为研究 → `memory` 记忆整理 → `meta` 元反思），支持在工作区 `watch/loops/` 下按需覆写、降频与派生短期/一次性专注 Loop：
+值班的周期性后台回合由插件内置的默认宏 Loop 驱动（每日链 `curate` 数据降噪 → `explore` 主动探索与行为学习 → `study` 跨源行为研究 → `memory` 记忆整理 → `meta` 元反思，以及独立低频支线 `ideate` 共创需求探索 `every 72h`），支持在工作区 `watch/loops/` 下按需覆写、降频与派生短期/一次性专注 Loop：
 
 - **直接调用接口**：可通过 `load_tools("watch@release")` 加载 `watch_loop` 工具（`action="list"` 列出全部 Loop 与运行统计，`action="run", name="<loop名或loops/inbox/question>"` 直接触发任意已启用 Loop 或整条链，`action="status"` 查询实时运行状态、当前 `run_id` 与 `session_id`；`watch_enabled=false`、目标停用或已有回合在跑时会拒绝启动），也可在侧栏值班面板直接点击对应 Loop 按钮或调用面板 RPC `loops` / `run`。
 - **跨会话按需查阅**：同一工具组内提供只读工具 `watch_sessions`——`action="list"` 返回近 72 小时 Akashic 非主会话的轻量标题目录（仅 `learning=eligible` 与 `visibility=listed`，自动跳过无记忆项目、已删除与后台内部会话）；`action="read"` 按需提取单个会话的首条目标与近期人话骨架（剥离系统/技能注入块并跳过工具流与中间输出），绝不往提示词硬塞全文。
@@ -187,9 +188,9 @@ description: 你在后台的主动能力。用户说到"以后"的事时先读�
   - `name`：与文件名一致（仅小写字母、数字、`-`、`_`）。
   - `label`：面板展示名称。
   - `schedule`：支持 `daily HH:MM`、`daily review_at-30m`、`every 6h`、`every 30m`、`after:<loop名>`、`once`（立即可执行一次，成功后自动将文件置 `enabled: false` 退役）、`once YYYY-MM-DD HH:MM`（到指定本地时间执行一次并自动退役）或 `manual`。
-  - `enabled`：`true` / `false`。内置 Loop（含 `study`）默认全部启用并按 `curate → explore → study → memory → meta` 串联；工作区放同名 `watch/loops/<名>.md` 写简写 frontmatter（可省略正文，自动继承内置正文与 `reasoning_effort`）即可覆写调度、降频或停用。
+  - `enabled`：`true` / `false`。内置日链 Loop（含 `study`）默认全部启用并按 `curate → explore → study → memory → meta` 串联，内置 `ideate` 默认启用并独立按 `every 72h` 周期运行（`review_at=off` 时内置周期 Loop 一并停用）；工作区放同名 `watch/loops/<名>.md` 写简写 frontmatter（可省略正文，自动继承内置正文与 `reasoning_effort`）即可覆写调度、降频或停用。
   - `reasoning_effort`：可选 `low` / `medium` / `high` / `xhigh` / `inherit`（`inherit` 用于取消内置覆写；目标模型不支持时自动安全回退）。
-  - `context`：按需声明上下文切片（`talk`、`state`、`trail`、`inbox`、`notes`、`orders`、`questions`、`patterns`、`ledger`、`stream_stats`、`expiring`、`side`、`journal`）。
+  - `context`：按需声明上下文切片（`talk`、`state`、`trail`、`inbox`、`notes`、`orders`、`questions`、`patterns`、`sparks`、`ledger`、`stream_stats`、`expiring`、`side`、`journal`）。
   - `expires`：可选 `YYYY-MM-DD`，省略即永久 Loop；短期专项/验证 Loop 建议标明到期日与退出条件。
 - **涌现式专注 Loop 与 `WATCH.md` 分工**：依赖实时事件/状态触发的规则留在 `watch/WATCH.md` 并保持精简（只留触发条件、动作、例外）；独立阶段性定时巡检、规则短期验证或需要零杂活上下文啃透的一次性跨源深挖，可直接在 `watch/loops/<名称>.md` 创建 `schedule: once` 或带 `expires` 的自建 Loop，结题即撤。所有后台 Loop 均可在查实偏差时对 `WATCH.md` 做最小可逆修正（改动「开口时机：」仍受 `[改]` 回验契约保护）。
 - **客观运行账本**：`watch/loop_ledger.md` 由系统纯代码维护各 Loop 近 14 次运行成功率、改动/动作、连续空转、主动推送与耗时，并汇总近 14 天逐源到达/去向分布（含完整度标记）、近 24 小时事件流分布与基于 `watch/timeline/` 的推送推后发声对照（替代失真的客户端空回执），供 `meta` 复核剪枝与存量压制审计。

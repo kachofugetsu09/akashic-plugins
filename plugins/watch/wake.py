@@ -313,6 +313,7 @@ def loop_prompt(
     notes_text: str = "",
     questions_text: str = "",
     patterns_text: str = "",
+    sparks_text: str = "",
     journal_text: str = "",
     journal_label: str = "",
     manual: bool = False,
@@ -367,6 +368,16 @@ def loop_prompt(
             parts.append(f"开放问题账本（watch/questions.md）当前有 {scene.questions} 条。")
     if "patterns" in ctx and patterns_text:
         parts.append("行为规律研究记录（watch/patterns.md，优先级低于用户明确要求与当下新鲜事实）：\n" + patterns_text)
+    if "sparks" in ctx:
+        if sparks_text:
+            parts.append(
+                "共创念头索引（watch/sparks.md，仅轻量索引；需要深挖、推进或核实某条时再按需 read_file 读 watch/sparks/<slug>.md，勿盲读全目录）：\n"
+                + sparks_text
+            )
+        else:
+            parts.append(
+                "共创念头索引（watch/sparks.md）尚未创建；首轮产出时可建立薄索引，并将单条详细调研写入 watch/sparks/<slug>.md。"
+            )
     if "side" in ctx and side:
         parts.append("近期跨源并排摘要：\n" + side)
     if "journal" in ctx and journal_text:
