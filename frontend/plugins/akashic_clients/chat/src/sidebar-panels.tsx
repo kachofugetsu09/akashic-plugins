@@ -113,7 +113,7 @@ export function SidebarPanelHost({ sessionId, refreshToken }: { sessionId?: stri
     refreshStatuses(sources, sessionId);
   }, [sources, sessionId, refreshToken, open]);
   useEffect(() => () => { statusAbort?.abort(); }, []);
-  useEffect(() => onPageShown(() => refreshStatuses(sources, sessionId)), [sources, sessionId]);
+  useEffect(() => sources.length ? onPageShown(() => refreshStatuses(sources, sessionId)) : undefined, [sources, sessionId]);
   useEffect(() => {
     if (!open) return;
     reportShellOverlay(true);

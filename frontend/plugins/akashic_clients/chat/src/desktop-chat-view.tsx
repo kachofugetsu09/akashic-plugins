@@ -196,8 +196,8 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
               <NewChatIcon size={19} strokeWidth={1.5} />
             </button> : null} />
         </header>
-        <Conversation className="conversation" resize="instant">
-          <ConversationContent className={conversationLayout ? "conversation-content" : "conversation-content empty"} data-akashic-private="region">
+        <Conversation className="conversation">
+          <ConversationContent sessionId={activeSessionId} className={conversationLayout ? "conversation-content" : "conversation-content empty"} data-akashic-private="region">
             {historyFailed ? <div className="history-switch-loading is-failed" role="alert">
               <p>没能读取这段对话的记录{controller.historyFailure ? `：${controller.historyFailure}` : "。"}</p>
               <button type="button" onClick={controller.retryHistory}>重试</button>
@@ -233,7 +233,7 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
             )}
             {!historyWindow && status === "submitted" && !replyActivities.some((activity) => activity.active) ? <ThinkingPlaceholder /> : null}
           </ConversationContent>
-          <DesktopAutoScroll sessionId={activeSessionId} messages={messages} status={status} streamStore={streamStore}
+          <DesktopAutoScroll sessionId={activeSessionId} messages={messages} status={status}
             timelineMessages={timelineMessages} replyActivities={replyActivities} />
           {hasMessages ? <ThreadFind {...find} host={findHost} revision={`${timelineMessages.length}:${timelineMessages.at(-1)?.id ?? ""}`} /> : null}
           {hasMessages ? <MessageSelectionLayer sessionId={activeSessionId} /> : null}

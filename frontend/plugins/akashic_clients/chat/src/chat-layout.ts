@@ -49,7 +49,7 @@ function toggle(frame: HTMLElement, name: string, on: boolean): void {
   else if (name in frame.dataset) delete frame.dataset[name];
 }
 
-export function observeChatLayout(frame: HTMLElement, publish = true): () => void {
+export function observeChatLayout(frame: HTMLElement, publish = true, onCompact?: (compact: boolean) => void): () => void {
   if (publish) portalRoot = frame;
   const low = window.matchMedia(LOW);
   const shortCoarse = window.matchMedia(SHORT_COARSE);
@@ -69,6 +69,7 @@ export function observeChatLayout(frame: HTMLElement, publish = true): () => voi
     toggle(frame, "chatShort", short);
     toggle(frame, "chatTouch", isTouch);
     toggle(frame, "chatFloatingRail", floatingRail);
+    onCompact?.(width <= 820 || short);
     if (!publish) return;
     const next = { floatingRail, compact: width <= 820 || short, narrow: width <= 36 * rem, wide: width >= WIDE };
     if (next.floatingRail === current.floatingRail && next.compact === current.compact && next.narrow === current.narrow && next.wide === current.wide) return;

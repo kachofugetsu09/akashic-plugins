@@ -383,8 +383,6 @@ function localVariables(host: HTMLElement): [string, string][] {
 
 // Paint the complete source immediately. Prioritize nearby blocks and spread the
 // remaining editor mounts across frames so a long reply never starts them all at once.
-const nearbyHighlights = new WeakMap<Element, () => void>();
-let highlightObserver: IntersectionObserver | undefined;
 const pendingHighlights = new Set<() => void>();
 let highlightFrame = 0;
 
@@ -392,6 +390,22 @@ function flushHighlights() {
   highlightFrame = 0;
   pendingHighlights.values().next().value?.();
   if (pendingHighlights.size) highlightFrame = requestAnimationFrame(flushHighlights);
+}
+
+// 每个历史滚动区共用一个观察器，其余代码块共用当前文档的视口观察器。
+const highlightObservers = new WeakMap<Element | Document, IntersectionObserver>();
+const nearbyHighlights = new WeakMap<Element, (near: boolean) => void>();
+
+function highlightObserver(root: Element | null | undefined) {
+  const key = root ?? document;
+  let observer = highlightObservers.get(key);
+  if (!observer) {
+    observer = new IntersectionObserver(entries => {
+      for (const entry of entries) nearbyHighlights.get(entry.target)?.(entry.isIntersecting);
+    }, root ? { root } : { rootMargin: "400px" });
+    highlightObservers.set(key, observer);
+  }
+  return observer;
 }
 
 function ClosedCode(props: NodeComponentProps<CodeData>) {
@@ -410,12 +424,21 @@ function ClosedCode(props: NodeComponentProps<CodeData>) {
       return;
     }
     const host = ref.current!;
-    const observer = highlightObserver ??= new IntersectionObserver(entries => {
-      for (const entry of entries) {
-        if (entry.isIntersecting) nearbyHighlights.get(entry.target)?.();
-      }
-    }, { rootMargin: "400px" });
+    // 历史代码只按滚动区内的可见性判断。相对窗口观察时，棱柱动画会把离屏代码投进视口。
+    // 连续滑动的换指间隙仍显示可复制的等高源码，停稳后才启动高亮器。
+    const history = host.closest("[data-history-reply]")?.closest(".conversation-scroll");
+    const observer = highlightObserver(history);
+    let timer = 0;
+    const defer = () => {
+      clearTimeout(timer);
+      timer = window.setTimeout(show, 240);
+    };
+    const stop = () => {
+      clearTimeout(timer);
+      history?.removeEventListener("scroll", defer);
+    };
     const cancel = () => {
+      stop();
       observer.unobserve(host);
       nearbyHighlights.delete(host);
       pendingHighlights.delete(show);
@@ -425,10 +448,14 @@ function ClosedCode(props: NodeComponentProps<CodeData>) {
       carryCopyFocus.current = document.activeElement === host.querySelector(".code-action-btn");
       setReady(true);
     };
-    nearbyHighlights.set(host, show);
+    nearbyHighlights.set(host, near => {
+      if (!near) return stop();
+      if (!history) return show();
+      history.addEventListener("scroll", defer, { passive: true });
+      defer();
+    });
     observer.observe(host);
-    // 最新回复落定后仍逐帧补齐高亮。更早的回复保留等高可复制的源码，靠近视口再挂载高亮树。
-    if (!streaming && !host.closest("[data-history-reply]")) {
+    if (!streaming && !history) {
       pendingHighlights.add(show);
       if (!highlightFrame) highlightFrame = requestAnimationFrame(flushHighlights);
     }

@@ -1,9 +1,19 @@
 
 const shownListeners = new Set<() => void>();
+let pending = false;
 
 // 页面重新可见的三种来源合成一个信号：标签切回、窗口获得焦点、宿主重新显示聊天（经 ChatHandle.shown）。
 export function notifyShown(): void {
   windowLeft = false;
+  if (pending) return;
+  pending = true;
+  // 焦点恢复先绘制。目录、分组与插件查询共用一次通知，期间卸载的订阅不用再唤醒。
+  window.requestAnimationFrame(() => window.setTimeout(refreshShown, 0));
+}
+
+function refreshShown() {
+  pending = false;
+  if (document.hidden) return;
   for (const listener of [...shownListeners]) {
     try { listener(); }
     catch (error) { console.error("[plugin-ui] shown callback failed", error); }

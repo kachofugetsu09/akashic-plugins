@@ -78,20 +78,24 @@ function timeOfDayGreeting(): string {
 const SharedConversation = memo(function SharedConversation({
   state,
   navigation,
-  headerActions,
+  buildHeaderActions,
+  compact,
+  collapsed,
 }: {
   state: ConversationSurfaceState;
   navigation?: ReactNode;
-  headerActions?: ReactNode;
+  buildHeaderActions: (compact: boolean, collapsed: boolean) => ReactNode;
+  compact: boolean;
+  collapsed: boolean;
 }) {
   const { ConversationContent } = useSpaceFactories();
   const mergedState = useMemo(
     () => ({
       ...state,
       ...(navigation !== undefined ? { navigation } : {}),
-      ...(headerActions !== undefined ? { headerActions } : {}),
+      headerActions: buildHeaderActions(compact, collapsed),
     }),
-    [state, navigation, headerActions],
+    [state, navigation, buildHeaderActions, compact, collapsed],
   );
   return <div className="herdr-stage" data-space-region="main">
     <ConversationContent state={mergedState} />
@@ -1813,8 +1817,9 @@ function HerdrSpaceApp({
     <ChatSpaceShell
       className="herdr-root"
       sidebarLabel="Herdr 多机器会话"
-      renderSidebar={({ closeDrawer, afterClose }) => (
+      renderSidebar={({ inDrawer, closeDrawer, afterClose }) => (
         <HerdrSidebar
+          inDrawer={inDrawer}
           fleet={fleet}
           spaces={spaces}
           railActions={railActions}
@@ -1849,7 +1854,7 @@ function HerdrSpaceApp({
             <SharedConversation
               state={surfaceState}
               navigation={navigationTrigger}
-              headerActions={buildHeaderActions(compact, rail.collapsed)}
+              buildHeaderActions={buildHeaderActions} compact={compact} collapsed={rail.collapsed}
             />
 
             {active && activeMeta ? (

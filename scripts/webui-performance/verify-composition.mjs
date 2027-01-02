@@ -176,12 +176,19 @@ async function verifyHistoryBuffer(browser, origin) {
     await page.getByText("纯文本性能会话", { exact: true }).first().click();
     const row = (seq) => page.locator(`.web-message-anchor[data-message-seq="${seq}"]`);
     const first = row(0).locator(".user-bubble");
-    await first.waitFor({ state: "attached" });
+    await row(99).waitFor({ state: "attached" });
+    await row(0).waitFor({ state: "attached" });
+    await page.mouse.move(820, 400);
+    await page.mouse.wheel(0, -120);
+    await first.waitFor({ state: "detached" });
+    await row(0).evaluate(node => node.scrollIntoView({ block: "center" }));
+    await first.waitFor();
     await row(2).locator(".user-bubble").selectText();
     const selected = () => page.evaluate(() => getSelection()?.toString());
     const text = await selected();
     assert.match(text, /纯文本消息 2/);
     await page.setViewportSize({ width: 390, height: 844 });
+    await row(99).evaluate(node => node.scrollIntoView({ block: "center" }));
     await first.waitFor({ state: "detached" });
     assert.equal(await selected(), text);
     assert(await row(0).evaluate(node => node.getBoundingClientRect().height > 0));
@@ -191,7 +198,9 @@ async function verifyHistoryBuffer(browser, origin) {
     await row(99).evaluate(node => node.scrollIntoView({ block: "center" }));
     await first.waitFor({ state: "detached" });
     await page.setViewportSize({ width: 760, height: 844 });
-    await first.waitFor({ state: "attached" });
+    await first.waitFor({ state: "detached" });
+    await row(0).evaluate(node => node.scrollIntoView({ block: "center" }));
+    await first.waitFor();
   } finally {
     await page.close();
   }

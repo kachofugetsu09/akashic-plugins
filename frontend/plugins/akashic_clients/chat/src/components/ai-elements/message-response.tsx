@@ -8,6 +8,9 @@ import { canBatchStreamingMarkdown } from "@/message-rendering-policy";
 import { memo, useEffect, useMemo } from "react";
 import { useTheme } from "../../../../../../../packages/akashic-theme/src/theme-runtime";
 import MarkdownRender, {
+  getCustomNodeComponents,
+  renderNode,
+  type RenderContext,
   setCustomComponents,
   setDefaultI18nMap,
   type NodeComponentProps,
@@ -15,7 +18,7 @@ import MarkdownRender, {
 import "markstream-react/index.px.css";
 import { useReducedMotion } from "motion/react";
 import { CODE_BLOCK_OPTIONS, CODE_BLOCK_PROPS, FootnoteSource, ReadingCode, ReadingFootnote, ReadingFootnoteAnchor, ReadingFootnoteReference, ReadingImage, ReadingInlineCode, ReadingLink, ReadingTable, footnoteLookup } from "@/markdown-reading-nodes";
-import type { MarkdownIt } from "stream-markdown-parser";
+import { getMarkdown, parseMarkdownToStructure, type MarkdownIt, type TextNode } from "stream-markdown-parser";
 import { mightContainMath, preloadMath, ReadingMath, type MathNode } from "@/reading-math";
 
 function configureMessageMarkdown(markdown: MarkdownIt) {
@@ -107,6 +110,32 @@ const STREAM_PACE = {
   maxCharsPerCommit: 200,
 };
 
+// final 解析在 finally 里清理文档缓存。流式解析有增量状态，不能共用此实例。
+const settledParser = configureMessageMarkdown(getMarkdown());
+
+// 落定文字无需流式追加和淡入的两层 span，保留原有排版类。
+function SettledText({ node }: NodeComponentProps<TextNode>) {
+  return <span className={cn("text-node whitespace-pre-wrap break-words", node.center && "text-node-center")}>{node.content}</span>;
+}
+
+// 历史行已经按视口挂载。落定正文直接使用 Markstream 的节点渲染器，避开其虚拟列表
+// 每次挂载都在微任务中逐块读 offsetHeight（maxLiveNodes=0 仍然测量）。
+function SettledMarkdown({ content, isDark }: { content: string; isDark: boolean }) {
+  const nodes = useMemo(() => parseMarkdownToStructure(content, settledParser, { final: true }), [content]);
+  const ctx: RenderContext = {
+    final: true, indexKey: "markdown-renderer", isDark, fade: false, typewriter: false, htmlPolicy: "safe",
+    customComponents: { ...getCustomNodeComponents(), text: SettledText }, events: {},
+    renderCodeBlocksAsPre: false, codeBlockStream: false, codeBlockProps: CODE_BLOCK_PROPS, codeBlockOptions: CODE_BLOCK_OPTIONS,
+    codeBlockThemes: { lightTheme: "vitesse-light", darkTheme: "vitesse-dark" },
+  };
+  // boundary-ok: markstream-react 使用 dark 类切换暗色主题。
+  return <div className={cn("markstream-react markdown-renderer", isDark && "dark")}>
+    {nodes.map((node, index) => <div key={index} className="node-slot" data-node-index={index} data-node-type={node.type}>
+      <div className="node-content">{renderNode(node, `${ctx.indexKey}-${index}`, ctx)}</div>
+    </div>)}
+  </div>;
+}
+
 /** Render complete or append-only Markdown with Markstream's incremental parser. */
 export const MessageResponse = memo(function MessageResponse({
   children,
@@ -126,30 +155,26 @@ export const MessageResponse = memo(function MessageResponse({
     <div className={cn("message-response-markstream markdown-reading size-full", isAnimating && "is-streaming", className)}
       onClickCapture={jumpToFootnote}>
       <FootnoteSource.Provider value={footnotes}>
-      <MarkdownRender
+      {!isAnimating ? <SettledMarkdown content={children} isDark={theme.colorScheme === "dark"} /> : <MarkdownRender
         content={children}
         isDark={theme.colorScheme === "dark"}
-        final={!isAnimating}
-        fade={isAnimating && !reducedMotion}
+        final={false}
+        fade={!reducedMotion}
         typewriter={false}
-        smoothStreaming={isAnimating && !reducedMotion && !paced}
+        smoothStreaming={!reducedMotion && !paced}
         smoothStreamingOptions={STREAM_PACE}
-        batchRendering={!isAnimating && (children.includes("```") || children.includes("~~~"))}
-        initialRenderBatchSize={4}
-        renderBatchSize={8}
-        renderBatchIdleTimeoutMs={8}
-        renderBatchDelay={0}
+        batchRendering={false}
         maxLiveNodes={0}
         viewportPriority
-        codeBlockStream={isAnimating}
-        renderCodeBlocksAsPre={isAnimating}
+        codeBlockStream
+        renderCodeBlocksAsPre
         codeBlockProps={CODE_BLOCK_PROPS}
         codeBlockOptions={CODE_BLOCK_OPTIONS}
         codeBlockLightTheme="vitesse-light"
         codeBlockDarkTheme="vitesse-dark"
         parseOptions={{ reuseStableTopLevelNodes: true }}
         customMarkdownIt={configureMessageMarkdown}
-      />
+      />}
       </FootnoteSource.Provider>
     </div>
   );

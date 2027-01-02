@@ -2,7 +2,7 @@ import { watchHistoryPin } from "./reading-scroll";
 import type { HistoryRequest } from "@akashic/conversation-ui-v1";
 import { historyInteraction } from "./history-interaction";
 import { afterLayout } from "./after-layout";
-import { useStickToBottomContext } from "use-stick-to-bottom";
+import { useConversationScroll } from "./components/ai-elements/conversation";
 import { PureComponent, useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { chatLayout } from "./chat-layout";
 import { type TimelineMessage, userInput } from "./message-timeline";
@@ -101,7 +101,7 @@ export function HistoryBoundary({ direction, edgeId, hasMore, loading, preload, 
   onLoad: (preloadSize?: number, request?: HistoryRequest) => Promise<void>;
 }) {
   const older = direction === "older";
-  const { scrollRef } = useStickToBottomContext();
+  const { scrollRef } = useConversationScroll();
   const rowRef = useRef<HTMLDivElement>(null);
   const latest = useRef({ onLoad, loading });
   useLayoutEffect(() => { latest.current = { onLoad, loading }; }, [onLoad, loading]);

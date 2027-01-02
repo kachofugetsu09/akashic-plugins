@@ -132,7 +132,7 @@ function ConversationSurface({ state }: { state: ConversationSurfaceState }) {
       ) : null}
       <MarkdownImageSource.Provider value={state.markdownImages}>
       <SurfaceToolLoader.Provider value={state.loadToolResult}>
-      <Conversation key={id} className="conversation" resize="instant" onClickCapture={openMarkdownImage}>
+      <Conversation key={id} className="conversation" onClickCapture={openMarkdownImage}>
         <ConversationContent className={fresh ? "conversation-content empty" : "conversation-content"}>
           {onLoadOlder && messages.length > 0 ? <HistoryBoundary direction="older" edgeId={messages[0].id}
             hasMore={hasOlder} loading={loadingOlder} onLoad={(_, request) => onLoadOlder(request)} /> : null}

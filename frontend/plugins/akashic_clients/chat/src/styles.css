@@ -1625,11 +1625,10 @@ input {
   padding-bottom: 0;
 }
 
-/* use-stick-to-bottom 给滚动区写了内联 scrollbar-gutter: stable both-edges，
-   会把消息列的百分比基准弄得比 composer 窄两条滚动条宽，两侧竖线因此错位。
-   回到默认 gutter，列几何只由 --chat-column 与 --chat-dock-inset 决定。 */
 .conversation-scroll {
-  scrollbar-gutter: auto !important;
+  width: 100%;
+  height: 100%;
+  overflow: auto;
 }
 
 /* 读取已有会话：阅读列顶部一行次级文字，300ms 后才淡入，预取命中的切换不闪。 */
@@ -1670,8 +1669,7 @@ input {
   margin-inline-start: max(0px, calc((100% - var(--chat-column)) / 4));
   gap: 20px;
   padding-block: max(1.5rem, var(--find-clearance, 0px)) calc(
-    var(--composer-compact-h)
-    + var(--composer-grown, 0px)
+    max(var(--composer-compact-h), var(--composer-measured-h, 0px))
     + var(--composer-dock-gap)
     + var(--composer-stats-line)
     + 1rem
@@ -1687,10 +1685,10 @@ input {
   --composer-control-inset: initial;
   --composer-dock-end: initial;
 }
-/* 高度增量只供阅读区留白和返回按钮使用；正文与输入卡不继承，避免长历史随输入卡重算样式。 */
+/* 实测高度只供阅读区留白和返回按钮使用；正文与输入卡不继承，避免长历史随输入卡重算样式。 */
 .conversation-content > *,
 .composer-wrap {
-  --composer-grown: 0px;
+  --composer-measured-h: initial;
 }
 /* 问答成组：提问到它的回答（落定、流式、思考占位同一规则，换手不跳）收 12px，轮与轮之间放 12px。
    每条消息下都预留了悬停操作行，均匀 gap 会让提问离上一轮回答和离自己的回答一样远。 */
@@ -1757,8 +1755,7 @@ input {
   left: calc(max(0px, (100% - var(--chat-column)) / 4) + min(100%, var(--chat-column)) / 2);
   translate: -50% 0;
   bottom: calc(
-    var(--composer-compact-h)
-    + var(--composer-grown, 0px)
+    max(var(--composer-compact-h), var(--composer-measured-h, 0px))
     + var(--composer-dock-gap)
     + var(--composer-stats-line)
     + 2.25rem
@@ -2672,9 +2669,8 @@ form.composer:focus-within [data-slot="input-group"] {
     }
   }
 
-  /* The fixed modal scrim intercepts input. Keep the inherited pointer policy of
-     large Markdown trees stable while the drawer locks the document body. */
-  &:has(> .compact-navigation-overlay) .conversation-content {
+  /* 遮罩已覆盖聊天页。Radix 锁定或释放 body 时，不让 pointer-events 传遍聊天页。 */
+  &:has(> .compact-navigation-overlay) .chat-shell {
     pointer-events: auto;
   }
 
@@ -2714,7 +2710,7 @@ form.composer:focus-within [data-slot="input-group"] {
     translate: none;
     transform: translateX(-85%);
     opacity: 0;
-    pointer-events: none;
+    pointer-events: auto;
     gap: 0;
     overflow: hidden;
     border: 0;
@@ -2738,10 +2734,12 @@ form.composer:focus-within [data-slot="input-group"] {
       opacity var(--ak-sys-duration-close) var(--ak-sys-motion-close);
   }
 
+  /* 退场时由原有遮罩拦截指针，避免切换整棵侧栏继承的 pointer-events。 */
+  .compact-navigation-overlay[data-state="closed"] { z-index: 51; }
+
   .compact-navigation-dialog[data-state="open"] {
     transform: translateX(0);
     opacity: 1;
-    pointer-events: auto;
     transition-duration: var(--ak-sys-duration-open);
     transition-timing-function: var(--ak-sys-motion-open);
     @starting-style {

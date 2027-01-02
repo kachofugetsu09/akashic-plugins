@@ -251,8 +251,11 @@ function Shell({ pages, railActions, settings, settingsPlugins, http, navigation
       track.style.setProperty("--band-indicator-scale", String(Math.max(0, width - 24) / 100));
       requestAnimationFrame(() => { track.dataset.ready = "true"; });
     };
-    measure(true);
-    const observer = new ResizeObserver(() => measure(false));
+    let initial = true;
+    const observer = new ResizeObserver(() => {
+      measure(initial);
+      initial = false;
+    });
     if (nav) observer.observe(nav);
     observer.observe(track);
     track.querySelectorAll<HTMLElement>("[data-band-item]").forEach((item) => observer.observe(item));
@@ -322,9 +325,12 @@ function Shell({ pages, railActions, settings, settingsPlugins, http, navigation
   const selectPage = useCallback((entry: ShellPage, missing: boolean, geometry?: ShellSpaceTransitionGeometry) => {
     const from = pageHosts.current.get(activeId);
     const spaces = spacesSnapshotRef.current.items;
-    pendingCubeRef.current = from && spaces.some(item => item.id === activeId) && spaces.some(item => item.id === entry.id)
+    pendingCubeRef.current = from && window.innerWidth > 760 && spaces.some(item => item.id === activeId) && spaces.some(item => item.id === entry.id)
       ? { fromId: activeId, toId: entry.id, source: measureSpace(from, entry.id, geometry) }
       : null;
+    // 激活后原格位会被移除。先释放焦点，避免 React 在隐藏页面的提交中为 blur 同步布局。
+    const focused = document.activeElement;
+    if (focused instanceof HTMLElement && from?.contains(focused)) focused.blur();
     focusAfterNavigation.current = true;
     startTransition(() => {
       setActiveId(entry.id);
@@ -838,6 +844,8 @@ function Shell({ pages, railActions, settings, settingsPlugins, http, navigation
         }}
         className={`shell-view ${activeId === entry.id ? "is-active" : ""}`}
         aria-hidden={activeId !== entry.id}
+        tabIndex={-1}
+        onFocusCapture={activeId !== entry.id ? () => pageHosts.current.get(activeId)?.focus({ preventScroll: true }) : undefined}
       />)}
     </div>
   </div>;
