@@ -12,6 +12,7 @@ from plugins.ledger.contract import (
     CallRef,
     ContentPart,
     Control,
+    HistoryWindow,
     Message,
     Output,
     ToolCall,
@@ -59,6 +60,7 @@ class MessageReply:
     reader: MessageReader
     writer: MessageWriter
     check_start: StartCheck
+    window: HistoryWindow | None = None
     # Only the committed call and its fixed prefix are stable. Stop and abandon stay live.
     _request: ToolCall | None = field(default=None, init=False, compare=False, repr=False)
     _source: CallSource | None = field(default=None, init=False, compare=False, repr=False)
@@ -96,7 +98,11 @@ class MessageReply:
         # 长会话的完整前缀解码要数秒、数百 MB，且与回复的窗口读面互相挤掉；
         # 尾部从同来源最近闭合边界开始，与完整前缀投影出的 open Turn 相同。
         after = open_turn_start(self.reader, message.source, message.seq)
-        tail = self.reader.committed_snapshot(through_seq=message.seq, after_seq=after)
+        # 新来源可跳过已覆盖的他源历史；投影仍使用真正的 Turn 边界。账本会核对窗口版本和迟到回执。
+        if self.window is not None and self.window.after_seq > after:
+            tail = self.reader.committed_window(self.window, through_seq=message.seq)
+        else:
+            tail = self.reader.committed_snapshot(through_seq=message.seq, after_seq=after)
         source = CallSource(self.call_ref, tuple(tail), _CallHistory(self.reader, message.seq), after)
         object.__setattr__(self, "_source", source)
         return source

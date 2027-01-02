@@ -19,7 +19,7 @@ from plugins.models.contract import ToolCall as ModelToolCall
 from plugins.ledger.contract import Bindings
 from agent.plugin_composition.context import Context
 from agent.plugin_composition.effect import Effect
-from plugins.ledger.contract import MessageReader, OwnerTransaction
+from plugins.ledger.contract import HistoryWindow, MessageReader, OwnerTransaction
 from agent.plugin_composition.model import ServiceKey
 from agent.plugin_composition.tasks import ExternalRootPermit, Task
 from plugins.ledger.contract import (
@@ -70,7 +70,8 @@ class CallSource:
     """实际调用的不可变日志尾部；不携带 reader 或任何写入能力。
 
     messages 从调用来源最近一次闭合 Turn 的边界之后开始（含交错的其他来源），
-    末条是调用消息，足以投影调用所在的 open Turn；更早的记录经 history 点查。
+    新来源可省略摘要已覆盖的他源前缀。末条是调用消息，足以投影调用所在的 open Turn；
+    更早的记录经 history 点查。
     """
 
     call_ref: CallRef
@@ -375,6 +376,7 @@ class OrderedToolProgram(Protocol):
         limit: int | None = None,
         presentation: ToolPresentation | None = None,
         child_permit: Callable[[], ExternalRootPermit] | None = None,
+        window: HistoryWindow | None = None,
     ) -> ToolMenu: ...
 
 

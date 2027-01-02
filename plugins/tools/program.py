@@ -9,6 +9,7 @@ from agent.plugin_composition import Context
 from plugins.ledger.contract import BINDINGS
 from plugins.ledger.contract import (
     MESSAGE_WRITERS,
+    HistoryWindow,
     MessageReader,
     MessageWriter,
 )
@@ -41,6 +42,7 @@ class ToolProgramFactory:
         *,
         content: Mapping[str, ContentCheck],
         check_start: StartCheck,
+        window: HistoryWindow | None = None,
     ) -> Callable[[CallRef], Awaitable[MessageReply]]:
         """Open each tool writer under the Tools owner's actual call scope."""
 
@@ -56,7 +58,7 @@ class ToolProgramFactory:
                 )
                 opened = writer(reader.session_id, call_ref=call_ref)
             return MessageReply(
-                result_message_id(call_ref), call_ref, reader, opened, check_start,
+                result_message_id(call_ref), call_ref, reader, opened, check_start, window=window,
             )
 
         return reply
@@ -74,6 +76,7 @@ class ToolProgramFactory:
         limit: int | None = None,
         presentation: ToolPresentation | None = None,
         child_permit: Callable[[], ExternalRootPermit] | None = None,
+        window: HistoryWindow | None = None,
     ) -> ToolMenu:
         """按真实 reader、writer、授权和 view 组装一个可执行菜单。"""
         from .menu import NativePresentation, ToolMenu
@@ -91,7 +94,7 @@ class ToolProgramFactory:
             return ToolMenu(
                 bindings,
                 execution,
-                self.bind_reply(reader, source, content=content, check_start=check_start),
+                self.bind_reply(reader, source, content=content, check_start=check_start, window=window),
                 limit=limit,
                 fixed_bindings=fixed_bindings,
                 presentation=presentation,
